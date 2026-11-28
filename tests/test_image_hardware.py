@@ -809,7 +809,6 @@ def test_a_term_that_stores_a_selected_view_is_refused_and_instrument_path_is_go
 
 def _path_hardware():
     """An observatory over a small ``PathCoronagraph``: ``(observatory, stop path)``."""
-    pytest.importorskip("physicaloptix")
     from optixstuff import Instrument, Observatory, SimplePupil, Telescope
     from optixstuff.grids import PixelGrid
     from physicaloptix.core import Field, PlaneKind

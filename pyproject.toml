@@ -20,7 +20,7 @@ dependencies = [
     # The pixel likelihood renders expected electrons with coronagraphoto.expected.
     "coronagraphoto>=8.0.0",
     "equinox>=0.13.2",
-    "hwoutils[jax]>=3.1.0",
+    "hwoutils[jax]>=4.0.0",
     "jax>=0.8.1",
     "jaxlib>=0.8.1",
     "numpy>=2.1.2",
@@ -31,11 +31,11 @@ dependencies = [
     "optixstuff>=8.0.0",
     # >=3.0.0: raw positions and velocities use (east, north, away).
     # >=6.0.0: the sky-design, line-of-sight and Thiele-Innes block APIs.
-    "orbix>=6.0.0",
+    "orbix>=7.0.0",
     "priorities",
     # >=2.1.0: scene states and the disk chart use the same (east, north) sky
     # chart as orbix 3, so an older skyscapes must not install beside photomancy.
-    "skyscapes>=6.0.0",
+    "skyscapes>=6.0.1",
 ]
 
 [project.optional-dependencies]
@@ -54,7 +54,7 @@ docs = [
     "matplotlib>=3.11",
     "eyepiece>=0.1.0",
     # The post-processing example builds a template provider from a yippy coronagraph.
-    "yippy>=4.0.0",
+    "yippy>=5.0.0",
     # The example notebooks run the sampler backends.
     "blackjax>=1.6",
     "jaxctx>=1.2.0",
@@ -82,7 +82,8 @@ test = [
     "jaxctx>=1.2.0",
     "jaxns>=3.0.0",
     # The post-processing tests build a template provider from a yippy coronagraph.
-    "yippy>=4.0.0",
+    "physicaloptix>=5.0.0",
+    "yippy>=5.0.0",
 ]
 # Sampler backends. The Laplace and staged MAP backends need neither.
 # >=1.6: the MCLMC tuner requires logdensity_fn from 1.6 on, and 1.5 does

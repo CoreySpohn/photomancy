@@ -17,9 +17,17 @@ PYPROJECT = Path(__file__).resolve().parents[1] / "pyproject.toml"
 # First release of each sibling that uses the (east, north, away) sky chart.
 SKY_FLOORS = {
     # Next releases (not yet on PyPI; see .github/sibling-pins.txt).
-    "orbix": Version("6.0.0"),  # sky design and Thiele-Innes block APIs
-    "skyscapes": Version("6.0.0"),  # scene sky frame and local-zodi models
+    "orbix": Version("7.0.0"),  # sky design and Thiele-Innes block APIs
+    "skyscapes": Version("6.0.1"),  # scene sky frame and local-zodi models
     "coronagraphoto": Version("8.0.0"),  # observatory, exposure and sampling objects
+}
+
+# First release of each other sibling that this release is built against.
+RELEASE_FLOORS = {
+    "hwoutils": Version("4.0.0"),  # canonical Epoch
+    "optixstuff": Version("8.0.0"),  # Observatory, Exposure and SpectralSampling
+    "yippy": Version("5.0.0"),  # coronagraph pupil objects
+    "physicaloptix": Version("5.0.0"),  # PathCoronagraph tests, test extra only
 }
 
 
@@ -72,3 +80,15 @@ def test_python_floor_matches_coronagraphoto():
     spec = SpecifierSet(project["requires-python"])
     assert "3.11" not in spec, f"requires-python {spec} admits Python 3.11"
     assert "3.12" in spec
+
+
+def test_every_other_sibling_pin_is_at_or_above_its_release():
+    """The remaining siblings carry their release floors in every group."""
+    seen = set()
+    for group, req in _requirements():
+        if req.name in RELEASE_FLOORS:
+            seen.add(req.name)
+            floor = _floor(req)
+            assert floor is not None, f"{req.name} is unpinned in {group}"
+            assert floor >= RELEASE_FLOORS[req.name], f"{req.name} floor in {group}"
+    assert seen == set(RELEASE_FLOORS)
