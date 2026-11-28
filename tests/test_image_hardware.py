@@ -8,9 +8,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from hwoutils.blocks import AbstractBlock
+from hwoutils.blocks import AbstractBlock, Tie
 from hwoutils.epoch import Epoch
-from hwoutils.model_paths import canonical_path
+from hwoutils.model_paths import assign, canonical_path, resolve
 from image_scene import (
     EPOCH,
     GaussianCoronagraph,
@@ -232,6 +232,74 @@ def test_two_configurations_of_one_telescope_share_a_free_leaf():
     )
     got = jax.grad(lambda v: total.log_likelihood({path: v}))(x[path])
     np.testing.assert_array_max_ulp(np.asarray(got), np.asarray(summed), maxulp=8)
+
+
+_SURVIVAL = "observatory.instruments[{}].detector.survival_fraction"
+
+
+@pytest.mark.medium(reason="four renders and gradients on two configurations, 8 s")
+def test_a_tie_writes_one_value_to_two_configurations_and_sums_their_gradients():
+    """One free survival fraction reaches both configurations and both terms score it.
+
+    Truth source: the sum of the gradients of each term on its own leaf, and the
+    central finite difference of the tied score.
+    Tolerance basis: 8 ulps for the sum (one free value, two reads); rtol 1e-6 for the
+    difference, step 1e-5, measured on the float64 lane.
+    Fails if: the value is written to one path only, the gradient misses a read, a
+    second entry on a tied path is accepted, or the coordinates of a model with
+    unequal leaves are read.
+    """
+    model, events, _ = _two_instruments()
+    first, second = (_SURVIVAL.format(name) for name in ("imager", "imager_b"))
+    shape = model.observatory.select("imager").detector.shape
+    observed = [
+        jnp.round(
+            ImageTerm(
+                jnp.zeros((1, *shape)),
+                jnp.ones((1, *shape), bool),
+                observatory_path="observatory",
+                exposure=event,
+                scene_path="scenes[0]",
+                sampling_path=f"samplings[{i}]",
+            ).predict(model)
+        )
+        for i, event in enumerate(events)
+    ]
+    terms = tuple(
+        _instrument_term(model, event, i, observed[i]) for i, event in enumerate(events)
+    )
+    law = Normal(0.9, 0.05)
+    tied = Fit(model, {first: Tie(first, (second,), law)}, terms)
+    x = {first: {"value": jnp.asarray(0.8)}}
+    written = tied.model_at(x)
+    assert resolve(written, first) == resolve(written, second) == 0.8
+
+    def score(value):
+        return tied.log_likelihood({first: {"value": value}})
+
+    parts = [
+        Fit(model, {path: Uniform(0.5, 1.0)}, (term,))
+        for path, term in zip((first, second), terms, strict=True)
+    ]
+    summed = sum(
+        jax.grad(lambda v, p=p, path=path: p.log_likelihood({path: v}))(
+            jnp.asarray(0.8)
+        )
+        for p, path in zip(parts, (first, second), strict=True)
+    )
+    got = jax.grad(score)(jnp.asarray(0.8))
+    assert abs(float(summed)) > 1.0
+    np.testing.assert_array_max_ulp(np.asarray(got), np.asarray(summed), maxulp=8)
+    step = 1e-5
+    centered = (score(0.8 + step) - score(0.8 - step)) / (2 * step)
+    np.testing.assert_allclose(got, centered, rtol=1e-6)
+
+    with pytest.raises(ValueError, match="two writers"):
+        Fit(model, {first: Tie(first, (second,), law), second: law}, terms)
+    unequal = assign(model, second, jnp.asarray(0.7))
+    assert tied.draw_schema()[first]["value"].shape == ()
+    with pytest.raises(ValueError, match="different values"):
+        Fit(unequal, {first: Tie(first, (second,), law)}, terms).draw_schema()
 
 
 class _Writer(AbstractBlock):

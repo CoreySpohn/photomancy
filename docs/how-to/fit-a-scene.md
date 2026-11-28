@@ -234,6 +234,67 @@ stage_fit = Fit(stage_model, {"stages[search].amplitude": Normal(0.0, 100.0)})
 print(stage_fit.canonical_keys)
 ```
 
+### One value, several paths
+
+A leaf law frees one whole array leaf, and a path names one node, so two leaves that must hold
+one value (a detector property common to two configurations, say) cannot both be free: that
+would be one free value per path. An {class}`hwoutils.blocks.Tie` frees one value and writes it
+to every path it names. It is keyed by the path it owns and takes the other paths in `also`. A
+second free entry on any tied path is refused as a second writer, and the leaves must have equal
+shapes and equal values when the fit reads the coordinates of the model. The law is any `priorities` distribution with
+scalar events, with scalar parameters or the shape of the leaf.
+
+```python continuation
+from hwoutils.blocks import Tie
+
+pair = Stages((Stage("search", jnp.asarray(0.5)), Stage("follow_up", jnp.asarray(0.5))))
+first, second = "stages[search].amplitude", "stages[follow_up].amplitude"
+tied = Fit(pair, {first: Tie(first, also=(second,), law=Normal(0.5, 0.1))})
+moved = tied.model_at({first: {"value": jnp.asarray(0.8)}})
+print(moved.stages[0].amplitude, moved.stages[1].amplitude)
+```
+
+An observatory has two spellings of the same need. The first needs no tie. Each term reads the
+observatory by path, and every exposure names its configuration, so one free leaf of a
+configuration is read by every exposure that names it, and the gradient of the fit is the sum
+over those exposures. A term that holds its own observatory does not see the free leaf, so give
+each term an `observatory_path`.
+
+This block is not run with the documentation, which holds no observatory.
+
+```python notest
+model = ImageModel((scene,), observatory, exposures, samplings)
+terms = tuple(
+    ImageTerm.on_support(
+        model,
+        data,
+        scene_path="scenes[0]",
+        observatory_path="observatory",
+        sampling_path=f"samplings[{i}]",
+    )
+    for i, data in enumerate(observations)
+)
+free = {"observatory.instruments[f444w].flux_scale": LogNormal(0.0, 0.05)}
+fit = Fit(model, free, terms)
+```
+
+The second is for one value common to several configurations. If it is common to every
+configuration, free the leaf on the telescope train, for example
+`observatory.telescope.attenuating_elements[<name>].<leaf>`. Otherwise tie the leaves of the
+configurations:
+
+```python notest
+f444w = "observatory.instruments[f444w].detector.survival_fraction"
+f200w = "observatory.instruments[f200w].detector.survival_fraction"
+free = {f444w: Tie(f444w, also=(f200w,), law=Normal(1.0, 0.02))}
+fit = Fit(model, free, terms)
+```
+
+The draws carry one value under `free[f444w]["value"]`, and `fit.model_at(x)` writes it to both
+leaves. The two leaves must hold the same value in the model the fit starts from. A tie on a
+leaf that moves a term's field of view is not checked at the ends of the law, so give such a
+leaf a law that keeps the field of view valid.
+
 ## 3. Detect over a grid
 
 {func}`~photomancy.detection.detect` profiles the amplitude at each trial position and returns the
