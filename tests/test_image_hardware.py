@@ -20,7 +20,7 @@ from image_scene import (
     make_sampling,
     make_scene,
 )
-from optixstuff import Detector, SelectedInstrument
+from optixstuff import Detector, SelectedInstrument, quadrature_facts
 from optixstuff.sampling import SpectralSampling
 from optixstuff.spectral import Band, Quadrature
 from priorities import LogUniform, Normal, Uniform
@@ -810,4 +810,46 @@ def test_the_frozen_sky_map_is_a_read_only_when_the_scene_has_local_zodi(
             model,
             {leaf: prior},
             (term,),
+        )
+
+
+def test_the_recorded_stamps_use_the_shared_labels_and_full_digests():
+    """A held sampling names its hardware and layout by the shared vocabulary.
+
+    Truth source: the labels and digests the observatory and quadrature compute
+    for themselves. Tolerance basis: exact strings.
+    Fails if: a stamp is read or written under an old label, a truncated digest,
+    or a value copied from another product instead of computed from the object.
+    """
+    model, _ = _model()
+    sampling = model.samplings[0]
+    stamps = dict(sampling.built_at)
+    assert {"instrument", "telescope.pupil_id", "coronagraph.pupil_id"} <= set(stamps)
+    assert not [label for label in stamps if "_pupil_id" in label]
+    assert stamps["instrument"] == "str:imager"
+    layout = stamps["layout"]
+    assert layout == f"sha256:{sampling.quadrature.layout_digest}"
+    assert len(layout.removeprefix("sha256:")) == 64
+    assert dict(quadrature_facts(sampling.quadrature))["layout"] == layout
+
+
+def test_a_wrong_typed_view_is_refused_with_the_shared_message():
+    """The view check is the one in optixstuff, not a local refusal.
+
+    Truth source: ``optixstuff.require_selected`` and its message.
+    Fails if: the held-sampling check accepts an object that is not the view that
+    ``Observatory.select`` returns, or words its own refusal.
+    """
+    model, exposure = _model()
+    observatory = model.observatory
+    broken = copy.copy(observatory)
+    object.__setattr__(broken, "select", lambda name: observatory)
+    with pytest.raises(TypeError, match="expected the view returned by"):
+        ImageTerm(
+            jnp.zeros((1, 24, 24)),
+            jnp.ones((1, 24, 24), bool),
+            observatory=broken,
+            sampling=model.samplings[0],
+            exposure=exposure,
+            scene_path="scenes[0]",
         )

@@ -31,6 +31,7 @@ from optixstuff import (
     Detector,
     ExposureData,
     Rates,
+    quadrature_facts,
     stack_exposure_data,
 )
 from optixstuff.coronagraph import MultiBandCoronagraph
@@ -811,12 +812,13 @@ def test_a_mask_on_unsupported_pixels_is_refused_at_fit_setup():
         exposure=exposure,
         **_PATHS,
     )
-    # The wide model's wavelength rule with the cropped model's build stamps: the
-    # field in lambda/D belongs to the detector, but the nodes are the same.
-    rule = replace(
-        model.samplings[0],
-        built_at=make_sampling(observatory, exposure, model.scenes[0]).built_at,
-    )
+    # The wide model's wavelength rule with the cropped model's build stamps, the
+    # layout stamp recomputed from the rule: the field in lambda/D belongs to the
+    # detector, but the nodes are the same.
+    wide = model.samplings[0]
+    stamps = dict(make_sampling(observatory, exposure, model.scenes[0]).built_at)
+    stamps.update(dict(quadrature_facts(wide.quadrature)))
+    rule = replace(wide, built_at=tuple(sorted(stamps.items())))
     cropped_model = ImageModel(model.scenes, observatory, (), (rule,))
     cropped.check(cropped_model)
     other = Fit(cropped_model, law, (cropped,))
