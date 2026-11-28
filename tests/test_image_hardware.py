@@ -238,14 +238,17 @@ _SURVIVAL = "observatory.instruments[{}].detector.survival_fraction"
 
 
 @pytest.mark.medium(reason="four renders and gradients on two configurations, 8 s")
-def test_a_tie_writes_one_value_to_two_configurations_and_sums_their_gradients():
+def test_a_tie_writes_one_value_to_two_configurations_and_sums_their_gradients(
+    monkeypatch,
+):
     """One free survival fraction reaches both configurations and both terms score it.
 
     Truth source: the sum of the gradients of each term on its own leaf, and the
     central finite difference of the tied score.
     Tolerance basis: 8 ulps for the sum (one free value, two reads); rtol 1e-6 for the
     difference, step 1e-5, measured on the float64 lane.
-    Fails if: the value is written to one path only, the gradient misses a read, a
+    Fails if: an unbounded law on a field-of-view leaf is accepted, the value is
+    written to one path only, the gradient misses a read, a
     second entry on a tied path is accepted, or the coordinates of a model with
     unequal leaves are read.
     """
@@ -268,8 +271,20 @@ def test_a_tie_writes_one_value_to_two_configurations_and_sums_their_gradients()
     terms = tuple(
         _instrument_term(model, event, i, observed[i]) for i, event in enumerate(events)
     )
-    law = Normal(0.9, 0.05)
+    law = Uniform(0.5, 1.0)
+    with pytest.raises(ValueError, match=r"block .*unbounded end"):
+        Fit(model, {first: Tie(first, (second,), Normal(0.9, 0.05))}, terms)
+    seen = set()
+    check = ImageTerm.check
+
+    def record(term, checked):
+        seen.add((float(resolve(checked, first)), float(resolve(checked, second))))
+        return check(term, checked)
+
+    monkeypatch.setattr(ImageTerm, "check", record)
     tied = Fit(model, {first: Tie(first, (second,), law)}, terms)
+    monkeypatch.undo()
+    assert {(0.5, 0.5), (1.0, 1.0)} <= seen
     x = {first: {"value": jnp.asarray(0.8)}}
     written = tied.model_at(x)
     assert resolve(written, first) == resolve(written, second) == 0.8

@@ -1001,15 +1001,21 @@ class Fit(eqx.Module):
                             f"entry {read!r}: "
                             f"{term.describe_read(read, self.model)}"
                         )
-        self._check_terms([(path, canonical[path]) for path in leaf_paths])
+        self._check_terms(
+            [(path, canonical[path]) for path in leaf_paths],
+            {key: self.free[key] for key in blocks},
+        )
 
-    def _check_terms(self, leaf_paths):
+    def _check_terms(self, leaf_paths, blocks=None):
         """Run each term's :meth:`AbstractTerm.check` on the concrete model.
 
         The base model is checked once; every free leaf under a term's
         ``footprint_paths`` is also set to each end of its prior and checked there,
-        because the field of view moves with it. A model with traced leaves (a fit
-        built inside a transformation) is not checked.
+        because the field of view moves with it. A block that writes such a leaf and
+        carries a ``law`` over one unmapped coordinate (a ``Tie``) is checked the same
+        way, at the ends of its law written through ``forward``; a block without one
+        is not evaluated. A model with traced leaves (a fit built inside a
+        transformation) is not checked.
         """
         if any(isinstance(x, jax.core.Tracer) for x in jax.tree.leaves(self.model)):
             return
@@ -1036,6 +1042,37 @@ class Fit(eqx.Module):
                         jnp.broadcast_to(end, leaf.shape).astype(leaf.dtype),
                     )
                     term.check(moved)
+            for key, block in (blocks or {}).items():
+                self._check_block_ends(term, i, footprints, key, block)
+
+    def _check_block_ends(self, term, i, footprints, key, block):
+        law = getattr(block, "law", None)
+        names = block.coordinate_names
+        if law is None or len(names) != 1 or names[0].startswith("mapped_"):
+            return
+        hit = [
+            path
+            for path in block.writes
+            if any(
+                paths_overlap(self._require_path(path, f"block {key!r}"), f)
+                for f in footprints
+            )
+        ]
+        if not hit:
+            return
+        shape = jnp.shape(resolve(self.model, block.owns))
+        for end in law.support():
+            if not bool(jnp.all(jnp.isfinite(end))):
+                raise ValueError(
+                    f"block {key!r} writes {hit[0]!r}, which moves the field of view "
+                    f"of terms[{i}], and its law has an unbounded end: bound the law "
+                    "or hold the path"
+                )
+            x = {names[0]: jnp.broadcast_to(end, shape)}
+            moved = _write_block(
+                self.model, block.forward(x, self.model), declared_paths=block.writes
+            )
+            term.check(moved)
 
     def _require_path(self, path, who):
         return _require_path(self.model, path, who)

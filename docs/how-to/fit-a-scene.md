@@ -286,14 +286,15 @@ configurations:
 ```python notest
 f444w = "observatory.instruments[f444w].detector.survival_fraction"
 f200w = "observatory.instruments[f200w].detector.survival_fraction"
-free = {f444w: Tie(f444w, also=(f200w,), law=Normal(1.0, 0.02))}
+free = {f444w: Tie(f444w, also=(f200w,), law=Uniform(0.9, 1.0))}
 fit = Fit(model, free, terms)
 ```
 
 The draws carry one value under `free[f444w]["value"]`, and `fit.model_at(x)` writes it to both
 leaves. The two leaves must hold the same value in the model the fit starts from. A tie on a
-leaf that moves a term's field of view is not checked at the ends of the law, so give such a
-leaf a law that keeps the field of view valid.
+leaf that moves a term's field of view is checked like a leaf law: `Fit` writes the ends of the
+law's support to every tied path and checks the term there, and it refuses a law with an
+unbounded end, so give such a leaf a bounded law (`Uniform`, say).
 
 ## 3. Detect over a grid
 
