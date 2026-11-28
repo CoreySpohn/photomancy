@@ -23,7 +23,6 @@ import pytest
 import test_disk_fitting
 from hwoutils.model_paths import resolve
 from image_scene import (
-    BANDS,
     Epoch,
     FlatStar,
     FramePlan,
@@ -33,7 +32,9 @@ from image_scene import (
     Planet,
     Scene,
     make_detector,
-    make_instrument,
+    make_exposure,
+    make_observatory,
+    make_sampling,
 )
 from orbix.system.orbit_blocks import SkyPositionBlock
 from priorities import LogNormal, Normal
@@ -146,26 +147,33 @@ def _terms(truth):
     counts are drawn here with NumPy at that mean, so the realization the cases
     below are stated on does not move when JAX changes its Poisson sampler.
     """
-    instrument = make_instrument(make_detector("poisson"))
+    observatory = make_observatory(make_detector("poisson"))
     out = []
     for i, roll in enumerate(ROLLS_DEG):
-        exposure = cp.build_exposure(
-            truth,
-            instrument,
-            BANDS,
-            time_d=0.0,
-            roll_deg=roll,
-            plan=FramePlan(frame_time_s=3000.0, n_frames=2),
+        exposure = make_exposure(
+            roll_deg=roll, plan=FramePlan(frame_time_s=3000.0, n_frames=2)
         )
-        image = cp.observe(jax.random.PRNGKey(10 + i), truth, instrument, exposure)
-        rates = cp.expected(truth, instrument, exposure)
-        mean, _ = instrument.detector.mean_and_variance(rates, exposure.plan)
+        sampling = make_sampling(observatory, exposure, truth)
+        data = cp.observe(
+            jax.random.PRNGKey(10 + i), truth, observatory, exposure, sampling=sampling
+        )
+        rates = cp.expected(truth, observatory, exposure, sampling=sampling)
+        detector = observatory.select(exposure.instrument).detector
+        mean, _ = detector.mean_and_variance(rates, exposure.plan)
         counts = np.random.default_rng(SEEDS[i]).poisson(np.asarray(mean))
         image = eqx.tree_at(
-            lambda im: im.data, image, jnp.asarray(counts, dtype=image.data.dtype)
+            lambda im: im.data,
+            data.image,
+            jnp.asarray(counts, dtype=data.image.data.dtype),
         )
         out.append(
-            ImageTerm.on_support(truth, image, instrument=instrument, exposure=exposure)
+            ImageTerm.on_support(
+                truth,
+                image,
+                observatory=observatory,
+                exposure=exposure,
+                sampling=sampling,
+            )
         )
     return tuple(out)
 

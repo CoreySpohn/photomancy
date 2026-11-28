@@ -2,7 +2,6 @@
 
 from dataclasses import replace
 
-import coronagraphoto as cp
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -11,7 +10,13 @@ import pytest
 from hwoutils.constants import J2000_JD
 from hwoutils.epoch import Epoch
 from hwoutils.testing import ulps
-from image_scene import BANDS, make_data, make_detector, make_instrument, make_scene
+from image_scene import (
+    BANDS,
+    make_data,
+    make_detector,
+    make_exposure,
+    make_observatory,
+)
 from optixstuff import stack_exposure_data
 from optixstuff.exposure import FramePlan
 from optixstuff.grids import PixelGrid
@@ -396,16 +401,14 @@ def _events(
     rolls=_ROLLS, times=_TIMES, n_frames=1, offsets=None, variance=False, bands=BANDS
 ):
     """Stacked single-band events on the toy detector, valid masks that differ."""
-    instrument = make_instrument(make_detector())
-    scene = make_scene()
-    shape = (len(bands), *instrument.detector.shape)
+    detector = make_detector()
+    observatory = make_observatory(detector)
+    shape = (len(bands), *detector.shape)
     rng = np.random.default_rng(0)
     items = []
     for i, (roll, time_d) in enumerate(zip(rolls, times, strict=True)):
-        exposure = cp.build_exposure(
-            scene,
-            instrument,
-            bands,
+        exposure = make_exposure(
+            bands=bands,
             time_d=time_d,
             roll_deg=roll,
             offset_mas=None if offsets is None else offsets[i],
@@ -415,7 +418,7 @@ def _events(
         valid[:, i, i] = False
         items.append(
             make_data(
-                instrument,
+                observatory,
                 exposure,
                 rng.poisson(50.0, size=shape).astype(float),
                 valid=valid,
@@ -522,3 +525,25 @@ def test_frame_sets_refuse_what_they_cannot_hold_and_follow_a_common_offset():
     assert (float(x), float(y)) != (grid.center_x, grid.center_y)
     assert abs(fs.grid.center_x - float(x)) <= float(ulps(4, x))
     assert abs(fs.grid.center_y - float(y)) <= float(ulps(4, y))
+
+
+def test_the_epoch_defaults_to_the_events_and_a_conflicting_one_raises():
+    """Fails if the frame set invents an epoch or accepts one the events do not name.
+
+    Truth source: the epoch the toy events were built on. Tolerance basis: exact
+    (identity of the epoch, and a refusal for another one).
+    """
+    data = stack_exposure_data(_events())
+    fs = FrameSet.from_exposure_data(data, fwhm_px=3.0, rolls="per_frame")
+    assert fs.epoch == data.exposure.epoch
+    same = FrameSet.from_exposure_data(
+        data, fwhm_px=3.0, rolls="per_frame", epoch=data.exposure.epoch
+    )
+    assert same.epoch == fs.epoch
+    with pytest.raises(ValueError, match="epoch"):
+        FrameSet.from_exposure_data(
+            data,
+            fwhm_px=3.0,
+            rolls="per_frame",
+            epoch=Epoch(data.exposure.epoch.jd1 + 1.0, data.exposure.epoch.jd2),
+        )

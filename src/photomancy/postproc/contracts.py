@@ -56,6 +56,8 @@ _ROLL_TOLERANCE_DEG = 1e-6  # tol: physical, 1e-6 degrees of roll for coaddition
 def _per_event(value, n_events, name):
     """One value per event from a plan field of shape ``(E,)`` or ``(E, 1)``."""
     value = jnp.asarray(value)
+    if value.size == 1:
+        return jnp.broadcast_to(value.reshape(()), (n_events,))
     if value.size != n_events:
         raise ValueError(
             f"{name} must hold one value per event for a single band; "
@@ -139,7 +141,7 @@ class FrameSet(eqx.Module):
         data: ExposureData,
         *,
         fwhm_px,
-        epoch: Epoch,
+        epoch: Epoch | None = None,
         rolls: str = "common",
         accumulated: str = "refuse",
         tau_c_s=None,
@@ -148,14 +150,15 @@ class FrameSet(eqx.Module):
 
         Each event becomes one frame, in order. Times and rolls are the exposure's,
         and the variance and the usable pixels pass through; a pixel invalid in any
-        frame is excluded from all. The epoch and the resolution element are
-        arguments because the exposure holds neither.
+        frame is excluded from all. The resolution element is an argument because the
+        exposure does not hold it. The epoch is the event's own.
 
         Args:
             data: Electrons with axes ``("event", "band")``, one band, an integral
                 measure, and a frame plan on each event.
             fwhm_px: Resolution element (lambda/D) in pixels.
-            epoch: Epoch that ``data.exposure.time_d`` is measured from.
+            epoch: ``None`` (default) takes the epoch the event times are measured
+                from, ``data.exposure.epoch``. A given epoch must equal it.
             rolls: ``"common"`` (default) requires one roll for the series, as
                 :meth:`single_orientation` decides (equal modulo 360 degrees within
                 1e-6 degrees) when the rolls are concrete; the per-event rolls are
@@ -173,11 +176,19 @@ class FrameSet(eqx.Module):
             ``data.target_px()``.
 
         Raises:
-            ValueError: For another layout, quantity or measure, two bands, rolls
-                that differ under ``rolls="common"``, an accumulated event under
-                ``accumulated="refuse"``, an unknown policy, or unequal offsets.
+            ValueError: For another layout, quantity or measure, two bands, an epoch
+                that is not the event's, rolls that differ under ``rolls="common"``,
+                an accumulated event under ``accumulated="refuse"``, an unknown
+                policy, or unequal offsets.
         """
         image, exposure = data.image, data.exposure
+        if epoch is None:
+            epoch = exposure.epoch
+        elif epoch != exposure.epoch:
+            raise ValueError(
+                f"epoch {epoch} differs from the event's epoch {exposure.epoch}: "
+                "the event times count from the event's epoch, so pass epoch=None"
+            )
         if image.leading_axes != ("event", "band"):
             raise ValueError(
                 "FrameSet.from_exposure_data needs leading_axes ('event', 'band'), "
@@ -238,7 +249,7 @@ class FrameSet(eqx.Module):
             frame_time_s=frame_time_s,
             telescope_pa_deg=roll,
             fwhm_px=fwhm_px,
-            band=exposure.quadrature.bands[0],
+            band=exposure.bands[0],
             epoch=epoch,
             grid=grid,
             noise_variance=None if data.variance is None else data.variance[:, 0],

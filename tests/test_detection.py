@@ -15,7 +15,8 @@ from hwoutils.testing import precision_pair, ulps
 from image_scene import (
     make_detector,
     make_exposure,
-    make_instrument,
+    make_observatory,
+    make_sampling,
     make_scene,
 )
 from priorities import Normal, Uniform
@@ -772,6 +773,15 @@ def _fit(term):
     return Fit(_sky(0.0, 0.0), free, (term,))
 
 
+def _hardware(detector, scene=None):
+    """The observatory, event and sampling an image term holds, for ``scene``."""
+    scene = make_scene(contrast=0.0) if scene is None else scene
+    observatory = make_observatory(detector)
+    exposure = make_exposure()
+    sampling = make_sampling(observatory, exposure, scene)
+    return {"observatory": observatory, "exposure": exposure, "sampling": sampling}
+
+
 def _image_problem(kind, seed=11, amplitude=_TRUE_AMP):
     """A fit with both coordinates free, and the noise-free mean at the truth.
 
@@ -781,15 +791,9 @@ def _image_problem(kind, seed=11, amplitude=_TRUE_AMP):
     detector = make_detector(
         kind, **({"variance_e2": _VARIANCE} if kind == "constant" else {})
     )
-    instrument = make_instrument(detector)
-    exposure = make_exposure(make_scene(contrast=0.0), instrument)
+    hardware = _hardware(detector)
     shape = (1, *detector.shape)
-    blank = ImageTerm(
-        jnp.zeros(shape),
-        jnp.ones(shape, bool),
-        instrument=instrument,
-        exposure=exposure,
-    )
+    blank = ImageTerm(jnp.zeros(shape), jnp.ones(shape, bool), **hardware)
     mean = np.asarray(_SkyImage(blank).predict(_sky(amplitude, _TRUE_PA)))
     rng = np.random.default_rng(seed)
     if kind == "constant":
@@ -801,12 +805,7 @@ def _image_problem(kind, seed=11, amplitude=_TRUE_AMP):
     mask[..., 10:13, 10:13] = False
     # The detector is as wide as the toy tables: score only supported pixels.
     mask &= np.asarray(blank.supported_mask(make_scene(contrast=0.0)))
-    image = ImageTerm(
-        jnp.asarray(observed),
-        jnp.asarray(mask),
-        instrument=instrument,
-        exposure=exposure,
-    )
+    image = ImageTerm(jnp.asarray(observed), jnp.asarray(mask), **hardware)
     return _fit(_SkyImage(image)), mean, mask
 
 
@@ -884,22 +883,17 @@ def test_detect_with_float32_rendered_images(amplitude, target_z, amplitude_boun
 def test_detect_checks_the_nested_image_owner():
     """The wrapper checks its held image instrument even with a wide sky model."""
     detector = make_detector("constant")
-    instrument = make_instrument(detector)
-    exposure = make_exposure(make_scene(contrast=0.0), instrument)
     shape = (1, *detector.shape)
     image = ImageTerm(
-        jnp.zeros(shape, jnp.float32),
-        jnp.ones(shape, bool),
-        instrument=instrument,
-        exposure=exposure,
+        jnp.zeros(shape, jnp.float32), jnp.ones(shape, bool), **_hardware(detector)
     )
     fit = _fit(_SkyImage(image))
 
     def diameter(f):
-        return f.terms[0].image.instrument.primary.circumscribed_diameter_m
+        return f.terms[0].image.observatory.telescope.pupil.circumscribed_diameter_m
 
     fit = eqx.tree_at(diameter, fit, jnp.asarray(diameter(fit), jnp.float32))
-    path = r"terms\[0\]\.image\.instrument\.primary\.circumscribed_diameter_m"
+    path = r"terms\[0\]\.image\.observatory\.telescope\.pupil\.circumscribed_diameter_m"
     with pytest.raises(PrecisionError, match=rf"detect.*{path}"):
         detect(fit, {"pa_deg": _PAS}, amplitude="amplitude")
 
@@ -1079,19 +1073,16 @@ def test_detect_false_alarms_match_the_poisson_null():
     the planet-free model, or the map and ``detect`` profile different likelihoods.
     """
     detector = make_detector("poisson")
-    instrument = make_instrument(detector)
     empty = make_scene(contrast=0.0)
-    exposure = make_exposure(empty, instrument)
+    hardware = _hardware(detector, empty)
     shape = (1, *detector.shape)
-    blank = ImageTerm.on_support(
-        empty, jnp.zeros(shape), instrument=instrument, exposure=exposure
-    )
+    blank = ImageTerm.on_support(empty, jnp.zeros(shape), **hardware)
     sky = _SkyImage(blank, separation_arcsec=_NULL_SEPARATION)
     mean = np.asarray(sky.predict(_sky(0.0, 0.0)))
     rng = np.random.default_rng(0)
     frames = rng.poisson(mean, size=(_NULL_FRAMES, *mean.shape)).astype(float)
     mask = blank.mask
-    image = ImageTerm(frames[0], mask, instrument=instrument, exposure=exposure)
+    image = ImageTerm(frames[0], mask, **hardware)
     fit = _fit(_SkyImage(image, separation_arcsec=_NULL_SEPARATION))
     templates = _Templates(
         jnp.stack([sky.predict(_sky(1.0, pa)) - mean for pa in _NULL_PAS])

@@ -1,6 +1,6 @@
 # Fit a scene from an image
 
-You have a scene (a star, perhaps planets and a disk), an instrument, and an
+You have a scene (a star, perhaps planets and a disk), an observatory, and an
 {class}`~optixstuff.grids.Image` of electrons from an exposure. This page takes that image to a
 posterior in stages. Each stage answers one question, and each hands a plain result to the next:
 
@@ -22,44 +22,95 @@ term is an image.
 
 ## 1. Data into terms
 
-An {class}`~photomancy.image.ImageTerm` scores one exposure. It takes the `Image` that
-{func}`coronagraphoto.observe` returns, the instrument that made it and the exposure, and it checks
-the image grid against the detector grid when it is built. Choose the scored pixels once per
-exposure. `on_support` stores the pixels covered by the reference model. To exclude bad pixels
-or restrict the fit to a smaller field, pass a boolean mask of shape `(W, ny, nx)` shared by
-all frames.
+An {class}`~photomancy.image.ImageTerm` scores one exposure. It holds three things beside the
+image: the {class}`~optixstuff.Observatory` that made it, the commanded
+{class}`~optixstuff.Exposure` (the event: when, at which roll, in which bands) and the
+{class}`~optixstuff.SpectralSampling` that {func}`coronagraphoto.build_sampling` built for that
+event. The term reads the detector and the coronagraph through `observatory.select(name)` for the
+configuration the event names, and checks the image grid against the detector grid when it is
+built. Choose the scored pixels once per exposure. `on_support` stores the pixels covered by the
+reference model. To exclude bad pixels or restrict the fit to a smaller field, pass a boolean mask
+of shape `(W, ny, nx)` shared by all frames.
 
-This block is not run with the documentation, which holds no rendered image or instrument.
+This block is not run with the documentation, which holds no rendered image or observatory.
 
 ```python notest
 from photomancy.image import ImageTerm
 
 terms = tuple(
-    ImageTerm.on_support(scene, image, instrument=instrument, exposure=exposure)
-    for image, exposure in zip(images, exposures)
+    ImageTerm.on_support(
+        scene, data.image, observatory=observatory, exposure=exposure, sampling=sampling
+    )
+    for data, exposure in zip(observations, exposures)
 )
 
 # Keep only calibrated pixels in the reference footprint of the first exposure.
 mask = terms[0].mask & good_pixels
-first = ImageTerm(images[0], mask, instrument=instrument, exposure=exposures[0])
+first = ImageTerm(
+    observations[0].image,
+    mask,
+    observatory=observatory,
+    exposure=exposures[0],
+    sampling=sampling,
+)
 ```
 
-{func}`coronagraphoto.observe_data` returns the measurement together with its exposure, and an
-`ImageTerm` takes it directly, with no separate mask or exposure argument. This block is not run
-with the documentation, which holds no rendered data.
+{func}`coronagraphoto.observe` returns the measurement together with its exposure as
+{class}`~optixstuff.ExposureData`, and an `ImageTerm` takes it directly, with no separate mask or
+exposure argument. This block is not run with the documentation, which holds no rendered data.
 
 ```python notest
-data = observe_data(key, scene, instrument, exposure)
-term = ImageTerm.on_support(scene, data, instrument=instrument)
+data = observe(key, scene, observatory, exposure, sampling=sampling)
+term = ImageTerm.on_support(scene, data, observatory=observatory, sampling=sampling)
 ```
 
 The pixels the data marks as usable (`data.valid`) are the pixels the term scores; a `mask`
-argument narrows them further. The term holds the data's exposure. When the exposure is a node
-of the model (for example because the roll is free), pass `exposure_path` instead: the model's
-exposure is then read at every evaluation and takes precedence over the one recorded in the data,
-so the two are never compared. Data that carries its own variance is refused here, because the
-detector law is the noise model of an `ImageTerm`; the next paragraphs show the route for such
-data.
+argument narrows them further. The term holds the data's exposure and records its layout: the
+epoch, the configuration, the bands, whether it carries a frame plan or an offset, and the shapes
+of its time and roll. When the exposure is a node of the model (for example because the roll is
+free), pass `exposure_path` instead: the model's exposure is then read at every evaluation and
+takes precedence over the one recorded in the data. It must have the layout of the recorded
+event; only the values of the time and the roll may differ. Data that carries its own variance is
+refused here, because the detector law is the noise model of an `ImageTerm`; the next paragraphs
+show the route for such data.
+
+### Where the pieces live in the model
+
+Each of the observatory, the exposure and the sampling is either held by the term or read from
+the model by a path, never both. A model that holds them is an
+{class}`~photomancy.image.ImageModel`, `ImageModel((scene,), observatory, exposures, samplings)`,
+and the term then names them with `scene_path`, `observatory_path`, `exposure_path` and
+`sampling_path`. A path may spell a configuration by its name,
+`observatory.instruments[imager].detector`. The model may hold several observatories; each term
+names its own.
+
+### What a sampling froze
+
+A sampling froze values when it was built: a tabulated source's knots and, for a calibrated
+coronagraph, a snapshot of its sky map. A fit that frees a leaf one of those values came from
+would silently keep the old value, so `Fit` refuses it, names the free path, the entry that
+was read and the product that froze it. The term reports its reads against the model it is
+fitted on, including those of a sampling read by `sampling_path` and of the coronagraph the
+event selects, so the refusal is the same however the pieces are passed. A block that writes
+the value is refused like a free leaf. Three remedies are open:
+
+- Pass the sampling by `sampling_path` and rebuild it in the block that writes the value, so the
+  cached values follow the fit.
+- Call `recalibrated()` on the product outside the fit, then fit the leaf you freed.
+- Fit the leaf the sampling did not read: a star-only term reads no cached sky map, so a free
+  Lyot-stop leaf is accepted there, and a sampling that lists no read for a path accepts it.
+
+A path may spell a configuration by its name or by its index; both name the same leaf, so the
+refusal does not depend on the spelling.
+
+### Quadrature nodes, time and roll
+
+A sampling read by path exposes its quadrature nodes and weights as free leaves. Freeing the
+nodes is legal when the scene has no tabulated source whose values were read at the old
+wavelengths, for example a Lambertian planet; `Fit` refuses an unbounded prior on them because
+they move the footprint of scored pixels. A fitted event time or roll needs only
+`exposure_path` and a free `exposures[0].time_d` or `exposures[0].pointing.roll_deg`: the layout
+is checked, the values are free, and the gradient flows through the orbit and the sky rotation.
 
 A calibrated image, in electrons per second with a variance the pipeline states, is scored through
 a {class}`~photomancy.infer.ForwardTerm`. {class}`~photomancy.image.ImageForward` renders the
@@ -74,12 +125,14 @@ from photomancy.infer.likelihoods import MaskedLogLikelihood
 
 calibrated = ExposureData(rate_image, exposure, variance=variance, valid=good_pixels)
 term = ForwardTerm(
-    ImageForward.from_exposure_data(calibrated, instrument=instrument),
+    ImageForward.from_exposure_data(
+        calibrated, observatory=observatory, sampling=sampling
+    ),
     MaskedLogLikelihood.from_exposure_data(calibrated),
 )
 ```
 
-When a free instrument parameter or wavelength changes the field of view, a NaN image term
+When a free hardware parameter or wavelength changes the field of view, a NaN image term
 can mean that the proposed render lost coverage of a scored pixel. A larger footprint adds
 no observations to the score. Choose a mask covered throughout the allowed parameter range.
 `Fit` checks coverage at setup and at both prior endpoints for leaves that move the footprint.
@@ -160,7 +213,8 @@ scene.
 
 If a model holds a tuple whose elements have unique names, a free path can select an
 element by its `name`. The path `stages[search].amplitude` selects the amplitude of
-the stage named `search`. Your draws carry the exact key you wrote in `free`.
+the stage named `search`, and `observatory.instruments[imager].flux_scale` selects the
+flux scale of the configuration named `imager`. Your draws carry the exact key you wrote in `free`.
 `fit.canonical_keys` shows the corresponding paths with numeric indices. Each model
 node may have only one free entry, so freeing the same node by name and index raises
 `ValueError`.

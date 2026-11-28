@@ -1,9 +1,11 @@
-"""A small synthetic coronagraph, scene and exposure for the image-term tests.
+"""A small synthetic coronagraph, scene, observatory and event for the image-term tests.
 
 The coronagraph is analytic: a Gaussian off-axis response of 0.35 lambda/D with a
 constant 0.3 sky transmission and a constant leakage, so a source at any sky position
 has a closed-form image. Nothing here reads a file.
 """
+
+from dataclasses import replace
 
 import coronagraphoto as cp
 import equinox as eqx
@@ -13,7 +15,14 @@ import numpy as np
 from hwoutils.constants import Mearth2kg, Msun2kg
 from hwoutils.epoch import Epoch
 from hwoutils.precision import like
-from optixstuff import ConstantThroughput, Detector, Instrument, SimplePrimary
+from optixstuff import (
+    ConstantThroughput,
+    Detector,
+    Instrument,
+    Observatory,
+    SimplePupil,
+    Telescope,
+)
 from optixstuff.coronagraph import AbstractTableCoronagraph, SourcePSFs
 from optixstuff.data import ExposureData
 from optixstuff.exposure import FramePlan
@@ -27,6 +36,7 @@ N_PIX = 24
 STEP_LOD = 0.3
 BANDS = (Band(500.0, 600.0),)
 SIGMA_LOD = 0.35
+EPOCH = Epoch(2451545.0)
 
 
 class GaussianCoronagraph(AbstractTableCoronagraph):
@@ -139,22 +149,49 @@ def make_detector(kind="poisson", **kwargs):
     return ConstantVarianceDetector(kwargs.get("variance_e2", 1.0), **common)
 
 
-def make_instrument(detector):
-    """40 m2 collecting area, 0.4 throughput, the analytic coronagraph."""
-    return Instrument(
-        SimplePrimary(circumscribed_diameter_m=6.0, collecting_area_m2=40.0),
-        (ConstantThroughput(0.4),),
-        GaussianCoronagraph(),
-        detector,
+def make_observatory(detector, names=("imager",), *, coronagraph=None, **fields):
+    """40 m2 collecting area and 0.4 shared throughput on one telescope.
+
+    Each name is a configuration with ``detector`` and ``coronagraph``, the analytic
+    one unless given; ``fields`` (a speckle field, say) go to every configuration.
+    ``detector`` may be a tuple with one detector per name.
+    """
+    detectors = detector if isinstance(detector, tuple) else (detector,) * len(names)
+    telescope = Telescope(
+        SimplePupil(circumscribed_diameter_m=6.0, collecting_area_m2=40.0),
+        attenuating_elements=(ConstantThroughput(0.4),),
+    )
+    return Observatory(
+        telescope,
+        tuple(
+            Instrument(
+                name,
+                coronagraph=GaussianCoronagraph()
+                if coronagraph is None
+                else coronagraph,
+                detector=detector,
+                **fields,
+            )
+            for name, detector in zip(names, detectors, strict=True)
+        ),
     )
 
 
-def make_scene(*, contrast=1e-10, sky_pa_deg=0.0, separation_arcsec=0.05, model=None):
+def make_scene(
+    *,
+    contrast=1e-10,
+    sky_pa_deg=0.0,
+    separation_arcsec=0.05,
+    model=None,
+    inclination_deg=0.0,
+    epoch_shift_d=0.0,
+):
     """One planet on a face-on circular orbit at the given sky position.
 
     ``model`` is a planet model built on the host; pass it when the scene is
     rebuilt inside a trace, since a tabulated model built under a trace has no
-    knot digest.
+    knot digest. ``epoch_shift_d`` states the same orbit on a scene epoch that many days
+    later, so the same instant is a different time from the scene epoch.
     """
     if model is None:
         wavelengths = jnp.array([400.0, 500.0, 600.0, 700.0])
@@ -170,29 +207,42 @@ def make_scene(*, contrast=1e-10, sky_pa_deg=0.0, separation_arcsec=0.05, model=
         star_mass_Msun=1.0,
         planet_mass_Msun=Mearth2kg / Msun2kg,
         dist_pc=10.0,
-        epoch=Epoch(2451545.0),
+        epoch=Epoch(EPOCH.jd1, EPOCH.jd2 + epoch_shift_d),
         ra_deg=100.0,
         dec_deg=-20.0,
         a_AU=jnp.atleast_1d(separation_arcsec) * 10,
         e=0.0,
         W_rad=jnp.deg2rad(sky_pa_deg),
-        i_rad=0.0,
+        i_rad=jnp.deg2rad(inclination_deg),
         w_rad=0.0,
         M0_rad=0.0,
-        epoch_d=0.0,
+        epoch_d=-epoch_shift_d,
         order=(0,),
     )
 
 
-def make_exposure(scene, instrument, *, time_s=1.0e4):
-    """A one-band exposure with a single frame of ``time_s`` seconds."""
+def make_exposure(*, time_s=1.0e4, instrument="imager", bands=BANDS, **kwargs):
+    """A one-band event of a single frame of ``time_s`` seconds, on the scene epoch."""
     return cp.build_exposure(
-        scene,
-        instrument,
-        BANDS,
-        time_d=0.0,
-        plan=FramePlan(frame_time_s=time_s, n_frames=1),
+        bands,
+        epoch=EPOCH,
+        instrument=instrument,
+        time_d=kwargs.pop("time_d", 0.0),
+        plan=kwargs.pop("plan", FramePlan(frame_time_s=time_s, n_frames=1)),
+        **kwargs,
     )
+
+
+def make_sampling(observatory, exposure, scene, *, keep_reads=False):
+    """The wavelength rule and source operators of the event, built for ``scene``.
+
+    The operators of a tabulated source depend on its knot wavelengths, which are
+    static, and apply its values live, so the toy fits that free a table's values are
+    sound. The builder names the whole table node as read, which a fit refuses; the
+    fixture clears the reads unless ``keep_reads`` asks for the builder's own.
+    """
+    sampling = cp.build_sampling(observatory, exposure, scene=scene)
+    return sampling if keep_reads else replace(sampling, reads=())
 
 
 def float_leaves(tree):
@@ -204,14 +254,14 @@ def float_leaves(tree):
     )
 
 
-def make_data(instrument, exposure, values, *, quantity="electrons", **quality):
+def make_data(observatory, exposure, values, *, quantity="electrons", **quality):
     """Measured ``values`` of shape ``(W, ny, nx)`` on the detector grid, as data.
 
     ``quality`` is ``variance``, ``valid`` or ``flags`` of the same shape.
     """
     image = Image(
         values,
-        instrument.detector.grid,
+        observatory.select(exposure.instrument).detector.grid,
         ("band",),
         Measure.integral(),
         quantity,

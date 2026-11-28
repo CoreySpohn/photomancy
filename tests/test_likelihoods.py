@@ -16,8 +16,7 @@ from image_scene import (
     make_data,
     make_detector,
     make_exposure,
-    make_instrument,
-    make_scene,
+    make_observatory,
 )
 from jax.test_util import check_grads
 from priorities import Normal
@@ -626,15 +625,15 @@ def test_map_with_a_float32_forward():
 
 
 def _data_with_variance(variance=True):
-    instrument = make_instrument(make_detector("poisson"))
-    scene = make_scene()
-    exposure = make_exposure(scene, instrument)
+    detector = make_detector("poisson")
+    observatory = make_observatory(detector)
+    exposure = make_exposure()
     rng = np.random.default_rng(1)
-    shape = (1, *instrument.detector.shape)
+    shape = (1, *detector.shape)
     valid = np.ones(shape, bool)
     valid[0, 3, 4] = False
     return make_data(
-        instrument,
+        observatory,
         exposure,
         rng.normal(size=shape),
         quantity="electron/s",

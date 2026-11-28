@@ -4,11 +4,20 @@ import math
 import subprocess
 import sys
 
+import coronagraphoto as cp
 import ineedvalidation as vv
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from hwoutils import constants
+from image_scene import (
+    make_data,
+    make_detector,
+    make_exposure,
+    make_observatory,
+    make_sampling,
+    make_scene,
+)
 from optixstuff.grids import Frame, Image, Measure, PixelGrid, SkyOrientation
 
 from photomancy.postproc.interfaces.coronagraphoto import (
@@ -269,3 +278,27 @@ def test_rotated_observed_image_sky_position(parity):
     np.testing.assert_allclose(
         sky_offset_to_position(observed, 0.09, 0.08), expected, atol=2e-6, rtol=0
     )
+
+
+@vv.case("postproc-seam", "code-verification")
+@vv.seam("coronagraphoto", "photomancy")
+@pytest.mark.parametrize("roll", [0.0, 30.0, 137.0])
+def test_exposure_data_sky_position_recovers_the_planet_pixel_at_a_roll(roll):
+    """Fails if the roll, the row and column order or the east sign is wrong.
+
+    Truth source: the brightest pixel of the noiseless planet image rendered for the
+    same event. Tolerance basis: one pixel, the planet's response is 0.35 lambda/D
+    wide on 0.3 lambda/D pixels, so the peak pixel is the pixel nearest the source.
+    """
+    observatory = make_observatory(make_detector())
+    scene = make_scene(sky_pa_deg=40.0, separation_arcsec=0.05)
+    exposure = make_exposure(roll_deg=roll)
+    sampling = make_sampling(observatory, exposure, scene)
+    rates = cp.expected(scene, observatory, exposure, sampling=sampling)
+    planet = np.asarray(rates.planet).sum(axis=0)
+    row, column = np.unravel_index(np.argmax(planet), planet.shape)
+    data = make_data(observatory, exposure, jnp.zeros((1, *planet.shape)))
+    pa = math.radians(40.0)
+    east, north = 0.05 * math.sin(pa), 0.05 * math.cos(pa)
+    got = np.asarray(sky_offset_to_position(data, east, north))
+    np.testing.assert_allclose(got, [row, column], atol=1.0, rtol=0)

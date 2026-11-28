@@ -45,6 +45,7 @@ detected.
 """
 
 import hashlib
+import re
 from abc import abstractmethod
 from dataclasses import fields
 from typing import ClassVar, NamedTuple, Self
@@ -101,6 +102,13 @@ class AbstractTerm(eqx.Module):
     (``ImageTerm(static_beyond_speckle=True)``, no speckle drift beyond the field)
     names it in :attr:`assumptions`; ``Fit.assumptions`` collects them, and the
     detection results copy them.
+
+    A term that cannot name what a build froze without the model (a spectral sampling
+    read by path, a coronagraph bound to hardware in the model) overrides
+    :meth:`resolved_reads` and :meth:`resolved_footprint`, which ``Fit`` calls with the
+    model; the defaults return the static :attr:`reads` and :attr:`footprint_paths`, so
+    a term that needs no model is unchanged. A term must not store a derived view of
+    another owner (``optixstuff.SelectedInstrument``): ``Fit`` refuses one.
 
     Attributes:
         reads: Model paths a held build cached. ``Fit`` refuses a free path or block
@@ -240,6 +248,45 @@ class AbstractTerm(eqx.Module):
         of these paths. Empty by default.
         """
         return ()
+
+    def resolved_footprint(self, model) -> tuple[str, ...]:
+        """Footprint paths that need the model to name; the static ones by default.
+
+        ``Fit`` calls this where it used to read :attr:`footprint_paths`.
+
+        Args:
+            model: The model the paths are read on.
+
+        Returns:
+            The footprint paths.
+        """
+        return tuple(self.footprint_paths)
+
+    def resolved_reads(self, model) -> tuple[str, ...]:
+        """The model paths the term's held products froze, resolved on ``model``.
+
+        ``Fit`` calls this before its write-overlap pass and refuses a free path or
+        block write that meets one. The default is the static :attr:`reads`.
+
+        Args:
+            model: The model the paths are read on.
+
+        Returns:
+            The model paths a fit must not write.
+        """
+        return tuple(self.reads)
+
+    def describe_read(self, read, model) -> str:
+        """Say what froze ``read`` and how to remedy it, for the refusal of ``Fit``.
+
+        Args:
+            read: A path from :meth:`resolved_reads`.
+            model: The model the paths are read on.
+
+        Returns:
+            The sentence appended to the refusal.
+        """
+        return "the term holds a build that cached it"
 
     @property
     def assumptions(self) -> tuple[str, ...]:
@@ -698,11 +745,53 @@ def _write_block(model, writes, *, declared_paths=None):
     return model
 
 
+def _root_hint(model, path):
+    """Name the model's fields when the first attribute of ``path`` is not one."""
+    root = re.split(r"[.\[]", path, maxsplit=1)[0]
+    try:
+        names = [field.name for field in fields(model)]
+    except TypeError:
+        return ""
+    if not root or root in names:
+        return ""
+    return f"; the model has no field {root!r}, its fields are {names}"
+
+
+_VIEW_TYPE = "optixstuff.observatory.SelectedInstrument"
+
+
+def _is_view(node):
+    """Whether ``node`` is a derived view of one instrument (by qualified name)."""
+    return any(
+        f"{cls.__module__}.{cls.__qualname__}" == _VIEW_TYPE
+        for cls in type(node).__mro__
+    )
+
+
+def _check_stored_views(term, index):
+    """Refuse a term that stores a ``SelectedInstrument``, which is derived on use."""
+    for field in fields(term):
+        found = jax.tree_util.tree_flatten_with_path(
+            getattr(term, field.name), is_leaf=_is_view
+        )[0]
+        for keys, leaf in found:
+            if _is_view(leaf):
+                raise TypeError(
+                    f"terms[{index}] ({type(term).__name__}) stores a "
+                    f"SelectedInstrument at {field.name}{jax.tree_util.keystr(keys)}: "
+                    "a selected view is derived and built on use, so store the "
+                    "observatory or its path and call observatory.select(name) "
+                    "inside the term"
+                )
+
+
 def _require_path(model, path, who):
     try:
         return canonical_path(model, path)
     except (AttributeError, IndexError, TypeError, ValueError) as err:
-        raise ValueError(f"unknown model path {path!r} (from {who})") from err
+        raise ValueError(
+            f"unknown model path {path!r} (from {who}){_root_hint(model, path)}"
+        ) from err
 
 
 def _wide_coordinates(x):
@@ -902,13 +991,15 @@ class Fit(eqx.Module):
                         f"{latent!r}; hold the terms that see it in one sum"
                     )
                 summed[latent] = i
-            for read in term.reads:
+            _check_stored_views(term, i)
+            for read in term.resolved_reads(self.model):
                 target = self._require_path(read, f"{type(term).__name__}.reads")
                 for path, source in written:
                     if paths_overlap(source, target):
                         raise ValueError(
                             f"free path {path!r} meets {type(term).__name__}.reads "
-                            f"entry {read!r}: the term holds a build that cached it"
+                            f"entry {read!r}: "
+                            f"{term.describe_read(read, self.model)}"
                         )
         self._check_terms([(path, canonical[path]) for path in leaf_paths])
 
@@ -926,7 +1017,7 @@ class Fit(eqx.Module):
             term.check(self.model)
             footprints = tuple(
                 self._require_path(path, f"terms[{i}].footprint_paths")
-                for path in term.footprint_paths
+                for path in term.resolved_footprint(self.model)
             )
             for path, target in leaf_paths:
                 if not any(paths_overlap(target, f) for f in footprints):

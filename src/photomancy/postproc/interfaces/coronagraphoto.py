@@ -1,23 +1,26 @@
 """Adapters for coronagraphoto electron Images on shared detector grids."""
 
 import jax.numpy as jnp
+from optixstuff import ExposureData
 from optixstuff.grids import Frame, Image, Measure, PixelGrid
 
 from photomancy.postproc.core.detection.estimator import DetectionEstimator
 
 
-def extract_image(detector_readout: Image) -> jnp.ndarray:
-    """Return the 2D data, or the first band plane of an observed Image.
+def extract_image(detector_readout: Image | ExposureData) -> jnp.ndarray:
+    """Return the 2D data, or the first band plane of an observation.
 
-    Counts retain their electron units. Geometry remains on detector_readout.grid.
+    Counts retain their electron units. Geometry remains on the image's grid.
 
     Args:
         detector_readout: Observed Image of per-pixel electron counts, either 2D
-            or (band, y, x).
+            or (band, y, x), or the ExposureData that holds one.
 
     Returns:
         2D array of electron counts, shape (ny, nx).
     """
+    if isinstance(detector_readout, ExposureData):
+        detector_readout = detector_readout.image
     if (
         detector_readout.measure != Measure.integral()
         or detector_readout.quantity != "electrons"
@@ -54,22 +57,29 @@ def get_fwhm(grid: PixelGrid, frame: Frame, wavelength_nm: float) -> float:
 
 
 def sky_offset_to_position(
-    image: Image, east_arcsec: float, north_arcsec: float
+    observed: Image | ExposureData, east_arcsec: float, north_arcsec: float
 ) -> jnp.ndarray:
-    """Map sky offsets to (y, x) pixel-center coordinates of an observed Image.
+    """Map sky offsets to (y, x) pixel-center coordinates of an observation.
 
-    Pixel (row j, column i) is centered at (x, y) = (i, j). The oriented
-    arcsec grid supplies both the star center and the detector handedness.
+    Pixel (row j, column i) is centered at (x, y) = (i, j). For ExposureData the
+    event's roll and pointing offset give the position through
+    ``ExposureData.sky_to_pixel``, whose (x, y) pair is converted to (row, column)
+    here and nowhere else. An Image maps through the orientation of its own
+    oriented arcsec grid, which supplies both the star center and the detector
+    handedness.
 
     Args:
-        image: Observed Image on an oriented arcsec detector grid.
+        observed: ExposureData, or an Image on an oriented arcsec detector grid.
         east_arcsec: Offset toward sky east from the star, in arcsec.
         north_arcsec: Offset toward sky north from the star, in arcsec.
 
     Returns:
         (2,) array of the position (y, x) in pixel-center coordinates.
     """
-    grid = image.grid
+    if isinstance(observed, ExposureData):
+        x, y = observed.sky_to_pixel(east_arcsec, north_arcsec)
+        return jnp.stack([y, x])
+    grid = observed.grid
     if grid.unit != "arcsec" or grid.orientation is None:
         raise ValueError("sky offsets require an oriented arcsec detector grid")
     offset = grid.orientation.sky_to_detector(east_arcsec, north_arcsec)
@@ -78,7 +88,7 @@ def sky_offset_to_position(
 
 
 def analyze_observation(
-    image: Image,
+    image: Image | ExposureData,
     planet_pos: tuple[float, float],
     wavelength_nm: float,
     frame: Frame,
@@ -91,7 +101,8 @@ def analyze_observation(
     frame supplies the primary diameter for one lambda/D at wavelength_nm.
 
     Args:
-        image: Observed Image of per-pixel electron counts.
+        image: Observed Image of per-pixel electron counts, or the ExposureData
+            that holds one.
         planet_pos: Planet position (y, x) in pixels of this image.
         wavelength_nm: Wavelength in nm, used to size one lambda/D.
         frame: Frame that supplies the primary diameter for lambda/D.
@@ -100,6 +111,8 @@ def analyze_observation(
     Returns:
         Mawet t-statistic of the planet position.
     """
+    if isinstance(image, ExposureData):
+        image = image.image
     fwhm = get_fwhm(image.grid, frame, wavelength_nm)
     estimator = DetectionEstimator.mawet(fwhm, max_apertures=max_apertures)
     center = jnp.array([image.grid.center_y, image.grid.center_x])

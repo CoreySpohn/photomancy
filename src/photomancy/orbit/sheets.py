@@ -73,6 +73,32 @@ class SheetSum(AbstractProposingTerm):
         """The reads of every held term."""
         return tuple(r for t in self.terms for r in t.reads)
 
+    def resolved_reads(self, model) -> tuple[str, ...]:
+        """The resolved reads of every held term.
+
+        Args:
+            model: The model the paths are read on.
+
+        Returns:
+            The model paths a fit must not write.
+        """
+        return tuple(r for t in self.terms for r in t.resolved_reads(model))
+
+    def describe_read(self, read, model) -> str:
+        """The account of the first held term that reads ``read``.
+
+        Args:
+            read: A path from :meth:`resolved_reads`.
+            model: The model the paths are read on.
+
+        Returns:
+            The sentence appended to the refusal.
+        """
+        for term in self.terms:
+            if read in term.resolved_reads(model):
+                return term.describe_read(read, model)
+        return super().describe_read(read, model)
+
     @property
     def marginalizes(self) -> tuple[str, ...]:
         """The sheet of the planet orbit, and what the held terms marginalize."""
@@ -88,6 +114,19 @@ class SheetSum(AbstractProposingTerm):
     def footprint_paths(self) -> tuple[str, ...]:
         """The union of the held terms' footprint paths, in first-seen order."""
         return tuple(dict.fromkeys(p for t in self.terms for p in t.footprint_paths))
+
+    def resolved_footprint(self, model) -> tuple[str, ...]:
+        """The union of the held terms' resolved footprints, in first-seen order.
+
+        Args:
+            model: The model the paths are read on.
+
+        Returns:
+            The footprint paths.
+        """
+        return tuple(
+            dict.fromkeys(p for t in self.terms for p in t.resolved_footprint(model))
+        )
 
     def check(self, model) -> None:
         """Run every held term's check on ``model``.

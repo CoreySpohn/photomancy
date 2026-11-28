@@ -1,5 +1,6 @@
 """The pixel likelihood ``ImageTerm`` over ``coronagraphoto.expected``."""
 
+import copy
 from dataclasses import replace
 
 import coronagraphoto as cp
@@ -9,17 +10,20 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.epoch import Epoch
 from hwoutils.leaves import canonical
 from hwoutils.model_paths import resolve
 from hwoutils.precision import PrecisionError
 from hwoutils.testing import ulps
 from image_scene import (
     BANDS,
+    EPOCH,
     GaussianCoronagraph,
     make_data,
     make_detector,
     make_exposure,
-    make_instrument,
+    make_observatory,
+    make_sampling,
     make_scene,
 )
 from optixstuff import (
@@ -32,6 +36,7 @@ from optixstuff import (
 from optixstuff.coronagraph import MultiBandCoronagraph
 from optixstuff.exposure import FramePlan
 from optixstuff.grids import Image, Measure, PixelGrid, SkyOrientation
+from optixstuff.sampling import SpectralSampling
 from optixstuff.spectral import Band, Quadrature
 from priorities import LogUniform, Normal
 from scipy import stats
@@ -45,14 +50,43 @@ from photomancy.infer.likelihoods import MaskedLogLikelihood, gaussian_loglike
 from photomancy.infer.terms import ForwardTerm
 from photomancy.orbit.sheets import SheetSum
 
-_PATHS = {"scene_path": "scene", "instrument_path": "instrument"}
+_PATHS = {
+    "scene_path": "scenes[0]",
+    "observatory_path": "observatory",
+    "sampling_path": "samplings[0]",
+}
+
+
+def _det(model):
+    """The imager's detector, derived from the model's observatory."""
+    return model.observatory.select("imager").detector
+
+
+def _built(observatory, scene=None, exposure=None, *, held=False, **kwargs):
+    """A model of one scene, the observatory and the sampling built for the event."""
+    scene = make_scene(contrast=1e-10, sky_pa_deg=40.0) if scene is None else scene
+    exposure = make_exposure(**kwargs) if exposure is None else exposure
+    sampling = make_sampling(observatory, exposure, scene)
+    exposures = (exposure,) if held else ()
+    return ImageModel((scene,), observatory, exposures, (sampling,)), exposure
 
 
 def _setup(kind="poisson", contrast=1e-10):
-    instrument = make_instrument(make_detector(kind))
     scene = make_scene(contrast=contrast, sky_pa_deg=40.0)
-    exposure = make_exposure(scene, instrument)
-    return ImageModel(scene, instrument), exposure
+    return _built(make_observatory(make_detector(kind)), scene)
+
+
+def _rooted(model, exposure, observed, mask=None, **kwargs):
+    """A term that holds the observatory and sampling, for a scene-rooted model."""
+    mask = jnp.ones(observed.shape, bool) if mask is None else mask
+    return ImageTerm(
+        observed,
+        mask,
+        observatory=model.observatory,
+        sampling=model.samplings[0],
+        exposure=exposure,
+        **kwargs,
+    )
 
 
 def _scored(model, exposure, observed):
@@ -61,7 +95,7 @@ def _scored(model, exposure, observed):
 
 
 def _mean(model, exposure):
-    shape = (1, *model.instrument.detector.shape)
+    shape = (1, *_det(model).shape)
     return ImageTerm(
         jnp.zeros(shape), jnp.ones(shape, bool), exposure=exposure, **_PATHS
     ).predict(model)
@@ -78,7 +112,7 @@ def poisson_image():
 def test_image_log_density_refuses_float32():
     """Both the direct term and the reusable scorer refuse float32 reductions."""
     model, exposure = _setup()
-    shape = (1, *model.instrument.detector.shape)
+    shape = (1, *_det(model).shape)
     term = ImageTerm(
         jnp.zeros(shape), jnp.ones(shape, bool), exposure=exposure, **_PATHS
     )
@@ -124,7 +158,7 @@ def test_gaussian_value_is_the_summed_density_of_the_detector_moments():
     Fails if: the variance is dropped or the log-determinant constant is missing.
     """
     model, exposure = _setup("read")
-    detector = model.instrument.detector
+    detector = _det(model)
     probe = _scored(model, exposure, jnp.zeros((1, *detector.shape)))
     _, rates, plan = probe._rates(model)
     mean, variance = (np.asarray(x) for x in detector.mean_and_variance(rates, plan))
@@ -259,7 +293,7 @@ _READ_NOISE_E = {"poisson": 0.0, "read": 3.0}
 
 
 def _contrast(model):
-    return model.scene.planets[0].physical_model.contrast_grid
+    return model.scenes[0].planets[0].physical_model.contrast_grid
 
 
 @vv.case("scene-fits", "code-verification", basis="floating-point")
@@ -282,7 +316,7 @@ def test_residual_is_the_offset_in_detector_standard_deviations(kind):
     batch, or a masked pixel is not NaN.
     """
     model, exposure = _setup(kind)
-    detector = model.instrument.detector
+    detector = _det(model)
     read = _READ_NOISE_E[kind]
     assert float(detector.read_noise_e_rms) == read
     assert float(detector.excess_noise_factor_sq) == 1.0
@@ -302,7 +336,7 @@ def test_residual_is_the_offset_in_detector_standard_deviations(kind):
     np.testing.assert_allclose(out[mask], k[mask], rtol=1e-12, atol=floor)
     assert np.all(np.isnan(out[~mask])) and not mask.all()
     fit = Fit(model, {_CONTRAST: LogUniform(1e-12, 1e-8)}, (term,))
-    x = {_CONTRAST: model.scene.planets[0].physical_model.contrast_grid}
+    x = {_CONTRAST: model.scenes[0].planets[0].physical_model.contrast_grid}
     (from_fit,) = fit.residuals(x)
     np.testing.assert_array_equal(from_fit, out)
 
@@ -327,7 +361,7 @@ def test_residual_reads_the_floored_rates_and_is_safe_to_differentiate():
     """
     model, exposure = _setup("read")
     term = _scored(model, exposure, _mean(model, exposure))
-    grid = model.scene.planets[0].physical_model.contrast_grid
+    grid = model.scenes[0].planets[0].physical_model.contrast_grid
     dark = np.asarray(_mean(eqx.tree_at(_contrast, model, 0.0 * grid), exposure))
     lit = np.asarray(_mean(model, exposure))
     planet = np.where(np.asarray(term.mask), lit - dark, 0.0)
@@ -408,7 +442,8 @@ def test_residual_domain_agrees_with_detector_density(kind, monkeypatch, precisi
     term = ImageTerm(
         observed,
         jnp.ones(observed.shape, bool),
-        instrument_path="det",
+        observatory_path="det",
+        sampling_path="samp",
         exposure_path="exp",
     )
     monkeypatch.setattr(
@@ -506,7 +541,9 @@ def test_exposure_comes_from_the_model_by_path_or_the_term_not_both(poisson_imag
     observed = jnp.round(mean)
     held = _scored(model, exposure, observed)
     by_path = ImageTerm(observed, held.mask, exposure_path="exposures[0]", **_PATHS)
-    with_exposure = ImageModel(model.scene, model.instrument, (exposure,))
+    with_exposure = ImageModel(
+        model.scenes, model.observatory, (exposure,), model.samplings
+    )
     np.testing.assert_allclose(by_path(with_exposure), held(model), rtol=1e-12)
     with pytest.raises(ValueError, match="exactly one"):
         ImageTerm(observed, jnp.ones(observed.shape, bool), **_PATHS)
@@ -541,17 +578,18 @@ def test_the_term_runs_on_a_scene_rooted_model_with_a_held_instrument(poisson_im
     model, exposure, mean = poisson_image
     observed = jnp.round(mean)
     mask = _scored(model, exposure, observed).mask
-    rooted = ImageTerm(observed, mask, instrument=model.instrument, exposure=exposure)
+    rooted = _rooted(model, exposure, observed, mask)
     held = _scored(model, exposure, observed)
-    np.testing.assert_allclose(rooted(model.scene), held(model), rtol=1e-12)
-    with pytest.raises(ValueError, match="instrument"):
-        ImageTerm(observed, mask, exposure=exposure)
-    with pytest.raises(ValueError, match="instrument"):
+    np.testing.assert_allclose(rooted(model.scenes[0]), held(model), rtol=1e-12)
+    with pytest.raises(ValueError, match="observatory"):
+        ImageTerm(observed, mask, sampling=model.samplings[0], exposure=exposure)
+    with pytest.raises(ValueError, match="observatory"):
         ImageTerm(
             observed,
             mask,
-            instrument=model.instrument,
-            instrument_path="instrument",
+            observatory=model.observatory,
+            observatory_path="observatory",
+            sampling=model.samplings[0],
             exposure=exposure,
         )
 
@@ -564,8 +602,8 @@ def test_the_term_declares_no_reads():
     empty tuple itself, so there is no tolerance.
     """
     model, exposure = _setup("poisson")
-    observed = jnp.zeros((1, *model.instrument.detector.shape))
-    assert exposure.resolution.rules
+    observed = jnp.zeros((1, *_det(model).shape))
+    assert model.samplings[0].resolution.rules
     assert _scored(model, exposure, observed).reads == ()
 
 
@@ -579,61 +617,64 @@ def test_an_observed_image_is_checked_against_the_held_detector_and_roll():
     Tolerance basis: exact (the same pixels and the same renderer, compared bit for
     bit); angles equal modulo 360 to the float32 resolution of the angle.
     Fails if: the term drops the data of an ``Image``; accepts data on another
-    pitch, at another roll (also with the instrument read from the model), with no
-    orientation where the roll is known, or in another quantity or measure; refuses
+    pitch, at another roll (also with the observatory read from the model), or in
+    another quantity or measure; refuses an image with no orientation (as ``observe``
+    returns it, the roll being the exposure's); refuses
     a roll of 360 against 0 or a float32 copy of the roll; or ``on_support`` scores
     anything but the supported pixels (all True is refused by ``Fit``).
     """
     model, exposure = _setup("poisson")
-    instrument = model.instrument
-    image = cp.observe(jax.random.PRNGKey(2), model.scene, instrument, exposure)
+    scene = model.scenes[0]
+    image = cp.observe(
+        jax.random.PRNGKey(2),
+        scene,
+        model.observatory,
+        exposure,
+        sampling=model.samplings[0],
+    ).image
+    # ``observe`` leaves the roll to the exposure; give the image the roll it was
+    # taken at so the orientation checks have something to compare.
+    image = replace(image, grid=replace(image.grid, orientation=SkyOrientation(0.0)))
     mask = _scored(model, exposure, image.data).mask
     assert not bool(jnp.all(mask))
-    from_image = ImageTerm(image, mask, instrument=instrument, exposure=exposure)
-    from_array = ImageTerm(image.data, mask, instrument=instrument, exposure=exposure)
-    assert float(from_image(model.scene)) == float(from_array(model.scene))
+    from_image = _rooted(model, exposure, image, mask)
+    from_array = _rooted(model, exposure, image.data, mask)
+    assert float(from_image(scene)) == float(from_array(scene))
     supported = ImageTerm.on_support(
-        model.scene, image, instrument=instrument, exposure=exposure
+        scene,
+        image,
+        observatory=model.observatory,
+        sampling=model.samplings[0],
+        exposure=exposure,
     )
-    np.testing.assert_array_equal(
-        supported.mask, from_array.supported_mask(model.scene)
-    )
+    np.testing.assert_array_equal(supported.mask, from_array.supported_mask(scene))
     law = {"planets[0].physical_model.contrast_grid": LogUniform(1e-12, 1e-8)}
-    fit = Fit(model.scene, law, (supported,))
-    x = {k: resolve(model.scene, k) for k in law}
-    assert float(fit.log_likelihood(x)) == float(from_array(model.scene))
+    fit = Fit(scene, law, (supported,))
+    x = {k: resolve(scene, k) for k in law}
+    assert float(fit.log_likelihood(x)) == float(from_array(scene))
     grid = image.grid
     coarse = PixelGrid.regular(
         grid.shape, 2.0 * grid.step, grid.unit, orientation=grid.orientation
     )
     with pytest.raises(ValueError, match="detector grid"):
-        ImageTerm(
-            replace(image, grid=coarse), mask, instrument=instrument, exposure=exposure
-        )
+        _rooted(model, exposure, replace(image, grid=coarse), mask)
     turned = replace(grid, orientation=SkyOrientation(grid.orientation.pa_y_deg + 30))
     with pytest.raises(ValueError, match="roll"):
-        ImageTerm(
-            replace(image, grid=turned), mask, instrument=instrument, exposure=exposure
-        )
+        _rooted(model, exposure, replace(image, grid=turned), mask)
     with pytest.raises(ValueError, match="roll"):
         ImageTerm(replace(image, grid=turned), mask, exposure=exposure, **_PATHS)
     bare = replace(grid, orientation=None)
-    with pytest.raises(ValueError, match="no sky orientation"):
-        ImageTerm(
-            replace(image, grid=bare), mask, instrument=instrument, exposure=exposure
-        )
+    _rooted(model, exposure, replace(image, grid=bare), mask)
     for quantity, measure in (("electrons/s", image.measure), ("electrons", None)):
         measure = Measure.intensive() if measure is None else measure
         foreign = replace(image, quantity=quantity, measure=measure)
         with pytest.raises(ValueError, match="electrons per pixel"):
-            ImageTerm(foreign, mask, instrument=instrument, exposure=exposure)
+            _rooted(model, exposure, foreign, mask)
     full_turn = replace(grid, orientation=SkyOrientation(360.0))
-    ImageTerm(
-        replace(image, grid=full_turn), mask, instrument=instrument, exposure=exposure
-    )
+    _rooted(model, exposure, replace(image, grid=full_turn), mask)
     rolled = eqx.tree_at(lambda e: e.pointing.roll_deg, exposure, jnp.asarray(30.1))
     single = replace(grid, orientation=SkyOrientation(float(np.float32(30.1))))
-    ImageTerm(replace(image, grid=single), mask, instrument=instrument, exposure=rolled)
+    _rooted(model, rolled, replace(image, grid=single), mask)
     unchecked = ImageTerm(
         replace(image, grid=coarse), mask, exposure=exposure, **_PATHS
     )
@@ -642,7 +683,7 @@ def test_an_observed_image_is_checked_against_the_held_detector_and_roll():
     )
 
 
-_CONTRAST = "scene.planets[0].physical_model.contrast_grid"
+_CONTRAST = "scenes[0].planets[0].physical_model.contrast_grid"
 
 
 @pytest.mark.float64_only(reason="float64 Fit coordinates")
@@ -651,7 +692,7 @@ def test_an_image_fit_frees_a_scene_leaf_and_gradients_flow(poisson_image):
     model, exposure, mean = poisson_image
     term = _scored(model, exposure, jnp.round(mean))
     fit = Fit(model, {_CONTRAST: LogUniform(1e-12, 1e-8)}, (term,))
-    x = {_CONTRAST: model.scene.planets[0].physical_model.contrast_grid}
+    x = {_CONTRAST: model.scenes[0].planets[0].physical_model.contrast_grid}
     assert np.isfinite(fit.log_density(x))
     grad = jax.grad(fit.real_log_prob)(fit.to_real(x))
     assert all(np.all(np.isfinite(g)) for g in jax.tree.leaves(grad))
@@ -665,14 +706,14 @@ def test_a_scene_rooted_fit_frees_a_leaf_of_the_scene(poisson_image):
     model, exposure, mean = poisson_image
     observed = jnp.round(mean)
     mask = _scored(model, exposure, observed).mask
-    rooted = ImageTerm(observed, mask, instrument=model.instrument, exposure=exposure)
+    rooted = _rooted(model, exposure, observed, mask)
     path = "planets[0].physical_model.contrast_grid"
     law = LogUniform(1e-12, 1e-8)
-    grid = model.scene.planets[0].physical_model.contrast_grid
-    on_scene = Fit(model.scene, {path: law}, (rooted,)).log_density({path: grid})
+    grid = model.scenes[0].planets[0].physical_model.contrast_grid
+    on_scene = Fit(model.scenes[0], {path: law}, (rooted,)).log_density({path: grid})
     on_record = Fit(
-        model, {f"scene.{path}": law}, (_scored(model, exposure, observed),)
-    ).log_density({f"scene.{path}": grid})
+        model, {f"scenes[0].{path}": law}, (_scored(model, exposure, observed),)
+    ).log_density({f"scenes[0].{path}": grid})
     np.testing.assert_allclose(on_scene, on_record, rtol=1e-12)
 
 
@@ -687,10 +728,7 @@ def test_a_count_where_the_mean_is_zero_is_minus_infinity_not_nan():
 
     dead = detector_for("poisson")
     dead = eqx.tree_at(lambda d: d._qe, dead, jnp.asarray(0.0))
-    instrument = make_instrument(dead)
-    scene = make_scene(contrast=1e-10, sky_pa_deg=40.0)
-    exposure = make_exposure(scene, instrument)
-    model = ImageModel(scene, instrument)
+    model, exposure = _built(make_observatory(dead))
     shape = (1, *dead.shape)
     zero = _scored(model, exposure, jnp.zeros(shape))
     one = _scored(model, exposure, jnp.zeros(shape).at[0, 5, 5].set(1.0))
@@ -707,9 +745,7 @@ def _wide(kind="poisson", n=48):
         shape=(n, n),
         qe=0.8,
     )
-    instrument = make_instrument(wide)
-    scene = make_scene(contrast=1e-10, sky_pa_deg=40.0)
-    return ImageModel(scene, instrument), make_exposure(scene, instrument)
+    return _built(make_observatory(wide))
 
 
 @pytest.mark.float64_only(reason="float64 Fit coordinates")
@@ -751,7 +787,7 @@ def test_a_mask_on_unsupported_pixels_is_refused_at_fit_setup():
     scored = ImageTerm(observed, supported, exposure=exposure, **_PATHS)
     scored.check(model)
     fit = Fit(model, law, (scored,))
-    x = {_CONTRAST: model.scene.planets[0].physical_model.contrast_grid * 1.2}
+    x = {_CONTRAST: model.scenes[0].planets[0].physical_model.contrast_grid * 1.2}
 
     # The supported pixels are a centred square; crop the detector to it.
     rows, _cols = np.nonzero(supported[0])
@@ -765,17 +801,23 @@ def test_a_mask_on_unsupported_pixels_is_refused_at_fit_setup():
         shape=(hi - lo, hi - lo),
         qe=0.8,
     )
-    instrument = make_instrument(crop)
+    observatory = make_observatory(crop)
     cropped = ImageTerm(
         observed[:, lo:hi, lo:hi],
         jnp.ones((1, hi - lo, hi - lo), bool),
-        # The wide exposure: the spectral field follows the detector extent, so a
-        # rebuilt exposure would place different nodes and the two log densities
-        # would differ by quadrature error rather than agree exactly.
+        # The wide model's sampling: the spectral field follows the detector extent,
+        # so a rebuilt sampling would place different nodes and the two log
+        # densities would differ by quadrature error rather than agree exactly.
         exposure=exposure,
         **_PATHS,
     )
-    cropped_model = ImageModel(model.scene, instrument)
+    # The wide model's wavelength rule with the cropped model's build stamps: the
+    # field in lambda/D belongs to the detector, but the nodes are the same.
+    rule = replace(
+        model.samplings[0],
+        built_at=make_sampling(observatory, exposure, model.scenes[0]).built_at,
+    )
+    cropped_model = ImageModel(model.scenes, observatory, (), (rule,))
     cropped.check(cropped_model)
     other = Fit(cropped_model, law, (cropped,))
     np.testing.assert_allclose(
@@ -792,20 +834,17 @@ def test_a_lit_planet_outside_the_source_domain_is_refused():
     passes.
     """
 
-    class Bounded(type(make_instrument(make_detector()).coronagraph)):
+    class Bounded(GaussianCoronagraph):
         def _native_source_psfs(self, x_lod, y_lod):
             psfs = super()._native_source_psfs(x_lod, y_lod)
             inside = jnp.hypot(jnp.atleast_1d(x_lod), jnp.atleast_1d(y_lod)) <= 2.0
             return type(psfs)(psfs.image, inside)
 
     detector = make_detector("poisson")
-    instrument = eqx.tree_at(
-        lambda i: i.coronagraph, make_instrument(detector), Bounded()
-    )
+    observatory = make_observatory(detector, coronagraph=Bounded())
     for separation, refused in ((0.05, True), (0.02, False)):
         scene = make_scene(contrast=1e-10, separation_arcsec=separation)
-        exposure = make_exposure(scene, instrument)
-        model = ImageModel(scene, instrument)
+        model, exposure = _built(observatory, scene)
         observed = jnp.zeros((1, *detector.shape))
         term = _scored(model, exposure, observed)
         if refused:
@@ -846,9 +885,7 @@ def test_source_domain_uses_fractional_center_with_integer_nodes(nodes):
             return type(psfs)(flat, jnp.hypot(x_lod, y_lod) <= 10)
 
     coronagraph = Bounded()
-    instrument = eqx.tree_at(
-        lambda i: i.coronagraph, make_instrument(make_detector()), coronagraph
-    )
+    observatory = make_observatory(make_detector(), coronagraph=coronagraph)
     scale = float(coronagraph.grid.frame.lod_to_arcsec(550.5))
     scene = make_scene(
         separation_arcsec=9.995 * scale, model=LambertianPhysicalModel(jnp.ones(1))
@@ -856,11 +893,11 @@ def test_source_domain_uses_fractional_center_with_integer_nodes(nodes):
     outside = make_scene(
         separation_arcsec=10.005 * scale, model=scene.planets[0].physical_model
     )
-    template = make_exposure(scene, instrument)
-    observed = jnp.zeros((1, *instrument.detector.shape))
+    observed = jnp.zeros((1, *make_detector().shape))
 
-    def rendered(system, exposure):
-        return jnp.any(cp.expected(system, instrument, exposure).planet > 0)
+    def rendered(system, exposure, sampling):
+        rates = cp.expected(system, observatory, exposure, sampling=sampling)
+        return jnp.any(rates.planet > 0)
 
     compiled = eqx.filter_jit(rendered)
     for high, admitted in (
@@ -869,12 +906,9 @@ def test_source_domain_uses_fractional_center_with_integer_nodes(nodes):
         (551.0 + 2**-13, False),
     ):
         band = Band(550.0, high)
-        exposure = eqx.tree_at(
-            lambda e: e.quadrature,
-            template,
-            Quadrature((band,), nodes, [[0.5, 0.5]]),
-        )
-        model = ImageModel(scene, instrument)
+        exposure = make_exposure(bands=(band,))
+        sampling = SpectralSampling(Quadrature((band,), nodes, [[0.5, 0.5]]))
+        model = ImageModel((scene,), observatory, (), (sampling,))
         term = _scored(model, exposure, observed)
         if admitted:
             term.check(model)
@@ -884,10 +918,10 @@ def test_source_domain_uses_fractional_center_with_integer_nodes(nodes):
             ):
                 term.check(model)
         with pytest.raises(ValueError, match="outside the coronagraph's source domain"):
-            term.check(ImageModel(outside, instrument))
+            term.check(ImageModel((outside,), observatory, (), (sampling,)))
         for evaluate in (rendered, compiled):
-            assert bool(evaluate(scene, exposure)) == admitted
-            assert not bool(evaluate(outside, exposure))
+            assert bool(evaluate(scene, exposure, sampling)) == admitted
+            assert not bool(evaluate(outside, exposure, sampling))
 
 
 @pytest.mark.float64_only(reason="float64 image log-density reduction")
@@ -901,20 +935,17 @@ def test_score_keeps_the_reference_footprint_as_wavelength_nodes_move():
     Fails if: shrinking the footprint drops observations or growing it adds them.
     """
     detector = eqx.tree_at(lambda d: d._qe, make_detector("constant"), jnp.asarray(0.0))
-    instrument = make_instrument(detector)
-    scene = make_scene()
-    exposure = make_exposure(scene, instrument)
-    model = ImageModel(scene, instrument, (exposure,))
+    model, _ = _built(make_observatory(detector), make_scene(), held=True)
     term = ImageTerm.on_support(
         model, jnp.zeros((1, *detector.shape)), exposure_path="exposures[0]", **_PATHS
     )
     np.testing.assert_array_equal(term.mask, term.supported_mask(model))
     assert int(term.mask.sum()) == 400
-    nodes = exposure.quadrature.nodes_nm
+    nodes = model.samplings[0].quadrature.nodes_nm
 
     def scaled(factor):
         return eqx.tree_at(
-            lambda m: m.exposures[0].quadrature.nodes_nm, model, factor * nodes
+            lambda m: m.samplings[0].quadrature.nodes_nm, model, factor * nodes
         )
 
     assert np.isnan(term(scaled(0.9)))
@@ -934,7 +965,7 @@ def test_image_mask_requires_a_boolean_array():
     Fails if: None selects a changing footprint or numeric weights become booleans.
     """
     model, exposure = _setup()
-    frame = jnp.zeros((1, *model.instrument.detector.shape))
+    frame = jnp.zeros((1, *_det(model).shape))
     with pytest.raises(ValueError, match="on_support"):
         ImageTerm(frame, mask=None, exposure=exposure, **_PATHS)
     with pytest.raises(TypeError, match="bool"):
@@ -953,11 +984,8 @@ def test_image_check_requires_the_resolved_band_and_detector_shape():
     Fails if: one observed band broadcasts to two, or a batch-shaped mask passes,
     in the check or in a direct call that skips it.
     """
-    model, single = _setup()
-    exposure = cp.build_exposure(
-        model.scene, model.instrument, _TWO_BANDS, time_d=0.0, plan=single.plan
-    )
-    model = ImageModel(model.scene, model.instrument, (exposure,))
+    model, _ = _setup()
+    model, _ = _built(model.observatory, model.scenes[0], held=True, bands=_TWO_BANDS)
     shape = (2, 24, 24)
     for observed, mask in [
         ((1, 24, 24), shape),
@@ -1004,16 +1032,21 @@ def test_multiband_check_counts_lit_planets_outside_the_second_component():
             return type(psfs)(psfs.image, jnp.hypot(x_lod, y_lod) <= self.radius_lod)
 
     components = (Component(_TWO_BANDS[0], 4.0), Component(_TWO_BANDS[1], 2.0))
-    model, single = _setup()
-    instrument = eqx.tree_at(
-        lambda i: i.coronagraph, model.instrument, MultiBandCoronagraph(components)
+    detector = make_detector()
+    observatory = make_observatory(
+        detector, coronagraph=MultiBandCoronagraph(components)
     )
     scene = make_scene(separation_arcsec=0.02)
-    exposure = cp.build_exposure(
-        scene, instrument, _TWO_BANDS, time_d=0.0, plan=single.plan
+    exposure = make_exposure(bands=_TWO_BANDS)
+    sampling = make_sampling(observatory, exposure, scene)
+    frame = jnp.zeros((2, *detector.shape))
+    term = ImageTerm.on_support(
+        scene,
+        frame,
+        observatory=observatory,
+        sampling=sampling,
+        exposure=exposure,
     )
-    frame = jnp.zeros((2, *instrument.detector.shape))
-    term = ImageTerm.on_support(scene, frame, instrument=instrument, exposure=exposure)
     term.check(scene)
     term.check(make_scene(separation_arcsec=0.05, contrast=0.0))
     for separation in (0.05, 0.10):
@@ -1034,20 +1067,19 @@ def test_a_free_leaf_that_moves_the_field_of_view_is_checked_at_both_ends():
     from priorities import Normal, Uniform
 
     model, exposure = _setup("poisson")
-    model = ImageModel(model.scene, model.instrument, (exposure,))
-    observed = jnp.zeros((1, *model.instrument.detector.shape))
+    model = ImageModel(model.scenes, model.observatory, (exposure,), model.samplings)
+    observed = jnp.zeros((1, *_det(model).shape))
     probe = ImageTerm(
         observed,
         jnp.ones(observed.shape, bool),
-        scene_path="scene",
-        instrument_path="instrument",
         exposure_path="exposures[0]",
+        **_PATHS,
     )
     term = eqx.tree_at(
         lambda t: t.mask, probe, jnp.asarray(probe.supported_mask(model))
     )
-    path = "exposures[0].quadrature.nodes_nm"
-    nodes = exposure.quadrature.nodes_nm
+    path = "samplings[0].quadrature.nodes_nm"
+    nodes = model.samplings[0].quadrature.nodes_nm
     Fit(model, {path: Uniform(nodes, nodes * 1.001)}, (term,))
     with pytest.raises(ValueError, match=r"scores .* pixel"):
         Fit(model, {path: Uniform(nodes * 0.9, nodes)}, (term,))
@@ -1064,6 +1096,7 @@ class _Patch(AbstractSpeckleField):
 
     grid: PixelGrid = eqx.field(static=True)
     data: jax.Array
+    epoch: Epoch = eqx.field(static=True, default=EPOCH)
     epoch_d: float = eqx.field(static=True, converter=float, default=0.0)
 
     def __init__(self, n=6, step=0.3):
@@ -1097,31 +1130,27 @@ def _speckle_setup(table_n, detector_n, field=True):
         shape=(detector_n, detector_n),
         qe=0.8,
     )
-    instrument = eqx.tree_at(
-        lambda i: i.coronagraph,
-        make_instrument(detector),
-        GaussianCoronagraph(n=table_n),
+    observatory = make_observatory(
+        detector,
+        coronagraph=GaussianCoronagraph(n=table_n),
+        **({"speckle": _Patch()} if field else {}),
     )
-    if field:
-        instrument = eqx.tree_at(
-            lambda i: i.speckle, instrument, _Patch(), is_leaf=lambda v: v is None
-        )
     scene = make_scene(contrast=1e-10, sky_pa_deg=40.0, separation_arcsec=0.025)
-    return ImageModel(scene, instrument), make_exposure(scene, instrument)
+    return _built(observatory, scene)
 
 
-def _beyond_field(model, exposure):
+def _beyond_field(model):
     """Detector pixels wholly outside the field footprint grown by its read margin.
 
     Geometry only, at the node where the footprint and the margin are largest: the
     linear sampling margin of 0.5 cells, or ``(k - 1/2) g - 1/2`` cells (``k = 1``)
     when a detector pixel of ``g >= 1`` cells deposits.
     """
-    field, detector = model.instrument.speckle, model.instrument.detector
+    field, detector = model.observatory.instruments[0].speckle, _det(model)
     frame = field.grid.frame
     pixel = float(detector.pixel_scale_arcsec)
     reach = 0.0
-    for w in np.asarray(exposure.quadrature.nodes_nm).ravel():
+    for w in np.asarray(model.samplings[0].quadrature.nodes_nm).ravel():
         cell = float(field.grid.step) * float(frame.lod_to_arcsec(w))
         g = pixel / cell
         margin = max(0.5, 0.5 * g - 0.5) if g >= 1 else 0.5
@@ -1132,7 +1161,9 @@ def _beyond_field(model, exposure):
 
 def _support_counts(model, exposure):
     """``(no static product, only the speckle field)`` pixel counts of the render."""
-    rates = cp.expected(model.scene, model.instrument, exposure)
+    rates = cp.expected(
+        model.scenes[0], model.observatory, exposure, sampling=model.samplings[0]
+    )
     strict = np.asarray(rates.supported)
     static = np.asarray(rates.static_supported)
     return int((~static).sum()), int((static & ~strict).sum())
@@ -1152,7 +1183,7 @@ def test_static_light_beyond_the_speckle_field_is_scored_only_under_the_option()
 
     Geometry: the toy coronagraph with a 24-cell table, which covers a 12-pixel
     detector at every node of the 500-600 nm band, and a speckle field half the
-    detector's width (:class:`_Patch`); a second instrument puts the same field on
+    detector's width (:class:`_Patch`); a second observatory puts the same field on
     a 24-pixel detector with the 12-cell table, so the detector is also wider than
     the static table. Every mask is all True unless stated.
 
@@ -1163,7 +1194,7 @@ def test_static_light_beyond_the_speckle_field_is_scored_only_under_the_option()
     flags themselves are verified from first principles (the field's coverage and
     the render with no field) by coronagraphoto's test of the two flags. The static
     model beyond the field is ``predict`` of the same
-    term on the instrument without a speckle field, on pixels wholly outside the
+    term on the observatory without a speckle field, on pixels wholly outside the
     field footprint grown by the linear read margin; the default model there is
     zero, the strict rule.
 
@@ -1173,7 +1204,7 @@ def test_static_light_beyond_the_speckle_field_is_scored_only_under_the_option()
     rates; the counts and the names are integers and strings.
 
     Assertions: by default ``check`` and ``Fit`` raise and name both counts (0 and
-    the speckle-only count); with the option the first instrument passes and the
+    the speckle-only count); with the option the first observatory passes and the
     second still raises, naming its static count. ``predict`` is exactly 0.0
     where the default render is unsupported, and the static model beyond the
     field with the option. Guard: on the default term's own mask the log
@@ -1187,7 +1218,7 @@ def test_static_light_beyond_the_speckle_field_is_scored_only_under_the_option()
     refused.
     """
     model, exposure = _speckle_setup(24, 12)
-    shape = (1, *model.instrument.detector.shape)
+    shape = (1, *_det(model).shape)
     every = jnp.ones(shape, bool)
     no_static, only = _support_counts(model, exposure)
     assert no_static == 0 and 0 < only < every.size
@@ -1219,7 +1250,7 @@ def test_static_light_beyond_the_speckle_field_is_scored_only_under_the_option()
 
     supported = np.asarray(strict.supported_mask(model))
     np.testing.assert_array_equal(np.asarray(strict.predict(model))[~supported], 0.0)
-    beyond = _beyond_field(model, exposure)
+    beyond = _beyond_field(model)
     assert beyond.any()
     bare, _ = _speckle_setup(24, 12, field=False)
     static = np.asarray(term(observed, every, False).predict(bare))
@@ -1242,14 +1273,14 @@ def test_static_light_beyond_the_speckle_field_is_scored_only_under_the_option()
     fit = Fit(model, law, (kept,))
     assert fit.assumptions == ("static_beyond_speckle",)
     assert Fit(model, law, (a,)).assumptions == ()
-    start = {_CONTRAST: model.scene.planets[0].physical_model.contrast_grid}
+    start = {_CONTRAST: model.scenes[0].planets[0].physical_model.contrast_grid}
     estimate = detection.measure(fit, start, n_newton=1)
     assert estimate.assumptions == ("static_beyond_speckle",)
 
     wide, wide_exposure = _speckle_setup(12, 24)
     no_static, only = _support_counts(wide, wide_exposure)
     assert no_static > 0 and only > 0
-    frame = jnp.zeros((1, *wide.instrument.detector.shape))
+    frame = jnp.zeros((1, *_det(wide).shape))
     for option, count in ((True, no_static), (False, no_static + only)):
         loose = ImageTerm(
             frame,
@@ -1277,10 +1308,12 @@ def test_map_fits_flux_scale_with_a_narrow_instrument(monkeypatch):
     """
     model, exposure = _setup("constant")
     term = _scored(model, exposure, _mean(model, exposure))
-    path = "instrument.flux_scale"
+    path = "observatory.instruments[imager].flux_scale"
     free = {path: Normal(1.0, 1.0)}
     narrow = eqx.tree_at(
-        lambda m: m.instrument, model, canonical(model.instrument, precision="float32")
+        lambda m: m.observatory,
+        model,
+        canonical(model.observatory, precision="float32"),
     )
     start = {path: jnp.asarray(0.9)}
     backend = MAP(n_steps=8, init=start)
@@ -1290,7 +1323,7 @@ def test_map_fits_flux_scale_with_a_narrow_instrument(monkeypatch):
         lambda t: t.exposure, term, canonical(exposure, precision="float32")
     )
     fit = Fit(narrow, free, (term,))
-    detector_type = type(narrow.instrument.detector)
+    detector_type = type(_det(narrow))
     moments = detector_type.mean_and_variance
     mean_dtypes = set()
 
@@ -1300,18 +1333,20 @@ def test_map_fits_flux_scale_with_a_narrow_instrument(monkeypatch):
         return mean, variance
 
     monkeypatch.setattr(detector_type, "mean_and_variance", record_moments)
-    leaf = r"model\.instrument\.primary\.circumscribed_diameter_m"
+    leaf = r"model\.observatory\.telescope\.pupil\.circumscribed_diameter_m"
     with pytest.warns(UserWarning, match=rf"unscaled.*{leaf}"):
         post = run(fit, backend, key)
     assert (
-        "model.instrument.primary.circumscribed_diameter_m"
+        "model.observatory.telescope.pupil.circumscribed_diameter_m"
         in post.info.scale_fallback_reason
     )
     assert mean_dtypes == {np.dtype("float32")}
     density = fit.log_density(post.samples)
     assert density.dtype == post.samples[path].dtype == jnp.float64
     assert np.all(np.isfinite(density))
-    assert fit.model_at(start).instrument.flux_scale.dtype == jnp.float32
+    assert (
+        fit.model_at(start).observatory.instruments[0].flux_scale.dtype == jnp.float32
+    )
     assert fit.draw_schema()[path].dtype == jnp.float64
     with pytest.raises(PrecisionError, match=rf"Fit\.information.*{leaf}"):
         fit.information(start, kind="fisher")
@@ -1332,16 +1367,18 @@ def measured(poisson_image):
     """The shared scene observed once: ``(model, exposure, data, released counts)``."""
     model, exposure, _ = poisson_image
     key = jax.random.key(0)
-    data = cp.observe_data(key, model.scene, model.instrument, exposure)
-    counts = cp.observe(key, model.scene, model.instrument, exposure).data
+    data = cp.observe(
+        key, model.scenes[0], model.observatory, exposure, sampling=model.samplings[0]
+    )
+    counts = data.image.data
     return model, exposure, data, counts
 
 
 def _displaced(model):
     """The model with its planet contrast scaled by 1.2."""
-    grid = model.scene.planets[0].physical_model.contrast_grid
+    grid = model.scenes[0].planets[0].physical_model.contrast_grid
     return eqx.tree_at(
-        lambda m: m.scene.planets[0].physical_model.contrast_grid, model, grid * 1.2
+        lambda m: m.scenes[0].planets[0].physical_model.contrast_grid, model, grid * 1.2
     )
 
 
@@ -1362,6 +1399,14 @@ def _finite_where_scored(term, values):
     )
 
 
+def _unrecorded(term):
+    """The term without the layout that only the data spelling records."""
+    assert term.layout is not None
+    bare = copy.copy(term)
+    object.__setattr__(bare, "layout", None)
+    return bare
+
+
 def _nan_equal(a, b):
     return np.array_equal(a, b, equal_nan=True)
 
@@ -1379,14 +1424,25 @@ def test_a_term_built_from_exposure_data_is_the_released_term(measured):
     """
     model, exposure, data, counts = measured
     np.testing.assert_array_equal(data.image.data, counts)
-    spec = dict(instrument=model.instrument, scene_path="scene")
+    spec = dict(
+        observatory=model.observatory,
+        sampling=model.samplings[0],
+        scene_path="scenes[0]",
+    )
     supported = np.asarray(ImageTerm(data, **spec).supported_mask(model))
     assert not supported.all()
     for mask in (None, supported):
         ones = jnp.ones(counts.shape, bool) if mask is None else mask
         new = ImageTerm(data, mask, **spec)
-        old = ImageTerm(counts, ones, model.instrument, exposure, "scene")
-        assert eqx.tree_equal(new, old)
+        old = ImageTerm(
+            counts,
+            ones,
+            model.observatory,
+            exposure,
+            "scenes[0]",
+            sampling=model.samplings[0],
+        )
+        assert eqx.tree_equal(_unrecorded(new), old)
         for at in (model, _displaced(model)):
             assert eqx.tree_equal(new.split(at)[0], old.split(at)[0])
             if jax.config.jax_enable_x64:
@@ -1410,7 +1466,11 @@ def test_the_forward_is_the_term_prediction_in_either_quantity(measured):
     """
     model, exposure, data, _ = measured
     four = eqx.tree_at(lambda e: e.plan, exposure, FramePlan(2500.0, 4))
-    held = dict(instrument=model.instrument, scene_path="scene")
+    held = dict(
+        observatory=model.observatory,
+        sampling=model.samplings[0],
+        scene_path="scenes[0]",
+    )
     from_data = ImageForward.from_exposure_data(data, **held)
     assert from_data.exposure is data.exposure and from_data.quantity == "electrons"
     singular = ExposureData(replace(data.image, quantity="electron"), data.exposure)
@@ -1420,9 +1480,11 @@ def test_the_forward_is_the_term_prediction_in_either_quantity(measured):
     for plan_exposure in (exposure, four):
         electrons = ImageForward(exposure=plan_exposure, **held)
         rate = ImageForward(exposure=plan_exposure, quantity="electron/s", **held)
-        want = ImageTerm(data, instrument=model.instrument, scene_path="scene").predict(
-            model
-        )
+        want = ImageTerm(
+            data,
+            scene_path="scenes[0]",
+            **{k: held[k] for k in ("observatory", "sampling")},
+        ).predict(model)
         if plan_exposure is exposure:
             np.testing.assert_array_equal(electrons(model), want)
         else:
@@ -1437,7 +1499,7 @@ def test_the_forward_is_the_term_prediction_in_either_quantity(measured):
         Measure.integral(),
         ("band",),
     )
-    assert image.grid == replace(model.instrument.detector.grid, orientation=None)
+    assert image.grid == replace(_det(model).grid, orientation=None)
     np.testing.assert_array_equal(image.data, rate(model))
     assert electrons.image(model).quantity == "electrons"
 
@@ -1450,11 +1512,11 @@ def test_the_forward_passes_static_beyond_speckle_to_the_renderer():
     than the speckle field, where the default render is exactly zero outside the
     field and the optioned render is the static scene (``predict`` of the term).
     Tolerance basis: exact-algebra, bitwise. The forward names the option in its
-    ``assumptions`` and is the held instrument or the one at a model path.
+    ``assumptions`` and is the held observatory or the one at a model path.
     """
     model, exposure = _speckle_setup(24, 12)
-    model = ImageModel(model.scene, model.instrument, (exposure,))
-    shape = (1, *model.instrument.detector.shape)
+    model = ImageModel(model.scenes, model.observatory, (exposure,), model.samplings)
+    shape = (1, *_det(model).shape)
     term = ImageTerm(
         jnp.zeros(shape),
         jnp.ones(shape, bool),
@@ -1492,17 +1554,19 @@ def test_the_electrons_rate_of_a_dark_only_scene_is_the_dark_rate():
         qe=0.8,
         dark_current_e_per_pixel_s=0.01,
     )
-    instrument = make_instrument(detector)
+    observatory = make_observatory(detector)
     scene = make_scene(contrast=1e-10)
     scene = eqx.tree_at(lambda s: s.star, scene, FlatStar(flux_phot_per_nm_m2=0.0))
-    exposure = make_exposure(scene, instrument, time_s=2500.0)
+    exposure = make_exposure(time_s=2500.0)
     exposure = eqx.tree_at(lambda e: e.plan, exposure, FramePlan(2500.0, 4))
-    model = ImageModel(scene, instrument)
+    sampling = make_sampling(observatory, exposure, scene)
+    model = ImageModel((scene,), observatory, (), (sampling,))
     for quantity, want in (("electrons", 100.0), ("electron/s", 0.01)):
         forward = ImageForward(
-            instrument=instrument,
+            observatory=observatory,
+            sampling=sampling,
             exposure=exposure,
-            scene_path="scene",
+            scene_path="scenes[0]",
             quantity=quantity,
         )
         np.testing.assert_allclose(forward(model), want, rtol=1e-5)
@@ -1519,19 +1583,24 @@ def test_the_exposure_path_takes_precedence_over_the_data(measured):
     ``exposure=`` beside data raises. Tolerance basis: exact (equality).
     """
     model, exposure, data, counts = measured
-    model = ImageModel(model.scene, model.instrument, (exposure,))
+    model = ImageModel(model.scenes, model.observatory, (exposure,), model.samplings)
     turned = eqx.tree_at(
         lambda d: d.exposure.pointing.roll_deg, data, jnp.asarray(30.0)
     )
-    spec = dict(instrument=model.instrument, scene_path="scene")
+    spec = dict(
+        observatory=model.observatory,
+        sampling=model.samplings[0],
+        scene_path="scenes[0]",
+    )
     path = ImageTerm.on_support(model, data, exposure_path="exposures[0]", **spec)
     other = ImageTerm.on_support(model, turned, exposure_path="exposures[0]", **spec)
     released = ImageTerm.on_support(
         model,
         counts,
-        instrument=model.instrument,
+        observatory=model.observatory,
+        sampling=model.samplings[0],
         exposure=exposure,
-        scene_path="scene",
+        scene_path="scenes[0]",
     )
     assert path.exposure is None and other.exposure is None
     assert float(path(model)) == float(other(model)) == float(released(model))
@@ -1555,7 +1624,11 @@ def test_the_data_mask_is_scored_and_combined_with_an_explicit_mask(measured):
     values).
     """
     model, exposure, data, counts = measured
-    spec = dict(instrument=model.instrument, scene_path="scene")
+    spec = dict(
+        observatory=model.observatory,
+        sampling=model.samplings[0],
+        scene_path="scenes[0]",
+    )
     supported = np.asarray(ImageTerm(data, **spec).supported_mask(model))
     valid = supported.copy()
     valid[0, 5, 5] = False
@@ -1564,12 +1637,19 @@ def test_the_data_mask_is_scored_and_combined_with_an_explicit_mask(measured):
     masked = ExposureData(data.image, exposure, valid=valid, built_at=data.built_at)
 
     def array_term(mask):
-        return ImageTerm(counts, mask, model.instrument, exposure, "scene")
+        return ImageTerm(
+            counts,
+            mask,
+            model.observatory,
+            exposure,
+            "scenes[0]",
+            sampling=model.samplings[0],
+        )
 
     plain = ImageTerm(masked, **spec)
-    assert eqx.tree_equal(plain, array_term(valid))
+    assert eqx.tree_equal(_unrecorded(plain), array_term(valid))
     both = ImageTerm(masked, extra, **spec)
-    assert eqx.tree_equal(both, array_term(valid & extra))
+    assert eqx.tree_equal(_unrecorded(both), array_term(valid & extra))
     assert not bool(both.mask[0, 5, 5]) and not bool(both.mask[0, 7, 9])
     for term, ref in ((plain, array_term(valid)), (both, array_term(valid & extra))):
         got, want = _values(term, model), _values(ref, model)
@@ -1598,7 +1678,11 @@ def test_data_the_detector_law_cannot_score_is_refused(measured):
     Tolerance basis: exact (the refusals and their messages).
     """
     model, exposure, data, counts = measured
-    spec = dict(instrument=model.instrument, scene_path="scene")
+    spec = dict(
+        observatory=model.observatory,
+        sampling=model.samplings[0],
+        scene_path="scenes[0]",
+    )
     with_variance = ExposureData(data.image, exposure, variance=np.ones(counts.shape))
     with pytest.raises(ValueError, match=r"ForwardTerm.*MaskedLogLikelihood"):
         ImageTerm(with_variance, **spec)
@@ -1625,16 +1709,17 @@ def test_data_the_detector_law_cannot_score_is_refused(measured):
 def _calibrated(model, exposure, scale=1.05):
     """A rate image with a stated variance and one masked pixel, near the model."""
     rate = ImageForward(
-        instrument=model.instrument,
+        observatory=model.observatory,
+        sampling=model.samplings[0],
         exposure=exposure,
-        scene_path="scene",
+        scene_path="scenes[0]",
         quantity="electron/s",
     )(model)
     values = rate * scale + 1e-3
     valid = np.ones(values.shape, bool)
     valid[0, 5, 5] = False
     return make_data(
-        model.instrument,
+        model.observatory,
         exposure,
         values,
         quantity="electron/s",
@@ -1646,7 +1731,10 @@ def _calibrated(model, exposure, scale=1.05):
 def _calibrated_term(model, exposure):
     cal = _calibrated(model, exposure)
     forward = ImageForward.from_exposure_data(
-        cal, instrument=model.instrument, scene_path="scene"
+        cal,
+        observatory=model.observatory,
+        sampling=model.samplings[0],
+        scene_path="scenes[0]",
     )
     return cal, ForwardTerm(forward, MaskedLogLikelihood.from_exposure_data(cal))
 
@@ -1696,7 +1784,7 @@ def test_the_calibrated_term_has_the_flux_gradient(poisson_image):
     """
     model, exposure, _ = poisson_image
     _, term = _calibrated_term(model, exposure)
-    where = lambda m: m.scene.planets[0].physical_model.contrast_grid  # noqa: E731
+    where = lambda m: m.scenes[0].planets[0].physical_model.contrast_grid  # noqa: E731
     grid = where(model)
     grad = where(eqx.filter_grad(term)(model))
     exact = float(jnp.sum(grad * grid))
@@ -1724,20 +1812,21 @@ def test_a_forward_term_reports_the_forwards_footprint_and_check(poisson_image):
     from priorities import Normal
 
     model, exposure, _ = poisson_image
-    model = ImageModel(model.scene, model.instrument, (exposure,))
+    model = ImageModel(model.scenes, model.observatory, (exposure,), model.samplings)
     paths = dict(
-        scene_path="scene",
-        instrument_path="instrument",
+        scene_path="scenes[0]",
+        observatory_path="observatory",
+        sampling_path="samplings[0]",
         exposure_path="exposures[0]",
     )
-    shape = (1, *model.instrument.detector.shape)
+    shape = (1, *_det(model).shape)
     forward = ImageForward(**paths)
     law = gaussian_loglike(jnp.zeros(shape), jnp.ones(shape))
     term = ForwardTerm(forward, law)
     released = ImageTerm.on_support(model, jnp.zeros(shape), **paths)
     assert term.footprint_paths == released.footprint_paths != ()
-    nodes = exposure.quadrature.nodes_nm
-    prior = {"exposures[0].quadrature.nodes_nm": Normal(nodes, jnp.ones_like(nodes))}
+    nodes = model.samplings[0].quadrature.nodes_nm
+    prior = {"samplings[0].quadrature.nodes_nm": Normal(nodes, jnp.ones_like(nodes))}
     for scored in (term, released):
         with pytest.raises(ValueError, match="unbounded"):
             Fit(model, prior, (scored,))
@@ -1747,18 +1836,16 @@ def test_a_forward_term_reports_the_forwards_footprint_and_check(poisson_image):
         "static_beyond_speckle",
     )
 
-    class Bounded(type(make_instrument(make_detector()).coronagraph)):
+    class Bounded(GaussianCoronagraph):
         def _native_source_psfs(self, x_lod, y_lod):
             psfs = super()._native_source_psfs(x_lod, y_lod)
             inside = jnp.hypot(jnp.atleast_1d(x_lod), jnp.atleast_1d(y_lod)) <= 2.0
             return type(psfs)(psfs.image, inside)
 
-    instrument = eqx.tree_at(
-        lambda i: i.coronagraph, make_instrument(make_detector()), Bounded()
-    )
+    observatory = make_observatory(make_detector(), coronagraph=Bounded())
     for separation, refused in ((0.05, True), (0.02, False)):
         scene = make_scene(contrast=1e-10, separation_arcsec=separation)
-        bounded = ImageModel(scene, instrument, (make_exposure(scene, instrument),))
+        bounded, _ = _built(observatory, scene, held=True)
         if refused:
             with pytest.raises(ValueError, match="outside the coronagraph's source"):
                 term.check(bounded)

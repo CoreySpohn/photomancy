@@ -175,9 +175,10 @@ annular noise estimation with the same call signature.
 
 ### Integration with coronagraphoto
 
-The interface accepts the `Image` returned by `coronagraphoto.observe`.
-Its grid carries the sampling and orientation; the caller supplies a `Frame`
-from the primary to define lambda/D. Core routines continue to take arrays.
+The interface accepts the `ExposureData` returned by `coronagraphoto.observe`, or the `Image`
+it holds. The image grid carries the sampling; for `ExposureData`, the event's roll and pointing
+offset place a sky position on the detector, and the caller supplies a `Frame` from the
+telescope's pupil to define lambda/D. Core routines continue to take arrays.
 
 ```python notest
 from photomancy.postproc.interfaces import (
@@ -186,7 +187,7 @@ from photomancy.postproc.interfaces import (
     sky_offset_to_position,
 )
 
-frame = instrument.primary.frame(wavelength_nm, convention="circumscribed")
+frame = observatory.telescope.pupil.frame(wavelength_nm, convention="circumscribed")
 position_yx = sky_offset_to_position(observed, east_arcsec=0.2, north_arcsec=0.1)
 fwhm_px = get_fwhm(observed.grid, frame, wavelength_nm)
 snr_value = analyze_observation(observed, position_yx, wavelength_nm, frame)
@@ -232,19 +233,18 @@ Analytic post-processing uses explicit residual fractions in
 ### From a stack of exposures
 
 A stack of single-frame exposures, made with `optixstuff.stack_exposure_data` from several
-`observe_data` results, becomes a `FrameSet` in one call. Each event is one frame, in the order of
+`observe` results, becomes a `FrameSet` in one call. Each event is one frame, in the order of
 the stack. The frame times and rolls are the exposures', the variance passes through, and a pixel
 that is unusable in any frame is excluded from all of them. This block is not run with the
 documentation, which holds no stacked data.
 
 ```python notest
-frames = FrameSet.from_exposure_data(
-    stacked, fwhm_px=fwhm_px, epoch=epoch, rolls="per_frame"
-)
+frames = FrameSet.from_exposure_data(stacked, fwhm_px=fwhm_px, rolls="per_frame")
 ```
 
-The epoch and the resolution element are arguments because an exposure holds neither. By default
-the events must share one roll (equal modulo 360 degrees to a millionth of a degree), which suits
+The resolution element is an argument because an exposure does not hold it. The epoch defaults
+to the events' own, and an `epoch` that conflicts with it is refused. By default the events must
+share one roll (equal modulo 360 degrees to a millionth of a degree), which suits
 frames to be coadded; an angular-differential series passes `rolls="per_frame"`. An exposure that
 accumulates several frames into one measurement is not split or repeated: the default refuses it,
 and `accumulated="coadd"` makes it one frame whose duration is the whole live time.

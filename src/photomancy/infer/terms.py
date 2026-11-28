@@ -54,7 +54,9 @@ class ForwardTerm(AbstractTerm):
     a path the forward would not see change. In the same way the term reports the
     forward's ``footprint_paths`` and ``assumptions`` and calls its ``check(model)``,
     each only when the forward defines it, so a ``Fit`` tests the endpoints of the
-    leaves that move the field of view of an :class:`photomancy.ImageForward`.
+    leaves that move the field of view of an :class:`photomancy.ImageForward`. When the
+    forward resolves them on the model (``resolved_reads``, ``resolved_footprint``,
+    ``describe_read``), the term delegates those as well.
 
     Attributes:
         forward_fields: Forward differentiation uses ``forward``.
@@ -81,6 +83,45 @@ class ForwardTerm(AbstractTerm):
     def footprint_paths(self) -> tuple[str, ...]:
         """Model paths that move the field of view: the forward's, else none."""
         return tuple(getattr(self.forward, "footprint_paths", ()))
+
+    def resolved_footprint(self, model) -> tuple[str, ...]:
+        """The forward's footprint paths resolved on ``model``, else its static ones.
+
+        Args:
+            model: The model the paths are read on.
+
+        Returns:
+            The footprint paths.
+        """
+        resolve = getattr(self.forward, "resolved_footprint", None)
+        return self.footprint_paths if resolve is None else tuple(resolve(model))
+
+    def resolved_reads(self, model) -> tuple[str, ...]:
+        """The forward's reads resolved on ``model``, else its static ones.
+
+        Args:
+            model: The model the paths are read on.
+
+        Returns:
+            The model paths a fit must not write.
+        """
+        resolve = getattr(self.forward, "resolved_reads", None)
+        return self.reads if resolve is None else tuple(resolve(model))
+
+    def describe_read(self, read, model) -> str:
+        """The forward's account of what froze ``read``, else the default.
+
+        Args:
+            read: A path from :meth:`resolved_reads`.
+            model: The model the paths are read on.
+
+        Returns:
+            The sentence appended to the refusal.
+        """
+        describe = getattr(self.forward, "describe_read", None)
+        if describe is None:
+            return super().describe_read(read, model)
+        return describe(read, model)
 
     @property
     def assumptions(self) -> tuple[str, ...]:

@@ -9,21 +9,33 @@ the pixels the term does not use and sums in float64. The same function drives
 :func:`photomancy.detection.measure` (a measurement with its covariance), and it is a
 fit term in ``Fit.terms``.
 
-**One owner per fit.** The instrument, the exposure and the scene each have one owner,
-either a field of the term or a node of the model. A fit that frees instrument leaves
-(an optical path difference, a detector flat) keeps the instrument in the model, in an
+**One owner per fit.** The observatory, the commanded event, the spectral sampling and
+the scene each have one owner, either a field of the term or a node of the model. A fit
+that frees hardware leaves (an optical path difference, a detector flat, a telescope
+throughput) keeps the :class:`optixstuff.Observatory` in the model, in an
 :class:`ImageModel` or any record with the paths the term names, and the term holds
-``instrument_path``; a fit that holds the instrument gives it to the term as a field and
-never has two copies. The scene is always the model or a node of it: the default
-``scene_path=""`` names the model itself, so ``Fit(scene, ...)`` and the orbit
-posterior's model work unchanged. The exposure is the description of one observation,
-so it is held by the term (a new exposure is a new term and does not recompile) or read
-from the model by a path (when the roll or the time is free); exactly one of the two is
-given.
+``observatory_path``; a fit that holds the hardware gives it to the term as a field and
+never has two copies. The term reads hardware through ``observatory.select(name)`` for
+the configuration its event names, as a local of each call, and never stores the view.
+A user model may hold several observatories: each term names its own by
+``observatory_path``.
+The scene is always the model or a node of it: the default ``scene_path=""`` names the
+model itself, so ``Fit(scene, ...)`` and the orbit posterior's model work unchanged. The
+event is the description of one commanded observation, so it is held by the term (a new
+event is a new term and does not recompile) or read from the model by a path (when the
+roll or the time is free); exactly one of the two is given. The spectral sampling
+follows the same rule with ``sampling`` and ``sampling_path``: a held sampling is a
+fixed wavelength rule, and one read by path exposes its quadrature nodes and weights as
+free leaves.
 
 **What the term reads.** :func:`coronagraphoto.expected` is a pure function and builds
-nothing, and the held exposure is an :class:`optixstuff.Exposure`, which caches no
-scene values, so the term declares no ``reads``.
+nothing. A sampling froze values when it was built (``SpectralSampling.reads``) and a
+calibrated coronagraph froze its snapshot, so the term reports those paths bound
+onto the model. :attr:`ImageTerm.reads` holds the paths a held sampling declares;
+:meth:`ImageTerm.resolved_reads` resolves the sampling, the event and the selected
+coronagraph on the model, which is the set ``Fit`` checks against its writes. The
+calibrated reader of the uniform sky is a read only when the scene has local zodi, so a
+star-only scene accepts a free coronagraph leaf.
 
 **Scored pixels and source coverage.** :meth:`ImageTerm.on_support` stores the
 detector pixels covered at a reference model. An explicit mask can select a subset.
@@ -52,33 +64,39 @@ Count regime. The Poisson form needs integer counts, and a detector that is not
 electrons per pixel with read noise.
 """
 
-from dataclasses import replace
-from typing import ClassVar, Self
+from dataclasses import dataclass, replace
+from typing import Self
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 from coronagraphoto import expected, planet_source_support
+from coronagraphoto.simulation import _band_ids
+from hwoutils.epoch import Epoch
 from hwoutils.leaves import is_traced
-from hwoutils.model_paths import join, resolve
+from hwoutils.model_paths import canonical_path, join, resolve
 from hwoutils.precision import require_float64
+from hwoutils.provenance import bind_reads
 from optixstuff import (
     ELECTRON_COUNT_QUANTITIES,
     AbstractDetector,
     Exposure,
     ExposureData,
-    Instrument,
+    Observatory,
+    SpectralSampling,
 )
+from optixstuff.coronagraph import MultiBandCoronagraph
 from optixstuff.detector import _floored
 from optixstuff.grids import Image, Measure, SkyOrientation
 from optixstuff.rates import floor_rate
+from optixstuff.spectral import Band
 from skyscapes.scene import Scene
 
 from photomancy.infer._precision import _as_wide
-from photomancy.infer.fit import AbstractTerm
+from photomancy.infer.fit import AbstractTerm, _root_hint
 
-__all__ = ["ImageForward", "ImageModel", "ImageTerm"]
+__all__ = ["ImageForward", "ImageModel", "ImageTerm", "ObservationLayout"]
 
 
 def _masked_rates(rates, mask, *, preserve_floor=False, only_nonfinite=False):
@@ -133,13 +151,14 @@ def _same_angle(first, second):
     return difference <= np.spacing(np.float32(max(abs(first), abs(second))))
 
 
-def _check_image(image, instrument, exposure):
+def _check_image(image, detector, exposure):
     """Refuse an ``Image`` that is not detector counts on this detector at this roll.
 
     The image must hold electrons per pixel (an integral measure). Its pixel
     geometry (shape, pitch, center, unit) must equal the detector's grid when the
-    instrument is held. When the exposure is held with a concrete roll, the image
-    must carry a sky orientation, and that orientation must be the roll's.
+    detector is known. An image from ``observe`` carries no orientation (its roll is
+    the exposure's); one that does carry an orientation must match the held
+    exposure's concrete roll.
     """
     if (
         image.measure != Measure.integral()
@@ -149,23 +168,19 @@ def _check_image(image, instrument, exposure):
             f"the observed Image holds {image.quantity!r} as {image.measure}, not "
             "electrons per pixel: score the detector counts observe returns"
         )
-    if instrument is not None:
-        detector = instrument.detector.grid
-        if replace(image.grid, orientation=None) != detector:
+    if detector is not None:
+        grid = detector.grid
+        if replace(image.grid, orientation=None) != grid:
             raise ValueError(
                 f"the observed Image is on {image.grid}, not on the detector grid "
-                f"{detector}: score data on the instrument's own pixels"
+                f"{grid}: score data on the observatory's own pixels"
             )
     roll = None if exposure is None else exposure.pointing.roll_deg
     if roll is None or isinstance(roll, jax.core.Tracer):
         return
     have = image.grid.orientation
     if have is None:
-        raise ValueError(
-            "the observed Image carries no sky orientation (observe under a JAX "
-            "transformation drops it), so its roll cannot be checked against the "
-            "exposure's; pass Image.data when the roll is known to match"
-        )
+        return
     want = SkyOrientation(roll)
     if have.parity != want.parity or not _same_angle(have.pa_y_deg, want.pa_y_deg):
         raise ValueError(
@@ -205,14 +220,14 @@ def _scored_flag(rates, static_beyond_speckle):
 
 
 @eqx.filter_jit
-def _flags(scene, instrument, exposure):
+def _flags(scene, observatory, exposure, sampling):
     """The ``(W, ny, nx)`` support flags ``(supported, static_supported)``.
 
     The flags of the default render, which the option does not change. Each is all
     True when the rates carry no flag, and ``static_supported`` is ``supported`` when
     the record does not distinguish the two.
     """
-    rates = expected(scene, instrument, exposure)
+    rates = expected(scene, observatory, exposure, sampling=sampling)
     strict = rates.supported
     if strict is None:
         strict = jnp.ones(rates.planet.shape, bool)
@@ -220,67 +235,332 @@ def _flags(scene, instrument, exposure):
     return strict, strict if static is None else static
 
 
-def _lit_planets_outside(scene, instrument, exposure):
+def _lit_planets_outside(scene, observatory, exposure, sampling):
     """Number of lit planets outside the coronagraph's source domain at band centre."""
     if not scene.planets:
         return 0
-    times = jnp.atleast_1d(exposure.time_d)
+    times = jnp.atleast_1d(exposure.on_epoch(scene.epoch).time_d)
     ephemeris = scene.ephemeris(times)
-    support = planet_source_support(scene, instrument, exposure)
+    support = planet_source_support(scene, observatory, exposure, sampling=sampling)
     outside = np.zeros(support.shape[1], dtype=bool)
-    for band, covered in zip(exposure.quadrature.bands, support, strict=True):
+    for band, covered in zip(exposure.bands, support, strict=True):
         flux = scene.planet_flux_densities(band.center_nm, times, ephemeris=ephemeris)
         outside |= np.any((np.asarray(flux) > 0) & ~covered, axis=1)
     return int(outside.sum())
 
 
+def _resolve(model, path):
+    """``resolve(model, path)``, naming the model's fields when the root is missing."""
+    try:
+        return resolve(model, path)
+    except (AttributeError, IndexError, TypeError, ValueError) as error:
+        hint = _root_hint(model, path)
+        if not hint:
+            raise
+        raise ValueError(f"unknown model path {path!r}{hint}") from error
+
+
 def _held_or_resolved(model, held, path):
-    return held if path is None else resolve(model, path)
+    return held if path is None else _resolve(model, path)
+
+
+@dataclass(frozen=True)
+class ObservationLayout:
+    """The static layout of a recorded event, kept to check an event read by path.
+
+    The epoch, the configuration name and the bands are static on an
+    :class:`optixstuff.Exposure`; whether it carries a plan or a pointing offset is
+    structural, and the shapes of its time, roll and plan leaves fix the compiled
+    program. A term built from :class:`optixstuff.ExposureData` records them, and an
+    event the term reads from the model by ``exposure_path`` must match. The values of
+    the time and the roll are not part of the layout, so a fitted time or roll still
+    varies.
+
+    Attributes:
+        epoch: Day zero of the event time.
+        instrument: Name of the configuration.
+        bands: The commanded bands, in order.
+        plan: Whether the event carries a frame plan.
+        offset: Whether the pointing carries an offset.
+        time_shape: Shape of the time leaf.
+        roll_shape: Shape of the roll leaf.
+        plan_shapes: Shapes of the plan's frame time and frame count, or ``None``.
+    """
+
+    epoch: Epoch
+    instrument: str
+    bands: tuple[Band, ...]
+    plan: bool
+    offset: bool
+    time_shape: tuple[int, ...]
+    roll_shape: tuple[int, ...]
+    plan_shapes: tuple[tuple[int, ...], tuple[int, ...]] | None
+
+    @classmethod
+    def of(cls, exposure: Exposure) -> Self:
+        """Record the layout of an event.
+
+        Args:
+            exposure: The event.
+
+        Returns:
+            Its layout.
+        """
+        plan = exposure.plan
+        return cls(
+            exposure.epoch,
+            exposure.instrument,
+            tuple(exposure.bands),
+            plan is not None,
+            exposure.pointing.offset_mas is not None,
+            tuple(jnp.shape(exposure.time_d)),
+            tuple(jnp.shape(exposure.pointing.roll_deg)),
+            None
+            if plan is None
+            else (
+                tuple(jnp.shape(plan.frame_time_s)),
+                tuple(jnp.shape(plan.n_frames)),
+            ),
+        )
+
+    def require(self, exposure: Exposure, where: str) -> None:
+        """Raise when an event differs from the recorded layout.
+
+        Args:
+            exposure: The event resolved from the model.
+            where: The model path it was read from, for the message.
+
+        Raises:
+            ValueError: Naming the first field that differs.
+        """
+        found = ObservationLayout.of(exposure)
+        for name in self.__dataclass_fields__:
+            have, want = getattr(found, name), getattr(self, name)
+            if have != want:
+                raise ValueError(
+                    f"the event at {where} differs from the recorded event in "
+                    f"{name}: found {have!r}, recorded {want!r}. A fitted event "
+                    "keeps the layout of the data; only the values of time_d and "
+                    "the roll may differ"
+                )
 
 
 def _render(
     model,
     *,
     scene_path,
-    instrument,
-    instrument_path,
+    observatory,
+    observatory_path,
     exposure,
     exposure_path,
+    sampling,
+    sampling_path,
     static_beyond_speckle,
 ):
     """The one place that turns a model into ``(detector, rates, plan)``.
 
     The scene is ``resolve(model, scene_path)`` (``""`` is the model itself); each of
-    the instrument and the exposure is the held object or, with its path, the node of
-    ``model`` at that path.
+    the observatory, the event and the sampling is the held object or, with its path,
+    the node of ``model`` at that path. The selected view is a local of the call.
     """
-    instrument = _held_or_resolved(model, instrument, instrument_path)
+    observatory = _held_or_resolved(model, observatory, observatory_path)
     exposure = _held_or_resolved(model, exposure, exposure_path)
+    sampling = _held_or_resolved(model, sampling, sampling_path)
+    selected = observatory.select(exposure.instrument)
     rates = expected(
-        resolve(model, scene_path),
-        instrument,
+        _resolve(model, scene_path),
+        observatory,
         exposure,
+        sampling=sampling,
         static_beyond_speckle=static_beyond_speckle,
     )
-    return instrument.detector, rates, exposure.plan
+    return selected.detector, rates, exposure.plan
 
 
-def _footprint_paths(instrument_path, exposure_path):
-    """Model paths that move the field of view (band nodes, primary, detector)."""
-    paths = []
-    if exposure_path is not None:
-        paths.append(join(exposure_path, "quadrature"))
-    if instrument_path is not None:
-        paths += [join(instrument_path, "primary"), join(instrument_path, "detector")]
-    return tuple(paths)
+def _coronagraph_children(coronagraph, scene, sampling, root):
+    """``(child, model path or None)`` for each coronagraph the render reads.
+
+    A multiband coronagraph is read through the children its route selects for the
+    sampling's quadrature; any other coronagraph is read whole.
+    """
+    if not isinstance(coronagraph, MultiBandCoronagraph):
+        return [(coronagraph, root)]
+    chosen = dict.fromkeys(_band_ids(coronagraph, scene, sampling.quadrature))
+    return [
+        (
+            coronagraph.coronagraphs[i],
+            None if root is None else join(root, f"coronagraphs[{i}]"),
+        )
+        for i in chosen
+    ]
+
+
+class _Sources:
+    """The hardware, event and sampling owners shared by a term and a forward.
+
+    A mixin of methods over the fields ``observatory``, ``exposure``, ``sampling``,
+    their ``*_path`` partners, ``scene_path`` and ``layout``.
+    """
+
+    def _where(self):
+        return {
+            "scene_path": self.scene_path,
+            "observatory": self.observatory,
+            "observatory_path": self.observatory_path,
+            "exposure": self.exposure,
+            "exposure_path": self.exposure_path,
+            "sampling": self.sampling,
+            "sampling_path": self.sampling_path,
+        }
+
+    def _hardware(self, model):
+        """Return ``(observatory, exposure, sampling)`` at ``model``.
+
+        The event read by path is compared with the recorded layout first.
+        """
+        exposure = _held_or_resolved(model, self.exposure, self.exposure_path)
+        if self.layout is not None and self.exposure_path is not None:
+            self.layout.require(exposure, repr(self.exposure_path))
+        return (
+            _held_or_resolved(model, self.observatory, self.observatory_path),
+            exposure,
+            _held_or_resolved(model, self.sampling, self.sampling_path),
+        )
+
+    def _read_products(self, model):
+        """``(bound read, product)`` pairs of what the render's held products froze."""
+        observatory, exposure, sampling = self._hardware(model)
+        scene = _resolve(model, self.scene_path)
+        roots = {
+            "scene": self.scene_path,
+            "observatory": self.observatory_path,
+            "exposure": self.exposure_path,
+            "sampling": self.sampling_path,
+        }
+        found = [
+            (path, "the spectral sampling")
+            for path in bind_reads(sampling.reads, roots)
+        ]
+        selected = observatory.select(exposure.instrument)
+        coronagraph = selected.coronagraph
+        if scene.local_zodi is None or coronagraph is None:
+            return found
+        base = (
+            None
+            if self.observatory_path is None
+            else join(self.observatory_path, selected.owner_path("coronagraph"))
+        )
+        for child, root in _coronagraph_children(coronagraph, scene, sampling, base):
+            frozen = getattr(child, "frozen_reads", None)
+            if frozen is not None:
+                found += [
+                    (path, "the coronagraph calibration (the uniform sky map)")
+                    for path in bind_reads(
+                        frozen("uniform_sky_map"), {"coronagraph": root}
+                    )
+                ]
+        return found
+
+    @property
+    def reads(self) -> tuple[str, ...]:
+        """Model paths a held sampling froze, bound onto the model.
+
+        A sampling read by ``sampling_path``, and the frozen readers of a selected
+        coronagraph, need the model: ``Fit`` calls :meth:`resolved_reads`, which adds
+        them. Reads of an owner held outside the model are dropped, because a fit
+        cannot write them.
+        """
+        if self.sampling is None:
+            return ()
+        roots = {
+            "scene": self.scene_path,
+            "observatory": self.observatory_path,
+            "exposure": self.exposure_path,
+            "sampling": self.sampling_path,
+        }
+        return bind_reads(self.sampling.reads, roots)
+
+    def resolved_reads(self, model) -> tuple[str, ...]:
+        """The reads of what the render uses, resolved on ``model``.
+
+        These are the values a held or path-resolved sampling froze and the calibrated
+        coronagraph reads of the components the scene has (the uniform sky map when
+        the scene has local zodi), in canonical spelling.
+
+        Args:
+            model: The model the paths are read on.
+
+        Returns:
+            The model paths a fit must not write.
+        """
+        return tuple(
+            dict.fromkeys(
+                canonical_path(model, path) for path, _ in self._read_products(model)
+            )
+        )
+
+    def describe_read(self, read, model) -> str:
+        """Name the product that froze ``read`` and the remedy, for a refusal.
+
+        Args:
+            read: A canonical path from :meth:`resolved_reads`.
+            model: The model the paths are read on.
+
+        Returns:
+            The sentence ``Fit`` appends to its refusal.
+        """
+        products = {
+            canonical_path(model, path): product
+            for path, product in self._read_products(model)
+        }
+        return (
+            f"{products[read]} froze it. Pass the sampling by sampling_path and "
+            "rebuild it in the block that writes the value, or call recalibrated() "
+            "outside the fit"
+        )
+
+    @property
+    def footprint_paths(self) -> tuple[str, ...]:
+        """Model paths that move the field of view and need no model to name.
+
+        The quadrature of a sampling read by path. The hardware paths (the telescope
+        pupil and the selected detector) need the model: ``Fit`` calls
+        :meth:`resolved_footprint`.
+        """
+        if self.sampling_path is None:
+            return ()
+        return (join(self.sampling_path, "quadrature"),)
+
+    def resolved_footprint(self, model) -> tuple[str, ...]:
+        """Model paths that move the field of view, resolved on ``model``.
+
+        The sampling's quadrature when it is read by path, and for an observatory read
+        by path the telescope pupil and the detector of the configuration the event
+        names, in canonical spelling.
+
+        Args:
+            model: The model the paths are read on.
+
+        Returns:
+            The footprint paths.
+        """
+        paths = list(self.footprint_paths)
+        if self.observatory_path is not None:
+            observatory, exposure, _ = self._hardware(model)
+            selected = observatory.select(exposure.instrument)
+            paths += [
+                join(self.observatory_path, selected.owner_path(attribute))
+                for attribute in ("pupil", "detector")
+            ]
+        return tuple(canonical_path(model, path) for path in paths)
 
 
 def _assumptions(static_beyond_speckle):
     return ("static_beyond_speckle",) if static_beyond_speckle else ()
 
 
-def _check_planets(scene, instrument, exposure):
-    planets = _lit_planets_outside(scene, instrument, exposure)
+def _check_planets(scene, observatory, exposure, sampling):
+    planets = _lit_planets_outside(scene, observatory, exposure, sampling)
     if planets:
         raise ValueError(
             f"{planets} lit planet(s) lie outside the coronagraph's source domain "
@@ -288,30 +568,37 @@ def _check_planets(scene, instrument, exposure):
         )
 
 
-def _check_sources(
-    model, *, scene_path, instrument, instrument_path, exposure, exposure_path
-):
+def _check_sources(model, source):
     """Refuse a lit planet outside the source domain."""
-    scene = resolve(model, scene_path)
-    instrument = _held_or_resolved(model, instrument, instrument_path)
-    exposure = _held_or_resolved(model, exposure, exposure_path)
-    _check_planets(scene, instrument, exposure)
+    observatory, exposure, sampling = source._hardware(model)
+    _check_planets(_resolve(model, source.scene_path), observatory, exposure, sampling)
 
 
-def _check_exclusive(instrument, instrument_path, exposure, exposure_path):
-    if (instrument is None) == (instrument_path is None):
-        raise ValueError("give exactly one of instrument and instrument_path")
-    if (exposure is None) == (exposure_path is None):
-        raise ValueError("give exactly one of exposure and exposure_path")
-    if exposure is not None and exposure.plan is None:
+def _check_exclusive(source):
+    for name in ("observatory", "exposure", "sampling"):
+        held, path = getattr(source, name), getattr(source, f"{name}_path")
+        if (held is None) == (path is None):
+            raise ValueError(f"give exactly one of {name} and {name}_path")
+    if source.exposure is not None and source.exposure.plan is None:
         raise ValueError("the exposure needs a FramePlan: build it with plan=")
+    if source.observatory is not None and source.exposure is not None:
+        selected = source.observatory.select(source.exposure.instrument)
+        if source.sampling is not None:
+            source.sampling.check_event(source.exposure, selected=selected)
 
 
 def _data_grid(grid):
     return replace(grid, orientation=None)
 
 
-def _check_data_image(image, instrument, *, what):
+def _held_detector(observatory, instrument):
+    """The detector of a held observatory's configuration, else ``None``."""
+    if observatory is None or instrument is None:
+        return None
+    return observatory.select(instrument).detector
+
+
+def _check_data_image(image, detector, *, what):
     """Refuse data that is not integral electrons (or rates) on the detector grid."""
     if image.measure != Measure.integral():
         raise ValueError(
@@ -323,16 +610,14 @@ def _check_data_image(image, instrument, *, what):
             f"{what}: the data has an 'event' axis; build one term per event with "
             "ExposureData.take(index)"
         )
-    if instrument is not None and _data_grid(image.grid) != _data_grid(
-        instrument.detector.grid
-    ):
+    if detector is not None and _data_grid(image.grid) != _data_grid(detector.grid):
         raise ValueError(
             f"{what}: the data is on {image.grid}, not on the detector grid "
-            f"{instrument.detector.grid}: score data on the instrument's own pixels"
+            f"{detector.grid}: score data on the observatory's own pixels"
         )
 
 
-def _from_exposure_data(data, instrument, exposure, exposure_path):
+def _from_exposure_data(data, observatory, exposure, exposure_path):
     """Electrons, the usable-pixel mask and the exposure a term holds, from data."""
     image = data.image
     if image.quantity not in ELECTRON_COUNT_QUANTITIES:
@@ -341,7 +626,8 @@ def _from_exposure_data(data, instrument, exposure, exposure_path):
             "score a rate image through ForwardTerm(ImageForward.from_exposure_data"
             "(data), MaskedLogLikelihood.from_exposure_data(data))"
         )
-    _check_data_image(image, instrument, what="ImageTerm")
+    detector = _held_detector(observatory, data.exposure.instrument)
+    _check_data_image(image, detector, what="ImageTerm")
     if data.variance is not None:
         raise ValueError(
             "the data carries its own variance, but ImageTerm scores with the "
@@ -416,34 +702,51 @@ class _ImageScore(eqx.Module):
 
 
 class ImageModel(eqx.Module):
-    """The model of a fit that frees instrument leaves as well as scene leaves.
+    """The model of a fit that frees hardware leaves as well as scene leaves.
 
-    Paths are ``"scene.<path>"``, ``"instrument.<leaf>"`` and ``"exposures[i].<leaf>"``;
-    pair it with ``ImageTerm(scene_path="scene", instrument_path="instrument")``.
+    Paths are ``"scenes[i].<path>"``, ``"observatory.telescope.<path>"``,
+    ``"observatory.instruments[<name>].<path>"``, ``"exposures[i].<leaf>"`` and
+    ``"samplings[i].quadrature.nodes_nm"``; pair it with
+    ``ImageTerm(scene_path="scenes[0]", observatory_path="observatory")``. A single
+    scene is ``ImageModel((scene,), observatory)``. A user model that holds several
+    observatories needs no new type: each term names its hardware by
+    ``observatory_path``.
 
     Attributes:
-        scene: The sources.
-        instrument: The instrument, with the seams a fit frees.
-        exposures: Exposures that a term reads by path
+        scenes: The sources, as a tuple of scenes.
+        observatory: The hardware, with the seams a fit frees.
+        exposures: Commanded events that a term reads by path
             (``exposure_path="exposures[0]"``), for a fit that frees a roll or a time.
+        samplings: Spectral samplings that a term reads by path
+            (``sampling_path="samplings[0]"``), for a fit that frees the quadrature
+            nodes or whose products it must keep live.
     """
 
-    scene: Scene
-    instrument: Instrument
+    scenes: tuple[Scene, ...]
+    observatory: Observatory
     exposures: tuple[Exposure, ...] = ()
+    samplings: tuple[SpectralSampling, ...] = ()
+
+    def __check_init__(self):
+        """Require ``scenes`` to be a tuple, and show the one-scene spelling."""
+        if not isinstance(self.scenes, tuple):
+            raise TypeError(
+                f"scenes must be a tuple of scenes, got {type(self.scenes).__name__}: "
+                "spell one scene as ImageModel((scene,), observatory)"
+            )
 
 
-class ImageTerm(AbstractTerm):
+class ImageTerm(_Sources, AbstractTerm):
     """Log likelihood of one frame of observed electrons under the expected rates.
 
-    The observed frame may be given as the :class:`optixstuff.grids.Image` that
-    :func:`coronagraphoto.observe` returns or as a bare array. An ``Image`` is checked
-    at construction: it must hold electrons per pixel; with a held instrument its
-    pixel grid must be the detector's grid; with a held exposure of concrete roll it
-    must carry a sky orientation equal to the roll's (modulo 360 degrees, to the
-    float32 resolution of the angle). Only the data are kept. When the instrument is
-    read from the model (``instrument_path``) the detector is not known at
-    construction and the grid is not checked; when the exposure is read from the
+    The observed frame may be given as the :class:`optixstuff.grids.Image` that a
+    detector readout produces or as a bare array. An ``Image`` is checked at
+    construction: it must hold electrons per pixel; with a held observatory and a held
+    exposure its pixel grid must be the selected detector's grid; with a held exposure
+    of concrete roll it must carry a sky orientation equal to the roll's (modulo 360
+    degrees, to the float32 resolution of the angle). Only the data are kept. When the
+    observatory is read from the model (``observatory_path``) the detector is not known
+    at construction and the grid is not checked; when the exposure is read from the
     model the roll is not checked.
 
     The observed frame may also be an :class:`optixstuff.ExposureData` whose image
@@ -453,26 +756,30 @@ class ImageTerm(AbstractTerm):
     law as its noise model: score a rate image through ``ForwardTerm`` with
     :meth:`ImageForward.from_exposure_data` instead. A leading ``draw`` axis is
     scored jointly as further frames of the exposure, and the draws must share one
-    ``valid``; an event axis is refused.
+    ``valid``; an event axis is refused. The term then keeps the static
+    :class:`ObservationLayout` of the recorded event, and an event read by
+    ``exposure_path`` must have it: another epoch, configuration, band tuple, plan
+    presence, offset presence or leaf shape raises, while the values of ``time_d`` and
+    the roll stay free.
 
     Attributes:
-        forward_fields: Forward differentiation uses ``instrument``, ``exposure``.
-        reads: Model paths a held build cached. Empty: the term reads the model
-            by path and holds no build.
+        forward_fields: Forward differentiation uses ``observatory``, ``exposure`` and
+            ``sampling``.
         observed_e: Observed electrons, shape ``(*batch, W, ny, nx)``. Leading batch
             axes are further frames of the same exposure model (scored jointly).
         mask: Boolean array of shape ``(W, ny, nx)``, true at the pixels scored
             in every frame. Use :meth:`on_support` to select the pixels covered by
             a reference model. A proposal that loses coverage of any scored pixel
             gives a NaN log likelihood.
-        instrument: A held :class:`optixstuff.Instrument`, or ``None``.
+        observatory: A held :class:`optixstuff.Observatory`, or ``None``.
         exposure: A held :class:`optixstuff.Exposure` with a ``plan``, or ``None``.
+        sampling: A held :class:`optixstuff.SpectralSampling`, or ``None``.
         scene_path: Model path of the :class:`skyscapes.Scene`; ``""`` is the model
             itself.
-        instrument_path: Model path of the instrument, or ``None`` when it is held.
+        observatory_path: Model path of the observatory, or ``None`` when it is held.
         exposure_path: Model path of the exposure, or ``None`` when it is held.
-            Exactly one of ``instrument`` and ``instrument_path``, and exactly one of
-            ``exposure`` and ``exposure_path``, is given.
+        sampling_path: Model path of the sampling, or ``None`` when it is held.
+            Exactly one of each held and path pair is given.
         static_beyond_speckle: The assumption that the speckle field does not drift
             beyond its data. False (the default) treats a pixel the speckle field
             does not cover as unknown: the model there is zero, ``check`` refuses a
@@ -490,32 +797,38 @@ class ImageTerm(AbstractTerm):
             one from the default mask, and thresholds calibrated on one do not
             transfer to the other. The term reports the option in
             :attr:`assumptions`.
+        layout: The static layout of the recorded event, or ``None`` when the frame
+            did not come from ``ExposureData``.
     """
 
-    forward_fields = ("instrument", "exposure")
-    reads: ClassVar[tuple[str, ...]] = ()
+    forward_fields = ("observatory", "exposure", "sampling")
     observed_e: jax.Array
     mask: jax.Array
-    instrument: Instrument | None = None
+    observatory: Observatory | None = None
     exposure: Exposure | None = None
+    sampling: SpectralSampling | None = None
     scene_path: str = eqx.field(static=True, default="")
-    instrument_path: str | None = eqx.field(static=True, default=None)
+    observatory_path: str | None = eqx.field(static=True, default=None)
     exposure_path: str | None = eqx.field(static=True, default=None)
+    sampling_path: str | None = eqx.field(static=True, default=None)
     static_beyond_speckle: bool = eqx.field(static=True, default=False)
+    layout: ObservationLayout | None = eqx.field(static=True, default=None)
 
     def __init__(
         self,
         observed_e,
         mask=None,
-        instrument: Instrument | None = None,
+        observatory: Observatory | None = None,
         exposure: Exposure | None = None,
         scene_path: str = "",
-        instrument_path: str | None = None,
+        observatory_path: str | None = None,
         exposure_path: str | None = None,
         *,
+        sampling: SpectralSampling | None = None,
+        sampling_path: str | None = None,
         static_beyond_speckle: bool = False,
     ):
-        """Store the frame, checking an ``Image`` against the held instrument.
+        """Store the frame, checking an ``Image`` against the held hardware.
 
         Args:
             observed_e: Observed electrons, an :class:`optixstuff.grids.Image`, an
@@ -524,31 +837,42 @@ class ImageTerm(AbstractTerm):
             mask: Boolean array of shape ``(W, ny, nx)`` shared by all frames. It is
                 required for an array or an ``Image``; with ``ExposureData`` it is
                 optional and combined by logical and with the data's ``valid``.
-            instrument: The held instrument, or ``None`` with ``instrument_path``.
+            observatory: The held observatory, or ``None`` with ``observatory_path``.
             exposure: The held exposure, or ``None`` with ``exposure_path``. Not
                 accepted with ``ExposureData``, which supplies it.
             scene_path: Model path of the scene.
-            instrument_path: Model path of the instrument, or ``None``.
+            observatory_path: Model path of the observatory, or ``None``.
             exposure_path: Model path of the exposure, or ``None``. With
-                ``ExposureData`` it takes precedence over the data's exposure.
+                ``ExposureData`` it takes precedence over the data's exposure for
+                values, and its layout must match the data's.
+            sampling: The held spectral sampling, or ``None`` with ``sampling_path``.
+            sampling_path: Model path of the sampling, or ``None``.
             static_beyond_speckle: Keep the static light where only the speckle
                 field lacks data (see the class docstring). A Python, NumPy or
                 concrete 0-d JAX boolean, stored as a Python bool.
 
         Raises:
             TypeError: When the mask or ``static_beyond_speckle`` is not boolean.
-            ValueError: When the mask is None for an array or an ``Image``, the
-                observed image has the wrong quantity, detector grid or sky
-                orientation, or ``ExposureData`` has a variance, an event axis,
-                draws with unequal ``valid``, or comes with an explicit ``exposure``.
+            ValueError: When the mask is None for an array or an ``Image``, both or
+                neither of a held and path pair are given, the event names a
+                configuration the held observatory lacks, a held sampling was built
+                for another event or hardware, the observed image has the wrong
+                quantity, detector grid or sky orientation, or ``ExposureData`` has a
+                variance, an event axis, draws with unequal ``valid``, or comes with
+                an explicit ``exposure``.
         """
         data_valid = None
+        layout = None
         if isinstance(observed_e, ExposureData):
+            layout = ObservationLayout.of(observed_e.exposure)
             observed_e, data_valid, exposure = _from_exposure_data(
-                observed_e, instrument, exposure, exposure_path
+                observed_e, observatory, exposure, exposure_path
             )
         elif isinstance(observed_e, Image):
-            _check_image(observed_e, instrument, exposure)
+            detector = _held_detector(
+                observatory, None if exposure is None else exposure.instrument
+            )
+            _check_image(observed_e, detector, exposure)
             observed_e = observed_e.data
         self.observed_e = jnp.asarray(observed_e)
         if mask is None and data_valid is None:
@@ -562,25 +886,26 @@ class ImageTerm(AbstractTerm):
         if data_valid is not None:
             mask = data_valid if mask is None else mask & data_valid
         self.mask = mask
-        self.instrument = instrument
+        self.observatory = observatory
         self.exposure = exposure
+        self.sampling = sampling
         self.scene_path = scene_path
-        self.instrument_path = instrument_path
+        self.observatory_path = observatory_path
         self.exposure_path = exposure_path
+        self.sampling_path = sampling_path
+        self.layout = layout
         self.static_beyond_speckle = _python_bool(
             static_beyond_speckle, "static_beyond_speckle"
         )
 
     def __check_init__(self):
-        """Require one source each for instrument and exposure, and a frame array."""
+        """Require one owner each for hardware, event and sampling, and a frame."""
         if type(self.static_beyond_speckle) is not bool:
             raise TypeError(
                 "static_beyond_speckle must be a Python bool, got "
                 f"{type(self.static_beyond_speckle).__name__}"
             )
-        _check_exclusive(
-            self.instrument, self.instrument_path, self.exposure, self.exposure_path
-        )
+        _check_exclusive(self)
         if self.observed_e.ndim < 3:
             raise ValueError("observed_e must have shape (*batch, W, ny, nx)")
 
@@ -591,7 +916,8 @@ class ImageTerm(AbstractTerm):
         Args:
             model: Reference model from which to read the support once at setup.
             observed_e: Observed electrons as an image or a frame array.
-            **kwargs: Instrument, exposure, model paths and options for the term.
+            **kwargs: Observatory, exposure, sampling, model paths and options for the
+                term.
 
         Returns:
             A term whose mask is ``supported_mask(model)`` at construction.
@@ -609,28 +935,14 @@ class ImageTerm(AbstractTerm):
         """``("static_beyond_speckle",)`` when the option is set, else empty."""
         return _assumptions(self.static_beyond_speckle)
 
-    def _instrument(self, model):
-        return _held_or_resolved(model, self.instrument, self.instrument_path)
-
-    def _exposure(self, model):
-        return _held_or_resolved(model, self.exposure, self.exposure_path)
-
     def _rates(self, model):
         """Return ``(detector, rates, plan)`` at ``model``."""
+        self._hardware(model)
         return _render(
             model,
-            scene_path=self.scene_path,
-            instrument=self.instrument,
-            instrument_path=self.instrument_path,
-            exposure=self.exposure,
-            exposure_path=self.exposure_path,
             static_beyond_speckle=self.static_beyond_speckle,
+            **self._where(),
         )
-
-    @property
-    def footprint_paths(self) -> tuple[str, ...]:
-        """Model paths that move the field of view (band nodes, primary, detector)."""
-        return _footprint_paths(self.instrument_path, self.exposure_path)
 
     def supported_mask(self, model) -> jax.Array:
         """Return the detector pixels the coronagraph data cover, shape ``(W, ny, nx)``.
@@ -641,17 +953,16 @@ class ImageTerm(AbstractTerm):
         axes) to score only pixels the model can speak for; ``check`` passes then.
 
         Args:
-            model: The model PyTree holding the scene, and the instrument and exposure
-                at their paths when they are not held by the term.
+            model: The model PyTree holding the scene, and the observatory, exposure
+                and sampling at their paths when they are not held by the term.
 
         Returns:
             Boolean array of shape ``(W, ny, nx)``, true where the coronagraph data
             cover the pixel.
         """
+        observatory, exposure, sampling = self._hardware(model)
         strict, static = _flags(
-            resolve(model, self.scene_path),
-            self._instrument(model),
-            self._exposure(model),
+            _resolve(model, self.scene_path), observatory, exposure, sampling
         )
         return static if self.static_beyond_speckle else strict
 
@@ -667,21 +978,23 @@ class ImageTerm(AbstractTerm):
         option).
 
         Args:
-            model: The concrete model PyTree holding the scene, and the instrument
-                and exposure at their paths when they are not held by the term.
+            model: The concrete model PyTree holding the scene, and the observatory,
+                exposure and sampling at their paths when they are not held by the
+                term.
 
         Raises:
             ValueError: When the frame or mask shape disagrees with the exposure
-                and detector, a scored pixel lacks support, or a lit planet lies
-                outside the source domain at a band centre.
+                and detector, the event read by path differs from the recorded
+                layout, a scored pixel lacks support, or a lit planet lies outside
+                the source domain at a band centre.
         """
-        scene = resolve(model, self.scene_path)
-        instrument = self._instrument(model)
-        exposure = self._exposure(model)
-        shape = (len(exposure.quadrature.bands), *instrument.detector.shape)
+        scene = _resolve(model, self.scene_path)
+        observatory, exposure, sampling = self._hardware(model)
+        detector = observatory.select(exposure.instrument).detector
+        shape = (len(exposure.bands), *detector.shape)
         _check_score_shape(self.mask, self.observed_e, shape)
         strict, static = (
-            np.asarray(flag) for flag in _flags(scene, instrument, exposure)
+            np.asarray(flag) for flag in _flags(scene, observatory, exposure, sampling)
         )
         scored = np.asarray(self.mask)
         no_static = int((scored & ~static).sum())
@@ -699,14 +1012,14 @@ class ImageTerm(AbstractTerm):
                 "ImageTerm.supported_mask(model) into the mask or crop the "
                 "detector"
             )
-        _check_planets(scene, instrument, exposure)
+        _check_planets(scene, observatory, exposure, sampling)
 
     def __call__(self, model) -> jax.Array:
         """Return the scalar log likelihood, summed over scored pixels in float64.
 
         Args:
-            model: The model PyTree holding the scene, and the instrument and exposure
-                at their paths when they are not held by the term.
+            model: The model PyTree holding the scene, and the observatory, exposure
+                and sampling at their paths when they are not held by the term.
 
         Returns:
             The scalar log likelihood, or NaN if a scored pixel lacks support.
@@ -715,9 +1028,10 @@ class ImageTerm(AbstractTerm):
             PrecisionError: If float64 is unavailable.
             ValueError: If the observed frame or mask has the wrong shape.
         """
+        observatory, exposure, _ = self._hardware(model)
         shape = (
-            len(self._exposure(model).quadrature.bands),
-            *self._instrument(model).detector.shape,
+            len(exposure.bands),
+            *observatory.select(exposure.instrument).detector.shape,
         )
         _check_score_shape(self.mask, self.observed_e, shape)
         require_float64("image log likelihood")
@@ -733,8 +1047,8 @@ class ImageTerm(AbstractTerm):
         model's source amplitudes (the frame, the mask, the detector and the plan).
 
         Args:
-            model: The model PyTree holding the scene, and the instrument and exposure
-                at their paths when they are not held by the term.
+            model: The model PyTree holding the scene, and the observatory, exposure
+                and sampling at their paths when they are not held by the term.
 
         Returns:
             ``(rates, score)``: the :class:`optixstuff.Rates` of the render and the
@@ -750,8 +1064,8 @@ class ImageTerm(AbstractTerm):
         """Return the expected electron counts per pixel, shape ``(W, ny, nx)``.
 
         Args:
-            model: The model PyTree holding the scene, and the instrument and exposure
-                at their paths when they are not held by the term.
+            model: The model PyTree holding the scene, and the observatory, exposure
+                and sampling at their paths when they are not held by the term.
 
         Returns:
             Expected electron counts per pixel, shape ``(W, ny, nx)``.
@@ -774,8 +1088,8 @@ class ImageTerm(AbstractTerm):
         the observations and detector moments. Fit residuals whiten in float64.
 
         Args:
-            model: The model PyTree holding the scene, and the instrument and exposure
-                at their paths when they are not held by the term.
+            model: The model PyTree holding the scene, and the observatory, exposure
+                and sampling at their paths when they are not held by the term.
 
         Returns:
             Whitened residual with the shape of ``observed_e``, NaN where a pixel is not
@@ -821,8 +1135,8 @@ class ImageTerm(AbstractTerm):
         traced leaf under ``jit``, and a zero entry adds nothing to ``J^T J``.
 
         Args:
-            model: The model PyTree holding the scene, and the instrument and exposure
-                at their paths when they are not held by the term.
+            model: The model PyTree holding the scene, and the observatory, exposure
+                and sampling at their paths when they are not held by the term.
 
         Returns:
             Flat vector holding the Fisher root of every pixel of every frame of
@@ -839,8 +1153,8 @@ class ImageTerm(AbstractTerm):
 
         Args:
             key: PRNG key; one subkey is used per frame of ``observed_e``.
-            model: The model PyTree holding the scene, and the instrument and exposure
-                at their paths when they are not held by the term.
+            model: The model PyTree holding the scene, and the observatory, exposure
+                and sampling at their paths when they are not held by the term.
 
         Returns:
             A copy of this term whose ``observed_e`` holds the drawn electron counts at
@@ -862,7 +1176,7 @@ class ImageTerm(AbstractTerm):
 _QUANTITIES = (*ELECTRON_COUNT_QUANTITIES, "electron/s")
 
 
-class ImageForward(eqx.Module):
+class ImageForward(_Sources, eqx.Module):
     """The expected detector image of a model, as the forward of a ``ForwardTerm``.
 
     It renders with the same function as :class:`ImageTerm` and returns the mean
@@ -870,41 +1184,45 @@ class ImageForward(eqx.Module):
     image with its stated variance, a robust density) can score it::
 
         ForwardTerm(
-            ImageForward.from_exposure_data(data, instrument_path="instrument"),
+            ImageForward.from_exposure_data(
+                data, observatory_path="observatory", sampling_path="samplings[0]"
+            ),
             MaskedLogLikelihood.from_exposure_data(data),
         )
 
-    The instrument and the exposure each have one owner, a field of the forward or
-    the node of the model at a path, as for :class:`ImageTerm`.
+    The observatory, the event and the sampling each have one owner, a field of the
+    forward or the node of the model at a path, as for :class:`ImageTerm`.
 
     Attributes:
-        instrument: A held :class:`optixstuff.Instrument`, or ``None``.
+        observatory: A held :class:`optixstuff.Observatory`, or ``None``.
         exposure: A held :class:`optixstuff.Exposure` with a ``plan``, or ``None``.
+        sampling: A held :class:`optixstuff.SpectralSampling`, or ``None``.
         scene_path: Model path of the :class:`skyscapes.Scene`; ``""`` is the model.
-        instrument_path: Model path of the instrument, or ``None`` when it is held.
+        observatory_path: Model path of the observatory, or ``None`` when it is held.
         exposure_path: Model path of the exposure, or ``None`` when it is held.
+        sampling_path: Model path of the sampling, or ``None`` when it is held.
         quantity: ``"electrons"`` (or its singular spelling ``"electron"``, kept as
             given in :meth:`image`), the mean electrons accumulated over the plan (what
             :meth:`ImageTerm.predict` returns), or ``"electron/s"``, that mean divided
             by the plan's live time: the mean detector count rate, dark terms included.
         static_beyond_speckle: The option of :class:`ImageTerm`.
-        reads: Model paths a held build cached; empty.
+        layout: The static layout of the recorded event, or ``None``.
     """
 
-    instrument: Instrument | None = None
+    observatory: Observatory | None = None
     exposure: Exposure | None = None
+    sampling: SpectralSampling | None = None
     scene_path: str = eqx.field(static=True, default="")
-    instrument_path: str | None = eqx.field(static=True, default=None)
+    observatory_path: str | None = eqx.field(static=True, default=None)
     exposure_path: str | None = eqx.field(static=True, default=None)
+    sampling_path: str | None = eqx.field(static=True, default=None)
     quantity: str = eqx.field(static=True, default="electrons")
     static_beyond_speckle: bool = eqx.field(static=True, default=False)
-    reads: ClassVar[tuple[str, ...]] = ()
+    layout: ObservationLayout | None = eqx.field(static=True, default=None)
 
     def __check_init__(self):
-        """Require one source each for instrument and exposure and a known quantity."""
-        _check_exclusive(
-            self.instrument, self.instrument_path, self.exposure, self.exposure_path
-        )
+        """Require one owner each for hardware, event, sampling and a known quantity."""
+        _check_exclusive(self)
         if self.quantity not in _QUANTITIES:
             raise ValueError(
                 f"quantity must be one of {_QUANTITIES}, got {self.quantity!r}"
@@ -915,24 +1233,28 @@ class ImageForward(eqx.Module):
         cls,
         data: ExposureData,
         *,
-        instrument: Instrument | None = None,
-        instrument_path: str | None = None,
+        observatory: Observatory | None = None,
+        observatory_path: str | None = None,
         exposure_path: str | None = None,
+        sampling: SpectralSampling | None = None,
+        sampling_path: str | None = None,
         scene_path: str = "",
         static_beyond_speckle: bool = False,
     ) -> Self:
         """Build the forward of a measured image: its quantity, grid and exposure.
 
         The quantity is the data's (``"electrons"`` or ``"electron/s"``). The data's
-        exposure is held unless ``exposure_path`` is given, which takes precedence and
-        stores nothing from the data.
+        exposure is held unless ``exposure_path`` is given, which takes precedence for
+        values and must match the data's layout (see :class:`ObservationLayout`).
 
         Args:
             data: Measured values with an integral measure and no event axis.
-            instrument: The held instrument, whose detector grid the data must be on,
-                or ``None`` with ``instrument_path``.
-            instrument_path: Model path of the instrument, or ``None``.
+            observatory: The held observatory, whose selected detector grid the data
+                must be on, or ``None`` with ``observatory_path``.
+            observatory_path: Model path of the observatory, or ``None``.
             exposure_path: Model path of the exposure, or ``None``.
+            sampling: The held spectral sampling, or ``None`` with ``sampling_path``.
+            sampling_path: Model path of the sampling, or ``None``.
             scene_path: Model path of the scene.
             static_beyond_speckle: The option of :class:`ImageTerm`.
 
@@ -949,36 +1271,37 @@ class ImageForward(eqx.Module):
                 f"the data holds {image.quantity!r}; ImageForward predicts one of "
                 f"{_QUANTITIES}"
             )
-        _check_data_image(image, instrument, what="ImageForward")
+        detector = _held_detector(observatory, data.exposure.instrument)
+        _check_data_image(image, detector, what="ImageForward")
         return cls(
-            instrument=instrument,
+            observatory=observatory,
             exposure=data.exposure if exposure_path is None else None,
+            sampling=sampling,
             scene_path=scene_path,
-            instrument_path=instrument_path,
+            observatory_path=observatory_path,
             exposure_path=exposure_path,
+            sampling_path=sampling_path,
             quantity=image.quantity,
             static_beyond_speckle=static_beyond_speckle,
+            layout=ObservationLayout.of(data.exposure),
         )
 
     def rates(self, model):
         """Return the detector, rates and plan at ``model``, as ``ImageTerm`` renders.
 
         Args:
-            model: The model PyTree holding the scene, and the instrument and exposure
-                at their paths when they are not held.
+            model: The model PyTree holding the scene, and the observatory, exposure
+                and sampling at their paths when they are not held.
 
         Returns:
-            ``(detector, rates, plan)``: the instrument's detector, the
+            ``(detector, rates, plan)``: the selected detector, the
             :class:`optixstuff.Rates` of the render and the exposure's frame plan.
         """
+        self._hardware(model)
         return _render(
             model,
-            scene_path=self.scene_path,
-            instrument=self.instrument,
-            instrument_path=self.instrument_path,
-            exposure=self.exposure,
-            exposure_path=self.exposure_path,
             static_beyond_speckle=self.static_beyond_speckle,
+            **self._where(),
         )
 
     def __call__(self, model) -> jax.Array:
@@ -1008,19 +1331,15 @@ class ImageForward(eqx.Module):
         Returns:
             The named prediction; its ``data`` is ``self(model)``.
         """
-        instrument = _held_or_resolved(model, self.instrument, self.instrument_path)
+        observatory, exposure, _ = self._hardware(model)
+        detector = observatory.select(exposure.instrument).detector
         return Image(
             self(model),
-            _data_grid(instrument.detector.grid),
+            _data_grid(detector.grid),
             ("band",),
             Measure.integral(),
             self.quantity,
         )
-
-    @property
-    def footprint_paths(self) -> tuple[str, ...]:
-        """Model paths that move the field of view (band nodes, primary, detector)."""
-        return _footprint_paths(self.instrument_path, self.exposure_path)
 
     @property
     def assumptions(self) -> tuple[str, ...]:
@@ -1037,14 +1356,8 @@ class ImageForward(eqx.Module):
             model: The concrete model PyTree, as for :meth:`rates`.
 
         Raises:
-            ValueError: When a lit planet lies outside the coronagraph's source domain
+            ValueError: When the event read by path differs from the recorded
+                layout, or a lit planet lies outside the coronagraph's source domain
                 at a band centre.
         """
-        _check_sources(
-            model,
-            scene_path=self.scene_path,
-            instrument=self.instrument,
-            instrument_path=self.instrument_path,
-            exposure=self.exposure,
-            exposure_path=self.exposure_path,
-        )
+        _check_sources(model, self)
