@@ -875,7 +875,9 @@ class Fit(eqx.Module):
             are kept as they are. A held path keeps its value here.
         free: Path to leaf law (a ``priorities`` distribution over the whole leaf) or
             to a block (keyed by the path it owns). Keys are static.
-        terms: Data terms, each a normalized log likelihood.
+        terms: Data terms, each a normalized log likelihood. Stored as given and
+            never canonicalized: a cast would turn the once-rounded factors of a
+            narrowed likelihood into float64 arrays with float32 accuracy.
     """
 
     model: eqx.Module

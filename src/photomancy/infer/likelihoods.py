@@ -35,13 +35,13 @@ Available densities:
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass, field
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.scipy as jsp
 import numpy as np
+from hwoutils.leaves import as_bulk_leaf, as_float_leaf, as_leaf, is_traced
 from hwoutils.precision import float_dtype, like, require_float64
 
 from photomancy.infer._precision import _as_wide
@@ -104,95 +104,67 @@ def _information_constant(kind, shape_param):
     return core / (core + 2.0 * math.exp(-0.5 * delta**2) / delta)
 
 
-@jax.tree_util.register_dataclass
-@dataclass(frozen=True)
-class _Covariance:
-    """Fixed noise and its inference and detection factors, all dynamic leaves.
+# Stored observations (data, sigma, basis) keep their delivered precision as
+# bulk leaves and are cast to the factors' precision at use. To store them at
+# the working precision instead, make this ``as_leaf``: a float64 process then
+# widens float32 observations (exactly) at construction.
+_OBSERVATIONS = as_bulk_leaf
 
-    JAX reconstructs registered dataclasses after a tree map. When a precision
-    conversion narrows the inference normalizer, refactor from the converted
-    noise here. Ordinary flattening, partitioning and scoring reuse the cache.
 
-    Attributes:
-        sigma: Diagonal noise scales, one outside the mask.
-        mask: Boolean array indicating which elements are used.
-        basis: Optional masked low-rank covariance basis in flattened element order.
-        log_const: Per-element log normalization constant, or None for a fixed total.
-        inference: Cached inference normalization and any low-rank factors.
-        detection: Cached normalization and any low-rank factors in detection precision.
+def _noise_factors(sigma, mask, basis, log_const):
+    """Build the fixed-noise normalization and any low-rank factors once.
+
+    Concrete noise is factored in float64 on the host, even with x64 disabled,
+    and the factors are stored at the working precision. Traced noise is
+    factored in the trace at the working precision.
+
+    Returns:
+        ``(whitened, cholesky, log_norm)`` with a basis, else ``(log_norm,)``.
     """
-
-    sigma: jax.Array
-    mask: jax.Array
-    basis: jax.Array | None
-    log_const: float | None = field(metadata={"static": True})
-    inference: tuple = ()
-    detection: tuple = ()
-
-    def __post_init__(self):
-        if self.log_const is None:
-            return  # A directly supplied total normalization.
-        if self.inference:
-            norm = self.inference[-1]
-            if not eqx.is_array(norm) or norm.dtype != np.float32:
-                return
-            if isinstance(norm, jax.core.Tracer) and float_dtype() == np.float32:
-                return  # Detection in a float32-only trace cannot use inference.
-
-        # Concrete low-rank preparation also works in a float32-only process.
-        # A traced diagonal builder can still be used in a detection program.
-        traced = any(
-            isinstance(x, jax.core.Tracer) for x in (self.sigma, self.mask, self.basis)
-        )
-        device_dtype = float_dtype()
-        xp = jnp if traced or device_dtype == np.float64 else np
-        dtype = device_dtype if traced else np.float64
-        sigma = xp.asarray(self.sigma, dtype)
-        norm = xp.sum(xp.asarray(self.mask), dtype=dtype) * self.log_const - xp.sum(
-            xp.log(sigma)
-        )
-        factors = ()
-        if self.basis is not None:
-            # Factor concrete matrices on the host, even with x64 disabled.
-            linalg = jnp if traced else np
-            w = (
-                linalg.asarray(self.basis, dtype)
-                / linalg.asarray(self.sigma, dtype).ravel()[:, None]
-            )
-            chol = linalg.linalg.cholesky(linalg.eye(w.shape[1], dtype=dtype) + w.T @ w)
-            norm = norm - linalg.log(linalg.diag(chol)).sum()
-            factors = (w, chol)
-        factors = (*factors, norm)
-        factors = tuple(jnp.asarray(f, device_dtype) for f in factors)
-        object.__setattr__(self, "inference", factors)
-        object.__setattr__(
-            self, "detection", tuple(jnp.asarray(f, self.sigma.dtype) for f in factors)
-        )
-
-    @property
-    def working(self):
-        """Select the matching factors even after widening a stored likelihood."""
-        return self.inference if self.sigma.dtype == jnp.float64 else self.detection
+    working = float_dtype()
+    traced = any(is_traced(x) for x in (sigma, mask, basis))
+    dtype = working if traced else np.float64
+    xp = jnp if traced or working == np.float64 else np
+    scale = xp.asarray(sigma, dtype)
+    norm = xp.sum(xp.asarray(mask), dtype=dtype) * log_const - xp.sum(xp.log(scale))
+    factors = ()
+    if basis is not None:
+        # Factor concrete matrices on the host, even with x64 disabled.
+        linalg = jnp if traced else np
+        w = linalg.asarray(basis, dtype) / linalg.asarray(sigma, dtype).ravel()[:, None]
+        chol = linalg.linalg.cholesky(linalg.eye(w.shape[1], dtype=dtype) + w.T @ w)
+        norm = norm - linalg.log(linalg.diag(chol)).sum()
+        factors = (w, chol)
+    return tuple(as_float_leaf(f) for f in (*factors, norm))
 
 
 class _FixedNoiseLikelihood(eqx.Module):
-    data: jax.Array
-    _noise: _Covariance
+    """Stored observations and the factors of their fixed noise.
 
-    @property
-    def sigma(self):
-        """Diagonal noise scales, one outside the mask."""
-        return self._noise.sigma
+    The factors set the precision of every method. The observations are cast
+    to it at use, so a likelihood built from float32 observations in a float64
+    process scores in float64. ``canonical(likelihood, precision="float32")``
+    narrows observations and factors together for a float32 detection program.
 
-    @property
-    def mask(self):
-        """Pixels used in the score."""
-        return self._noise.mask
+    Attributes:
+        data: Observed values, zero outside the mask.
+        sigma: Diagonal noise scales, one outside the mask.
+        mask: Boolean array indicating which elements are used.
+    """
+
+    data: jax.Array = eqx.field(converter=_OBSERVATIONS)
+    sigma: jax.Array = eqx.field(converter=_OBSERVATIONS)
+    mask: jax.Array = eqx.field(converter=as_leaf)
+    _factors: tuple
 
     @property
     def log_norm(self):
-        """Total normalization in the detection precision."""
-        return self._noise.working[-1]
+        """Total log normalization in the precision of the factors."""
+        return self._factors[-1]
+
+    def _like(self, x):
+        """Cast a value to the precision of the factors."""
+        return like(x, self._factors)
 
 
 class MaskedLogLikelihood(_FixedNoiseLikelihood):
@@ -223,14 +195,15 @@ class MaskedLogLikelihood(_FixedNoiseLikelihood):
             shape_param: ``delta`` for Huber, ``nu`` for Student-t, unused otherwise.
         """
         self.data = data
+        self.sigma = sigma
+        self.mask = mask
         self.kind = kind
         self.shape_param = shape_param
         if log_norm is None:
-            self._noise = _Covariance(
-                sigma, mask, None, _kernel_log_const(kind, shape_param)
-            )
+            log_const = _kernel_log_const(kind, shape_param)
+            self._factors = _noise_factors(sigma, mask, None, log_const)
         else:
-            self._noise = _Covariance(sigma, mask, None, None, (log_norm,), (log_norm,))
+            self._factors = (as_float_leaf(log_norm),)
 
     @classmethod
     def from_exposure_data(
@@ -288,16 +261,15 @@ class MaskedLogLikelihood(_FixedNoiseLikelihood):
             Scalar normalized log likelihood over the unmasked elements.
 
         Raises:
-            PrecisionError: When float64 inference is unavailable.
+            PrecisionError: When float64 is unavailable or the factors are narrower.
         """
-        require_float64("masked log density")
+        require_float64("masked log density", self._factors)
         data = _as_wide(self.data)
         sigma = _as_wide(self.sigma)
-        norm = self._noise.inference[-1]
-        return self._score(_as_wide(predicted), data, sigma, norm)
+        return self._score(_as_wide(predicted), data, sigma, self.log_norm)
 
     def detection_score(self, predicted):
-        """Evaluate the profile-detection objective in the data precision.
+        """Evaluate the profile-detection objective in the precision of the factors.
 
         Args:
             predicted: Model prediction, broadcastable to the observations.
@@ -305,9 +277,8 @@ class MaskedLogLikelihood(_FixedNoiseLikelihood):
         Returns:
             Scalar objective over the unmasked elements.
         """
-        return self._score(
-            like(predicted, self.data), self.data, self.sigma, self.log_norm
-        )
+        data, sigma = self._like(self.data), self._like(self.sigma)
+        return self._score(self._like(predicted), data, sigma, self.log_norm)
 
     def _score(self, predicted, data, sigma, log_norm):
         z = (jnp.broadcast_to(predicted, data.shape) - data) / sigma
@@ -335,10 +306,9 @@ class MaskedLogLikelihood(_FixedNoiseLikelihood):
             raise NotImplementedError(
                 f"the {self.kind} likelihood has no residual with a unit-variance null"
             )
-        predicted = jnp.broadcast_to(
-            jnp.asarray(predicted, float_dtype()), self.data.shape
-        )
-        return jnp.where(self.mask, (self.data - predicted) / self.sigma, jnp.nan)
+        predicted = jnp.broadcast_to(self._like(predicted), self.data.shape)
+        data, sigma = self._like(self.data), self._like(self.sigma)
+        return jnp.where(self.mask, (data - predicted) / sigma, jnp.nan)
 
     def fisher_root(self, predicted):
         """Return the flat vector whose Jacobian gives the expected information.
@@ -357,11 +327,10 @@ class MaskedLogLikelihood(_FixedNoiseLikelihood):
         Returns:
             Flat Fisher root, shape ``(data.size,)``, zero at excluded elements.
         """
-        predicted = jnp.broadcast_to(
-            jnp.asarray(predicted, float_dtype()), self.data.shape
-        )
+        predicted = jnp.broadcast_to(self._like(predicted), self.data.shape)
         scale = math.sqrt(_information_constant(self.kind, self.shape_param))
-        return jnp.ravel(jnp.where(self.mask, scale * predicted / self.sigma, 0.0))
+        sigma = self._like(self.sigma)
+        return jnp.ravel(jnp.where(self.mask, scale * predicted / sigma, 0.0))
 
 
 class LowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
@@ -379,27 +348,32 @@ class LowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
     lemmas. The quadratic is evaluated as a sum of squares to avoid cancellation.
 
     Construct outside JAX tracing: the fixed covariance is factored on the host
-    in double precision. Scoring reuses the double-precision factors. Detection
-    and inverse-covariance operations use factors in the input dtype. All arrays
-    are Module leaves, so passing this object as
-    a ``filter_jit`` argument keeps them as traced inputs. Excluded pixels
-    contribute neither density nor gradient, even when their inputs are NaN.
+    in double precision and stored at the working precision. Every method
+    computes at the precision of those factors. All arrays are Module leaves, so
+    passing this object as a ``filter_jit`` argument keeps them as traced
+    inputs. Excluded pixels contribute neither density nor gradient, even when
+    their inputs are NaN.
+
+    Attributes:
+        basis: Low-rank basis in its storage precision, zero outside the mask.
     """
+
+    basis: jax.Array = eqx.field(converter=_OBSERVATIONS)
 
     @property
     def U(self):
         """Basis in the storage precision, zero outside the mask."""
-        return self._noise.basis
+        return self.basis
 
     @property
     def whitened(self):
-        """Whitened basis for detection and inverse-covariance operations."""
-        return self._noise.working[0]
+        """Whitened basis in the precision of the factors."""
+        return self._factors[0]
 
     @property
     def cholesky(self):
-        """Cholesky factor for detection and inverse-covariance operations."""
-        return self._noise.working[1]
+        """Cholesky factor of the whitened Gram matrix plus the identity."""
+        return self._factors[1]
 
     def __init__(self, data, sigma, basis, mask=None):
         """Prepare a fixed covariance from observations and a flattened basis.
@@ -431,11 +405,11 @@ class LowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
         ):
             raise ValueError("data and basis must be finite on the mask")
         self.data = jnp.asarray(np.where(mask, data, 0), dtype)
-        self._noise = _Covariance(
-            jnp.asarray(np.where(mask, sigma, 1), dtype),
-            jnp.asarray(mask),
-            jnp.asarray(np.where(mask.ravel()[:, None], basis, 0), dtype),
-            -_LOG_SQRT_2PI,
+        self.sigma = jnp.asarray(np.where(mask, sigma, 1), dtype)
+        self.mask = jnp.asarray(mask)
+        self.basis = jnp.asarray(np.where(mask.ravel()[:, None], basis, 0), dtype)
+        self._factors = _noise_factors(
+            self.sigma, self.mask, self.basis, -_LOG_SQRT_2PI
         )
 
     @classmethod
@@ -467,7 +441,7 @@ class LowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
         return low_rank_gaussian_loglike(values, sigma, basis, used)
 
     def _whiten(self, image):
-        return (jnp.where(self.mask, image, 0) / self.sigma).ravel()
+        return (jnp.where(self.mask, image, 0) / self._like(self.sigma)).ravel()
 
     def _coefficients(self, z):
         return jsp.linalg.cho_solve((self.cholesky, True), self.whitened.T @ z)
@@ -484,10 +458,10 @@ class LowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
         Returns:
             Image with the shape of ``data``, zero at excluded pixels.
         """
-        z = self._whiten(image)
+        z = self._whiten(self._like(image))
         if self.U.shape[1]:
             z = z - self.whitened @ self._coefficients(z)
-        return z.reshape(self.data.shape) / self.sigma
+        return z.reshape(self.data.shape) / self._like(self.sigma)
 
     def posterior_term(self, predicted):
         """Return ``U E[a | data, predicted]`` for the unit Gaussian coefficients.
@@ -501,10 +475,11 @@ class LowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
         Returns:
             Image with the shape of ``data``, zero outside the mask.
         """
-        z = self._whiten(self.data - jnp.where(self.mask, predicted, 0))
+        data = self._like(self.data)
+        z = self._whiten(data - jnp.where(self.mask, self._like(predicted), 0))
         if not self.U.shape[1]:
-            return jnp.zeros_like(self.data)
-        return (self.U @ self._coefficients(z)).reshape(self.data.shape)
+            return jnp.zeros_like(data)
+        return (self._like(self.U) @ self._coefficients(z)).reshape(data.shape)
 
     def __call__(self, predicted):
         """Return the normalized log density; ``predicted`` broadcasts to data.
@@ -516,17 +491,17 @@ class LowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
             Scalar normalized log density of ``data`` given ``predicted``.
 
         Raises:
-            PrecisionError: When float64 inference is unavailable.
+            PrecisionError: When float64 is unavailable or the factors are narrower.
         """
-        require_float64("low-rank Gaussian log density")
+        require_float64("low-rank Gaussian log density", self._factors)
         predicted = _as_wide(jnp.where(self.mask, predicted, 0))
         data = _as_wide(self.data)
         sigma = _as_wide(self.sigma)
         z = (predicted - data) / sigma
-        return self._score(z.ravel(), *self._noise.inference)
+        return self._score(z.ravel(), *self._factors)
 
     def detection_score(self, predicted):
-        """Evaluate the profile-detection objective in the data precision.
+        """Evaluate the profile-detection objective in the precision of the factors.
 
         Args:
             predicted: Model prediction, broadcastable to the observations.
@@ -534,8 +509,8 @@ class LowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
         Returns:
             Scalar objective over the unmasked elements.
         """
-        predicted = like(predicted, self.data)
-        z = self._whiten(jnp.where(self.mask, predicted, 0) - self.data)
+        predicted = jnp.where(self.mask, self._like(predicted), 0)
+        z = self._whiten(predicted - self._like(self.data))
         return self._score(z, self.whitened, self.cholesky, self.log_norm)
 
     @staticmethod

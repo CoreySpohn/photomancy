@@ -2,15 +2,15 @@
 
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.leaves import canonical
+from hwoutils.leaves import canonical, check_tree
+from hwoutils.precision import float_dtype, precision_of
 
 from photomancy.infer.backends.base import BackendDraws
 from photomancy.infer.backends.grid import Grid
 from photomancy.infer.backends.nuts import NUTSInfo
 from photomancy.infer.backends.staged import MAP, StageTrace
 from photomancy.infer.fit import LeafProposal
-from photomancy.postproc.core.detection.filters import PSFTemplateFilter
-from photomancy.postproc.templates.base import ArrayTemplateProvider
+from photomancy.infer.likelihoods import gaussian_loglike, low_rank_gaussian_loglike
 
 
 def _working():
@@ -58,8 +58,20 @@ def test_backend_draws_and_nuts_info_are_strong_leaves():
     _strong(info.step_size, _working())
 
 
-def test_detection_filter_variance_is_a_strong_leaf():
-    """A weak variance map becomes a strong working-precision leaf."""
-    provider = ArrayTemplateProvider(jnp.ones((3, 3)))
-    filt = PSFTemplateFilter(provider, noise_variance=jnp.asarray([[1.0]]))
-    _strong(filt.noise_variance, _working())
+def test_likelihoods_from_float32_data_hold_one_working_precision():
+    """Float32 observations are bulk storage beside working-precision factors.
+
+    Truth source: the leaf rule (check_tree) and the active float dtype. In a
+    float64 process the observations stay float32 and every other floating leaf
+    is float64; in a float32 process the whole tree is float32.
+    Tolerance basis: exact dtype comparisons.
+    """
+    data = np.arange(6.0, dtype=np.float32).reshape(2, 3)
+    sigma = np.ones_like(data)
+    for like in (
+        gaussian_loglike(data, sigma),
+        low_rank_gaussian_loglike(data, sigma, np.eye(6, 2, dtype=np.float32)),
+    ):
+        assert check_tree(like) == ()
+        assert precision_of(like) == float_dtype()
+        assert like.data.dtype == like.sigma.dtype == np.float32

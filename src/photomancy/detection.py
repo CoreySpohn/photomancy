@@ -42,10 +42,11 @@ import jax
 import jax.flatten_util
 import jax.numpy as jnp
 import optax
+from hwoutils.leaves import canonical
 from hwoutils.memory import DEFAULT_MAX_BYTES
 from hwoutils.model_paths import resolve
 from hwoutils.numerics import roundoff
-from hwoutils.precision import require_float64
+from hwoutils.precision import precision_of, require_float64
 from priorities import AbstractDistribution
 
 from photomancy.infer._precision import _as_wide
@@ -94,6 +95,23 @@ class DetectionMap(eqx.Module):
     z: jax.Array
     sigma: jax.Array
     assumptions: tuple[str, ...] = eqx.field(static=True, default=())
+
+
+def _at_precision(likelihood, dtype):
+    """Narrow a likelihood with a detection objective to its prediction's precision.
+
+    A float64 likelihood profiled on float32 predictions is cast once with
+    ``canonical``, on concrete values where they are concrete, so the detection
+    program holds no float64 value. A likelihood narrower than its predictions,
+    or one without a detection objective, is returned unchanged.
+    """
+    if not hasattr(likelihood, "detection_score"):
+        return likelihood
+    dtype = jnp.finfo(dtype).dtype
+    if precision_of(likelihood).itemsize <= dtype.itemsize:
+        return likelihood
+    with jax.ensure_compile_time_eval():
+        return canonical(likelihood, precision=dtype)
 
 
 def _check_curvature(likelihood) -> None:
@@ -343,7 +361,8 @@ def profile_amplitude(loglike_of_prediction, base, template, n_newton: int = 8):
 
     Args:
         loglike_of_prediction: ``prediction -> scalar log-likelihood``, normally a
-            builder from :mod:`photomancy.infer.likelihoods`.
+            builder from :mod:`photomancy.infer.likelihoods`. A builder wider than
+            ``base`` and ``template`` is narrowed once to their precision.
         base: Prediction of the model without the source.
         template: Image of the source at unit amplitude, broadcastable with ``base``.
         n_newton: Number of safeguarded amplitude iterations.
@@ -366,6 +385,7 @@ def profile_amplitude(loglike_of_prediction, base, template, n_newton: int = 8):
     base = jnp.asarray(base)
     template = jnp.asarray(template)
     dtype = jnp.result_type(base, template, 0.0)
+    loglike_of_prediction = _at_precision(loglike_of_prediction, dtype)
 
     score = getattr(loglike_of_prediction, "detection_score", loglike_of_prediction)
 
@@ -389,11 +409,18 @@ def _summarize(a_hat, two_delta, curvature, resolved):
     as does an unresolved profile.
     """
     rounding = roundoff(jnp.ones_like(two_delta), n_ops=16)
+    # Fill values take the operand's dtype, so a float32 map stays float32.
     gain = jnp.where(
-        resolved & (two_delta >= -rounding), jnp.maximum(two_delta, 0), jnp.nan
+        resolved & (two_delta >= -rounding),
+        jnp.maximum(two_delta, 0),
+        jnp.full_like(two_delta, jnp.nan),
     )
     z = jnp.sign(a_hat) * jnp.sqrt(gain)
-    sigma = jnp.where(curvature > 0.0, jax.lax.rsqrt(jnp.abs(curvature)), jnp.inf)
+    sigma = jnp.where(
+        curvature > 0.0,
+        jax.lax.rsqrt(jnp.abs(curvature)),
+        jnp.full_like(curvature, jnp.inf),
+    )
     return a_hat, z, sigma
 
 
@@ -444,8 +471,9 @@ def likelihood_ratio_map(
 
     Args:
         terms: Sequence of ``(likelihood, base_prediction, template_fn)``. The
-            likelihood is ``prediction -> scalar``; ``template_fn(position)`` returns
-            the unit-amplitude source image for that term at one position. Make
+            likelihood is ``prediction -> scalar``; a builder wider than its base
+            is narrowed once to the base's precision. ``template_fn(position)``
+            returns the unit-amplitude source image for that term at one position. Make
             ``template_fn`` an ``eqx.Module`` so the arrays it holds are traced inputs
             instead of compiled constants.
         positions: Trial positions, an array (or PyTree of arrays) whose leading axis
@@ -468,6 +496,10 @@ def likelihood_ratio_map(
     for likelihood, _, _ in terms:
         _check_curvature(likelihood)
     terms = tuple((lik, jnp.asarray(base), fn) for lik, base, fn in terms)
+    terms = tuple(
+        (_at_precision(lik, jnp.result_type(base, 0.0)), base, fn)
+        for lik, base, fn in terms
+    )
     return _run_map(terms, positions, n_newton, batch_size)
 
 
