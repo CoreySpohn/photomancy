@@ -56,13 +56,15 @@ class FieldSourceBlock(AbstractBlock):
     the map, so the block has no walls. The model's ``FieldSources`` has no batch axes.
 
     A freed slot is scored only inside the coronagraph's source domain: outside it the
-    slot renders no light, and the likelihood is flat in its offset and flux. A
-    ``Fit`` therefore calls :meth:`check_term` with each term, which refuses a freed
-    slot outside the domain of a term that renders the field (an image term reports
-    the domain through its ``field_source_support``). The check reads the model's
-    offsets and, for bounded position laws, the corners of their supports, so a
-    position law bounded within the domain keeps every draw inside it; an unbounded
-    law is checked at the model's offsets only.
+    slot renders no light, and the likelihood is flat in its offset and flux. Each
+    term of a ``Fit`` that renders the field (an image term, or a forward term over
+    one) hands :meth:`check_field_support` its domain read, which refuses a freed slot
+    outside it. The check reads the model's offsets and the corners of the position
+    laws' supports. It assumes the domain is convex in the stored offsets at every
+    band and time (true of the box and disk domains of the coronagraph tables, whose
+    footprint the motion only translates), so a position law bounded within the
+    domain keeps every draw inside it. An infinite end of a law is checked at the
+    model's offset of that slot instead, so an unbounded law is checked there only.
 
     Attributes:
         east_arcsec: Law on the east offset in arcseconds.
@@ -170,27 +172,25 @@ class FieldSourceBlock(AbstractBlock):
                 "a padded slot carries no light, so its likelihood is flat"
             )
 
-    def check_term(self, term, model) -> None:
-        """Refuse a freed slot that ``term`` renders as no light.
+    def check_field_support(self, scene_path, support, model) -> None:
+        """Refuse a freed slot that a term renders as no light.
 
-        A term that reads the field's images exposes ``field_source_support(model)``,
-        the ``(W, F, T)`` flags of ``coronagraphoto.field_source_support``. When its
-        scene holds this block's field, every freed slot must be inside the source
-        domain at every band and time of the term, at the model's offsets and at the
-        corners made of the finite ends of the position laws. Any other term is not
-        read. Called by ``Fit`` on a concrete model.
+        Called by the ``check_block`` of a term that renders the scene at
+        ``scene_path``. ``support(model)`` returns that term's ``(W, F, T)`` flags of
+        ``coronagraphoto.field_source_support``. When the scene holds this block's
+        field, every freed slot must be inside the source domain at every band and
+        time of the term, at the model's offsets and at every corner of the position
+        laws' supports, an infinite end replaced by the slot's model offset. A term on
+        another scene is not read.
 
         Args:
-            term: A term of the fit.
+            scene_path: Model path of the scene the term renders.
+            support: ``model -> (W, F, T)`` domain flags of that term.
             model: The concrete model the fit is built on.
 
         Raises:
             ValueError: A freed slot lies outside the term's source domain.
         """
-        support = getattr(term, "field_source_support", None)
-        scene_path = getattr(term, "scene_path", None)
-        if support is None or scene_path is None:
-            return
         if canonical_path(model, join(scene_path, "field_sources")) != canonical_path(
             model, self.field
         ):
@@ -198,17 +198,17 @@ class FieldSourceBlock(AbstractBlock):
         self._check_slots(model)
         index = jnp.asarray(self.slots)
         held = [resolve(model, path) for path in self._paths[:2]]
-        # The model's offsets, and each finite end of a bounded law.
+        # The model's offsets and each end of the law, slot by slot.
         ends = []
         for leaf, (_, law) in zip(held, self._named_laws[:2], strict=True):
-            finite = () if law.bounds == "real" else law.support()
+            at = leaf[index]
+            bounds = () if law.bounds == "real" else law.support()
             ends.append(
                 (
-                    leaf[index],
+                    at,
                     *(
-                        jnp.broadcast_to(e, index.shape)
-                        for e in finite
-                        if bool(jnp.all(jnp.isfinite(e)))
+                        jnp.where(jnp.isfinite(e), e, at)
+                        for e in (jnp.broadcast_to(e, index.shape) for e in bounds)
                     ),
                 )
             )
@@ -461,7 +461,8 @@ class _PlanetFluxBlock(AbstractBlock):
     from the scene epoch), in janskys. ``forward`` writes ``flux_scale`` as that flux
     over the flux the group gives at unit scale, read from the model as it stands when
     the block runs, so a position block that moves the orbit first is honored. A
-    bounded law is mapped onto the real line as in :class:`FieldSourceBlock`.
+    planet that gives no light there is written at zero scale. A bounded law is mapped
+    onto the real line as in :class:`FieldSourceBlock`.
 
     Attributes:
         flux: Scalar law on the flux density in janskys.
@@ -538,7 +539,12 @@ class _PlanetFluxBlock(AbstractBlock):
             self.flux, jnp.asarray(x[self.coordinate_names[0]])
         )
         held = resolve(model, self.owns)
-        return {self.owns: (flux / self._unit_jy(model)).astype(held.dtype)}
+        unit = self._unit_jy(model)
+        # A planet that shows no light at the reference (a padded row, a phase-curve
+        # zero) has no amplitude to set; it keeps zero light, not a NaN.
+        lit = jnp.isfinite(unit) & (unit > 0)
+        scale = jnp.where(lit, flux / jnp.where(lit, unit, 1.0), 0.0)
+        return {self.owns: scale.astype(held.dtype)}
 
     def log_prob(self, x, model) -> jax.Array:
         """The law at the flux density plus the log volume of the map.
@@ -666,11 +672,16 @@ def bound_vs_background(
     and distance there) and for the field source from its spectrum at the scene epoch.
     The evidence ratio therefore does not depend on how either model normalizes its
     spectrum (a planet contrast table, a stored field spectrum) against its
-    ``flux_scale``; a prior on the two ``flux_scale`` leaves would. Each is run with
-    :class:`~photomancy.infer.Laplace` started at the candidate and at the models'
-    amplitudes, and the evidence is the Laplace one of the converged mode (the
-    importance-corrected one is returned beside it). The bound model's planet orbit
-    shape is an assumption of the comparison: it is held, not marginalized.
+    ``flux_scale``; a prior on the two ``flux_scale`` leaves would. It still depends on
+    ``reference_nm`` when the two spectral shapes differ: one law at one wavelength is
+    then a different law on the band fluxes the data constrain, so the reference is part
+    of the stated prior. ``reference_nm`` must lie inside the wavelength knots of a
+    tabulated planet model, and the planet must show light there at ``time_d``.
+    Each is run with :class:`~photomancy.infer.Laplace` started at the candidate and
+    at the models' amplitudes, and the evidence is the Laplace one of the converged
+    mode (the importance-corrected one is returned beside it). The bound model's
+    planet orbit shape is an assumption of the comparison: it is held, not
+    marginalized.
 
     Both models must be built on the same terms' paths (the same ``scene_path``,
     observatory and exposures) and the terms are shared. The bound model's scene needs
@@ -688,7 +699,8 @@ def bound_vs_background(
         position_sigma_arcsec: Width of the Gaussian position law.
         flux_jy: Law on the candidate's flux density in janskys at ``reference_nm``,
             in both models.
-        reference_nm: Reference wavelength of ``flux_jy`` in nanometers.
+        reference_nm: Reference wavelength of ``flux_jy`` in nanometers, inside the
+            wavelengths of a tabulated planet model.
         time_d: Epoch of the candidate position, days from the scene epoch.
         planet_group: Group of ``scene.planets`` holding the candidate planet.
         planet_row: Jacobi row of the candidate in the bound model.
@@ -701,6 +713,10 @@ def bound_vs_background(
     Returns:
         The two Laplace log evidences, the log Bayes factor, the importance estimates
         and the two posteriors.
+
+    Raises:
+        ValueError: ``reference_nm`` lies outside a tabulated planet model's
+            wavelengths, or the planet shows no light there at ``time_d``.
     """
     key = jax.random.key(0) if key is None else key
     k_bound, k_background = jax.random.split(key)
@@ -724,6 +740,23 @@ def bound_vs_background(
         reference_nm=reference_nm,
         time_d=time_d,
     )
+    knots = np.asarray(
+        resolve(
+            bound_model, join(scene_path, f"planets[{planet_group}]")
+        ).spectral_breaks_nm()
+    )
+    if knots.size and not knots.min() <= amplitude.reference_nm <= knots.max():
+        raise ValueError(
+            f"reference_nm {amplitude.reference_nm} lies outside the planet model's "
+            f"wavelengths [{knots.min()}, {knots.max()}] nm: the flux there is an "
+            "extrapolation"
+        )
+    unit = np.asarray(amplitude._unit_jy(bound_model))
+    if not np.all(np.isfinite(unit) & (unit > 0)):
+        raise ValueError(
+            f"the candidate planet shows no light at {amplitude.reference_nm} nm at "
+            f"time_d {amplitude.time_d}: its flux in janskys cannot set its amplitude"
+        )
     fit_bound = Fit(
         bound_model, {block.owns: block, amplitude.owns: amplitude}, tuple(terms)
     )

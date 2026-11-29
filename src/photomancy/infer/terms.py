@@ -52,9 +52,10 @@ class ForwardTerm(AbstractTerm):
     values (an exposure built from the scene, say) declares the model paths that
     build read in its own ``reads``; the term reports them, so ``Fit`` refuses to free
     a path the forward would not see change. In the same way the term reports the
-    forward's ``footprint_paths`` and ``assumptions`` and calls its ``check(model)``,
-    each only when the forward defines it, so a ``Fit`` tests the endpoints of the
-    leaves that move the field of view of an :class:`photomancy.ImageForward`. When the
+    forward's ``footprint_paths`` and ``assumptions`` and calls its ``check(model)``
+    and ``check_block(block, model)``, each only when the forward defines it, so a
+    ``Fit`` tests the endpoints of the leaves that move the field of view of an
+    :class:`photomancy.ImageForward`, and the field sources it cannot see. When the
     forward resolves them on the model (``resolved_reads``, ``resolved_footprint``,
     ``describe_read``), the term delegates those as well.
 
@@ -137,6 +138,17 @@ class ForwardTerm(AbstractTerm):
         check = getattr(self.forward, "check", None)
         if check is not None:
             check(model)
+
+    def check_block(self, block, model) -> None:
+        """Run the forward's ``check_block`` when it has one.
+
+        Args:
+            block: A block of the fit.
+            model: The concrete model to test.
+        """
+        check = getattr(self.forward, "check_block", None)
+        if check is not None:
+            check(block, model)
 
     def __check_init__(self):
         """Refuse a forward or likelihood that is not an ``eqx.Module``."""

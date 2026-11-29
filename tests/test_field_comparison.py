@@ -17,6 +17,7 @@ from image_scene import (
     EPOCH,
     STEP_LOD,
     GaussianCoronagraph,
+    make_data,
     make_exposure,
     make_observatory,
     make_sampling,
@@ -27,14 +28,21 @@ from skyscapes.physical_model import GridPhysicalModel
 from skyscapes.scene import FieldSources, FlatStar, Planet, Scene
 
 import photomancy
+from photomancy.dispersed import DispersedTerm
 from photomancy.field import (
     FieldSourceBlock,
     _background_center,
     bound_vs_background,
 )
-from photomancy.image import ImageModel, ImageTerm
+from photomancy.image import ImageForward, ImageModel, ImageTerm
 from photomancy.infer import Fit
-from photomancy.measurements import FieldAstrometryData, FieldAstrometryTerm
+from photomancy.infer.likelihoods import MaskedLogLikelihood
+from photomancy.infer.terms import ForwardTerm
+from photomancy.measurements import (
+    AstrometryData,
+    FieldAstrometryData,
+    FieldAstrometryTerm,
+)
 
 pytestmark = pytest.mark.float64_only(reason="float64 Fit coordinates")
 
@@ -66,11 +74,14 @@ def _scene(
     i_deg=0.0,
     w_deg=0.0,
     contrast=PLANET_CONTRAST,
+    table=None,
 ):
     """Star with one planet (circular, face-on, 0.8 AU) and optional field sources."""
     wl = jnp.array([400.0, 500.0, 600.0, 700.0])
     model = GridPhysicalModel(
-        wl, jnp.array([0.0, 90.0, 180.0]), jnp.full((1, 4, 3), contrast)
+        wl,
+        jnp.array([0.0, 90.0, 180.0]),
+        jnp.full((1, 4, 3), contrast) if table is None else table,
     )
     scene = Scene.from_classical(
         FlatStar(flux_phot_per_nm_m2=1e6),
@@ -657,27 +668,60 @@ def test_planet_flux_coordinate_sets_the_flux_density_at_the_reference_band():
     """Fails if the bound hypothesis's janskys coordinate gives another flux density.
 
     Truth: one jansky is 1.5089e7 / lambda_nm photons s^-1 m^-2 nm^-1 (as in the
-    field-source test). The planet's flux density at the reference wavelength and
-    time after the block's write must be the coordinate in those units, to 1e-3
-    relative (the digits of the constant), and the inverse must return it.
+    field-source test). The planet's contrast varies with wavelength and phase and
+    its orbit is inclined 60 degrees, so its unit flux at the reference (520 nm, off
+    the 550 nm band centre) and at 100 days differs from the one at the scene epoch
+    or at the band centre by more than 2 percent. After the block's write the planet's
+    flux density there must be the coordinate in those units, to 1e-3 relative (the
+    digits of the constant), and the inverse must return it.
     """
     from photomancy.field import _PlanetFluxBlock
 
-    scene = _scene(planet_scale=0.8)
-    time_d = 100.0
+    phases = jnp.array([1.0, 0.6, 0.2])
+    table = (PLANET_CONTRAST * jnp.array([0.7, 0.9, 1.2, 1.5]))[None, :, None] * phases
+    scene = _scene(planet_scale=0.8, i_deg=60.0, table=table)
+    time_d, reference = 100.0, 520.0
     block = _PlanetFluxBlock(
-        flux=FLUX_LAW, group=0, scene="", reference_nm=REFERENCE_NM, time_d=time_d
+        flux=FLUX_LAW, group=0, scene="", reference_nm=reference, time_d=time_d
     )
+
+    def unit(wavelength, at):
+        flux = scene.planet_flux_densities(jnp.asarray(wavelength), jnp.asarray([at]))
+        return float(flux[0, 0]) / 0.8
+
+    here = unit(reference, time_d)
+    assert abs(unit(reference, 0.0) / here - 1) > 0.02
+    assert abs(unit(550.0, time_d) * 550.0 / (here * reference) - 1) > 0.02
     flux_jy = 2e-7
     low, high = 1e-8, 1e-6
     x = {"mapped_flux_jy": jnp.log(flux_jy - low) - jnp.log(high - flux_jy)}
     written = block.forward({k: jnp.reshape(v, (1,)) for k, v in x.items()}, scene)
     model = eqx.tree_at(lambda s: s.planets[0].flux_scale, scene, written[block.owns])
     times = jnp.asarray([time_d])
-    photons = float(model.planet_flux_densities(jnp.asarray(REFERENCE_NM), times)[0, 0])
-    assert photons == pytest.approx(flux_jy * 1.5089e7 / REFERENCE_NM, rel=1e-3)
+    photons = float(model.planet_flux_densities(jnp.asarray(reference), times)[0, 0])
+    assert photons == pytest.approx(flux_jy * 1.5089e7 / reference, rel=1e-3)
     back = block.inverse(model)["mapped_flux_jy"]
     assert float(back[0]) == pytest.approx(float(x["mapped_flux_jy"]), rel=1e-9)
+
+
+def test_comparison_refuses_a_reference_outside_the_planet_table():
+    """Fails if the janskys law is read where the planet model extrapolates.
+
+    Truth: the planet's contrast table spans 400 to 700 nm, so a reference of 800 nm
+    is refused before any fit, naming the range. No tolerance.
+    """
+    scene = _Wrap(_scene(planet_scale=0.8))
+    with pytest.raises(ValueError, match=r"outside the planet model's wavelengths"):
+        bound_vs_background(
+            scene,
+            scene,
+            (),
+            east_arcsec=OBS0[0],
+            north_arcsec=OBS0[1],
+            position_sigma_arcsec=0.005,
+            flux_jy=FLUX_LAW,
+            reference_nm=800.0,
+        )
 
 
 class _BoundedCoronagraph(GaussianCoronagraph):
@@ -690,11 +734,14 @@ class _BoundedCoronagraph(GaussianCoronagraph):
         return SourcePSFs(psfs.image, inside)
 
 
-def _bounded_fit(east, *, reach=None, free=True):
+def _bounded_fit(east, *, reach=None, free=True, route="image"):
     """A one-epoch image fit of a field slot shown at ``(east, 0.01)`` arcsec.
 
     ``reach`` makes the east law uniform from 0.01 arcsec below the stored offset to
     ``reach`` above it; otherwise it is a Normal law about the stored offset.
+    ``route`` scores the frame with an ``ImageTerm`` (``"image"``), a ``ForwardTerm``
+    of an ``ImageForward`` (``"forward"``) or a ``DispersedTerm`` rendered by one
+    (``"dispersed"``).
     """
     coronagraph = _BoundedCoronagraph(24)
     grid = coronagraph.grid
@@ -711,14 +758,33 @@ def _bounded_fit(east, *, reach=None, free=True):
     data = cp.observe(
         jax.random.key(0), scene, observatory, exposure, sampling=model.samplings[0]
     )
-    term = ImageTerm.on_support(
-        model,
-        data.image,
-        scene_path="scenes[0]",
-        observatory_path="observatory",
-        exposure_path="exposures[0]",
-        sampling_path="samplings[0]",
-    )
+    if route == "image":
+        term = ImageTerm.on_support(
+            model,
+            data.image,
+            scene_path="scenes[0]",
+            observatory_path="observatory",
+            exposure_path="exposures[0]",
+            sampling_path="samplings[0]",
+        )
+    else:
+        measured = make_data(
+            observatory,
+            exposure,
+            data.image.data,
+            variance=data.image.data + 1.0,
+        )
+        forward = ImageForward.from_exposure_data(
+            measured,
+            observatory=observatory,
+            sampling=model.samplings[0],
+            scene_path="scenes[0]",
+        )
+        term = (
+            ForwardTerm(forward, MaskedLogLikelihood.from_exposure_data(measured))
+            if route == "forward"
+            else DispersedTerm.from_exposure_data(measured, forward)
+        )
     east_law = (
         Normal(stored[0], 0.005)
         if reach is None
@@ -759,6 +825,20 @@ def test_a_freed_field_slot_outside_the_source_domain_is_refused():
     _bounded_fit(0.03, reach=0.02)
 
 
+@pytest.mark.parametrize("route", ["forward", "dispersed"])
+def test_a_forward_route_over_an_image_render_refuses_the_same_slot(route):
+    """Fails if a forward term hides its render's source domain from the block.
+
+    Truth: a ``ForwardTerm`` of an ``ImageForward`` and a ``DispersedTerm`` rendered by
+    one score the same pixels as the image term, so a freed slot outside the bounded
+    domain (0.068 arcsec) is refused on both routes and one inside builds. No
+    tolerance.
+    """
+    _bounded_fit(0.03, route=route)
+    with pytest.raises(ValueError, match="outside the coronagraph's source domain"):
+        _bounded_fit(0.2, route=route)
+
+
 def test_field_names_are_exported_at_the_top_level():
     """Fails if the field-source API is not importable from the package root."""
     for name in (
@@ -769,4 +849,34 @@ def test_field_names_are_exported_at_the_top_level():
         "FieldAstrometryData",
     ):
         assert name in photomancy.__all__
-        assert getattr(photomancy, name) is not None
+    assert photomancy.FieldSourceBlock is photomancy.field.FieldSourceBlock
+    assert photomancy.bound_vs_background is photomancy.field.bound_vs_background
+    assert photomancy.BoundBackgroundResult is photomancy.field.BoundBackgroundResult
+    assert photomancy.FieldAstrometryTerm is photomancy.measurements.FieldAstrometryTerm
+    assert photomancy.FieldAstrometryData is photomancy.measurements.FieldAstrometryData
+
+
+def test_field_astrometry_term_refuses_planet_astrometry_rows():
+    """Fails if planet-indexed rows reach the field term and fail late or silently.
+
+    Truth: ``AstrometryData`` rows name a planet, not a field slot, so the term
+    refuses them at construction with a TypeError naming the expected type.
+    """
+    rows = _astrometry_data([0], [True])
+    planet_rows = AstrometryData(
+        **{
+            name: getattr(rows, name)
+            for name in (
+                "time_d",
+                "east_arcsec",
+                "north_arcsec",
+                "east_err_arcsec",
+                "north_err_arcsec",
+                "corr",
+                "valid",
+            )
+        },
+        planet=rows.slot,
+    )
+    with pytest.raises(TypeError, match="FieldAstrometryData"):
+        FieldAstrometryTerm(planet_rows, scene_path="")

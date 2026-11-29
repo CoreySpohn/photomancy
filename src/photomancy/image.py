@@ -448,6 +448,22 @@ class _Sources:
             _resolve(model, self.scene_path), observatory, exposure, sampling=sampling
         )
 
+    def check_block(self, block, model) -> None:
+        """Hand a block that frees field sources this term's source-domain read.
+
+        A block with ``check_field_support(scene_path, support, model)`` (a
+        :class:`photomancy.FieldSourceBlock`) receives this term's scene path and
+        :meth:`field_source_support`, and refuses there a freed slot the term renders
+        as no light. Any other block is accepted.
+
+        Args:
+            block: A block of the fit.
+            model: The concrete model, as for :meth:`check`.
+        """
+        check = getattr(block, "check_field_support", None)
+        if check is not None:
+            check(self.scene_path, self.field_source_support, model)
+
     def _read_products(self, model):
         """``(bound read, product)`` pairs of what the render's held products froze."""
         observatory, exposure, sampling = self._hardware(model)

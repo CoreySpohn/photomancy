@@ -306,6 +306,19 @@ class AbstractTerm(eqx.Module):
             model: The model to test, with concrete values.
         """
 
+    def check_block(self, block, model) -> None:
+        """Raise when ``block`` frees coordinates this term cannot see.
+
+        ``Fit`` calls it once at setup on the concrete base model for every block of
+        the fit. The default accepts all; a term that renders only part of what a
+        block can move (an image term and the field sources inside its coronagraph's
+        source domain) refuses the rest here.
+
+        Args:
+            block: A block of the fit.
+            model: The model to test, with concrete values.
+        """
+
     def fisher_root(self, model) -> jax.Array:
         """Return a flat vector ``r(model)`` whose Jacobian gives the information.
 
@@ -1014,8 +1027,8 @@ class Fit(eqx.Module):
         because the field of view moves with it. A block that writes such a leaf and
         carries a ``law`` over one unmapped coordinate (a ``Tie``) is checked the same
         way, at the ends of its law written through ``forward``; a block without one
-        is not evaluated. A block that defines ``check_term(term, model)`` is also
-        called with each term, so it can refuse coordinates the term cannot see. A
+        is not evaluated. Each term's ``check_block`` is also called with each block,
+        so a term can refuse a block's coordinates that it cannot see. A
         model with traced leaves (a fit built inside a transformation) is not
         checked.
         """
@@ -1046,11 +1059,7 @@ class Fit(eqx.Module):
                     term.check(moved)
             for key, block in (blocks or {}).items():
                 self._check_block_ends(term, i, footprints, key, block)
-                # A block whose coordinates can leave what a term renders states
-                # that against the term itself.
-                check_term = getattr(block, "check_term", None)
-                if check_term is not None:
-                    check_term(term, self.model)
+                term.check_block(block, self.model)
 
     def _check_block_ends(self, term, i, footprints, key, block):
         law = getattr(block, "law", None)

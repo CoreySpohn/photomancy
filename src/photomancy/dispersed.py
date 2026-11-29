@@ -42,6 +42,20 @@ class DispersedForward(eqx.Module):
         """Model paths the render's held build read: its ``reads``, else none."""
         return tuple(getattr(self.render, "reads", ()))
 
+    def check_block(self, block, model) -> None:
+        """Run the render's ``check_block`` when it has one.
+
+        A render that images the field sources (a coronagraphoto render, say)
+        refuses there a block that frees what it cannot see.
+
+        Args:
+            block: A block of the fit.
+            model: The concrete model to test.
+        """
+        check = getattr(self.render, "check_block", None)
+        if check is not None:
+            check(block, model)
+
     @classmethod
     def from_exposure_data(cls, data: ExposureData, render: eqx.Module) -> Self:
         """Build the forward of a measured dispersed frame.

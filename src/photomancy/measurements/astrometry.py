@@ -610,6 +610,14 @@ class FieldAstrometryTerm(AbstractTerm):
     forward_fields = ()
     reads: ClassVar[tuple[str, ...]] = ()
 
+    def __check_init__(self):
+        """Require field-source rows, which name a slot, not a planet."""
+        if not isinstance(self.data, FieldAstrometryData):
+            raise TypeError(
+                "FieldAstrometryTerm needs FieldAstrometryData, whose rows name a "
+                f"field-source slot; got {type(self.data).__name__}"
+            )
+
     def check(self, model) -> None:
         """Require every valid row to name a real slot of the scene's field sources.
 
