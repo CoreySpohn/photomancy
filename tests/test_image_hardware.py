@@ -10,7 +10,13 @@ import numpy as np
 import pytest
 from hwoutils.blocks import AbstractBlock, Tie
 from hwoutils.epoch import Epoch
-from hwoutils.model_paths import assign, canonical_path, resolve
+from hwoutils.model_paths import (
+    assign,
+    canonical_path,
+    join,
+    paths_overlap,
+    resolve,
+)
 from image_scene import (
     EPOCH,
     GaussianCoronagraph,
@@ -564,6 +570,24 @@ def test_the_footprint_names_the_pupil_and_detector_of_the_selected_configuratio
         exposure=model.exposures[0],
     )
     assert held.resolved_footprint(model.scenes[0]) == ()
+
+
+def test_the_hardware_footprint_lies_within_the_reads_of_the_selected_view():
+    """Fails if a footprint path is a part the view does not list as read."""
+    model, _ = _model()
+    term = _held(model, _observed(model))
+    view = model.observatory.select("imager")
+    reads = [
+        canonical_path(model, join(term.observatory_path, path))
+        for path in view.image_reads()
+    ]
+    hardware = [
+        p
+        for p in term.resolved_footprint(model)
+        if p.startswith(canonical_path(model, term.observatory_path))
+    ]
+    assert len(hardware) == 2
+    assert all(any(paths_overlap(r, p) for r in reads) for p in hardware)
 
 
 def test_the_pupil_diameter_is_a_footprint_leaf_checked_at_both_ends():
