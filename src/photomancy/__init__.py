@@ -13,6 +13,7 @@ through a uniform ``Backend`` that returns one ``Posterior``. That machinery is
 measurement-term modules build on it.
 """
 
+from photomancy.dispersed import DispersedForward, dispersed_term
 from photomancy.image import ImageForward, ImageTerm
 from photomancy.measurements import (
     AbstractReportPredictor,
@@ -41,6 +42,7 @@ __all__ = [
     "AbstractReportPredictor",
     "CountRateTable",
     "DMagTerm",
+    "DispersedForward",
     "ImageForward",
     "ImageTerm",
     "PhotometryTerm",
@@ -55,5 +57,6 @@ __all__ = [
     "StellarAstrometryTerm",
     "TargetData",
     "__version__",
+    "dispersed_term",
     "load_target",
 ]
