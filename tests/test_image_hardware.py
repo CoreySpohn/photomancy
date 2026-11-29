@@ -983,3 +983,79 @@ def test_a_wrong_typed_view_is_refused_with_the_shared_message():
             exposure=exposure,
             scene_path="scenes[0]",
         )
+
+
+def _relay_hardware():
+    """An observatory whose coronagraph is a relay behind a telescope surface."""
+    from optixstuff import Instrument, Observatory, SimplePupil, Telescope
+    from optixstuff.grids import PixelGrid
+    from physicaloptix.core import PlaneKind
+    from physicaloptix.elements import PhaseScreen, SampledOptic
+    from physicaloptix.elements.modes import zernike_basis
+    from physicaloptix.interop import RelayCoronagraph
+    from physicaloptix.path import OpticalPath, Stage
+
+    pupil = SimplePupil(
+        circumscribed_diameter_m=6.0, collecting_area_m2=jnp.pi * 6.0**2 / 4
+    )
+    grid = PixelGrid.pupil(16)
+    basis = zernike_basis(grid, 3)
+    basis = eqx.tree_at(lambda b: b.coeffs, basis, jnp.asarray([0.0, 5.0, -3.0]))
+    telescope = Telescope(pupil, surface=PhaseScreen(basis, grid, wavelength_nm=600.0))
+    stop = SampledOptic(jnp.ones(grid.shape), grid, PlaneKind.PUPIL)
+    relay = RelayCoronagraph.from_relay(
+        OpticalPath((Stage("stop", stop),)),
+        telescope,
+        pupil_grid=grid,
+        reference_wavelength_nm=600.0,
+        wavelength_nm=600.0,
+        max_separation_lod=2.5,
+        pixel_scale_lod=0.25,
+        n_sky_screens=4,
+        seed=17,
+    )
+    scale = float(pupil.frame(600.0).lod_to_arcsec(600.0)) * 0.25
+    detector = Detector(
+        photon_counting=True, pixel_scale_arcsec=scale, shape=(8, 8), qe=0.8
+    )
+    return Observatory(
+        telescope, (Instrument("imager", coronagraph=relay, detector=detector),)
+    )
+
+
+@pytest.mark.medium(reason="builds a relay coronagraph and resolves its reads")
+def test_a_relay_sky_map_reads_the_telescope_surface_and_a_fit_cannot_write_it():
+    """The relay's sky map reads the telescope pupil and surface, not only the relay.
+
+    Truth source: the relay declares its cached reads as the relay path and the
+    telescope pupil and surface; the consumer must bind the telescope owner.
+    Tolerance basis: exact (path strings, a refusal and a pass).
+    Fails if the consumer binds only the coronagraph owner (a ValueError naming
+    the unknown owner 'telescope'), drops the telescope reads, or lets a fit write
+    a surface coefficient the frozen sky map was measured through.
+    """
+    from skyscapes import AYOZodi
+
+    observatory = _relay_hardware()
+    scene = eqx.tree_at(
+        lambda s: s.local_zodi,
+        make_scene(separation_arcsec=0.01),
+        AYOZodi(),
+        is_leaf=lambda x: x is None,
+    )
+    exposure = make_exposure(bands=(Band(600.0, 700.0),))
+    sampling = make_sampling(observatory, exposure, scene)
+    model = ImageModel((scene,), observatory, (exposure,), (sampling,))
+    term = ImageTerm(
+        jnp.zeros((1, 8, 8)),
+        jnp.ones((1, 8, 8), bool),
+        exposure_path="exposures[0]",
+        **_PATHS,
+    )
+    reads = term.resolved_reads(model)
+    assert "observatory.telescope.surface" in reads
+    assert "observatory.telescope.pupil" in reads
+    assert "observatory.instruments[0].coronagraph.relay_path" in reads
+    leaf = "observatory.telescope.surface.basis.coeffs"
+    with pytest.raises(ValueError, match="froze it"):
+        Fit(model, {leaf: Uniform(-jnp.ones(3), jnp.ones(3))}, (term,))
