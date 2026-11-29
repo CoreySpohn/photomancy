@@ -20,8 +20,8 @@ import numpy as np
 import priorities
 from hwoutils.blocks import AbstractBlock
 from hwoutils.conversions import photons_per_nm_per_m2_to_jy
-from hwoutils.leaves import is_traced
-from hwoutils.model_paths import join, resolve
+from hwoutils.leaves import as_float_leaf, is_traced
+from hwoutils.model_paths import assign_many, canonical_path, join, resolve
 from orbix.system import SkyPositionBlock
 from priorities import AbstractDistribution, Normal
 
@@ -54,6 +54,15 @@ class FieldSourceBlock(AbstractBlock):
     slot. A bounded law is mapped onto the real line by ``priorities.to_real`` (a
     coordinate takes the prefix ``mapped_``) and the density gains the log derivative of
     the map, so the block has no walls. The model's ``FieldSources`` has no batch axes.
+
+    A freed slot is scored only inside the coronagraph's source domain: outside it the
+    slot renders no light, and the likelihood is flat in its offset and flux. A
+    ``Fit`` therefore calls :meth:`check_term` with each term, which refuses a freed
+    slot outside the domain of a term that renders the field (an image term reports
+    the domain through its ``field_source_support``). The check reads the model's
+    offsets and, for bounded position laws, the corners of their supports, so a
+    position law bounded within the domain keeps every draw inside it; an unbounded
+    law is checked at the model's offsets only.
 
     Attributes:
         east_arcsec: Law on the east offset in arcseconds.
@@ -159,6 +168,73 @@ class FieldSourceBlock(AbstractBlock):
             raise ValueError(
                 f"FieldSourceBlock frees padded slot(s) {padded} of {self.field!r}: "
                 "a padded slot carries no light, so its likelihood is flat"
+            )
+
+    def check_term(self, term, model) -> None:
+        """Refuse a freed slot that ``term`` renders as no light.
+
+        A term that reads the field's images exposes ``field_source_support(model)``,
+        the ``(W, F, T)`` flags of ``coronagraphoto.field_source_support``. When its
+        scene holds this block's field, every freed slot must be inside the source
+        domain at every band and time of the term, at the model's offsets and at the
+        corners made of the finite ends of the position laws. Any other term is not
+        read. Called by ``Fit`` on a concrete model.
+
+        Args:
+            term: A term of the fit.
+            model: The concrete model the fit is built on.
+
+        Raises:
+            ValueError: A freed slot lies outside the term's source domain.
+        """
+        support = getattr(term, "field_source_support", None)
+        scene_path = getattr(term, "scene_path", None)
+        if support is None or scene_path is None:
+            return
+        if canonical_path(model, join(scene_path, "field_sources")) != canonical_path(
+            model, self.field
+        ):
+            return
+        self._check_slots(model)
+        index = jnp.asarray(self.slots)
+        held = [resolve(model, path) for path in self._paths[:2]]
+        # The model's offsets, and each finite end of a bounded law.
+        ends = []
+        for leaf, (_, law) in zip(held, self._named_laws[:2], strict=True):
+            finite = () if law.bounds == "real" else law.support()
+            ends.append(
+                (
+                    leaf[index],
+                    *(
+                        jnp.broadcast_to(e, index.shape)
+                        for e in finite
+                        if bool(jnp.all(jnp.isfinite(e)))
+                    ),
+                )
+            )
+        outside = set()
+        for east in ends[0]:
+            for north in ends[1]:
+                moved = assign_many(
+                    model,
+                    {
+                        path: leaf.at[index].set(jnp.asarray(value, leaf.dtype))
+                        for path, leaf, value in zip(
+                            self._paths[:2], held, (east, north), strict=True
+                        )
+                    },
+                )
+                inside = np.all(np.asarray(support(moved))[:, list(self.slots)], (0, 2))
+                outside |= {
+                    k for k, ok in zip(self.slots, inside, strict=True) if not ok
+                }
+        if outside:
+            raise ValueError(
+                f"FieldSourceBlock frees slot(s) {sorted(outside)} of {self.field!r} "
+                "outside the coronagraph's source domain of a term on "
+                f"{scene_path!r}: a slot there renders no light, so its likelihood is "
+                "flat. Start it inside the domain, bound its position laws within it, "
+                "or hold it"
             )
 
     def _unit_jy(self, model) -> jax.Array:
@@ -377,20 +453,171 @@ def _background_center(model, field, slot, scene_path, east, north, time_d):
     return jnp.stack([east, north]) - (shown - stored)
 
 
-def _mapped_name(block, name):
-    """The coordinate name of ``name`` in ``block``, with its ``mapped_`` prefix."""
-    return dict(
-        zip(
-            ("east_arcsec", "north_arcsec", "flux_scale"),
-            block.coordinate_names,
-            strict=True,
+class _PlanetFluxBlock(AbstractBlock):
+    """Free one planet group's amplitude as its flux density in janskys.
+
+    The coordinate is, for each planet of group ``group`` of the scene's ``planets``,
+    its photon flux density at the observer at ``reference_nm`` and ``time_d`` (days
+    from the scene epoch), in janskys. ``forward`` writes ``flux_scale`` as that flux
+    over the flux the group gives at unit scale, read from the model as it stands when
+    the block runs, so a position block that moves the orbit first is honored. A
+    bounded law is mapped onto the real line as in :class:`FieldSourceBlock`.
+
+    Attributes:
+        flux: Scalar law on the flux density in janskys.
+        group: Index of the planet group in ``scene.planets``.
+        scene: Path of the scene in the model.
+        reference_nm: Reference wavelength in nanometers.
+        time_d: Time of the flux in days from the scene epoch.
+    """
+
+    flux: AbstractDistribution
+    group: int = eqx.field(static=True, converter=int)
+    scene: str = eqx.field(static=True)
+    reference_nm: float = eqx.field(static=True, converter=float)
+    time_d: float = eqx.field(static=True, converter=float)
+
+    def __check_init__(self):
+        """Require a scalar law and a positive reference wavelength."""
+        if self.flux.event_dim != 0:
+            raise ValueError("flux must be a scalar law")
+        if not self.reference_nm > 0:
+            raise ValueError("reference_nm must be positive")
+
+    @property
+    def coordinate_names(self) -> tuple[str, ...]:
+        """``flux_jy``, or ``mapped_flux_jy`` for a bounded law."""
+        return ("flux_jy" if self.flux.bounds == "real" else "mapped_flux_jy",)
+
+    @property
+    def owns(self) -> str:
+        """Path of the group's amplitude."""
+        return join(self.scene, f"planets[{self.group}].flux_scale")
+
+    @property
+    def reads(self) -> tuple[str, ...]:
+        """The star, the dynamics and the group's radius and physical model."""
+        group = join(self.scene, f"planets[{self.group}]")
+        return (
+            join(self.scene, "star"),
+            join(self.scene, "dynamics"),
+            join(group, "Rp_Rearth"),
+            join(group, "physical_model"),
         )
-    )[name]
 
+    @property
+    def writes(self) -> tuple[str, ...]:
+        """The owned amplitude."""
+        return (self.owns,)
 
-def _flux_start(block, model):
-    """The block's flux coordinate at the model's current amplitude."""
-    return block.inverse(model)[_mapped_name(block, "flux_scale")]
+    def _unit_jy(self, model) -> jax.Array:
+        """Flux density in Jy of each planet of the group at unit amplitude."""
+        scene = resolve(model, self.scene)
+        scale = scene.planets[self.group].flux_scale
+        start = sum(int(np.size(p.flux_scale)) for p in scene.planets[: self.group])
+        unit = eqx.tree_at(
+            lambda s: s.planets[self.group].flux_scale, scene, jnp.ones_like(scale)
+        )
+        reference = jnp.asarray(self.reference_nm, scale.dtype)
+        photons = unit.planet_flux_densities(
+            reference, jnp.asarray([self.time_d], scale.dtype)
+        )[start : start + scale.size, 0]
+        return photons_per_nm_per_m2_to_jy(photons, reference)
+
+    def forward(self, x, model) -> dict[str, jax.Array]:
+        """Write the amplitude that gives the coordinate's flux density.
+
+        Args:
+            x: Coordinates keyed by ``coordinate_names``.
+            model: Model holding the scene.
+
+        Returns:
+            The group's ``flux_scale``.
+        """
+        flux, _ = priorities.from_real(
+            self.flux, jnp.asarray(x[self.coordinate_names[0]])
+        )
+        held = resolve(model, self.owns)
+        return {self.owns: (flux / self._unit_jy(model)).astype(held.dtype)}
+
+    def log_prob(self, x, model) -> jax.Array:
+        """The law at the flux density plus the log volume of the map.
+
+        Args:
+            x: Coordinates keyed by ``coordinate_names``.
+            model: Model holding the scene; not read.
+
+        Returns:
+            Scalar log density against Lebesgue measure of the coordinate.
+        """
+        value, volume = priorities.from_real(
+            self.flux, jnp.asarray(x[self.coordinate_names[0]])
+        )
+        return jnp.sum(volume) + jnp.sum(self.flux.log_prob(value))
+
+    def inverse(self, model) -> dict[str, jax.Array]:
+        """The coordinate of the model's amplitude.
+
+        Args:
+            model: Model holding the scene.
+
+        Returns:
+            The coordinate keyed by its name; NaN outside the law's support.
+        """
+        flux = resolve(model, self.owns) * self._unit_jy(model)
+        return {self.coordinate_names[0]: priorities.to_real(self.flux, flux)}
+
+    def sample(self, key, model) -> dict[str, jax.Array]:
+        """Draw the flux density from its law, as a coordinate.
+
+        Args:
+            key: JAX PRNG key.
+            model: Model holding the scene, for the group's size.
+
+        Returns:
+            The coordinate keyed by its name.
+        """
+        shape = jnp.shape(resolve(model, self.owns))
+        value = self.flux.sample(key, shape)
+        return {self.coordinate_names[0]: priorities.to_real(self.flux, value)}
+
+    def same_layout(self, other) -> bool:
+        """Whether ``other`` reads and writes the same group at the same reference.
+
+        Args:
+            other: Block to compare with.
+
+        Returns:
+            True when the type and every static field match; the law is not compared.
+        """
+        return type(other) is type(self) and (
+            other.group,
+            other.scene,
+            other.reference_nm,
+            other.time_d,
+        ) == (self.group, self.scene, self.reference_nm, self.time_d)
+
+    def same_map(self, other) -> bool:
+        """Whether ``other`` has the same layout and its law maps the same support.
+
+        Args:
+            other: Block to compare with.
+
+        Returns:
+            True when the layout matches and the law has the same bounds and
+            support; a traced support counts as different.
+        """
+        if not self.same_layout(other) or self.flux.bounds != other.flux.bounds:
+            return False
+        if self.flux.bounds == "real":
+            return True
+        ends = (*self.flux.support(), *other.flux.support())
+        if any(is_traced(v) for v in ends):
+            return False
+        return all(
+            bool(jnp.array_equal(p, q))
+            for p, q in zip(self.flux.support(), other.flux.support(), strict=True)
+        )
 
 
 def bound_vs_background(
@@ -401,8 +628,10 @@ def bound_vs_background(
     east_arcsec,
     north_arcsec,
     position_sigma_arcsec,
-    flux,
+    flux_jy,
+    reference_nm,
     time_d=0.0,
+    planet_group=0,
     planet_row=0,
     field_slot=0,
     scene_path="scenes[0]",
@@ -432,17 +661,23 @@ def bound_vs_background(
     The candidate's position law is ``Normal(position, position_sigma_arcsec)`` in
     both: the background law is centered on the stored offset that places the slot at
     the candidate at ``time_d``, so the two priors describe one observed position. The
-    amplitude law is ``flux`` in both, on ``flux_scale``. Each is run with
-    :class:`~photomancy.infer.Laplace` started at the candidate, and the evidence is the
-    Laplace one of the converged mode (the importance-corrected one is returned beside
-    it). The bound model's planet orbit shape is an assumption of the comparison: it is
-    held, not marginalized.
+    amplitude law ``flux_jy`` is on one physical quantity in both: the candidate's flux
+    density in janskys at ``reference_nm``, for the planet at ``time_d`` (its phase
+    and distance there) and for the field source from its spectrum at the scene epoch.
+    The evidence ratio therefore does not depend on how either model normalizes its
+    spectrum (a planet contrast table, a stored field spectrum) against its
+    ``flux_scale``; a prior on the two ``flux_scale`` leaves would. Each is run with
+    :class:`~photomancy.infer.Laplace` started at the candidate and at the models'
+    amplitudes, and the evidence is the Laplace one of the converged mode (the
+    importance-corrected one is returned beside it). The bound model's planet orbit
+    shape is an assumption of the comparison: it is held, not marginalized.
 
     Both models must be built on the same terms' paths (the same ``scene_path``,
     observatory and exposures) and the terms are shared. The bound model's scene needs
-    a planet at ``planet_row`` and the background model's a ``FieldSources`` slot and
-    the host proper motion; the other hypothesis's source is absent (the planet at
-    zero flux in the background model, no field sources in the bound model).
+    a planet at ``planet_row`` (group ``planet_group`` of ``scene.planets``, holding
+    that one planet) and the background model's a ``FieldSources`` slot and the host
+    proper motion; the other hypothesis's source is absent (the planet at zero flux in
+    the background model, no field sources in the bound model).
 
     Args:
         bound_model: Model with the candidate as a planet.
@@ -451,8 +686,11 @@ def bound_vs_background(
         east_arcsec: East offset of the candidate from the host at ``time_d``.
         north_arcsec: North offset of the candidate from the host at ``time_d``.
         position_sigma_arcsec: Width of the Gaussian position law.
-        flux: Law on the amplitude (``flux_scale``) of the candidate, in both models.
+        flux_jy: Law on the candidate's flux density in janskys at ``reference_nm``,
+            in both models.
+        reference_nm: Reference wavelength of ``flux_jy`` in nanometers.
         time_d: Epoch of the candidate position, days from the scene epoch.
+        planet_group: Group of ``scene.planets`` holding the candidate planet.
         planet_row: Jacobi row of the candidate in the bound model.
         field_slot: Slot of the candidate in the background model.
         scene_path: Path of the scene in both models.
@@ -466,8 +704,10 @@ def bound_vs_background(
     """
     key = jax.random.key(0) if key is None else key
     k_bound, k_background = jax.random.split(key)
-    east = jnp.asarray(east_arcsec)
-    north = jnp.asarray(north_arcsec)
+    # Strong leaves, so a Python float and a NumPy scalar build one program.
+    east = as_float_leaf(east_arcsec)
+    north = as_float_leaf(north_arcsec)
+    position_sigma_arcsec = as_float_leaf(position_sigma_arcsec)
 
     system = join(scene_path, "dynamics")
     block = SkyPositionBlock(
@@ -477,14 +717,22 @@ def bound_vs_background(
         rows=(planet_row,),
         system=system,
     )
-    amplitude = join(scene_path, f"planets[{planet_row}].flux_scale")
-    fit_bound = Fit(bound_model, {block.owns: block, amplitude: flux}, tuple(terms))
+    amplitude = _PlanetFluxBlock(
+        flux=flux_jy,
+        group=planet_group,
+        scene=scene_path,
+        reference_nm=reference_nm,
+        time_d=time_d,
+    )
+    fit_bound = Fit(
+        bound_model, {block.owns: block, amplitude.owns: amplitude}, tuple(terms)
+    )
     start_bound = {
         block.owns: {
             "east_arcsec": jnp.reshape(east, (1,)),
             "north_arcsec": jnp.reshape(north, (1,)),
         },
-        amplitude: resolve(fit_bound.model, amplitude),
+        amplitude.owns: amplitude.inverse(fit_bound.model),
     }
 
     field = join(scene_path, "field_sources")
@@ -494,20 +742,21 @@ def bound_vs_background(
     field_block = FieldSourceBlock(
         east_arcsec=Normal(center[0], position_sigma_arcsec),
         north_arcsec=Normal(center[1], position_sigma_arcsec),
-        flux=flux,
+        flux=flux_jy,
         slots=(field_slot,),
         field=field,
+        flux_unit="jy",
+        reference_nm=reference_nm,
     )
     fit_background = Fit(
         background_model, {field_block.owns: field_block}, tuple(terms)
     )
+    flux_name = field_block.coordinate_names[2]
     start_background = {
         field_block.owns: {
             "east_arcsec": jnp.reshape(center[0], (1,)),
             "north_arcsec": jnp.reshape(center[1], (1,)),
-            _mapped_name(field_block, "flux_scale"): _flux_start(
-                field_block, fit_background.model
-            ),
+            flux_name: field_block.inverse(fit_background.model)[flux_name],
         }
     }
 

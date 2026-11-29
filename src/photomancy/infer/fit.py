@@ -1014,8 +1014,10 @@ class Fit(eqx.Module):
         because the field of view moves with it. A block that writes such a leaf and
         carries a ``law`` over one unmapped coordinate (a ``Tie``) is checked the same
         way, at the ends of its law written through ``forward``; a block without one
-        is not evaluated. A model with traced leaves (a fit built inside a
-        transformation) is not checked.
+        is not evaluated. A block that defines ``check_term(term, model)`` is also
+        called with each term, so it can refuse coordinates the term cannot see. A
+        model with traced leaves (a fit built inside a transformation) is not
+        checked.
         """
         if any(isinstance(x, jax.core.Tracer) for x in jax.tree.leaves(self.model)):
             return
@@ -1044,6 +1046,11 @@ class Fit(eqx.Module):
                     term.check(moved)
             for key, block in (blocks or {}).items():
                 self._check_block_ends(term, i, footprints, key, block)
+                # A block whose coordinates can leave what a term renders states
+                # that against the term itself.
+                check_term = getattr(block, "check_term", None)
+                if check_term is not None:
+                    check_term(term, self.model)
 
     def _check_block_ends(self, term, i, footprints, key, block):
         law = getattr(block, "law", None)

@@ -71,7 +71,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from coronagraphoto import expected, planet_source_support
+from coronagraphoto import expected, field_source_support, planet_source_support
 from coronagraphoto.simulation import _band_ids
 from hwoutils.epoch import Epoch
 from hwoutils.leaves import is_traced
@@ -425,6 +425,27 @@ class _Sources:
             _held_or_resolved(model, self.observatory, self.observatory_path),
             exposure,
             _held_or_resolved(model, self.sampling, self.sampling_path),
+        )
+
+    def field_source_support(self, model) -> np.ndarray:
+        """Which field-source slots lie inside the coronagraph's source domain.
+
+        ``coronagraphoto.field_source_support`` of the scene at ``scene_path`` with
+        this term's observatory, event and sampling: entry ``[w, f, t]`` is True
+        where slot ``f`` is a real slot inside the domain at band ``w`` and time
+        ``t``. A slot outside it renders no light, so the term's likelihood does not
+        depend on its offset or flux there. A host read on a concrete model.
+
+        Args:
+            model: The concrete model, as for :meth:`check`.
+
+        Returns:
+            A NumPy Boolean array of shape (W, F, T); F is zero without field
+            sources.
+        """
+        observatory, exposure, sampling = self._hardware(model)
+        return field_source_support(
+            _resolve(model, self.scene_path), observatory, exposure, sampling=sampling
         )
 
     def _read_products(self, model):
