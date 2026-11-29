@@ -1024,15 +1024,18 @@ def _relay_hardware():
 
 
 @pytest.mark.medium(reason="builds a relay coronagraph and resolves its reads")
-def test_a_relay_sky_map_reads_the_telescope_surface_and_a_fit_cannot_write_it():
-    """The relay's sky map reads the telescope pupil and surface, not only the relay.
+def test_a_relay_sky_map_reads_the_telescope_pupil_and_not_the_surface():
+    """The relay's cached sky map reads the telescope pupil, and not the surface.
 
     Truth source: the relay declares its cached reads as the relay path and the
-    telescope pupil and surface; the consumer must bind the telescope owner.
-    Tolerance basis: exact (path strings, a refusal and a pass).
+    telescope pupil; the consumer must bind the telescope owner. The sky map is
+    measured at the build surface and is not claimed to follow it (the decision
+    that left the surface out of the reads and the stamps), so a fit may write a
+    surface coefficient: the live render follows it and the cached map does not.
+    Tolerance basis: exact (path strings and a construction that must pass).
     Fails if the consumer binds only the coronagraph owner (a ValueError naming
-    the unknown owner 'telescope'), drops the telescope reads, or lets a fit write
-    a surface coefficient the frozen sky map was measured through.
+    the unknown owner 'telescope'), drops the telescope pupil, lists the surface
+    as frozen again, or refuses the surface coefficient as a fit parameter.
     """
     from skyscapes import AYOZodi
 
@@ -1053,9 +1056,8 @@ def test_a_relay_sky_map_reads_the_telescope_surface_and_a_fit_cannot_write_it()
         **_PATHS,
     )
     reads = term.resolved_reads(model)
-    assert "observatory.telescope.surface" in reads
     assert "observatory.telescope.pupil" in reads
     assert "observatory.instruments[0].coronagraph.relay_path" in reads
+    assert not any("telescope.surface" in read for read in reads)
     leaf = "observatory.telescope.surface.basis.coeffs"
-    with pytest.raises(ValueError, match="froze it"):
-        Fit(model, {leaf: Uniform(-jnp.ones(3), jnp.ones(3))}, (term,))
+    Fit(model, {leaf: Uniform(-jnp.ones(3), jnp.ones(3))}, (term,))
