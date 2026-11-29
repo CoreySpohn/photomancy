@@ -109,6 +109,7 @@ the [architecture overview](explanation/architecture) for the design and the roa
 :caption: Explanation
 :hidden:
 
+migration
 explanation/fit-and-posterior
 explanation/orbital-parameterizations
 explanation/architecture

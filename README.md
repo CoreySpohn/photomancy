@@ -157,6 +157,9 @@ step by step on a problem with a known answer, describes the
 and works through
 [an orbit fit as the epochs arrive](https://github.com/CoreySpohn/photomancy/blob/main/docs/examples/orbit_fitting.md).
 
+Upgrading from 2.x is covered in
+[Moving from 2.x](https://github.com/CoreySpohn/photomancy/blob/main/docs/migration.md).
+
 ## Status
 
 Orbit fitting is implemented across radial-velocity, astrometry, photometry and
