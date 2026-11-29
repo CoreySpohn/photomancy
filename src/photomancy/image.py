@@ -581,6 +581,18 @@ def _check_exclusive(source):
             raise ValueError(f"give exactly one of {name} and {name}_path")
     if source.exposure is not None and source.exposure.plan is None:
         raise ValueError("the exposure needs a FramePlan: build it with plan=")
+    if (
+        source.exposure is not None
+        and source.sampling is not None
+        and tuple(source.exposure.bands) != source.sampling.bands
+    ):
+        # check_event admits a sampling that refines the commanded bands (a
+        # dispersed exposure); an image render has one plane per sampling band.
+        raise ValueError(
+            "the event bands differ from the sampling bands: "
+            f"{source.exposure.bands!r} vs {source.sampling.bands!r}; an image "
+            "term renders one plane per commanded band"
+        )
     if source.observatory is not None and source.exposure is not None:
         selected = source.observatory.select(source.exposure.instrument)
         if source.sampling is not None:

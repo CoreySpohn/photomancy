@@ -84,6 +84,8 @@ test = [
     # The post-processing tests build a template provider from a yippy coronagraph.
     "physicaloptix>=5.0.0",
     "yippy>=5.0.0",
+    # The dispersed-frame seam test observes through the lenslet IFS forward.
+    "coronachrome>=2.0.0",
 ]
 # Sampler backends. The Laplace and staged MAP backends need neither.
 # >=1.6: the MCLMC tuner requires logdensity_fn from 1.6 on, and 1.5 does

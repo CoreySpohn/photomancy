@@ -455,6 +455,30 @@ def test_a_node_prior_on_a_table_free_scene_has_the_central_difference_gradient(
     np.testing.assert_allclose(grad, centered, rtol=1e-6)
 
 
+def test_a_sampling_that_refines_the_commanded_bands_is_refused_at_construction():
+    """Fails if a refined sampling is accepted and only fails at the first call.
+
+    ``SpectralSampling.check_event`` admits a sampling whose bands tile the
+    commanded band (a dispersed exposure), but an image term renders one plane
+    per sampling band. Truth source: the contract; both the forward and the term
+    refuse at construction. Tolerance basis: exact.
+    """
+    model, exposure = _model()
+    refined = SpectralSampling(Quadrature.build(exposure.bands[0].split(2), order=2))
+    held = {"observatory": model.observatory, "exposure": exposure}
+    with pytest.raises(ValueError, match="bands differ"):
+        ImageForward(sampling=refined, scene_path="scenes[0]", **held)
+    observed = _observed(model)
+    with pytest.raises(ValueError, match="bands differ"):
+        ImageTerm(
+            observed,
+            jnp.ones(observed.shape, bool),
+            sampling=refined,
+            scene_path="scenes[0]",
+            **held,
+        )
+
+
 def test_the_hardware_pairs_are_exclusive_and_checked_at_construction():
     """Each of observatory, exposure and sampling is held or read, never both."""
     model, exposure = _model()

@@ -10,7 +10,7 @@ from image_scene import make_data, make_detector, make_exposure, make_observator
 from optixstuff.data import ExposureData
 from optixstuff.grids import Image, Measure
 
-from photomancy import DispersedForward, dispersed_term
+from photomancy import DispersedForward, DispersedTerm
 from photomancy.infer.terms import ForwardTerm
 
 
@@ -22,6 +22,7 @@ class _Render(eqx.Module):
     """Expected counts amplitude * template: the simplest linear dispersed render."""
 
     template: jax.Array
+    reads: tuple[str, ...] = eqx.field(static=True, default=())
 
     def __call__(self, model):
         return model.amplitude * self.template
@@ -58,7 +59,7 @@ def test_the_dispersed_term_is_the_gaussian_of_the_frame_and_its_gradient_is_ana
     basis: rtol 1e-12 (float64 sums of the same terms).
     """
     data, render, template, variance, valid = _world()
-    term = dispersed_term(data, render)
+    term = DispersedTerm.from_exposure_data(data, render)
     assert isinstance(term, ForwardTerm)
     assert term.predict(_Model(jnp.asarray(2.0))).shape == (1, *template.shape[1:])
     amplitude = 2.0
@@ -108,3 +109,43 @@ def test_the_dispersed_forward_refuses_what_is_not_one_plane_of_electrons():
     wrong = eqx.tree_at(lambda f: f.render.template, forward, jnp.ones((2, 2)))
     with pytest.raises(ValueError, match="not the frame's"):
         wrong(_Model(jnp.asarray(1.0)))
+
+
+@vv.case("scene-fits", "code-verification", basis="exact-algebra")
+def test_the_dispersed_forward_reports_reads_and_refuses_a_draw_axis():
+    """Fails if the render's reads are lost, or a draw-stacked frame is accepted.
+
+    Truth source: the contract. ``reads`` is the render's, so a ``Fit`` refuses to
+    free a value the render froze; a frame with a leading draw axis is scored one
+    draw at a time. Tolerance basis: exact.
+    """
+    data, render, *_ = _world()
+    held = _Render(render.template, reads=("scene.amplitude",))
+    assert DispersedTerm.from_exposure_data(data, held).reads == ("scene.amplitude",)
+    assert DispersedTerm.from_exposure_data(data, render).reads == ()
+    drawn = ExposureData(
+        Image(
+            data.image.data[None],
+            data.image.grid,
+            ("draw", "band"),
+            Measure.integral(),
+            "electrons",
+        ),
+        data.exposure,
+        variance=data.variance[None],
+    )
+    with pytest.raises(ValueError, match="one frame at a time"):
+        DispersedForward.from_exposure_data(drawn, render)
+    density = ExposureData(
+        Image(
+            data.image.data,
+            data.image.grid,
+            ("band",),
+            Measure.density("sr"),
+            "electrons",
+        ),
+        data.exposure,
+        variance=data.variance,
+    )
+    with pytest.raises(ValueError, match="not an integral per pixel"):
+        DispersedForward.from_exposure_data(density, render)

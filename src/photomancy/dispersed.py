@@ -12,13 +12,12 @@ from typing import Self
 import equinox as eqx
 import jax.numpy as jnp
 from optixstuff import ELECTRON_COUNT_QUANTITIES, ExposureData
-from optixstuff.grids import Image, Measure
 
-from photomancy.image import ObservationLayout, _check_data_image, _data_grid
+from photomancy.image import _check_data_image
 from photomancy.infer.likelihoods import MaskedLogLikelihood
 from photomancy.infer.terms import ForwardTerm
 
-__all__ = ["DispersedForward", "dispersed_term"]
+__all__ = ["DispersedForward", "DispersedTerm"]
 
 
 class DispersedForward(eqx.Module):
@@ -26,18 +25,17 @@ class DispersedForward(eqx.Module):
 
     ``render(model)`` returns the expected counts, ``(ny, nx)`` or ``(1, ny, nx)``,
     from the model. The forward checks its shape against the frame it was built
-    from and reports the render's ``reads`` and ``check`` like any forward.
+    from and reports the render's ``reads``, so a ``Fit`` refuses to free a value
+    the render froze.
 
     Attributes:
         render: ``model -> expected electrons``, an ``eqx.Module`` so the arrays
             it holds stay leaves of the term.
         shape: Shape ``(1, ny, nx)`` of the measured frame.
-        layout: The static layout of the commanded event, or ``None``.
     """
 
     render: eqx.Module
     shape: tuple[int, int, int] = eqx.field(static=True)
-    layout: ObservationLayout | None = eqx.field(static=True, default=None)
 
     @property
     def reads(self) -> tuple[str, ...]:
@@ -73,11 +71,7 @@ class DispersedForward(eqx.Module):
         if image.quantity not in ELECTRON_COUNT_QUANTITIES:
             raise ValueError(f"the data holds {image.quantity!r}, not electrons")
         _check_data_image(image, None, what="DispersedForward")
-        return cls(
-            render,
-            tuple(image.data.shape),
-            ObservationLayout.of(data.exposure),
-        )
+        return cls(render, tuple(image.data.shape))
 
     def __call__(self, model) -> jnp.ndarray:
         """Return the expected counts at ``model``, shape ``(1, ny, nx)``.
@@ -98,53 +92,37 @@ class DispersedForward(eqx.Module):
             )
         return counts.reshape(self.shape)
 
-    def image(self, model, grid) -> Image:
-        """Return the prediction as a named electron ``Image`` on ``grid``.
+
+class DispersedTerm(ForwardTerm):
+    """The likelihood of a dispersed frame with the variance the data states.
+
+    A :class:`ForwardTerm` of a :class:`DispersedForward` and a
+    :class:`MaskedLogLikelihood` over the usable pixels of the data.
+    """
+
+    @classmethod
+    def from_exposure_data(
+        cls,
+        data: ExposureData,
+        render: eqx.Module,
+        *,
+        kind: str = "gaussian",
+        shape_param: float | None = None,
+    ) -> Self:
+        """Build the term that scores a dispersed frame with its stated variance.
 
         Args:
-            model: The model PyTree the render reads.
-            grid: The detector grid of the data.
+            data: Measured dispersed frame with a variance, shape ``(1, ny, nx)``.
+            render: Module mapping the model to the expected electron counts.
+            kind: Density, as for ``MaskedLogLikelihood.from_exposure_data``.
+            shape_param: Shape of the robust densities, as there.
 
         Returns:
-            The prediction with axes ``("band",)`` and an integral measure.
+            The term over the usable pixels of ``data``.
         """
-        return Image(
-            self(model), _data_grid(grid), ("band",), Measure.integral(), "electrons"
+        return cls(
+            DispersedForward.from_exposure_data(data, render),
+            MaskedLogLikelihood.from_exposure_data(
+                data, kind=kind, shape_param=shape_param
+            ),
         )
-
-    def check(self, model) -> None:
-        """Run the render's ``check`` at a concrete ``model`` when it has one.
-
-        Args:
-            model: The concrete model PyTree.
-        """
-        check = getattr(self.render, "check", None)
-        if check is not None:
-            check(model)
-
-
-def dispersed_term(
-    data: ExposureData,
-    render: eqx.Module,
-    *,
-    kind: str = "gaussian",
-    shape_param: float | None = None,
-) -> ForwardTerm:
-    """Return the term that scores a dispersed frame with its stated variance.
-
-    Args:
-        data: Measured dispersed frame with a variance, shape ``(1, ny, nx)``.
-        render: Module mapping the model to the expected electron counts.
-        kind: Density, as for ``MaskedLogLikelihood.from_exposure_data``.
-        shape_param: Shape of the robust densities, as there.
-
-    Returns:
-        ``ForwardTerm(DispersedForward, MaskedLogLikelihood)`` over the usable
-        pixels of ``data``.
-    """
-    return ForwardTerm(
-        DispersedForward.from_exposure_data(data, render),
-        MaskedLogLikelihood.from_exposure_data(
-            data, kind=kind, shape_param=shape_param
-        ),
-    )

@@ -7,3 +7,4 @@ yippy @ git+https://github.com/HabitableWorldsObservatory/yippy@6c6a6a03903d9ffc
 skyscapes @ git+https://github.com/CoreySpohn/skyscapes@822f1888d75e5c2a4bcb7e95c7ae899c03dde184
 physicaloptix @ git+https://github.com/CoreySpohn/physicaloptix@f0d6067c722e82d9391d3bc600aeedd3741a866b
 coronagraphoto @ git+https://github.com/CoreySpohn/coronagraphoto@bb7df0aa2231cddaed3afd604b1ea9b77061898a
+coronachrome @ git+https://github.com/CoreySpohn/coronachrome@74764ab73333b98d8e5f20b46fd7ebd16f548472

@@ -16,6 +16,7 @@ self-version constraint on shallow VCS checkouts.
 | Dependency | Declared floor | Resolved version | Groups |
 | --- | --- | --- | --- |
 | blackjax | >=1.6 | 1.6 | blackjax, samplers, docs, test |
+| coronachrome | >=2.0.0 | not run at the floor (unreleased; sibling pin) | test |
 | coronagraphoto | >=7.0.0 | not run at the floor (unreleased; sibling pin) | runtime |
 | equinox | >=0.13.2 | 0.13.2 | runtime |
 | eyepiece | >=0.1.0 | 0.16.1.dev25+gc7a4bea5a | docs, test, viz |
@@ -57,7 +58,7 @@ self-version constraint on shallow VCS checkouts.
 | tfp-nightly | >=0.26.0.dev20260621 | 0.26.0.dev20260621 | test |
 | yippy | >=4.0.0 | not run at the floor (unreleased; sibling pin) | docs, test |
 
-The sibling floors for coronagraphoto, hwoutils, optixstuff, orbix, skyscapes and yippy name the
+The sibling floors for coronachrome, coronagraphoto, hwoutils, optixstuff, orbix, skyscapes and yippy name the
 next releases of those libraries; until they are on PyPI the lowest-direct job installs the
 branches listed in `.github/sibling-pins.txt` in their place. Delete a pin once its release is
 published.

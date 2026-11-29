@@ -28,6 +28,7 @@ RELEASE_FLOORS = {
     "optixstuff": Version("8.0.0"),  # Observatory, Exposure and SpectralSampling
     "yippy": Version("5.0.0"),  # coronagraph pupil objects
     "physicaloptix": Version("5.0.0"),  # PathCoronagraph tests, test extra only
+    "coronachrome": Version("2.0.0"),  # lenslet IFS forward, test extra only
 }
 
 
