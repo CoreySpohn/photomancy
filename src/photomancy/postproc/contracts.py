@@ -39,7 +39,8 @@ class _HostRolls(np.ndarray):
 
 jax.tree_util.register_pytree_node(
     _HostRolls,
-    lambda angles: ((), HostGrid(angles)),
+    # Flatten through a plain ndarray view: the subclass is itself a pytree node.
+    lambda angles: ((), HostGrid(np.asarray(angles))),
     lambda grid, _: grid.values.view(_HostRolls),
 )
 
