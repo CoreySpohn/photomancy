@@ -27,7 +27,7 @@ def _wide_leaf(x):
     if eqx.is_inexact_array(x):
         return x.astype(
             jnp.complex128 if jnp.iscomplexobj(x) else jnp.float64
-        )  # precision-ok: custom likelihood residuals use float64 and complex128
+        )  # precision-ok: PREC-3 float64-only, after require_float64
     return x
 
 
