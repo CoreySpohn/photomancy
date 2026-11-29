@@ -14,6 +14,7 @@ import jax.numpy as jnp
 from hwoutils.constants import Rearth2AU
 from hwoutils.conversions import contrast_to_delta_mag, delta_mag_to_contrast
 from hwoutils.interpolation import interp_linear
+from hwoutils.leaves import as_float_leaf
 from hwoutils.model_paths import resolve
 from hwoutils.numerics import COARSEST
 from hwoutils.precision import require_float64
@@ -79,12 +80,12 @@ class DMagData(eqx.Module):
         snr_thresh: SNR detection threshold (static). Default 5.0.
     """
 
-    time_d: jnp.ndarray
-    sep_grid: jnp.ndarray
-    dmag0_grid: jnp.ndarray
+    time_d: jnp.ndarray = eqx.field(converter=as_float_leaf)
+    sep_grid: jnp.ndarray = eqx.field(converter=as_float_leaf)
+    dmag0_grid: jnp.ndarray = eqx.field(converter=as_float_leaf)
     is_detected: jnp.ndarray
-    dmag_obs: jnp.ndarray
-    dmag_err: jnp.ndarray
+    dmag_obs: jnp.ndarray = eqx.field(converter=as_float_leaf)
+    dmag_err: jnp.ndarray = eqx.field(converter=as_float_leaf)
     valid: jnp.ndarray
     snr_thresh: float = eqx.field(static=True, default=5.0)
 
@@ -292,9 +293,9 @@ class PhotometryData(eqx.Module):
         valid: True for real rows, False for padding.
     """
 
-    time_d: jnp.ndarray
-    contrast: jnp.ndarray
-    contrast_err: jnp.ndarray
+    time_d: jnp.ndarray = eqx.field(converter=as_float_leaf)
+    contrast: jnp.ndarray = eqx.field(converter=as_float_leaf)
+    contrast_err: jnp.ndarray = eqx.field(converter=as_float_leaf)
     band_id: jnp.ndarray
     planet: jnp.ndarray
     is_upper_limit: jnp.ndarray

@@ -5,6 +5,7 @@ from abc import abstractmethod
 
 import equinox as eqx
 import jax
+from hwoutils.leaves import as_float_leaf
 
 
 def import_extra(module, extra):
@@ -54,8 +55,8 @@ class BackendDraws(eqx.Module):
 
     samples: dict
     log_weights: jax.Array
-    log_evidence: jax.Array
-    log_evidence_se: jax.Array
+    log_evidence: jax.Array = eqx.field(converter=as_float_leaf)
+    log_evidence_se: jax.Array = eqx.field(converter=as_float_leaf)
     info: eqx.Module | None
     kind: str = eqx.field(static=True)
     log_target: jax.Array | None = None

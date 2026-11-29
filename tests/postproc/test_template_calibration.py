@@ -14,6 +14,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from hwoutils.leaves import as_float_leaf
 
 from photomancy.postproc import (
     AnnulusSampler,
@@ -243,8 +244,8 @@ class _RadiusDependentProvider(AbstractTemplateProvider):
         """
         self.center_yx = jnp.asarray(center_yx)
         self.stamp_size = int(stamp_size)
-        self.base_sigma = base_sigma
-        self.sigma_per_pixel = sigma_per_pixel
+        self.base_sigma = as_float_leaf(base_sigma)
+        self.sigma_per_pixel = as_float_leaf(sigma_per_pixel)
 
     def __call__(self, position_yx: jnp.ndarray) -> jnp.ndarray:
         """Peak-normalized Gaussian stamp; sigma grows with the query radius."""

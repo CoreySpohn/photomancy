@@ -15,6 +15,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.leaves import as_float_leaf
 from hwoutils.precision import PrecisionError
 from jax.flatten_util import ravel_pytree
 from priorities import Normal, Uniform
@@ -81,7 +82,7 @@ def _radius_model():
 class _Gauss(AbstractTerm):
     """Unnormalized Gaussian likelihood of the planet radius, centered at ``center``."""
 
-    center: jax.Array
+    center: jax.Array = eqx.field(converter=as_float_leaf)
     reads = ()
 
     def __call__(self, model):
@@ -139,7 +140,12 @@ class _Float32Backend(AbstractBackend):
             lambda a: a.astype(jnp.float32), fit.sample_prior(key, (2,))
         )
         return BackendDraws(
-            samples, jnp.zeros(2), jnp.nan, jnp.nan, None, "monte_carlo"
+            samples,
+            jnp.zeros(2, jnp.float32),
+            jnp.float32(jnp.nan),
+            jnp.float32(jnp.nan),
+            None,
+            "monte_carlo",
         )
 
 

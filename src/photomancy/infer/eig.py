@@ -531,11 +531,11 @@ class LinearizedEIG(eqx.Module):
         detectability: Each mode's reporting probability, ``(N, K)``.
     """
 
-    total: jax.Array
-    geometric: jax.Array
-    alias: jax.Array
-    predictions: jax.Array
-    detectability: jax.Array
+    total: jax.Array = eqx.field(converter=as_float_leaf)
+    geometric: jax.Array = eqx.field(converter=as_float_leaf)
+    alias: jax.Array = eqx.field(converter=as_float_leaf)
+    predictions: jax.Array = eqx.field(converter=as_float_leaf)
+    detectability: jax.Array = eqx.field(converter=as_float_leaf)
 
 
 def eig_linearized(

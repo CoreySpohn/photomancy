@@ -9,9 +9,11 @@ a valid probability vector and every operation on them keeps its meaning. The er
 judged by refining the axes, not by a standard error.
 """
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from hwoutils.leaves import as_float_leaf
 
 from photomancy.infer._precision import _as_wide
 from photomancy.infer.backends._flat import draw_template
@@ -52,6 +54,13 @@ def gauss_legendre_rule(low, high, n):
     return jnp.asarray(low + half * (x + 1.0)), jnp.asarray(half * w)
 
 
+def _axes_leaves(axes):
+    """Make every node and weight array a working-precision leaf."""
+    return {
+        name: tuple(as_float_leaf(x) for x in pair) for name, pair in dict(axes).items()
+    }
+
+
 class Grid(AbstractBackend):
     """Quadrature on the product of per-axis rules, in the stored coordinates.
 
@@ -71,7 +80,7 @@ class Grid(AbstractBackend):
         axes: ``{name: (nodes, weights)}``, one entry per scalar degree of freedom.
     """
 
-    axes: dict
+    axes: dict = eqx.field(converter=_axes_leaves)
 
     def _run(self, fit, key, *, batch_size=None):
         """Evaluate the density on the product grid."""

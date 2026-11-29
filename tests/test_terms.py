@@ -1032,7 +1032,7 @@ def test_narrow_bivariate_measurement_density(kind):
     covariance = np.array([[sx**2, rho * sx * sy], [rho * sx * sy, sy**2]])
     if kind == "pma":
         data = replace(
-            ProperMotionAnomalyData.zeros(),
+            canonical(ProperMotionAnomalyData.zeros(), precision="float32"),
             pm_anomaly=observed,
             pm_anomaly_cov=jnp.asarray(covariance, jnp.float32),
             valid=jnp.array(True),
@@ -1040,7 +1040,7 @@ def test_narrow_bivariate_measurement_density(kind):
         value = loglike_pm_anomaly(predicted, data)
     else:
         data = replace(
-            AstrometryData.zeros(1),
+            canonical(AstrometryData.zeros(1), precision="float32"),
             east_arcsec=observed[:1],
             north_arcsec=observed[1:],
             east_err_arcsec=jnp.array([sx], jnp.float32),
@@ -1121,7 +1121,7 @@ def test_narrow_magnitude_measurement_density(detected):
     """
     small = 2.0**-25
     data = replace(
-        DMagData.zeros(1),
+        canonical(DMagData.zeros(1), precision="float32"),
         sep_grid=jnp.array([[0.0, 2.0]], jnp.float32),
         dmag0_grid=jnp.array([[-small, 1.0]], jnp.float32),
         dmag_obs=jnp.array([-small], jnp.float32),

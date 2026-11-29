@@ -6,6 +6,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from hwoutils.epoch import Epoch
+from hwoutils.leaves import as_float_leaf
 from hwoutils.testing import ulps
 from optixstuff.spectral import Band, Quadrature, Resolution, Transmission
 from scipy.special import ndtr
@@ -43,7 +44,7 @@ class _Scene(eqx.Module):
 
 class _ExtraVariance(AbstractReportPredictor):
     base: PrecomputedReportPredictor
-    extra: jax.Array
+    extra: jax.Array = eqx.field(converter=as_float_leaf)
 
     def __call__(self, model, rows):
         prediction = self.base(model, rows)
@@ -105,8 +106,8 @@ def test_normalization(dtype):
         prediction = ReportPrediction(
             jnp.array(counts, dtype),
             jnp.array(variance, dtype),
-            jnp.array(0.0),
-            jnp.array(0.0),
+            jnp.array(0.0, dtype),
+            jnp.array(0.0, dtype),
         )
         assert prediction.counts.dtype == dtype
         density = np.exp(rule.log_counts_density(counts + s * z, limit, prediction)) * s

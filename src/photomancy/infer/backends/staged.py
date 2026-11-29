@@ -25,7 +25,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
-from hwoutils.leaves import canonical
+from hwoutils.leaves import as_float_leaf, canonical
 from hwoutils.numerics import roundoff
 from hwoutils.precision import require_float64
 
@@ -166,6 +166,11 @@ def rescaled_transform(transform, scale):
     return optax.GradientTransformationExtraArgs(init, update)
 
 
+def _leaves_or_none(tree):
+    """Make every numeric leaf of a tree a working-precision leaf."""
+    return None if tree is None else jax.tree.map(as_float_leaf, tree)
+
+
 class EarlyStopping(eqx.Module):
     """End a stage when the objective stops improving.
 
@@ -193,11 +198,11 @@ class EarlyStopping(eqx.Module):
             (the scale a ``rescaled_transform`` solver divides by).
     """
 
-    patience: int
-    min_delta: float = 0.0
-    check_every: int = 10
+    patience: int = eqx.field(static=True)
+    min_delta: float = eqx.field(static=True, default=0.0)
+    check_every: int = eqx.field(static=True, default=10)
     grad_tol: float | None = eqx.field(static=True, default=None)
-    grad_scale: Any = None
+    grad_scale: Any = eqx.field(default=None, converter=_leaves_or_none)
 
     def __check_init__(self):
         """Validate the counts and the gradient gate."""
@@ -248,10 +253,10 @@ class MAPStage(eqx.Module):
             ``prepare`` or ``fit``. Excludes ``fit`` on the same stage.
     """
 
-    n_steps: int
+    n_steps: int = eqx.field(static=True)
     groups: tuple[str, ...]
     fit: Any = None
-    objective_scale: float = 1.0
+    objective_scale: jax.Array = eqx.field(default=1.0, converter=as_float_leaf)
     closed_form: Callable | None = None
     transforms: dict | None = None
     early_stopping: EarlyStopping | None = None
@@ -314,11 +319,11 @@ class StageTrace(eqx.Module):
     start: int = eqx.field(static=True)
     n_steps: int = eqx.field(static=True)
     stopped_early: bool = eqx.field(static=True)
-    loss: np.ndarray
-    metrics: dict
+    loss: jax.Array = eqx.field(converter=as_float_leaf)
+    metrics: dict = eqx.field(converter=_leaves_or_none)
     failed: bool = eqx.field(static=True, default=False)
     regressed: bool = eqx.field(static=True, default=False)
-    final_loss: float = float("nan")
+    final_loss: jax.Array = eqx.field(default=float("nan"), converter=as_float_leaf)
 
 
 class StepRecord(eqx.Module):
@@ -336,13 +341,13 @@ class StepRecord(eqx.Module):
         metrics: ``{name: float}`` at ``params``.
     """
 
-    step: int
+    step: int = eqx.field(static=True)
     stage: MAPStage
-    stage_step: int
+    stage_step: int = eqx.field(static=True)
     params: Any
-    loss: float
+    loss: jax.Array = eqx.field(converter=as_float_leaf)
     aux: Any
-    metrics: dict
+    metrics: dict = eqx.field(converter=_leaves_or_none)
 
 
 class MAPResult(eqx.Module):
@@ -983,6 +988,11 @@ class MAPInfo(eqx.Module):
     scale_fallback_reason: str | None = eqx.field(static=True, default=None)
 
 
+def _init_leaves(init):
+    """Make the entries of a supplied draw working-precision leaves."""
+    return jax.tree.map(as_float_leaf, init) if isinstance(init, dict) else init
+
+
 class MAP(AbstractBackend):
     """Staged MAP fit of a ``Fit`` in unconstrained coordinates, one draw out.
 
@@ -1060,7 +1070,7 @@ class MAP(AbstractBackend):
     metrics: dict | None = None
     callback: Callable | None = None
     callback_every: int | Callable = eqx.field(static=True, default=1)
-    init: Posterior | dict | None = None
+    init: Posterior | dict | None = eqx.field(default=None, converter=_init_leaves)
     scale: bool = eqx.field(static=True, default=True)
 
     def _start(self, fit, key):

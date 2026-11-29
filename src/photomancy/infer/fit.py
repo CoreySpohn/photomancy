@@ -398,11 +398,11 @@ class LeafProposal(eqx.Module):
     """
 
     path: str = eqx.field(static=True)
-    mean: jax.Array
-    sd: jax.Array
-    log_pi: jax.Array
-    low: jax.Array
-    high: jax.Array
+    mean: jax.Array = eqx.field(converter=as_float_leaf)
+    sd: jax.Array = eqx.field(converter=as_float_leaf)
+    log_pi: jax.Array = eqx.field(converter=as_float_leaf)
+    low: jax.Array = eqx.field(converter=as_float_leaf)
+    high: jax.Array = eqx.field(converter=as_float_leaf)
 
     def sample(self, key, low, high, *, widen, uniform):
         """One draw of ``ln(leaf)`` from the widened record: ``(ln_leaf, log_q)``.

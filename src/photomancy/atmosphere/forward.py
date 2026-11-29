@@ -9,6 +9,7 @@ both expose ``contrast_cube`` -- so swapping the strategy never touches the fit.
 
 import equinox as eqx
 import jax.numpy as jnp
+from hwoutils.leaves import as_float_leaf
 
 __all__ = ["contrast_forward"]
 
@@ -23,10 +24,10 @@ class _ContrastForward(eqx.Module):
         Rp_Rearth: Planet radii in Earth radii, shape ``(K,)``.
     """
 
-    phase_angle_rad: jnp.ndarray
-    dist_AU: jnp.ndarray
-    wavelengths_nm: jnp.ndarray
-    Rp_Rearth: jnp.ndarray
+    phase_angle_rad: jnp.ndarray = eqx.field(converter=as_float_leaf)
+    dist_AU: jnp.ndarray = eqx.field(converter=as_float_leaf)
+    wavelengths_nm: jnp.ndarray = eqx.field(converter=as_float_leaf)
+    Rp_Rearth: jnp.ndarray = eqx.field(converter=as_float_leaf)
 
     def __call__(self, pm):
         return pm.contrast_cube(

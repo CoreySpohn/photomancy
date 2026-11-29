@@ -163,8 +163,7 @@ class _Covariance:
             norm = norm - linalg.log(linalg.diag(chol)).sum()
             factors = (w, chol)
         factors = (*factors, norm)
-        if device_dtype == np.float64:
-            factors = tuple(jnp.asarray(f) for f in factors)
+        factors = tuple(jnp.asarray(f, device_dtype) for f in factors)
         object.__setattr__(self, "inference", factors)
         object.__setattr__(
             self, "detection", tuple(jnp.asarray(f, self.sigma.dtype) for f in factors)

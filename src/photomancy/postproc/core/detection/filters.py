@@ -3,6 +3,7 @@
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from hwoutils.leaves import as_float_leaf
 from hwoutils.map_coordinates import map_coordinates
 
 from photomancy.postproc.core.detection.base import AbstractFilter
@@ -357,7 +358,9 @@ class PSFTemplateFilter(AbstractFilter):
         """
         self.provider = provider
         self.order = order
-        self.noise_variance = noise_variance
+        self.noise_variance = (
+            None if noise_variance is None else as_float_leaf(noise_variance)
+        )
         self.template = template
 
     def bind(self, position_yx: jnp.ndarray) -> "PSFTemplateFilter":

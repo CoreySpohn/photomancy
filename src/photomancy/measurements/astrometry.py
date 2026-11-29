@@ -17,6 +17,7 @@ from typing import ClassVar, Self
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from hwoutils.leaves import as_float_leaf
 from hwoutils.model_paths import resolve
 from hwoutils.precision import require_float64
 from orbix.system import System, sky_design
@@ -64,12 +65,12 @@ class AstrometryData(eqx.Module):
         valid: Boolean validity mask. Shape ``(N,)``.
     """
 
-    time_d: jnp.ndarray
-    east_arcsec: jnp.ndarray
-    north_arcsec: jnp.ndarray
-    east_err_arcsec: jnp.ndarray
-    north_err_arcsec: jnp.ndarray
-    corr: jnp.ndarray
+    time_d: jnp.ndarray = eqx.field(converter=as_float_leaf)
+    east_arcsec: jnp.ndarray = eqx.field(converter=as_float_leaf)
+    north_arcsec: jnp.ndarray = eqx.field(converter=as_float_leaf)
+    east_err_arcsec: jnp.ndarray = eqx.field(converter=as_float_leaf)
+    north_err_arcsec: jnp.ndarray = eqx.field(converter=as_float_leaf)
+    corr: jnp.ndarray = eqx.field(converter=as_float_leaf)
     planet: jnp.ndarray
     valid: jnp.ndarray
 

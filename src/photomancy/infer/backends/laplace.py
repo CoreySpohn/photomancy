@@ -13,6 +13,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import optax
+from hwoutils.leaves import as_float_leaf
 from jax.flatten_util import ravel_pytree
 
 from photomancy.infer._scale import information_scale
@@ -24,6 +25,7 @@ from photomancy.infer.backends.staged import (
     STOP_CHECK_EVERY,
     STOP_MIN_DELTA,
     STOP_PATIENCE,
+    _init_leaves,
     default_stage,
 )
 from photomancy.infer.fit import observed_hessian
@@ -289,10 +291,10 @@ class Laplace(AbstractBackend):
     n_draws: int = eqx.field(static=True, default=2000)
     n_modes: int = eqx.field(static=True, default=1)
     n_steps: int = eqx.field(static=True, default=100)
-    min_eigenvalue: float = 0.03
-    max_decrement: float = 1.0
+    min_eigenvalue: jax.Array = eqx.field(default=0.03, converter=as_float_leaf)
+    max_decrement: jax.Array = eqx.field(default=1.0, converter=as_float_leaf)
     merge_distance: float = eqx.field(static=True, default=1.0)
-    init: Posterior | dict | None = None
+    init: Posterior | dict | None = eqx.field(default=None, converter=_init_leaves)
 
     @eqx.filter_jit
     def _run(self, fit, key, *, batch_size=None):

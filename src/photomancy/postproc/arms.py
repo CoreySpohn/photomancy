@@ -13,6 +13,7 @@ import abc
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from hwoutils.leaves import as_float_leaf
 
 from photomancy.postproc.contracts import DetectionStats, FrameSet
 from photomancy.postproc.core.detection import (
@@ -81,7 +82,7 @@ class MawetArm(AbstractDetectionArm):
     sharpness: float = eqx.field(static=True)
     fast: bool = eqx.field(static=True)
     max_apertures: int = eqx.field(static=True)
-    exclusion_buffer: float
+    exclusion_buffer: jax.Array = eqx.field(converter=as_float_leaf)
     aperture_fwhm: float = eqx.field(static=True)
 
     def __init__(
@@ -208,8 +209,8 @@ class MatchedFilterArm(AbstractDetectionArm):
     """
 
     provider: AbstractTemplateProvider
-    aperture_fwhm: float
-    exclusion_buffer: float
+    aperture_fwhm: jax.Array = eqx.field(converter=as_float_leaf)
+    exclusion_buffer: jax.Array = eqx.field(converter=as_float_leaf)
     order: int = eqx.field(static=True)
     max_apertures: int = eqx.field(static=True)
     whiten: bool = eqx.field(static=True)

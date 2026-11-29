@@ -119,7 +119,7 @@ def test_support_swap_widens_legacy_coordinates_before_the_jacobian():
     """
     model = _Written(jnp.ones(()), jnp.zeros(()), jnp.zeros(()))
     fit = Fit(model, {"a": _ExponentialBlock(1)})
-    samples = {"a": {"u": jnp.asarray([100.0], jnp.float32)}}
+    samples = {"a": {"u": jnp.asarray([100.0])}}
     assert fit.check_draws(samples) == (1,)
     cloud = Posterior(
         samples=samples,
@@ -130,6 +130,10 @@ def test_support_swap_widens_legacy_coordinates_before_the_jacobian():
         fit=fit,
         info=None,
         kind="quadrature",
+    )
+    # A stored cloud of the legacy layout: float32 coordinates beside float64 weights.
+    cloud = eqx.tree_at(
+        lambda c: c.samples["a"]["u"], cloud, jnp.asarray([100.0], jnp.float32)
     )
     swapped = cloud.with_priors(
         {"a": _ExponentialBlock(2)}, min_n_eff=None, max_khat=None

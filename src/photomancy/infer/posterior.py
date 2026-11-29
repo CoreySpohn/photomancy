@@ -33,6 +33,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.blocks import AbstractBlock
+from hwoutils.leaves import as_float_leaf
 from hwoutils.precision import PrecisionError
 from jax.flatten_util import ravel_pytree
 from priorities import AbstractDistribution, Mixture, MultivariateNormal
@@ -386,10 +387,10 @@ class Posterior(eqx.Module):
     """
 
     samples: dict
-    log_weights: jax.Array
-    log_target: jax.Array
-    log_evidence: jax.Array
-    log_evidence_se: jax.Array
+    log_weights: jax.Array = eqx.field(converter=as_float_leaf)
+    log_target: jax.Array = eqx.field(converter=as_float_leaf)
+    log_evidence: jax.Array = eqx.field(converter=as_float_leaf)
+    log_evidence_se: jax.Array = eqx.field(converter=as_float_leaf)
     fit: Fit
     info: eqx.Module | None
     kind: str = eqx.field(static=True)

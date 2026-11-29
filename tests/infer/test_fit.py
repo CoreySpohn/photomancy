@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 from hwoutils.blocks import AbstractBlock
 from hwoutils.constants import GM_SUN_AU3_PER_D2, Mearth2kg, Msun2kg, Rearth2AU
+from hwoutils.leaves import as_float_leaf
 from hwoutils.model_paths import resolve
 from hwoutils.precision import PrecisionError
 from hwoutils.testing import ulps
@@ -464,7 +465,7 @@ class _ReadsNothing(AbstractTerm):
 class _RadiusReading(AbstractTerm):
     """A caller-defined Gaussian reading of the planet radius, holding its own value."""
 
-    observed: jax.Array
+    observed: jax.Array = eqx.field(converter=as_float_leaf)
     reads = ()
 
     def __call__(self, model):
