@@ -8,6 +8,7 @@ and the term live here and not under ``photomancy.orbit``. Each term is an
 
 from photomancy.measurements.astrometry import (
     AstrometryData,
+    FieldAstrometryTerm,
     RelativeAstrometryTerm,
     StellarAstrometryTerm,
     loglike_relative_astrom,
@@ -51,6 +52,7 @@ __all__ = [
     "CountRateTable",
     "DMagData",
     "DMagTerm",
+    "FieldAstrometryTerm",
     "PhotometryData",
     "PhotometryTerm",
     "PrecomputedReportPredictor",
