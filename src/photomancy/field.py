@@ -10,11 +10,13 @@ put on the sky except for the host's own motion. It returns their evidences and 
 Bayes factor.
 """
 
+import numbers
 from typing import NamedTuple
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 import priorities
 from hwoutils.blocks import AbstractBlock
 from hwoutils.conversions import photons_per_nm_per_m2_to_jy
@@ -24,6 +26,7 @@ from orbix.system import SkyPositionBlock
 from priorities import AbstractDistribution, Normal
 
 from photomancy.infer import Fit, Laplace, run
+from photomancy.infer.posterior import Posterior
 
 __all__ = ["BoundBackgroundResult", "FieldSourceBlock", "bound_vs_background"]
 
@@ -66,7 +69,9 @@ class FieldSourceBlock(AbstractBlock):
     east_arcsec: AbstractDistribution
     north_arcsec: AbstractDistribution
     flux: AbstractDistribution
-    slots: tuple[int, ...] = eqx.field(static=True, converter=tuple)
+    slots: tuple[int, ...] = eqx.field(
+        static=True, converter=lambda v: tuple(int(k) for k in v)
+    )
     field: str = eqx.field(static=True)
     flux_unit: str = eqx.field(static=True, default="scale")
     reference_nm: float = eqx.field(static=True, default=0.0)
@@ -75,7 +80,7 @@ class FieldSourceBlock(AbstractBlock):
         """Validate the slots, the flux unit and the shape of each law."""
         if not self.slots or len(set(self.slots)) != len(self.slots):
             raise ValueError(f"slots must be a nonempty set of indices: {self.slots}")
-        if any(not isinstance(k, int) or k < 0 for k in self.slots):
+        if any(not isinstance(k, numbers.Integral) or k < 0 for k in self.slots):
             raise ValueError(f"slots must be nonnegative integers: {self.slots}")
         if self.flux_unit not in _FLUX_UNITS:
             raise ValueError(f"flux_unit must be one of {_FLUX_UNITS}")
@@ -126,6 +131,7 @@ class FieldSourceBlock(AbstractBlock):
     @property
     def reads(self) -> tuple[str, ...]:
         """The held leaves it rewrites, and the spectrum for a ``"jy"`` flux."""
+        # The owned east leaf is readable as ``owns``, so it is not listed.
         held = self._paths[1:]
         if self.flux_unit == "jy":
             return (self._paths[1], join(self.field, "spectrum"))
@@ -140,11 +146,19 @@ class FieldSourceBlock(AbstractBlock):
         """Refuse a freed slot the model's field sources lack."""
         if any(is_traced(x) for x in jax.tree.leaves(model)):
             return
-        capacity = resolve(model, self.field).capacity
+        field = resolve(model, self.field)
+        capacity = field.capacity
         if max(self.slots) >= capacity:
             raise ValueError(
                 f"FieldSourceBlock frees slot {max(self.slots)} but "
                 f"{self.field!r} has {capacity} slots"
+            )
+        valid = np.asarray(field.valid)
+        padded = [k for k in self.slots if not valid[k]]
+        if padded:
+            raise ValueError(
+                f"FieldSourceBlock frees padded slot(s) {padded} of {self.field!r}: "
+                "a padded slot carries no light, so its likelihood is flat"
             )
 
     def _unit_jy(self, model) -> jax.Array:
@@ -313,26 +327,29 @@ class BoundBackgroundResult(NamedTuple):
     gate), which a hypothesis that fits badly is likely to do.
 
     Attributes:
-        log_evidence_bound: Laplace log evidence of the candidate as a host planet.
-        log_evidence_background: Laplace log evidence of the candidate as a field
-            source.
-        log_bayes_factor: ``log_evidence_bound - log_evidence_background``; positive
-            favors the bound planet, negative the background object.
-        importance_log_evidence_bound: Importance-corrected log evidence of the bound
-            fit, NaN when gated.
-        importance_log_evidence_background: Likewise for the background fit.
+        log_evidence_bound_given_orbit: Laplace log evidence of the candidate as a
+            host planet on the held orbit shape.
+        log_evidence_background_given_motion: Laplace log evidence of the candidate
+            as a field source with its own motion and parallax held.
+        log_bayes_factor_given_orbit: Bound minus background log evidence, both
+            conditional as named; positive favors the bound planet, negative the
+            background object.
+        importance_log_evidence_bound_given_orbit: Importance-corrected log evidence
+            of the bound fit, NaN when gated.
+        importance_log_evidence_background_given_motion: Likewise for the background
+            fit.
         posterior_bound: The :class:`~photomancy.infer.posterior.Posterior` of the
             bound fit.
         posterior_background: The posterior of the background fit.
     """
 
-    log_evidence_bound: jax.Array
-    log_evidence_background: jax.Array
-    log_bayes_factor: jax.Array
-    importance_log_evidence_bound: jax.Array
-    importance_log_evidence_background: jax.Array
-    posterior_bound: object
-    posterior_background: object
+    log_evidence_bound_given_orbit: jax.Array
+    log_evidence_background_given_motion: jax.Array
+    log_bayes_factor_given_orbit: jax.Array
+    importance_log_evidence_bound_given_orbit: jax.Array
+    importance_log_evidence_background_given_motion: jax.Array
+    posterior_bound: Posterior
+    posterior_background: Posterior
 
 
 def _laplace_evidence(posterior):
@@ -360,6 +377,22 @@ def _background_center(model, field, slot, scene_path, east, north, time_d):
     return jnp.stack([east, north]) - (shown - stored)
 
 
+def _mapped_name(block, name):
+    """The coordinate name of ``name`` in ``block``, with its ``mapped_`` prefix."""
+    return dict(
+        zip(
+            ("east_arcsec", "north_arcsec", "flux_scale"),
+            block.coordinate_names,
+            strict=True,
+        )
+    )[name]
+
+
+def _flux_start(block, model):
+    """The block's flux coordinate at the model's current amplitude."""
+    return block.inverse(model)[_mapped_name(block, "flux_scale")]
+
+
 def bound_vs_background(
     bound_model,
     background_model,
@@ -377,7 +410,12 @@ def bound_vs_background(
     n_draws=512,
     n_steps=200,
 ):
-    """Compare a bound planet with a background object over the same terms.
+    """Compare a bound planet, orbit shape held, with a background object, motion held.
+
+    Both evidences are conditional: the bound one on the planet orbit shape of
+    ``bound_model`` (not marginalized), the background one on the field source's own
+    proper motion, parallax and spectrum shape as the model holds them. A bound planet
+    whose true orbit differs from the held shape can read as background.
 
     Both hypotheses explain the same data with the same two position parameters and one
     amplitude, from one candidate position at ``time_d``:
@@ -493,19 +531,3 @@ def bound_vs_background(
         post_bound,
         post_background,
     )
-
-
-def _mapped_name(block, name):
-    """The coordinate name of ``name`` in ``block``, with its ``mapped_`` prefix."""
-    return dict(
-        zip(
-            ("east_arcsec", "north_arcsec", "flux_scale"),
-            block.coordinate_names,
-            strict=True,
-        )
-    )[name]
-
-
-def _flux_start(block, model):
-    """The block's flux coordinate at the model's current amplitude."""
-    return block.inverse(model)[_mapped_name(block, "flux_scale")]

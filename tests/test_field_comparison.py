@@ -26,7 +26,11 @@ from priorities import Normal, Uniform
 from skyscapes.physical_model import GridPhysicalModel
 from skyscapes.scene import FieldSources, FlatStar, Planet, Scene
 
-from photomancy.field import FieldSourceBlock, bound_vs_background
+from photomancy.field import (
+    FieldSourceBlock,
+    _background_center,
+    bound_vs_background,
+)
 from photomancy.image import ImageModel, ImageTerm
 from photomancy.infer import Fit
 from photomancy.measurements import AstrometryData, FieldAstrometryTerm
@@ -44,7 +48,9 @@ MARGIN = 100.0
 N_FIELD = 64  # a field of view wide enough for a 0.1 arcsec yearly drift
 
 
-def _scene(*, planet_scale, field=None, host_pm=PM_HOST):
+def _scene(
+    *, planet_scale, field=None, host_pm=PM_HOST, a_au=0.8, e=0.0, i_deg=0.0, w_deg=0.0
+):
     """Star with one planet (circular, face-on, 0.8 AU) and optional field sources."""
     wl = jnp.array([400.0, 500.0, 600.0, 700.0])
     model = GridPhysicalModel(
@@ -61,11 +67,11 @@ def _scene(*, planet_scale, field=None, host_pm=PM_HOST):
         dec_deg=-20.0,
         pm_east_mas_per_yr=host_pm[0],
         pm_north_mas_per_yr=host_pm[1],
-        a_AU=jnp.array([0.8]),
-        e=0.0,
+        a_AU=jnp.array([a_au]),
+        e=e,
         W_rad=jnp.deg2rad(330.0),
-        i_rad=0.0,
-        w_rad=0.0,
+        i_rad=jnp.deg2rad(i_deg),
+        w_rad=jnp.deg2rad(w_deg),
         M0_rad=0.0,
         epoch_d=0.0,
         order=(0,),
@@ -142,13 +148,13 @@ def _terms(truth, observatory, exposures, key):
     return tuple(out)
 
 
-def _comparison(truth, *, background_pm=PM_HOST):
+def _comparison(truth, *, background_pm=PM_HOST, obs0=OBS0):
     """The log evidences of the two hypotheses on frames of ``truth``."""
     observatory = _observatory()
     exposures = [make_exposure(time_s=1.0e4, time_d=t) for t in (0.0, YEAR_D)]
     terms = _terms(truth, observatory, exposures, jax.random.key(7))
     bound = _model(_scene(planet_scale=0.8), observatory, exposures)
-    center = _stored_offset(OBS0)
+    center = _stored_offset(obs0)
     background = _model(
         _scene(
             planet_scale=0.0,
@@ -162,8 +168,8 @@ def _comparison(truth, *, background_pm=PM_HOST):
         bound,
         background,
         terms,
-        east_arcsec=OBS0[0],
-        north_arcsec=OBS0[1],
+        east_arcsec=obs0[0],
+        north_arcsec=obs0[1],
         position_sigma_arcsec=0.005,
         flux=Uniform(0.1, 10.0),
     )
@@ -195,8 +201,8 @@ def test_background_star_is_preferred_over_a_bound_planet(background_case):
     the two predictions differ by 40 point-spread widths.
     """
     result = background_case
-    assert float(result.log_bayes_factor) < -MARGIN
-    assert np.isfinite(float(result.log_evidence_background))
+    assert float(result.log_bayes_factor_given_orbit) < -MARGIN
+    assert np.isfinite(float(result.log_evidence_background_given_motion))
 
 
 @pytest.mark.medium(reason="shares the four fits of the other cases")
@@ -209,8 +215,8 @@ def test_bound_planet_is_preferred_over_a_background_object(bound_case):
     nats; the realized value is about +1700.
     """
     result = bound_case
-    assert float(result.log_bayes_factor) > MARGIN
-    assert np.isfinite(float(result.log_evidence_bound))
+    assert float(result.log_bayes_factor_given_orbit) > MARGIN
+    assert np.isfinite(float(result.log_evidence_bound_given_orbit))
 
 
 @pytest.mark.medium(reason="two more fits with the host motion dropped from H0")
@@ -231,10 +237,13 @@ def test_dropping_host_motion_from_the_background_model_erases_the_preference(
     truth = _scene(planet_scale=0.0, field=_field([center[0]], [center[1]]))
     correct = background_case
     mutant = _comparison(truth, background_pm=(0.0, 0.0))
-    drop = float(correct.log_evidence_background - mutant.log_evidence_background)
+    drop = float(
+        correct.log_evidence_background_given_motion
+        - mutant.log_evidence_background_given_motion
+    )
     assert drop > 1000.0
-    assert abs(float(mutant.log_bayes_factor)) < 0.1 * abs(
-        float(correct.log_bayes_factor)
+    assert abs(float(mutant.log_bayes_factor_given_orbit)) < 0.1 * abs(
+        float(correct.log_bayes_factor_given_orbit)
     )
 
 
@@ -419,3 +428,134 @@ def test_field_astrometry_term_matches_a_hand_computed_gaussian():
         )
     term.check(scene)
     assert float(term(scene)) == pytest.approx(expected, abs=1e-3)
+
+
+def test_block_refuses_a_padded_slot():
+    """Fails if a padded (invalid) slot can be freed, which gives a flat likelihood."""
+    field = _field([0.03], [0.01], capacity=3)
+    scene = _scene(planet_scale=0.0, field=field)
+    block = FieldSourceBlock(
+        Normal(0.0, 1.0), Normal(0.0, 1.0), Uniform(0.1, 10.0), (1,), "field_sources"
+    )
+    with pytest.raises(ValueError, match="padded slot"):
+        block.inverse(scene)
+    numpy_slots = FieldSourceBlock(
+        Normal(0.0, 1.0),
+        Normal(0.0, 1.0),
+        Uniform(0.1, 10.0),
+        (np.int64(0),),
+        "field_sources",
+    )
+    assert numpy_slots.slots == (0,)
+    numpy_slots.inverse(scene)
+
+
+def _astrometry_data(slots, valid):
+    n = len(slots)
+    return AstrometryData(
+        time_d=jnp.zeros(n),
+        east_arcsec=jnp.zeros(n),
+        north_arcsec=jnp.zeros(n),
+        east_err_arcsec=jnp.full(n, 1e-3),
+        north_err_arcsec=jnp.full(n, 1e-3),
+        corr=jnp.zeros(n),
+        planet=jnp.asarray(slots),
+        valid=jnp.asarray(valid),
+    )
+
+
+@pytest.mark.parametrize(
+    ("slots", "valid", "field", "match"),
+    [
+        ([2], [True], True, "slot"),
+        ([-1], [True], True, "slot"),
+        ([1], [True], True, "padded"),
+        ([0], [True], False, "no field sources"),
+    ],
+)
+def test_field_astrometry_term_refuses_bad_slots_and_scenes(slots, valid, field, match):
+    """Fails if a bad slot or a scene without field sources is accepted.
+
+    Truth: the scene has capacity 2 with slot 0 real and slot 1 padded; each case must
+    raise ValueError from ``check``. No tolerance.
+    """
+    scene = _scene(
+        planet_scale=0.0, field=_field([0.03], [0.01], capacity=2) if field else None
+    )
+    term = FieldAstrometryTerm(_astrometry_data(slots, valid), scene_path="")
+    with pytest.raises(ValueError, match=match):
+        term.check(scene)
+
+
+def test_field_astrometry_term_draw_and_predict_shapes():
+    """Fails if predict is not (2, T) or draw changes the epochs or the shape.
+
+    Truth: three valid rows on slot 0 give a (2, 3) prediction; the drawn term keeps
+    the data epochs and slot indices and moves the offsets (draw is stochastic, so
+    only the invariants are compared, with no tolerance).
+    """
+    scene = _scene(planet_scale=0.0, field=_field([0.03], [0.01], capacity=2))
+    term = FieldAstrometryTerm(_astrometry_data([0, 0, 0], [True] * 3), scene_path="")
+    assert term.predict(scene).shape == (2, 3)
+    drawn = term.draw(jax.random.key(0), scene)
+    assert drawn.data.east_arcsec.shape == (3,)
+    assert np.array_equal(np.asarray(drawn.data.planet), np.zeros(3))
+    assert np.array_equal(np.asarray(drawn.data.time_d), np.zeros(3))
+    assert np.any(np.asarray(drawn.data.east_arcsec) != 0.0)
+
+
+def test_background_center_is_the_stored_offset_at_a_later_epoch():
+    """Fails if the H0 prior is centered on the observed offset, not the stored one.
+
+    Truth: a source with stored offset (0.01, -0.02) is observed at one year at
+    ``scene.field_offsets``; starting from a model that holds another stored offset,
+    the center for that observed position must return (0.01, -0.02) to 1e-12 (the
+    displacement does not depend on the stored value, so the subtraction is exact up
+    to rounding). The observed position differs from the stored one by more than
+    0.05 arcsec at one year, so the centered-on-observed mutant fails this at any
+    epoch, not only where the parallax shift at epoch zero is nonzero.
+    """
+    stored = np.array([0.01, -0.02])
+    truth = _scene(planet_scale=0.0, field=_field([stored[0]], [stored[1]]))
+    seen = np.asarray(truth.field_offsets(jnp.asarray(YEAR_D)))[:, 0, 0]
+    assert np.hypot(*(seen - stored)) > 0.05
+    model = _scene(planet_scale=0.0, field=_field([0.0], [0.0]))
+    center = _background_center(
+        _Wrap(model),
+        "scenes[0].field_sources",
+        0,
+        "scenes[0]",
+        seen[0],
+        seen[1],
+        YEAR_D,
+    )
+    assert np.allclose(np.asarray(center), stored, atol=1e-12)
+
+
+class _Wrap(eqx.Module):
+    """A model holding one scene at ``scenes[0]``."""
+
+    scenes: tuple
+
+    def __init__(self, scene):
+        self.scenes = (scene,)
+
+
+@pytest.mark.medium(reason="two more 64 x 64 two-epoch image fits with Hessians")
+def test_a_planet_off_the_held_orbit_shape_can_read_as_background():
+    """Documents that the bound evidence is conditional on the held orbit shape.
+
+    Truth: a planet on an eccentric (e = 0.5), inclined (45 deg) orbit of 0.9 AU whose
+    epoch-two position (-0.070, +0.012) arcsec lies 7 mas from the stationary-star
+    prediction (-0.077, +0.011). The bound hypothesis holds a circular face-on shape
+    (the similarity map keeps the shape and rescales the period with the radius, so a
+    pure period mismatch is not expressible: a circular face-on planet of period 1.0
+    yr is recovered as bound), so it misplaces the planet at epoch two and the
+    background object wins. Realized log Bayes factor about -1440; the stated bound
+    is -MARGIN. This is the behavior the held shape implies, not a verdict on the
+    planet.
+    """
+    truth = _scene(planet_scale=1.0, a_au=0.9, e=0.5, i_deg=45.0, w_deg=180.0)
+    obs0 = np.asarray(truth.positions(time_d=jnp.asarray([0.0])))[:, 0, 0]
+    result = _comparison(truth, obs0=tuple(obs0))
+    assert float(result.log_bayes_factor_given_orbit) < -MARGIN
