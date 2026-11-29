@@ -17,6 +17,7 @@ from typing import ClassVar, Self
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from hwoutils.model_paths import resolve
 from hwoutils.precision import require_float64
 from orbix.system import System, sky_design
@@ -28,7 +29,9 @@ from photomancy.infer.fit import (
     LinearGaussian,
 )
 from photomancy.measurements._observables import (
+    _check_indices,
     _check_planets,
+    _concrete,
     _relative_positions,
     _sky_positions,
     _stellar_reflex,
@@ -37,6 +40,7 @@ from photomancy.measurements._padding import _pad_1d, _valid_mask
 
 __all__ = [
     "AstrometryData",
+    "FieldAstrometryTerm",
     "RelativeAstrometryTerm",
     "StellarAstrometryTerm",
     "loglike_relative_astrom",
@@ -542,6 +546,120 @@ class StellarAstrometryTerm(AbstractTerm):
         Args:
             key: JAX random key.
             model: The model holding the system at ``system_path``.
+
+        Returns:
+            The term with east/north offsets drawn about the prediction, using the data
+            errors and correlation. Invalid rows are unchanged.
+        """
+        return _sample_radec(key, self, self.predict(model))
+
+
+class FieldAstrometryTerm(AbstractTerm):
+    """Score the host-relative offsets of field-source slots at several epochs.
+
+    The term reads a scene's ``field_offsets(time_d)``: the east and north offset of
+    each field source from the host star, which carries the host proper motion and
+    parallax, the source's own motion and the star's reflex. Each data row names a
+    slot of the scene's ``FieldSources`` in its ``planet`` entry; it is the same
+    bivariate Gaussian as :class:`RelativeAstrometryTerm`, so a bound planet and a
+    background object are scored by one kernel on the same records. Data ``time_d`` is
+    days from the scene epoch. Invalid rows are sanitized before prediction and
+    returned as zeros.
+
+    Attributes:
+        data: Relative astrometry in arcsec, with the field-source slot of each row in
+            ``planet``.
+        scene_path: Model path of the scene whose ``field_offsets(time_d)`` returns
+            shape ``(2, F, T)``; the empty path is the model itself.
+        forward_fields: Empty tuple because the term differentiates no stored fields.
+        reads: Model paths a held build cached. Empty: the term reads the model
+            directly.
+    """
+
+    data: AstrometryData
+    scene_path: str = eqx.field(static=True, default="")
+    forward_fields = ()
+    reads: ClassVar[tuple[str, ...]] = ()
+
+    def check(self, model) -> None:
+        """Require every valid row to name a real slot of the scene's field sources.
+
+        Args:
+            model: The model holding the scene at ``scene_path``, with concrete
+                values.
+
+        Raises:
+            ValueError: For a valid row whose slot is negative, at least the capacity,
+                or a padded slot.
+        """
+        field = resolve(model, self.scene_path).field_sources
+        if field is None:
+            raise ValueError("FieldAstrometryTerm: the scene has no field sources")
+        _check_indices(
+            self.data.planet,
+            self.data.valid,
+            field.capacity,
+            "FieldAstrometryTerm",
+            "slot",
+        )
+        if _concrete(self.data.planet, self.data.valid, field.valid):
+            rows = np.asarray(self.data.valid, bool)
+            slots = np.asarray(self.data.planet)[rows]
+            if not np.all(np.asarray(field.valid)[slots]):
+                raise ValueError(
+                    "FieldAstrometryTerm: a valid row names a padded (invalid) slot"
+                )
+
+    def _prediction_and_data(self, model):
+        valid = self.data.valid
+        data = AstrometryData(
+            time_d=jnp.where(valid, self.data.time_d, 0.0),
+            east_arcsec=jnp.where(valid, self.data.east_arcsec, 0.0),
+            north_arcsec=jnp.where(valid, self.data.north_arcsec, 0.0),
+            east_err_arcsec=jnp.where(valid, self.data.east_err_arcsec, 1.0),
+            north_err_arcsec=jnp.where(valid, self.data.north_err_arcsec, 1.0),
+            corr=jnp.where(valid, self.data.corr, 0.0),
+            planet=jnp.where(valid, self.data.planet, 0),
+            valid=valid,
+        )
+        scene = resolve(model, self.scene_path)
+        offsets = scene.field_offsets(data.time_d)
+        prediction = offsets[:, data.planet, jnp.arange(data.time_d.size)]
+        return jnp.where(valid[None, :], prediction, 0.0), data
+
+    def __call__(self, model):
+        """Return the scalar log-likelihood.
+
+        Args:
+            model: The model holding the scene at ``scene_path``.
+
+        Returns:
+            Scalar log-likelihood of the valid rows.
+
+        Raises:
+            PrecisionError: If float64 is unavailable.
+        """
+        require_float64("Field astrometry log likelihood")
+        prediction, data = self._prediction_and_data(model)
+        return loglike_relative_astrom(*prediction, data)
+
+    def predict(self, model):
+        """Return each row's field-source offset at its own epoch, ``(2, T)``.
+
+        Args:
+            model: The model holding the scene at ``scene_path``.
+
+        Returns:
+            East/north offsets (arcsec) from the host star, zero on invalid rows.
+        """
+        return self._prediction_and_data(model)[0]
+
+    def draw(self, key, model) -> Self:
+        """Copy with correlated Gaussian positions at the same epochs.
+
+        Args:
+            key: JAX random key.
+            model: The model holding the scene at ``scene_path``.
 
         Returns:
             The term with east/north offsets drawn about the prediction, using the data
