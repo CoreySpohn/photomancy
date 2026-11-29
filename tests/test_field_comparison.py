@@ -32,6 +32,7 @@ from photomancy.dispersed import DispersedTerm
 from photomancy.field import (
     FieldSourceBlock,
     _background_center,
+    _hypotheses,
     bound_vs_background,
 )
 from photomancy.image import ImageForward, ImageModel, ImageTerm
@@ -257,7 +258,10 @@ def bound_case(setting):
     return _comparison(terms, setting)
 
 
-@pytest.mark.medium(reason="two 64 x 64 two-epoch image fits with Hessians")
+@pytest.mark.slow(
+    reason="Laplace fits of both hypotheses: about 60 s of cold compile; the quick "
+    "tier holds the start-point form of this case"
+)
 def test_background_star_is_preferred_over_a_bound_planet(background_case):
     """Fails if a field star under host proper motion is not scored as background.
 
@@ -273,7 +277,10 @@ def test_background_star_is_preferred_over_a_bound_planet(background_case):
     assert np.isfinite(float(result.log_evidence_background_given_motion))
 
 
-@pytest.mark.medium(reason="two 64 x 64 two-epoch image fits with Hessians")
+@pytest.mark.slow(
+    reason="Laplace fits of both hypotheses: about 60 s of cold compile; the quick "
+    "tier holds the start-point form of this case"
+)
 def test_bound_planet_is_preferred_over_a_background_object(bound_case):
     """Fails if a planet on a short-period orbit is not scored as bound.
 
@@ -287,7 +294,10 @@ def test_bound_planet_is_preferred_over_a_background_object(bound_case):
     assert np.isfinite(float(result.log_evidence_bound_given_orbit))
 
 
-@pytest.mark.medium(reason="two more fits with the host motion dropped from H0")
+@pytest.mark.slow(
+    reason="Laplace fits of both hypotheses: about 60 s of cold compile; the quick "
+    "tier holds the start-point form of this case"
+)
 def test_dropping_host_motion_from_the_background_model_erases_the_preference(
     background_case, background_terms, setting
 ):
@@ -313,7 +323,10 @@ def test_dropping_host_motion_from_the_background_model_erases_the_preference(
     )
 
 
-@pytest.mark.medium(reason="two more fits on the field-star frames")
+@pytest.mark.slow(
+    reason="Laplace fits of both hypotheses: about 60 s of cold compile; the quick "
+    "tier holds the start-point form of this case"
+)
 def test_the_comparison_does_not_depend_on_how_the_models_normalize_spectra(
     background_case, background_terms, setting
 ):
@@ -345,6 +358,134 @@ def test_the_comparison_does_not_depend_on_how_the_models_normalize_spectra(
     ):
         assert float(getattr(rescaled, name)) == pytest.approx(
             float(getattr(background_case, name)), abs=0.05
+        ), name
+
+
+def _starts(
+    terms,
+    setting,
+    *,
+    background_pm=PM_HOST,
+    planet_contrast=PLANET_CONTRAST,
+    planet_scale=0.8,
+    field_flux=FIELD_FLUX,
+    field_scale=0.8,
+):
+    """The two fits of the comparison and their log likelihood and density at start.
+
+    The models are those of ``_comparison``; nothing is run.
+    """
+    observatory, exposures = setting
+    bound = _model(
+        _scene(planet_scale=planet_scale, contrast=planet_contrast),
+        observatory,
+        exposures,
+    )
+    center = _stored_offset(OBS0)
+    background = _model(
+        _scene(
+            planet_scale=0.0,
+            field=_field([center[0]], [center[1]], scale=field_scale, flux=field_flux),
+            host_pm=background_pm,
+        ),
+        observatory,
+        exposures,
+    )
+    fit_bound, start_bound, fit_background, start_background = _hypotheses(
+        bound,
+        background,
+        terms,
+        east_arcsec=OBS0[0],
+        north_arcsec=OBS0[1],
+        position_sigma_arcsec=0.005,
+        flux_jy=FLUX_LAW,
+        reference_nm=REFERENCE_NM,
+        time_d=0.0,
+        planet_group=0,
+        planet_row=0,
+        field_slot=0,
+        scene_path="scenes[0]",
+    )
+    return {
+        name: (
+            float(fit.log_likelihood(start)),
+            float(fit.log_density(start)),
+        )
+        for name, fit, start in (
+            ("bound", fit_bound, start_bound),
+            ("background", fit_background, start_background),
+        )
+    }
+
+
+@pytest.fixture(scope="module")
+def background_starts(background_terms, setting):
+    """Start-point scores of both hypotheses on the field-star frames."""
+    return _starts(background_terms, setting)
+
+
+def test_each_hypothesis_scores_its_own_frames_best_at_the_candidate(
+    background_starts, setting
+):
+    """Fails if the two fits of the comparison are built on the wrong tracks.
+
+    Truth: at the candidate position and the models' amplitudes (the starts of both
+    Laplace runs), the field-star frames are explained by the background fit and not
+    by the bound one, whose planet sits 0.27 arcsec from the star at the second
+    epoch, and the planet frames the other way round. Basis: MARGIN nats on the log
+    likelihood at the starts; the evidences of the slow form follow from the same
+    two tracks. The quick form of the two preference tests.
+    """
+    on_star = background_starts
+    assert on_star["background"][0] - on_star["bound"][0] > MARGIN
+    observatory, exposures = setting
+    planet_frames = _terms(
+        _scene(planet_scale=1.0), observatory, exposures, jax.random.key(7)
+    )
+    on_planet = _starts(planet_frames, setting)
+    assert on_planet["bound"][0] - on_planet["background"][0] > MARGIN
+
+
+def test_the_background_fit_moves_the_source_with_the_host_motion(
+    background_starts, background_terms, setting
+):
+    """Mutant: a background fit that forgets the host proper motion.
+
+    Truth: the field star moves (-0.1, +0.05) arcsec relative to the host over the
+    year; a background model with the host at rest predicts it where the first epoch
+    shows it, so its log likelihood at the start falls by more than 1000 nats (the
+    slow evidence form falls by about 1600). The quick form of the host-motion
+    mutant.
+    """
+    mutant = _starts(background_terms, setting, background_pm=(0.0, 0.0))
+    assert background_starts["background"][0] - mutant["background"][0] > 1000.0
+
+
+def test_the_fits_do_not_depend_on_how_the_models_normalize_spectra(
+    background_starts, background_terms, setting
+):
+    """Fails if the two hypotheses put the amplitude law on different scales.
+
+    Truth: with the planet's contrast table ten times higher and the field spectrum
+    seven times brighter, each at a ``flux_scale`` lowered to show the same light, the
+    fits on the common janskys amplitude are the same functions of the same
+    coordinates, so the log density at the starts is unchanged. Basis: mutation. A law
+    on the two ``flux_scale`` leaves changes the density by the log of the factors
+    (2.3 and 1.9 nats); 1e-6 nats is far above the rounding of the rescaled forward.
+    The quick form of the normalization test, on the density the evidence
+    integrates.
+    """
+    rescaled = _starts(
+        background_terms,
+        setting,
+        planet_contrast=10 * PLANET_CONTRAST,
+        planet_scale=0.08,
+        field_flux=7 * FIELD_FLUX,
+        field_scale=0.8 / 7,
+    )
+    for name in ("bound", "background"):
+        assert rescaled[name][1] == pytest.approx(
+            background_starts[name][1], abs=1e-6
         ), name
 
 
@@ -642,7 +783,10 @@ class _Wrap(eqx.Module):
         self.scenes = (scene,)
 
 
-@pytest.mark.medium(reason="two more 64 x 64 two-epoch image fits with Hessians")
+@pytest.mark.slow(
+    reason="Laplace fits of both hypotheses on new frames: about 60 s of cold "
+    "compile; it documents an assumption and has no quick form"
+)
 def test_a_planet_off_the_held_orbit_shape_can_read_as_background(setting):
     """Documents that the bound evidence is conditional on the held orbit shape.
 

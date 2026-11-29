@@ -626,6 +626,99 @@ class _PlanetFluxBlock(AbstractBlock):
         )
 
 
+def _hypotheses(
+    bound_model,
+    background_model,
+    terms,
+    *,
+    east_arcsec,
+    north_arcsec,
+    position_sigma_arcsec,
+    flux_jy,
+    reference_nm,
+    time_d,
+    planet_group,
+    planet_row,
+    field_slot,
+    scene_path,
+):
+    """The two fits of :func:`bound_vs_background` and their starts, unrun."""
+    # Strong leaves, so a Python float and a NumPy scalar build one program.
+    east = as_float_leaf(east_arcsec)
+    north = as_float_leaf(north_arcsec)
+    position_sigma_arcsec = as_float_leaf(position_sigma_arcsec)
+
+    system = join(scene_path, "dynamics")
+    block = SkyPositionBlock(
+        east_arcsec=Normal(east, position_sigma_arcsec),
+        north_arcsec=Normal(north, position_sigma_arcsec),
+        time_d=time_d,
+        rows=(planet_row,),
+        system=system,
+    )
+    amplitude = _PlanetFluxBlock(
+        flux=flux_jy,
+        group=planet_group,
+        scene=scene_path,
+        reference_nm=reference_nm,
+        time_d=time_d,
+    )
+    knots = np.asarray(
+        resolve(
+            bound_model, join(scene_path, f"planets[{planet_group}]")
+        ).spectral_breaks_nm()
+    )
+    if knots.size and not knots.min() <= amplitude.reference_nm <= knots.max():
+        raise ValueError(
+            f"reference_nm {amplitude.reference_nm} lies outside the planet model's "
+            f"wavelengths [{knots.min()}, {knots.max()}] nm: the flux there is an "
+            "extrapolation"
+        )
+    unit = np.asarray(amplitude._unit_jy(bound_model))
+    if not np.all(np.isfinite(unit) & (unit > 0)):
+        raise ValueError(
+            f"the candidate planet shows no light at {amplitude.reference_nm} nm at "
+            f"time_d {amplitude.time_d}: its flux in janskys cannot set its amplitude"
+        )
+    fit_bound = Fit(
+        bound_model, {block.owns: block, amplitude.owns: amplitude}, tuple(terms)
+    )
+    start_bound = {
+        block.owns: {
+            "east_arcsec": jnp.reshape(east, (1,)),
+            "north_arcsec": jnp.reshape(north, (1,)),
+        },
+        amplitude.owns: amplitude.inverse(fit_bound.model),
+    }
+
+    field = join(scene_path, "field_sources")
+    center = _background_center(
+        background_model, field, field_slot, scene_path, east, north, time_d
+    )
+    field_block = FieldSourceBlock(
+        east_arcsec=Normal(center[0], position_sigma_arcsec),
+        north_arcsec=Normal(center[1], position_sigma_arcsec),
+        flux=flux_jy,
+        slots=(field_slot,),
+        field=field,
+        flux_unit="jy",
+        reference_nm=reference_nm,
+    )
+    fit_background = Fit(
+        background_model, {field_block.owns: field_block}, tuple(terms)
+    )
+    flux_name = field_block.coordinate_names[2]
+    start_background = {
+        field_block.owns: {
+            "east_arcsec": jnp.reshape(center[0], (1,)),
+            "north_arcsec": jnp.reshape(center[1], (1,)),
+            flux_name: field_block.inverse(fit_background.model)[flux_name],
+        }
+    }
+
+    return fit_bound, start_bound, fit_background, start_background
+
+
 def bound_vs_background(
     bound_model,
     background_model,
@@ -720,79 +813,21 @@ def bound_vs_background(
     """
     key = jax.random.key(0) if key is None else key
     k_bound, k_background = jax.random.split(key)
-    # Strong leaves, so a Python float and a NumPy scalar build one program.
-    east = as_float_leaf(east_arcsec)
-    north = as_float_leaf(north_arcsec)
-    position_sigma_arcsec = as_float_leaf(position_sigma_arcsec)
-
-    system = join(scene_path, "dynamics")
-    block = SkyPositionBlock(
-        east_arcsec=Normal(east, position_sigma_arcsec),
-        north_arcsec=Normal(north, position_sigma_arcsec),
-        time_d=time_d,
-        rows=(planet_row,),
-        system=system,
-    )
-    amplitude = _PlanetFluxBlock(
-        flux=flux_jy,
-        group=planet_group,
-        scene=scene_path,
+    fit_bound, start_bound, fit_background, start_background = _hypotheses(
+        bound_model,
+        background_model,
+        terms,
+        east_arcsec=east_arcsec,
+        north_arcsec=north_arcsec,
+        position_sigma_arcsec=position_sigma_arcsec,
+        flux_jy=flux_jy,
         reference_nm=reference_nm,
         time_d=time_d,
+        planet_group=planet_group,
+        planet_row=planet_row,
+        field_slot=field_slot,
+        scene_path=scene_path,
     )
-    knots = np.asarray(
-        resolve(
-            bound_model, join(scene_path, f"planets[{planet_group}]")
-        ).spectral_breaks_nm()
-    )
-    if knots.size and not knots.min() <= amplitude.reference_nm <= knots.max():
-        raise ValueError(
-            f"reference_nm {amplitude.reference_nm} lies outside the planet model's "
-            f"wavelengths [{knots.min()}, {knots.max()}] nm: the flux there is an "
-            "extrapolation"
-        )
-    unit = np.asarray(amplitude._unit_jy(bound_model))
-    if not np.all(np.isfinite(unit) & (unit > 0)):
-        raise ValueError(
-            f"the candidate planet shows no light at {amplitude.reference_nm} nm at "
-            f"time_d {amplitude.time_d}: its flux in janskys cannot set its amplitude"
-        )
-    fit_bound = Fit(
-        bound_model, {block.owns: block, amplitude.owns: amplitude}, tuple(terms)
-    )
-    start_bound = {
-        block.owns: {
-            "east_arcsec": jnp.reshape(east, (1,)),
-            "north_arcsec": jnp.reshape(north, (1,)),
-        },
-        amplitude.owns: amplitude.inverse(fit_bound.model),
-    }
-
-    field = join(scene_path, "field_sources")
-    center = _background_center(
-        background_model, field, field_slot, scene_path, east, north, time_d
-    )
-    field_block = FieldSourceBlock(
-        east_arcsec=Normal(center[0], position_sigma_arcsec),
-        north_arcsec=Normal(center[1], position_sigma_arcsec),
-        flux=flux_jy,
-        slots=(field_slot,),
-        field=field,
-        flux_unit="jy",
-        reference_nm=reference_nm,
-    )
-    fit_background = Fit(
-        background_model, {field_block.owns: field_block}, tuple(terms)
-    )
-    flux_name = field_block.coordinate_names[2]
-    start_background = {
-        field_block.owns: {
-            "east_arcsec": jnp.reshape(center[0], (1,)),
-            "north_arcsec": jnp.reshape(center[1], (1,)),
-            flux_name: field_block.inverse(fit_background.model)[flux_name],
-        }
-    }
-
     post_bound = run(
         fit_bound,
         Laplace(n_draws=n_draws, n_steps=n_steps, init=start_bound),
