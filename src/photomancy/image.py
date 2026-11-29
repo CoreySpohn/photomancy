@@ -450,13 +450,19 @@ class _Sources:
             if self.observatory_path is None
             else join(self.observatory_path, selected.owner_path("coronagraph"))
         )
+        telescope = (
+            None
+            if self.observatory_path is None
+            else join(self.observatory_path, selected.owner_path("telescope"))
+        )
         for child, root in _coronagraph_children(coronagraph, scene, sampling, base):
             frozen = getattr(child, "frozen_reads", None)
             if frozen is not None:
                 found += [
                     (path, "the coronagraph calibration (the uniform sky map)")
                     for path in bind_reads(
-                        frozen("uniform_sky_map"), {"coronagraph": root}
+                        frozen("uniform_sky_map"),
+                        {"coronagraph": root, "telescope": telescope},
                     )
                 ]
         return found
