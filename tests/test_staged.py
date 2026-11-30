@@ -16,7 +16,6 @@ from priorities import Normal
 
 from photomancy.infer.backends.staged import (
     MAP,
-    MAX_DECREMENT,
     UNLABELED,
     EarlyStopping,
     MAPStage,
@@ -1182,41 +1181,58 @@ def _two_wells(shallow):
 
 @pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="mutation")
+@pytest.mark.parametrize("objective_scale", [1.0, 1e-3])
 @pytest.mark.parametrize(
     ("shallow", "status"), [(0.5, "regressed"), (1.0 - 5e-4, "converged")]
 )
 def test_a_certified_point_above_an_earlier_iterate_is_regressed_beyond_the_bound(
-    shallow, status
+    shallow, status, objective_scale
 ):
-    """A stage that converges in a shallower well regresses past ``MAX_DECREMENT``.
+    """A stage that converges in a shallower well regresses past 1e-3 nat.
 
     Truth source: closed forms. The start, x = -0.01, lies 5e-5 below the top of the
-    deep well; one SGD step of rate 490 jumps to about 4.89, in the well at 5, and the
-    rate ``1 / shallow`` (the inverse curvature there) settles it, so the stage ends
-    certified (scaled gradient under 1e-6) above its start by about ``1 - shallow -
-    5e-5``: 0.5 for the first well and 4.5e-4 for the second, inside the bound.
+    deep well; one SGD step of rate ``490 / objective_scale`` jumps to about 4.89, in
+    the well at 5, and the rate ``1 / (objective_scale * shallow)`` (the inverse
+    curvature of the objective there) settles it, so the stage ends certified (scaled
+    gradient under ``1e-6 * objective_scale``) above its start by about ``1 - shallow -
+    5e-5`` nat: 0.5 for the first well and 4.5e-4 for the second, inside the bound.
+    With ``objective_scale`` 1e-3 the first excess is 5e-4 in objective units, so
+    the bound must be applied in nats.
     Tolerance basis: exact-algebra (statuses; the excess is checked against the stall
     tolerance and the bound so each case means what it says).
     Fails if: a certified point outranks a regression of any size (a worse stationary
-    point is reported converged), or a sub-bound excess at a certified point is
-    reported regressed.
+    point is reported converged), a sub-bound excess at a certified point is
+    reported regressed, or the bound is applied in objective units.
     """
     init = {"x": jnp.asarray(-0.01)}
     labels = group_labels(init, {"x": lambda p: p["x"]})
-    rate = optax.piecewise_constant_schedule(490.0, {1: 1.0 / (490.0 * shallow)})
+    rate = optax.piecewise_constant_schedule(
+        490.0 / objective_scale, {1: 1.0 / (490.0 * shallow)}
+    )
     stopping = EarlyStopping(
-        3, min_delta=1e-12, check_every=1, grad_tol=1e-6, grad_scale={"x": (1.0,)}
+        3,
+        min_delta=1e-12 * objective_scale,
+        check_every=1,
+        grad_tol=1e-6 * objective_scale,
+        grad_scale={"x": (1.0,)},
     )
     trace = map_fit(
         _two_wells(shallow),
         init,
         labels,
         {"x": optax.sgd(rate)},
-        [_fixed(60, ("x",), early_stopping=stopping)],
+        [
+            _fixed(
+                60,
+                ("x",),
+                early_stopping=stopping,
+                objective_scale=objective_scale,
+            )
+        ],
     ).stages[0]
-    excess = float(trace.final_loss) - float(np.min(trace.loss))
-    assert float(trace.grad_norm) < 1e-6 and excess > 1e-7
-    assert (excess > MAX_DECREMENT) == (status == "regressed")
+    excess = (float(trace.final_loss) - float(np.min(trace.loss))) / objective_scale
+    assert float(trace.grad_norm) < 1e-6 * objective_scale and excess > 1e-7
+    assert (excess > 1e-3) == (status == "regressed")
     assert trace.status == status
 
 
@@ -1476,7 +1492,7 @@ def test_stalled_line_search_far_from_the_optimum_reports_not_converged():
     ignored or reported as convergence.
     The search fails only its curvature condition, so its step went downhill and the
     stage keeps it: the last step norm is positive and the final loss is not above the
-    last loss of the trace (to 1e-12, the same arithmetic in two programs).
+    last loss of the trace (to 4 ulps, the same arithmetic in two programs).
     Fails if: the stall is reported as convergence or does not end the stage.
     """
     calls = []
@@ -1494,7 +1510,8 @@ def test_stalled_line_search_far_from_the_optimum_reports_not_converged():
     assert trace.n_steps == 8 and len(calls) == 39
     assert not trace.stopped_early and not trace.failed
     assert trace.status == "stalled" and float(trace.step_norm) > 0.0
-    assert float(trace.final_loss) <= float(trace.loss[-1]) * (1 + 1e-12)
+    last = float(trace.loss[-1])
+    assert float(trace.final_loss) <= last + float(ulps(4, last))
     distance = np.max(
         np.abs(np.concatenate([result.params.a, result.params.b]) - _RIPPLE_MODE)
     )

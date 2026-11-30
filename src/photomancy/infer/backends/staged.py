@@ -1147,15 +1147,21 @@ def map_fit(
             if not np.isfinite(final):
                 failed = True
             elif seen.size:
+                # The objective is -objective_scale * log density; the excess and
+                # its tolerances are compared in nats of log density.
+                per_nat = abs(float(stage.objective_scale))
                 best_seen = float(seen.min())
-                tolerance = max(STOP_MIN_DELTA, STOP_REL_DELTA * abs(best_seen))
-                regressed = final > best_seen + tolerance
-                excess = final - best_seen
+                excess = (final - best_seen) / per_nat
+                tolerance = max(
+                    STOP_MIN_DELTA, STOP_REL_DELTA * abs(best_seen) / per_nat
+                )
+                regressed = excess > tolerance
         if failed:
             status = "failed"
         else:
             # A point the rule certifies stays converged when an earlier iterate was
-            # lower by more than the stall tolerance but by at most MAX_DECREMENT:
+            # higher in log density by more than the stall tolerance but by at most
+            # MAX_DECREMENT nats:
             # such an excess is summation order, while a larger one at a small
             # gradient marks a saddle or a worse stationary point.
             status = _stage_status(

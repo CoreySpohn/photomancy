@@ -167,7 +167,8 @@ decided at the returned point:
 - `"step_cap"`: the stage ran all its steps without meeting its rule, or has no rule.
 - `"regressed"`: the returned point is worse than the best point of the stage. A point
   that meets the rule stays `"converged"` when the excess is at most `MAX_DECREMENT`
-  (1e-3 nat); a larger excess at a small gradient marks a worse stationary point.
+  (1e-3 nat of log density, that is the objective excess divided by `objective_scale`);
+  a larger excess at a small gradient marks a worse stationary point.
 - `"failed"`: the stage met a non-finite loss; the parameters returned are the last
   iterate, which can be non-finite.
 
