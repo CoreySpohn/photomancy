@@ -168,6 +168,9 @@ filterwarnings = [
     "ignore:invalid escape sequence.*:SyntaxWarning:.*/vaex/(functions|viz/mpl|viz/contour)$",
     # ExoJAX's HITRAN import redirects stdout to an unclosed /dev/null handle.
     "ignore:unclosed file .*name='/dev/null'.*:ResourceWarning:exojax.database._common.hitranapi",
+    # JAX 0.12 writes persistent compile cache entries without a lock, so one test
+    # worker can read an entry the other is still writing; JAX then compiles instead.
+    "ignore:Error reading persistent compilation cache entry.*:UserWarning:jax._src.compiler",
 ]
 markers = [
     "medium: tests with a 30-second default time budget",

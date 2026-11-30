@@ -8,6 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from hwoutils.precision import PrecisionError
+from term_utils import jit_khat
 
 from photomancy.infer import (
     diagnostics,
@@ -90,7 +91,7 @@ def test_pareto_khat_matches_reference_fit(xi):
     log_w = _pareto_log_ratios(rng, 4000, xi)
     log_w[::7] = -np.inf
     assert _max_bound(log_w) > _reference_khat(log_w)
-    got = float(pareto_khat(jnp.asarray(log_w)))
+    got = float(jit_khat(jnp.asarray(log_w)))
     np.testing.assert_allclose(got, _reference_khat(log_w), rtol=0, atol=1e-9)
 
 
@@ -103,7 +104,7 @@ def test_the_max_bound_clears_a_near_plateau_of_bounded_weights(monkeypatch):
     Fails if: the cap is removed from ``_khat``.
     """
     log_w = jnp.asarray(_near_plateau(0))
-    assert float(pareto_khat(log_w)) <= 0.7
+    assert float(jit_khat(log_w)) <= 0.7
     monkeypatch.setattr(diagnostics, "_MAX_BOUND_LEVEL", 0.0)
     assert float(diagnostics._khat(log_w)) > 1.0
 
@@ -116,7 +117,7 @@ def test_khat_equals_the_pareto_max_bound_where_the_bound_binds():
     """
     log_w = _near_plateau(0)
     np.testing.assert_allclose(
-        float(pareto_khat(jnp.asarray(log_w))), _max_bound(log_w), rtol=1e-12, atol=0
+        float(jit_khat(jnp.asarray(log_w))), _max_bound(log_w), rtol=1e-12, atol=0
     )
 
 
@@ -131,7 +132,7 @@ def test_a_heavy_tail_behind_a_plateau_is_still_refused():
     floor = -1.2 * math.log(0.05)
     low = log_w < floor
     log_w[low] = floor + 1e-4 * rng.uniform(size=low.sum())
-    assert float(pareto_khat(jnp.asarray(log_w))) > khat_threshold(1000)
+    assert float(jit_khat(jnp.asarray(log_w))) > khat_threshold(1000)
 
 
 @_INFERENCE
@@ -144,24 +145,24 @@ def test_the_max_bound_misses_a_true_pareto_tail_rarely():
     log_w = _pareto_log_ratios(rng, (200, 1000), 0.8)
     bound = np.array([_max_bound(row) for row in log_w])
     assert np.sum(bound < 0.8) <= 2
-    khat = np.asarray(pareto_khat(jnp.asarray(log_w)))
+    khat = np.asarray(jit_khat(jnp.asarray(log_w)))
     assert np.all(khat <= bound + 1e-12)
 
 
 @_INFERENCE
 def test_khat_edge_cases_with_the_max_bound():
     """Flat weights give -inf, a short tail NaN, an exact plateau a finite value."""
-    assert pareto_khat(jnp.zeros(200)) == -jnp.inf
+    assert jit_khat(jnp.zeros(200)) == -jnp.inf
     short = np.zeros(500)
     short[:4] = [1.0, 2.0, 3.0, 4.0]
-    assert jnp.isnan(pareto_khat(jnp.asarray(short)))
+    assert jnp.isnan(jit_khat(jnp.asarray(short)))
     plateau = np.zeros(500)
     plateau[:6] = [0.5, 0.8, 1.1, 1.4, 1.7, 2.0]
-    got = float(pareto_khat(jnp.asarray(plateau)))
+    got = float(jit_khat(jnp.asarray(plateau)))
     assert np.isfinite(got) and got <= _max_bound(plateau) + 1e-12
     pair = jnp.stack([jnp.asarray(plateau), jnp.asarray(_near_plateau(1, n=500))])
     np.testing.assert_allclose(
-        pareto_khat(pair), [pareto_khat(row) for row in pair], rtol=1e-12
+        jit_khat(pair), [jit_khat(row) for row in pair], rtol=1e-12
     )
 
 
@@ -189,7 +190,7 @@ def test_khat_on_the_consumer_example_weights(star, want):
     """
     log_w = jnp.asarray(np.load(_EXAMPLES / f"log_weights_star{star}.npy"))
     assert log_w.shape == (1000,)
-    got = float(pareto_khat(log_w))
+    got = float(jit_khat(log_w))
     assert got == pytest.approx(want, abs=1e-3)
     assert got <= 0.7
 
@@ -199,7 +200,7 @@ def test_pareto_khat_recovers_known_shape():
     """A large Pareto sample returns its true tail shape."""
     rng = np.random.default_rng(5)
     log_w = _pareto_log_ratios(rng, 40000, 0.5)
-    assert abs(float(pareto_khat(jnp.asarray(log_w))) - 0.5) < 0.08
+    assert abs(float(jit_khat(jnp.asarray(log_w))) - 0.5) < 0.08
 
 
 @_INFERENCE
@@ -210,16 +211,16 @@ def test_heavy_tail_trips_threshold_and_light_does_not():
     assert limit == pytest.approx(0.7)
     heavy = _pareto_log_ratios(rng, 4000, 1.2)
     light = rng.normal(size=4000) * 0.3
-    assert float(pareto_khat(jnp.asarray(heavy))) > limit
-    assert float(pareto_khat(jnp.asarray(light))) <= limit
+    assert float(jit_khat(jnp.asarray(heavy))) > limit
+    assert float(jit_khat(jnp.asarray(light))) <= limit
     assert khat_threshold(100) == pytest.approx(0.5)
 
 
 @_INFERENCE
 def test_pareto_khat_edge_cases():
     """Too few entries give NaN and a bounded tail gives -inf."""
-    assert jnp.isnan(pareto_khat(jnp.array([0.0, -jnp.inf, -jnp.inf, 1.0])))
-    assert pareto_khat(jnp.zeros(200)) == -jnp.inf
+    assert jnp.isnan(jit_khat(jnp.array([0.0, -jnp.inf, -jnp.inf, 1.0])))
+    assert jit_khat(jnp.zeros(200)) == -jnp.inf
 
 
 @_INFERENCE
@@ -357,8 +358,8 @@ def test_khat_rounding_flat_weights_are_flat():
     raw = rng.normal(size=500)
     log_w = raw - np.log(np.sum(np.exp(raw))) + np.log(np.sum(np.exp(raw)))
     jitter = 4 * np.finfo(float).eps * rng.uniform(-1, 1, size=500)
-    assert pareto_khat(jnp.asarray(np.full(500, -6.2) + jitter)) == -jnp.inf
-    assert pareto_khat(jnp.asarray(log_w)) > -jnp.inf
+    assert jit_khat(jnp.asarray(np.full(500, -6.2) + jitter)) == -jnp.inf
+    assert jit_khat(jnp.asarray(log_w)) > -jnp.inf
 
 
 @_INFERENCE
@@ -368,7 +369,7 @@ def test_khat_discrete_weight_levels_fail_closed_or_pass(levels):
     rng = np.random.default_rng(levels)
     log_w = np.log(np.arange(1, levels + 1))[rng.integers(0, levels, size=1000)]
     log_w = log_w + 1e-15 * rng.uniform(size=1000)
-    out = pareto_khat(jnp.asarray(log_w))
+    out = jit_khat(jnp.asarray(log_w))
     assert jnp.isnan(out) or out == -jnp.inf
     assert not bool(out <= 0.7) or out == -jnp.inf
 
@@ -380,10 +381,10 @@ def test_khat_bin_probability_reweight_levels():
     ratio = np.array([0.2, 0.5, 1.0, 2.0, 5.0, 9.0])
     log_w = np.log(ratio[rng.integers(0, 6, size=2000)])
     # The top plateau holds the whole tail: no draw exceeds the cutoff.
-    assert pareto_khat(jnp.asarray(log_w)) == -jnp.inf
+    assert jit_khat(jnp.asarray(log_w)) == -jnp.inf
     # A continuous perturbation on top restores a fittable, light tail.
     noisy = log_w + 0.05 * rng.normal(size=2000)
-    assert float(pareto_khat(jnp.asarray(noisy))) < 0.7
+    assert float(jit_khat(jnp.asarray(noisy))) < 0.7
 
 
 @pytest.mark.float32_only(reason="posterior weights require float64")

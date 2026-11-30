@@ -127,8 +127,8 @@ def test_replace_term_removes_the_old_row_and_gates_on_the_combined_weights(clou
     Truth source: weights ``w * exp(new - old)`` computed directly from the draws.
     Fails if: ``replace_term`` adds the new row without removing the old one.
     """
-    first = cloud.replace_term(1, _with_row(1.8), **GATE)
-    second = first.replace_term(1, _with_row(1.6), **GATE)
+    replace = eqx.filter_jit(lambda p, row: p.replace_term(1, row, **GATE))
+    second = replace(replace(cloud, _with_row(1.8)), _with_row(1.6))
     r = np.asarray(cloud.samples[KEY])[:, 0]
     log_ratio = -0.5 * ((r - 1.6) / WIDTH) ** 2
     want = np.asarray(cloud.log_weights) + log_ratio
@@ -447,7 +447,16 @@ def rv_cloud():
 
 
 def _rv_update(posterior, term):
+    """``update`` with the importance backend.
+
+    Eager: merging into a held RV term needs concrete terms, and the refusals of
+    ``update`` are host checks.
+    """
     return update(posterior, term, RV_BACKEND, jax.random.key(1), **RV_GATE)
+
+
+# For updates that append a term without a merge.
+_rv_append = eqx.filter_jit(_rv_update)
 
 
 @pytest.mark.slow(
@@ -467,7 +476,7 @@ def test_update_merges_epochs_of_one_instrument_into_one_term(rv_cloud):
     posterior = rv_cloud
     for time, rv in zip(times, rvs, strict=True):
         posterior = _rv_update(posterior, _rv([time], [rv]))
-    once = _rv_update(rv_cloud, _rv(times, rvs))
+    once = _rv_append(rv_cloud, _rv(times, rvs))
     assert len(posterior.fit.terms) == 2
     held = posterior.fit.terms[1]
     assert int(held.data.valid.sum()) == 4
@@ -492,7 +501,7 @@ def test_update_appends_a_differently_named_instrument(rv_cloud):
     """
     first = _rv([100.0, 200.0], [0.3, 1.1], "a")
     second = _rv([300.0, 400.0], [-0.4, 0.9], "b")
-    two = _rv_update(_rv_update(rv_cloud, first), second)
+    two = _rv_append(_rv_append(rv_cloud, first), second)
     rvs = two.fit.terms[1:]
     assert len(rvs) == 2 and not set(rvs[0].marginalizes) & set(rvs[1].marginalizes)
     combined = RadialVelocityTerm(
@@ -523,8 +532,8 @@ def test_update_refuses_ambiguous_and_unmergeable_shared_latents(rv_cloud):
     Fails if: ``update`` appends (the ``Fit`` check would refuse later, with a worse
     message) or merges into the first hit.
     """
-    posterior = _rv_update(rv_cloud, _rv([100.0], [0.3], "a"))
-    posterior = _rv_update(posterior, _rv([200.0], [0.1], "b"))
+    posterior = _rv_append(rv_cloud, _rv([100.0], [0.3], "a"))
+    posterior = _rv_append(posterior, _rv([200.0], [0.1], "b"))
     both_terms = RadialVelocityTerm(
         RadialVelocityData.pad(
             time_d=[300.0, 400.0],
@@ -538,7 +547,8 @@ def test_update_refuses_ambiguous_and_unmergeable_shared_latents(rv_cloud):
     with pytest.raises(ValueError, match=r"rv_offset::a.*rv_offset::b"):
         _rv_update(posterior, both_terms)
 
-    cloud = run(rv_cloud.fit.append_term(_Summing()), RV_BACKEND, jax.random.key(0))
+    fit = rv_cloud.fit.append_term(_Summing())
+    cloud = eqx.filter_jit(run)(fit, RV_BACKEND, jax.random.key(0))
     with pytest.raises(NotImplementedError, match="_Summing"):
         _rv_update(cloud, _Summing())
 

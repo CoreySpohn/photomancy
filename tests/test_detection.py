@@ -563,7 +563,8 @@ def test_batched_map_equals_the_unbatched_map():
         strict=True,
     ):
         np.testing.assert_array_equal(a, b)
-    for batch in (7, 16, None):
+    # 244 positions: a batch of 7 leaves a remainder chunk, None is one batch.
+    for batch in (7, None):
         batched = likelihood_ratio_map(terms, jnp.asarray(grid), batch_size=batch)
         depth = (base.size - 1).bit_length()
         for a, b in ((plain.a_hat, batched.a_hat), (plain.sigma, batched.sigma)):
@@ -929,11 +930,11 @@ def test_detect_checks_the_nested_image_owner():
     )
     fit = _fit(_SkyImage(image))
 
-    def diameter(f):
-        return f.terms[0].image.observatory.telescope.pupil.circumscribed_diameter_m
+    def area(f):
+        return f.terms[0].image.observatory.telescope.pupil.collecting_area_m2
 
-    fit = eqx.tree_at(diameter, fit, jnp.asarray(diameter(fit), jnp.float32))
-    path = r"terms\[0\]\.image\.observatory\.telescope\.pupil\.circumscribed_diameter_m"
+    fit = eqx.tree_at(area, fit, jnp.asarray(area(fit), jnp.float32))
+    path = r"terms\[0\]\.image\.observatory\.telescope\.pupil\.collecting_area_m2"
     with pytest.raises(PrecisionError, match=rf"detect.*{path}"):
         detect(fit, {"pa_deg": _PAS}, amplitude="amplitude")
 

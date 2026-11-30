@@ -566,9 +566,8 @@ class _Sources:
     def footprint_paths(self) -> tuple[str, ...]:
         """Model paths that move the field of view and need no model to name.
 
-        The quadrature of a sampling read by path. The hardware paths (the telescope
-        pupil and the selected detector) need the model: ``Fit`` calls
-        :meth:`resolved_footprint`.
+        The quadrature of a sampling read by path. The hardware path (the selected
+        detector) needs the model: ``Fit`` calls :meth:`resolved_footprint`.
         """
         if self.sampling_path is None:
             return ()
@@ -578,8 +577,9 @@ class _Sources:
         """Model paths that move the field of view, resolved on ``model``.
 
         The sampling's quadrature when it is read by path, and for an observatory read
-        by path the telescope pupil and the detector of the configuration the event
-        names, in canonical spelling.
+        by path the detector of the configuration the event names, in canonical
+        spelling. The telescope pupil is not listed: its diameters are static, so its
+        only leaf, the collecting area, does not move the field of view.
 
         Args:
             model: The model the paths are read on.
@@ -591,10 +591,7 @@ class _Sources:
         if self.observatory_path is not None:
             observatory, exposure, _ = self._hardware(model)
             selected = observatory.select(exposure.instrument)
-            paths += [
-                join(self.observatory_path, selected.owner_path(attribute))
-                for attribute in ("pupil", "detector")
-            ]
+            paths.append(join(self.observatory_path, selected.owner_path("detector")))
         return tuple(canonical_path(model, path) for path in paths)
 
 
@@ -929,7 +926,7 @@ class ImageTerm(_Sources, AbstractTerm):
             )
             _check_image(observed_e, detector, exposure)
             observed_e = observed_e.data
-        self.observed_e = jnp.asarray(observed_e)
+        self.observed_e = as_float_leaf(observed_e)
         if mask is None and data_valid is None:
             raise ValueError(
                 "give a boolean mask or use ImageTerm.on_support(model, ...)"

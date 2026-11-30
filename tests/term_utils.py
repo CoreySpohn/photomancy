@@ -1,4 +1,9 @@
-"""Score and predict in one call, and a multi-exposure record for forward terms."""
+"""Shared test helpers.
+
+Score and predict in one call, a multi-exposure record for forward terms, and
+compiled spellings of inference calls that tests in several files evaluate many
+times (one compiled program replaces an eager dispatch of every operation).
+"""
 
 from collections.abc import Callable
 from typing import Any
@@ -7,6 +12,8 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 
+from photomancy.infer import run
+from photomancy.infer.diagnostics import pareto_khat
 from photomancy.measurements import RadialVelocityTerm
 
 
@@ -78,3 +85,44 @@ def sampled_jitter_rv(data):
         return rv(system), rv.predict(system)
 
     return term
+
+
+jit_khat = eqx.filter_jit(pareto_khat)
+
+
+@eqx.filter_jit
+def log_density(fit, samples):
+    """``fit.log_density(samples)`` as one compiled program."""
+    return fit.log_density(samples)
+
+
+@eqx.filter_jit
+def with_priors(post, priors, gate):
+    """``post.with_priors(priors, **gate)`` as one compiled program.
+
+    The program skips the host checks ``Fit`` runs on a concrete model, so a test of
+    those checks calls ``with_priors`` eagerly.
+    """
+    return post.with_priors(priors, **gate)
+
+
+class _OnHost:
+    """Holds a value as a static argument of a compiled call, hashed by identity."""
+
+    def __init__(self, value):
+        self.value = value
+
+
+@eqx.filter_jit
+def _run_on_host_grid(fit, grid, key):
+    return run(fit, grid.value, key)
+
+
+def grid_run(fit, grid, key=None):
+    """``run(fit, grid, key)`` compiled; the grid stays a host value.
+
+    ``Grid`` checks its weights on the host, so the grid is a static argument and
+    each grid compiles its own program.
+    """
+    key = jax.random.key(0) if key is None else key
+    return _run_on_host_grid(fit, _OnHost(grid), key)

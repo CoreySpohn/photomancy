@@ -167,10 +167,20 @@ def _orbit_map(mass=0.0):
     return block.chart, block.chart_support(model)
 
 
+@eqx.filter_jit
+def _unconstrain(chart, point, support):
+    return chart.unconstrain(point, support)
+
+
+@eqx.filter_jit
+def _constrain(chart, y, support):
+    return chart.constrain(y, support)
+
+
 def _coords(point, mass=0.0):
     """Block coordinates of a golden point, given in chart coordinates."""
     chart, support = _orbit_map(mass)
-    y = chart.unconstrain(jnp.asarray(point)[None, :], support)
+    y = _unconstrain(chart, jnp.asarray(point)[None, :], support)
     return {name: y[:, k] for k, name in enumerate(COORDS)}
 
 
@@ -178,13 +188,19 @@ def _chart_coords(block_coords, mass=0.0):
     """Chart coordinates ``(..., 6)`` and ``log |dx/dy|`` of block coordinates."""
     chart, support = _orbit_map(mass)
     y = jnp.stack([jnp.asarray(block_coords[n]) for n in COORDS], axis=-1)
-    x, log_jac = chart.constrain(y, support)
+    x, log_jac = _constrain(chart, y, support)
     return x[..., 0, :], log_jac[..., 0]
 
 
 def _chart_jacobian(x, mass=0.0):
     """Old density minus new for an orbit entry: ``-log |dx/dy|`` of the block map."""
     return -float(_chart_coords(x["dynamics.orbits"], mass)[1])
+
+
+@eqx.filter_jit
+def _densities(fit, x):
+    """The prior, likelihood and total log density of ``fit`` at ``x``."""
+    return fit.log_prior(x), fit.log_likelihood(x), fit.log_density(x)
 
 
 def _check_against_old(fit, golden, entries, jacobian, *, constant=None):
@@ -196,9 +212,10 @@ def _check_against_old(fit, golden, entries, jacobian, *, constant=None):
     prior, like, total = [], [], []
     for i, old in enumerate(golden["values"]):
         x = entries(i)
-        prior.append(old["logprior"] - float(fit.log_prior(x)) - jacobian(x))
-        like.append(float(fit.log_likelihood(x)) / old["loglike"] - 1.0)
-        total.append(old["total"] - float(fit.log_density(x)) - jacobian(x))
+        log_prior, log_like, log_density = map(float, _densities(fit, x))
+        prior.append(old["logprior"] - log_prior - jacobian(x))
+        like.append(log_like / old["loglike"] - 1.0)
+        total.append(old["total"] - log_density - jacobian(x))
     prior, like, total = map(np.asarray, (prior, like, total))
     # The likelihood is the same arithmetic: relative agreement to rounding.
     np.testing.assert_allclose(like, 0.0, atol=1e-12)
@@ -620,15 +637,19 @@ def test_density_is_normalized_prior_draws_agree(mixed_draws):
     fit, x = mixed_draws
     assert x["planets[0].Rp_Rearth"].shape == (2, 3, 1)
     assert x["dynamics.orbits"][COORDS[0]].shape == (2, 3, 1)
-    lp = fit.log_prior(x)
+
+    @eqx.filter_jit
+    def evaluate(fit, x):
+        one = jax.tree.map(lambda a: a[1, 1], x)
+        off = fit.log_density({**one, "planets[0].Rp_Rearth": jnp.array([0.1])})
+        cloud = jax.vmap(jax.vmap(fit.model_at))(x)
+        return fit.log_prior(x), fit.log_prior(one), fit.model_at(one), cloud, off
+
+    lp, lp_one, model, cloud, off = evaluate(fit, x)
     assert lp.shape == (2, 3) and np.all(np.isfinite(lp))
-    one = jax.tree.map(lambda a: a[1, 1], x)
-    np.testing.assert_allclose(fit.log_prior(one), lp[1, 1], rtol=1e-13)
-    model = fit.model_at(one)
+    np.testing.assert_allclose(lp_one, lp[1, 1], rtol=1e-13)
     assert resolve(model, "planets[0].Rp_Rearth").shape == (1,)
-    cloud = jax.vmap(jax.vmap(fit.model_at))(x)
     assert resolve(cloud, "dynamics.orbits").a_AU.shape == (2, 3, 1)
-    off = fit.log_density({**one, "planets[0].Rp_Rearth": jnp.array([0.1])})
     assert off == -jnp.inf
 
 
@@ -734,6 +755,12 @@ def test_orbit_fit_recovers_the_truth_on_a_scene():
 # ----- block and prior-swap behaviour on a Scene ---------------------------------
 
 
+@eqx.filter_jit
+def _model_at_prior_draw(fit, key):
+    """The model written at one prior draw of ``fit``, in one program."""
+    return fit.model_at(fit.sample_prior(key))
+
+
 def _two_planet_scene():
     def planet():
         return Planet(jnp.ones(1), LambertianPhysicalModel(jnp.array([0.3])))
@@ -772,8 +799,7 @@ def test_thiele_innes_fit_exposes_the_written_star_mass_in_model_at():
         system="dynamics",
     )
     fit = Fit(scene, {"dynamics.orbits": block})
-    x = fit.sample_prior(jax.random.key(3))
-    model = fit.model_at(x)
+    model = _model_at_prior_draw(fit, jax.random.key(3))
     star_mass = float(model.dynamics.star.mass_Msun)
     assert star_mass != float(scene.dynamics.star.mass_Msun)
     assert 0.9 <= star_mass <= 1.3
@@ -808,8 +834,7 @@ def test_a_free_star_mass_rates_the_held_row_and_the_freed_row():
         ),
     }
     fit = Fit(scene, free)
-    x = fit.sample_prior(jax.random.key(5))
-    model = fit.model_at(x)
+    model = _model_at_prior_draw(fit, jax.random.key(5))
     mass = model.dynamics.star.mass_Msun
     assert float(mass) != float(scene.dynamics.star.mass_Msun)
     mu = enclosed_mu(mass, model.dynamics.planets.mass_Msun)
@@ -959,6 +984,13 @@ def test_a_free_mass_with_an_orbit_block_keeps_every_row_keplerian(prefix):
     Fit(model, {path("orbits"): ti})
 
 
+@eqx.filter_jit
+def _prior_and_unit_center(fit, key):
+    """Four prior draws and the stored draw at the center of the unit cube."""
+    unit = jax.tree.map(lambda a: a + 0.5, fit.unit_template())
+    return fit.sample_prior(key, (4,)), fit.from_unit(unit)
+
+
 @pytest.fixture(scope="module")
 def walled_fits():
     """The prior-recovery orbit sets: Cartesian, Thiele-Innes and the classical chart.
@@ -1007,12 +1039,9 @@ def test_gradient_samplers_refuse_a_fit_with_walls(walled_fits):
                 ValueError, match=rf"{label} needs .*'dynamics.orbits'.*{walls}"
             ):
                 run(fit, backend, jax.random.key(0))
-        x = fit.sample_prior(jax.random.key(1), (4,))
+        x, mapped = _prior_and_unit_center(fit, jax.random.key(1))
         assert all(bool(jnp.all(jnp.isfinite(v))) for v in jax.tree.leaves(x))
-        unit = jax.tree.map(lambda a: a + 0.5, fit.unit_template())
-        assert all(
-            bool(jnp.all(jnp.isfinite(v))) for v in jax.tree.leaves(fit.from_unit(unit))
-        )
+        assert all(bool(jnp.all(jnp.isfinite(v))) for v in jax.tree.leaves(mapped))
 
 
 def _stack_two(fit):

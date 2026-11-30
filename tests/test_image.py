@@ -95,11 +95,22 @@ def _scored(model, exposure, observed):
     return ImageTerm.on_support(model, observed, exposure=exposure, **_PATHS)
 
 
+@eqx.filter_jit
+def _predict(term, model):
+    return term.predict(model)
+
+
+@eqx.filter_jit
+def _residual(term, model):
+    return term.residual(model)
+
+
 def _mean(model, exposure):
     shape = (1, *_det(model).shape)
-    return ImageTerm(
-        jnp.zeros(shape), jnp.ones(shape, bool), exposure=exposure, **_PATHS
-    ).predict(model)
+    return _predict(
+        ImageTerm(jnp.zeros(shape), jnp.ones(shape, bool), exposure=exposure, **_PATHS),
+        model,
+    )
 
 
 @pytest.fixture(scope="module")
@@ -143,8 +154,10 @@ def test_poisson_value_is_the_summed_pmf_of_the_expected_counts(poisson_image):
     observed = np.where(mask, counts, np.nan)
     term = ImageTerm(observed, mask, exposure=exposure, **_PATHS)
     want = stats.poisson.logpmf(counts[mask], mean[mask]).sum()
-    np.testing.assert_allclose(term(model), want, rtol=1e-12)
-    grad = eqx.filter_grad(term)(model)
+    value, grad = eqx.filter_jit(eqx.filter_value_and_grad(lambda m, t: t(m)))(
+        model, term
+    )
+    np.testing.assert_allclose(value, want, rtol=1e-12)
     assert all(np.all(np.isfinite(x)) for x in jax.tree.leaves(grad))
 
 
@@ -373,7 +386,7 @@ def test_residual_reads_the_floored_rates_and_is_safe_to_differentiate():
     observed = np.zeros(planet.shape)
     observed[peak] = 2.0
     out = np.asarray(
-        eqx.tree_at(lambda t: t.observed_e, term, observed).residual(negative)
+        _residual(eqx.tree_at(lambda t: t.observed_e, term, observed), negative)
     )
     np.testing.assert_allclose(
         out[peak], 2.0 / 3.0, rtol=float(ulps(1, jnp.ones_like(out[peak])))
@@ -382,11 +395,11 @@ def test_residual_reads_the_floored_rates_and_is_safe_to_differentiate():
     def residual_at(s):
         return term.residual(eqx.tree_at(_contrast, model, s * grid))
 
-    jac = np.asarray(jax.jacfwd(residual_at)(1.0))
+    jac = np.asarray(jax.jit(jax.jacfwd(residual_at))(1.0))
     assert np.all(np.isfinite(jac))
     noise = np.sqrt(lit + 9.0)
     used = np.asarray(term.mask)
-    assert np.all(np.isnan(np.asarray(residual_at(1.0))[~used]))
+    assert np.all(np.isnan(np.asarray(_residual(term, model))[~used]))
     np.testing.assert_allclose(
         jac[used],
         -planet[used] / noise[used],
@@ -402,9 +415,9 @@ def test_residual_reads_the_floored_rates_and_is_safe_to_differentiate():
         r = counted.residual(eqx.tree_at(_contrast, counter, s * grid))
         return jnp.sum(jnp.where(jnp.isnan(r), 0.0, r) ** 2)
 
-    undefined = counted.residual(eqx.tree_at(_contrast, counter, below * grid))
+    undefined = _residual(counted, eqx.tree_at(_contrast, counter, below * grid))
     assert np.isnan(np.asarray(undefined)[peak])
-    assert np.isfinite(jax.grad(chi_square)(below))
+    assert np.isfinite(jax.jit(jax.grad(chi_square))(below))
 
 
 @pytest.mark.parametrize("kind", ["poisson", "read", "custom"])
@@ -822,9 +835,8 @@ def test_a_mask_on_unsupported_pixels_is_refused_at_fit_setup():
     cropped_model = ImageModel(model.scenes, observatory, (), (rule,))
     cropped.check(cropped_model)
     other = Fit(cropped_model, law, (cropped,))
-    np.testing.assert_allclose(
-        fit.log_likelihood(x), other.log_likelihood(x), rtol=0, atol=1e-10
-    )
+    loglike = eqx.filter_jit(lambda f, x: f.log_likelihood(x))
+    np.testing.assert_allclose(loglike(fit, x), loglike(other, x), rtol=0, atol=1e-10)
 
 
 def test_a_lit_planet_outside_the_source_domain_is_refused():
@@ -1335,11 +1347,11 @@ def test_map_fits_flux_scale_with_a_narrow_instrument(monkeypatch):
         return mean, variance
 
     monkeypatch.setattr(detector_type, "mean_and_variance", record_moments)
-    leaf = r"model\.observatory\.telescope\.pupil\.circumscribed_diameter_m"
+    leaf = r"model\.observatory\.telescope\.pupil\.collecting_area_m2"
     with pytest.warns(UserWarning, match=rf"unscaled.*{leaf}"):
         post = run(fit, backend, key)
     assert (
-        "model.observatory.telescope.pupil.circumscribed_diameter_m"
+        "model.observatory.telescope.pupil.collecting_area_m2"
         in post.info.scale_fallback_reason
     )
     assert mean_dtypes == {np.dtype("float32")}

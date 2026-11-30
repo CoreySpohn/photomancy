@@ -21,6 +21,7 @@ from jax.flatten_util import ravel_pytree
 from priorities import Normal, Uniform
 from skyscapes.physical_model import LambertianPhysicalModel
 from skyscapes.scene import Planet
+from term_utils import grid_run
 from test_fit import (
     GOLDEN,
     _block,
@@ -103,6 +104,9 @@ def _exact_log_z(center=1.5):
     cdf = jax.scipy.stats.norm.cdf
     mass = cdf((HIGH - center) / WIDTH) - cdf((0.0 - center) / WIDTH)
     return float(jnp.log(mass * WIDTH * math.sqrt(2 * math.pi) / HIGH))
+
+
+_run = eqx.filter_jit(run)
 
 
 def _moments(post):
@@ -352,7 +356,7 @@ def test_grid_is_quadrature_with_the_exact_evidence():
     fit = _leaf_fit()
     errors = []
     for n in (12, 48):
-        post = run(fit, Grid({KEY: midpoint_rule(0.0, HIGH, n)}), jax.random.key(0))
+        post = grid_run(fit, Grid({KEY: midpoint_rule(0.0, HIGH, n)}))
         assert post.kind == "quadrature"
         _check_contract(post, fit, n)
         errors.append(abs(float(post.log_evidence) - _exact_log_z()))
@@ -360,7 +364,7 @@ def test_grid_is_quadrature_with_the_exact_evidence():
     assert errors[1] < errors[0] and errors[1] < 1e-5
     mean, sd = _moments(post)
     assert abs(mean - 1.5) < 1e-6 and abs(sd - WIDTH) < 1e-3
-    gl = run(fit, Grid({KEY: gauss_legendre_rule(0.0, HIGH, 32)}), jax.random.key(0))
+    gl = grid_run(fit, Grid({KEY: gauss_legendre_rule(0.0, HIGH, 32)}))
     assert abs(float(gl.log_evidence) - _exact_log_z()) < 1e-6
     with pytest.raises(ValueError, match="non-positive weight"):
         run(fit, Grid({KEY: (jnp.arange(3.0), jnp.array([1.0, -1.0, 1.0]))}), None)
@@ -533,7 +537,7 @@ def test_mixed_rank_starts_name_the_entry(block_starts):
 def test_nuts_has_no_evidence_and_the_right_moments():
     """NUTS draws match the known mean; the evidence is NaN; chains are in info."""
     fit = _leaf_fit()
-    post = run(fit, NUTS(n_warmup=200, n_draws=500, n_chains=4), jax.random.key(0))
+    post = _run(fit, NUTS(n_warmup=200, n_draws=500, n_chains=4), jax.random.key(0))
     _check_contract(post, fit, 2000)
     assert np.isnan(float(post.log_evidence)) and np.isnan(float(post.log_evidence_se))
     assert post.kind == "monte_carlo"
@@ -552,7 +556,7 @@ def test_mclmc_recovers_the_mean():
         {KEY: Uniform(0.0, HIGH), "planets[0].physical_model.Ag": Uniform(0.1, 1.0)},
         (_Gauss(jnp.asarray(1.5)),),
     )
-    post = run(fit, MCLMC(n_warmup=500, n_draws=2000, n_chains=2), jax.random.key(0))
+    post = _run(fit, MCLMC(n_warmup=500, n_draws=2000, n_chains=2), jax.random.key(0))
     _check_contract(post, fit, 4000)
     assert np.isnan(float(post.log_evidence))
     assert abs(_moments(post)[0] - 1.5) < 0.05
@@ -930,7 +934,7 @@ def test_a_nan_term_refuses_the_slice_instead_of_zero_weight():
     start = {KEY: jnp.asarray([1.5])}
     laplace = run(fit, Laplace(n_draws=4000, init=start), jax.random.key(0))
     assert np.any(np.isnan(np.asarray(fit.log_density(laplace.samples))))
-    grid = run(fit, Grid({KEY: midpoint_rule(0.0, HIGH, 200)}), jax.random.key(0))
+    grid = grid_run(fit, Grid({KEY: midpoint_rule(0.0, HIGH, 200)}))
     for post in (laplace, grid):
         assert np.all(np.isnan(np.asarray(post.log_weights)))
         assert np.isnan(float(post.log_evidence))
@@ -1025,7 +1029,7 @@ def test_prior_importance_prior_only_evidence_is_exactly_zero(sequence):
     Fails if: ``log_q`` of ``PriorProposal`` differs from the fit's log density by
     anything but rounding (a volume term or a periodic cell mismatch).
     """
-    post = run(
+    post = _run(
         _prior_only_orbit_fit(),
         Importance(PriorProposal(sequence), n_draws=500),
         jax.random.key(0),
@@ -1042,7 +1046,7 @@ def test_prior_importance_recovers_the_conjugate_evidence(sequence):
     Truth source: ``_exact_log_z`` (closed form). Tolerance basis: 3 standard errors of
     the importance mean (a quasi-random sequence is held to the same bound).
     """
-    post = run(
+    post = _run(
         _leaf_fit(),
         Importance(PriorProposal(sequence), n_draws=20000),
         jax.random.key(0),
@@ -1099,14 +1103,14 @@ def test_a_seeded_adaptive_run_starts_at_temperature_one():
     """
     fit = _leaf_fit()
     laplace = run(fit, Laplace(n_draws=2000), jax.random.key(0))
-    seed = MixtureProposal.from_cloud(
+    seed = eqx.filter_jit(MixtureProposal.from_cloud)(
         jax.random.key(1),
         fit.to_flat(laplace.samples),
         laplace.log_weights,
         n_centers=16,
         periods=fit.periods(),
     )
-    post = run(
+    post = _run(
         fit,
         AdaptiveImportance(
             seed, n_draws=2000, n_adapt_draws=2000, n_rounds=2, n_centers=16
@@ -1131,17 +1135,22 @@ def test_importance_evidence_is_the_importance_mean_of_its_weights():
     fit = _leaf_fit()
     proposal = PriorProposal()
     key = jax.random.key(4)
-    post = run(fit, Importance(proposal, n_draws=500), key)
-    z, log_q = proposal.sample(key, fit, 500)
-    x, volume = fit.from_real(jax.vmap(_unravel_leaf(fit))(z))
-    log_w = fit.log_density(x) + volume - log_q
-    log_z, se = importance_evidence(log_w)
+    post = _run(fit, Importance(proposal, n_draws=500), key)
+    unravel = _unravel_leaf(fit)
+
+    @eqx.filter_jit
+    def rebuilt(fit, key):
+        z, log_q = proposal.sample(key, fit, 500)
+        x, volume = fit.from_real(jax.vmap(unravel)(z))
+        return importance_evidence(fit.log_density(x) + volume - log_q)
+
+    log_z, se = rebuilt(fit, key)
     np.testing.assert_allclose(float(post.log_evidence), float(log_z), rtol=1e-10)
     np.testing.assert_allclose(float(post.log_evidence_se), float(se), rtol=1e-10)
     # the target is about N(-0.51, 0.32^2) in the flat coordinate of the leaf
     for sd, refused in ((0.4, False), (0.08, True)):
         gauss = MixtureProposal(jnp.array([[-0.51]]), jnp.array([[[sd**2]]]))
-        post = run(fit, Importance(gauss, n_draws=2000), key)
+        post = _run(fit, Importance(gauss, n_draws=2000), key)
         assert np.all(np.isfinite(np.asarray(post.log_weights)))
         if refused:
             assert float(post.info.khat) > khat_threshold(2000)

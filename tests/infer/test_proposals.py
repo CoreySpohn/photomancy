@@ -55,6 +55,17 @@ def _frame_fit():
     )
 
 
+@eqx.filter_jit
+def _draw(proposal, fit, key, n):
+    """``n`` draws of ``proposal`` and their log density, in one program."""
+    return proposal.sample(key, fit, n)
+
+
+@eqx.filter_jit
+def _log_q(proposal, z, fit):
+    return proposal.log_prob(z, fit)
+
+
 def test_periods_follow_the_flat_vector_by_coordinate_name():
     """``Fit.periods`` has one entry per flat element: the period, or ``None``.
 
@@ -82,11 +93,16 @@ def test_to_flat_inverts_from_flat_on_a_leaf_law_and_an_orbit_block():
     """
     leaf = Fit(_scene(), {"planets[0].Rp_Rearth": Uniform(0.5, 4.0)}, ())
     orbit = _orbit_fit()
-    for fit in (leaf, orbit):
-        x = fit.sample_prior(jax.random.key(0), (2, 3))
+
+    @eqx.filter_jit
+    def round_trip(fit, key):
+        x = fit.sample_prior(key, (2, 3))
         z = fit.to_flat(x)
+        return x, z, fit.from_flat(z)[0]
+
+    for fit in (leaf, orbit):
+        x, z, back = round_trip(fit, jax.random.key(0))
         assert z.shape == (2, 3, len(fit.periods()))
-        back, _ = fit.from_flat(z)
         jax.tree.map(
             lambda a, b: np.testing.assert_allclose(a, b, rtol=1e-12, atol=1e-12),
             back,
@@ -99,7 +115,7 @@ def test_to_flat_inverts_from_flat_on_a_leaf_law_and_an_orbit_block():
         if period is not None:
             shifted[name] = shifted[name] + 3 * period
     np.testing.assert_allclose(
-        orbit.to_flat({"dynamics.orbits": shifted}), z, atol=1e-12
+        eqx.filter_jit(orbit.to_flat)({"dynamics.orbits": shifted}), z, atol=1e-12
     )
 
 
@@ -111,19 +127,21 @@ def test_from_real_reduces_periodic_coordinates_to_one_cell():
     """
     fit = _orbit_fit()
     key = jax.random.key(0)
-    draw = fit.sample_prior(key)
-    z, unravel = ravel_pytree(fit.to_real(draw))
     shift = jnp.asarray([3 * p if p is not None else 0.0 for p in fit.periods()])
-    shifted, _ = fit.from_real(unravel(z + shift))
+
+    @eqx.filter_jit
+    def reduce(fit, key, shift):
+        z, unravel = ravel_pytree(fit.to_real(fit.sample_prior(key)))
+        shifted, plain = (fit.from_real(unravel(v))[0] for v in (z + shift, z))
+        return shifted, fit.log_density(shifted), fit.log_density(plain)
+
+    shifted, at_shifted, at_plain = reduce(fit, key, shift)
     block = fit.free["dynamics.orbits"]
     for name, period in zip(block.coordinate_names, block.periods, strict=True):
         if period is not None:
             value = np.asarray(shifted["dynamics.orbits"][name])
             assert value.min() >= 0.0 and value.max() < period
-    plain, _ = fit.from_real(unravel(z))
-    np.testing.assert_allclose(
-        float(fit.log_density(shifted)), float(fit.log_density(plain)), rtol=1e-9
-    )
+    np.testing.assert_allclose(float(at_shifted), float(at_plain), rtol=1e-9)
 
 
 def test_a_mixture_density_is_periodic_and_its_draws_match_log_q():
@@ -139,13 +157,13 @@ def test_a_mixture_density_is_periodic_and_its_draws_match_log_q():
         0.05 * jnp.eye(d),
         jnp.log(jnp.asarray([0.3, 0.7])),
     )
-    z, log_q = mixture.sample(jax.random.key(1), fit, 64)
+    z, log_q = _draw(mixture, fit, jax.random.key(1), 64)
     np.testing.assert_allclose(
-        np.asarray(mixture.log_prob(z, fit)), np.asarray(log_q), rtol=1e-9
+        np.asarray(_log_q(mixture, z, fit)), np.asarray(log_q), rtol=1e-9
     )
     shift = jnp.asarray([p if p is not None else 0.0 for p in fit.periods()])
     np.testing.assert_allclose(
-        np.asarray(mixture.log_prob(z + shift, fit)), np.asarray(log_q), rtol=1e-9
+        np.asarray(_log_q(mixture, z + shift, fit)), np.asarray(log_q), rtol=1e-9
     )
 
 
@@ -166,7 +184,7 @@ def test_mixture_picks_follow_the_weights_and_skip_zero_weight():
     means = jnp.zeros((5, d)).at[:, j].set(10.0 * jnp.arange(5.0))
     mixture = MixtureProposal(means, 1e-4 * jnp.eye(d), log_pi)
     n = 8192
-    z, _ = mixture.sample(jax.random.key(0), fit, n)
+    z, _ = _draw(mixture, fit, jax.random.key(0), n)
     pick = np.rint(np.asarray(z[:, j]) / 10.0).astype(int)
     share = np.bincount(pick, minlength=5) / n
     assert share[1] == 0.0 and share[4] == 0.0
@@ -184,10 +202,10 @@ def test_the_shared_covariance_path_equals_the_general_path():
     cov = 0.04 * jnp.eye(d) + 0.01
     shared = MixtureProposal(means, cov)
     tiled = MixtureProposal(means, jnp.tile(cov[None], (5, 1, 1)))
-    z, _ = shared.sample(jax.random.key(3), fit, 40)
+    z, _ = _draw(shared, fit, jax.random.key(3), 40)
     np.testing.assert_allclose(
-        np.asarray(shared.log_prob(z, fit)),
-        np.asarray(tiled.log_prob(z, fit)),
+        np.asarray(_log_q(shared, z, fit)),
+        np.asarray(_log_q(tiled, z, fit)),
         rtol=1e-9,
     )
 
@@ -210,7 +228,8 @@ def test_from_cloud_unwraps_the_cell_edge_and_skips_dead_draws():
     x = x.at[:, i].set(
         jnp.mod(0.1 * jax.random.normal(jax.random.key(0), (n,)), TWO_PI)
     )
-    mixture = MixtureProposal.from_cloud(
+    from_cloud = eqx.filter_jit(MixtureProposal.from_cloud)
+    mixture = from_cloud(
         jax.random.key(1), x, jnp.zeros(n), n_centers=32, periods=periods
     )
     sd = float(mixture.chols[0, i, i])
@@ -219,9 +238,7 @@ def test_from_cloud_unwraps_the_cell_edge_and_skips_dead_draws():
     rows = jnp.asarray([0, 1000, n])
     dead_x = jnp.insert(x, rows, jnp.nan, axis=0)
     dead_lw = jnp.insert(jnp.zeros(n), rows, -jnp.inf)
-    dead = MixtureProposal.from_cloud(
-        jax.random.key(1), dead_x, dead_lw, n_centers=32, periods=periods
-    )
+    dead = from_cloud(jax.random.key(1), dead_x, dead_lw, n_centers=32, periods=periods)
     for got, want in ((dead.means, mixture.means), (dead.chols, mixture.chols)):
         np.testing.assert_allclose(got, want, rtol=1e-12, atol=1e-12)
 

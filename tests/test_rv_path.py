@@ -363,8 +363,8 @@ def test_predict_rv_is_receding_positive_stellar_velocity(known_mass):
         return -(mass / (Msun2kg + mass)) * z_planet
 
     times = jnp.linspace(0.0, 2.0 * period, 31)
-    velocity = jax.vmap(jax.grad(stellar_z))(times)
-    prediction = predict_rv(
+    velocity = jax.jit(jax.vmap(jax.grad(stellar_z)))(times)
+    prediction = eqx.filter_jit(predict_rv)(
         times,
         period,
         Msun2kg,
@@ -469,7 +469,7 @@ def test_sheet_sum_draw_samples_the_density_it_scores():
     term = RadialVelocityTerm(data, jitters=jnp.array([0.0]))
     sheets = SheetSum((term, term), "orbits", 0)
     keys = jax.random.split(jax.random.key(0), 4096)
-    drawn = jax.vmap(lambda k: sheets.draw(k, system))(keys)
+    drawn = eqx.filter_jit(jax.vmap(lambda k: sheets.draw(k, system)))(keys)
     first, second = (np.diff(t.data.rv, axis=-1)[:, 0] for t in drawn.terms)
     assert np.all(np.abs(first) > 1.0)
     assert abs(float(np.mean(first > 0)) - 0.5) < 3 * np.sqrt(0.25 / 4096)

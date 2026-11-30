@@ -275,7 +275,7 @@ def test_forward_is_swappable(make_system):
     """A swapped forward module fits end to end, and a closure is refused."""
     system = make_system()
     forward = _Scaled(radiance_forward(WL, TIME, grid=GRAD_GRID))
-    image = forward(system)
+    image = eqx.filter_jit(lambda f, s: f(s))(forward, system)
     sigma = 0.02 * float(jnp.max(jnp.abs(image)))
     fit = _fit(system, image, sigma, forward)
     x0 = _x(system)

@@ -530,6 +530,19 @@ def test_new_term_gradients_and_padding(kind):
     np.testing.assert_array_equal(empty_grad, 0.0)
 
 
+@eqx.filter_jit
+def _jit_both(term, model):
+    """``both(term, model)`` compiled once per term structure."""
+    return both(term, model)
+
+
+@eqx.filter_jit
+def _band_contrasts(system, rule, times, transmission):
+    return system.band_contrasts(
+        rule, times, resolution=Resolution(), transmission=transmission
+    )
+
+
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 @pytest.mark.float64_only(reason="measurement log densities require float64")
 def test_contrast_detection_and_limits():
@@ -543,9 +556,7 @@ def test_contrast_detection_and_limits():
     band = Transmission.from_band(Band(550.0, 650.0))
     times = jnp.asarray(_TIMES[:3])
     rule = Quadrature.build((Band(550.0, 650.0),), system, band)
-    model = system.band_contrasts(
-        rule, times, resolution=Resolution(), transmission=band
-    )[0, 0]
+    model = _band_contrasts(system, rule, times, band)[0, 0]
     err = model / 100.0
     observed = model + jnp.array([0.7, 12.0, -40.0]) * err
     data = PhotometryData(
@@ -559,7 +570,7 @@ def test_contrast_detection_and_limits():
     )
     for i in range(3):
         row = jax.tree.map(lambda x, i=i: x[i : i + 1], data)
-        value, prediction = both(PhotometryTerm(row, rule, (band,)), system)
+        value, prediction = _jit_both(PhotometryTerm(row, rule, (band,)), system)
         np.testing.assert_allclose(prediction, model[i : i + 1], rtol=1e-13)
         if i == 0:
             expected = -0.5 * ((observed[i] - model[i]) / err[i]) ** 2 - np.log(
@@ -633,16 +644,10 @@ def test_photometry_band_planet_epoch_routing():
         band_id=band_ids,
         planet=planet_ids,
     )
-    prediction = PhotometryTerm(data, rule, bands, system_path="system").predict(
-        _Holder(system)
-    )
+    term = PhotometryTerm(data, rule, bands, system_path="system")
+    prediction = eqx.filter_jit(type(term).predict)(term, _Holder(system))
     expected = [
-        system.band_contrasts(
-            rule.band(b),
-            jnp.array([t]),
-            resolution=Resolution(),
-            transmission=bands[b],
-        )[0, p, 0]
+        _band_contrasts(system, rule.band(b), jnp.array([t]), bands[b])[0, p, 0]
         for b, p, t in zip(band_ids, planet_ids, _TIMES, strict=True)
     ]
     np.testing.assert_allclose(

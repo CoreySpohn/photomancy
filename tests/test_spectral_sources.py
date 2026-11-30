@@ -200,7 +200,7 @@ def test_photometry_gradients_through_the_resolution():
         (by_filter, term.transmissions[0].transmission),
     ):
         check_grads(
-            fun,
+            jax.jit(fun),
             (arg,),
             order=1,
             modes=("fwd", "rev"),
