@@ -32,23 +32,30 @@ def _diagonal(root, prior, flat):
     """Squared tangent norm of ``root`` along each coordinate, plus ``|prior''|``.
 
     ``root`` and ``prior`` are functions of the flat vector; ``prior`` may be
-    ``None``. A non-finite entry counts as no curvature.
+    ``None``. A non-finite entry counts as no curvature. It costs one forward-mode pass
+    of ``root`` per coordinate (and two of ``prior``), in sequence; each unit vector
+    is built inside the loop, so no ``n`` by ``n`` array is held.
     """
 
-    def tangent_norm(direction):
-        return jnp.sum(jax.jvp(root, (flat,), (direction,))[1] ** 2)
+    def unit(i):
+        return jnp.zeros_like(flat).at[i].set(1.0)
 
-    eye = jnp.eye(flat.size, dtype=flat.dtype)
-    entries = jax.lax.map(tangent_norm, eye)
+    def tangent_norm(i):
+        return jnp.sum(jax.jvp(root, (flat,), (unit(i),))[1] ** 2)
+
+    index = jnp.arange(flat.size)
+    entries = jax.lax.map(tangent_norm, index)
     if prior is not None:
 
-        def curvature(direction):
+        def curvature(i):
+            direction = unit(i)
+
             def slope(theta):
                 return jax.jvp(prior, (theta,), (direction,))[1]
 
             return jax.jvp(slope, (flat,), (direction,))[1]
 
-        entries = entries + jnp.abs(jax.lax.map(curvature, eye))
+        entries = entries + jnp.abs(jax.lax.map(curvature, index))
     return jnp.where(jnp.isfinite(entries), entries, 0.0)
 
 
