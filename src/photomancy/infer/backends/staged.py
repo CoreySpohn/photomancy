@@ -57,7 +57,7 @@ __all__ = [
 UNLABELED = ""
 """Label of a leaf that belongs to no group (never optimized)."""
 
-_GRAD_TOL = 1e-3
+_GRAD_TOL = 1e-3  # tol: algorithm, 1e-3 scaled gradient norm (dimensionless)
 """Scaled gradient norm below which a stalled default :class:`MAP` stage has converged.
 
 In the information-normalized coordinates a gradient norm ``g`` bounds the Newton
