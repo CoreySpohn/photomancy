@@ -723,7 +723,8 @@ def map_fit(
     whose ``fit`` has a different PyTree structure compiles its own program.
     Densities returned by ``prepare`` reuse the same step when their static values,
     PyTree structure, array shapes and dtypes match; changing array values does not
-    recompile.
+    recompile. The objective at a stage's returned point is one more program per
+    density and set of free groups.
 
     Args:
         logdensity: A callable ``params -> scalar``, or an object with
@@ -851,20 +852,20 @@ def map_fit(
     steps, keep_alive = {}, []
 
     @eqx.filter_jit
-    def final_objective(static_args, arrays):
-        # The objective at the returned point and its gradient over every group: one
-        # program per density serves every stage, and the norm over a stage's free
-        # groups is taken on the result.
+    def final_objective(static_args, free, arrays):
+        # The objective at the returned point and its gradient over the stage's free
+        # groups only (a group never freed is not differentiated): one program per
+        # density and free set.
         ld, scale, _ = static_args
 
         def objective(fit):
             full = list(arrays)
-            for g in members:
+            for g in free:
                 for k, v in zip(members[g], fit[g], strict=True):
                     full[k] = v
             return -scale * _value_and_aux(ld, rebuild(full))[0]
 
-        return jax.value_and_grad(objective)(group_slices(arrays, members))
+        return jax.value_and_grad(objective)(group_slices(arrays, free))
 
     def get_step(table, free, closed_form):
         key = (id(table), free, id(closed_form))
@@ -1136,10 +1137,8 @@ def map_fit(
         final, grad_norm, step_norm, change, regressed = nan, nan, nan, nan, False
         excess = nan
         if n_run:
-            final, grads = final_objective(static_args, dyn)
-            grad_norm = _scaled_norm(
-                {g: grads[g] for g in stage.groups}, static_args[2], jnp.multiply
-            )
+            final, grads = final_objective(static_args, tuple(stage.groups), dyn)
+            grad_norm = _scaled_norm(grads, static_args[2], jnp.multiply)
             final, grad_norm, step_norm = float(final), float(grad_norm), float(moved)
             window = min(1 if stopping is None else stopping.patience, n_run)
             change = float(host["loss"][n_run - window]) - final
@@ -1392,7 +1391,8 @@ class MAP(AbstractBackend):
     failed with the scaled gradient still above 1e-3, which a scale taken far from the
     optimum can cause) is run once more from where it ended, with the information
     scale taken there and the steps that remain; ``info.stages`` then holds both
-    traces and ``info.restarted`` is true. A second stall, or a stage that reaches
+    traces and ``info.restarted`` is true (the restarted stage has a new solver and
+    scale, so it compiles its own step). A second stall, or a stage that reaches
     ``n_steps`` without converging, raises :class:`UnconvergedStageError` unless
     ``require_converged=False``. A fit
     with a term that lacks a Fisher root runs unscaled, as does one with

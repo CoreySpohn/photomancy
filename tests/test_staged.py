@@ -714,12 +714,12 @@ def test_first_step_group_rates_match_the_analytic_adam_step():
 @pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_one_compile_per_stage_configuration_and_fresh_transforms():
-    """Four stages over three configurations trace thrice; fresh transforms restart.
+    """Four stages over three configurations trace six times; fresh transforms restart.
 
     Truth source: the number of times the log-density body runs, which is once per
     trace (a Python side effect at trace time). Stages differ in length and scale
     but two share their free set, transform table and closed form.
-    The returned point's loss is evaluated by one more program, traced once for the run.
+    The returned point's loss is evaluated by one more program per free set.
     Tolerance basis: exact-algebra (integer counts).
     Fails if: a stage length, scale or repeated configuration retraces the step
     (six compiles per run would become one per stage), or a stage that supplies
@@ -741,8 +741,9 @@ def test_one_compile_per_stage_configuration_and_fresh_transforms():
         _fixed(2, ("x", "y")),
     ]
     map_fit(ld, init, labels, tx, stages)
-    # (x), (y), (x, y): the third stage repeats the first; plus the final evaluation
-    assert len(traces) == 4 - 1 + 1
+    # (x), (y), (x, y): the third stage repeats the first; each free set also has
+    # its program for the objective at the returned point
+    assert len(traces) == 2 * (4 - 1)
 
     fresh = {"x": optax.adam(0.1), "y": optax.adam(0.1)}
     cont = map_fit(ld, init, labels, tx, [_fixed(3, ("x",)), _fixed(1, ("x",))])

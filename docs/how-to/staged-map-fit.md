@@ -142,7 +142,8 @@ coordinates is below 1e-3, and the stage trace then reports `status == "converge
 loss stall alone does not stop it. A scaled default stage that stalls (its line search
 fails while the scaled gradient is still above 1e-3) is run once more from where it
 stopped, with the scale taken there and the steps that remain; `posterior.info.stages`
-then holds both traces and `posterior.info.restarted` is true. A second stall, or a
+then holds both traces and `posterior.info.restarted` is true. The restarted stage has a
+new scale and solver, so it compiles its own step. A second stall, or a
 default stage that reaches `n_steps` first, raises `UnconvergedStageError`; pass
 `MAP(require_converged=False)` to take the point anyway.
 The unscaled default stage (`scale=False`, or a fit whose terms have no Fisher root) runs
