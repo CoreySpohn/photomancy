@@ -110,8 +110,12 @@ PRIORS = ("nuisance", "all", "none")
 METHODS = ("auto", "dense", "cg")
 
 
-class NotStationaryError(ValueError):
+class NotStationaryError(RuntimeError):
     """The point is not stationary for the objective whose curvature gives the widths.
+
+    A ``RuntimeError``, as :class:`UnconvergedSolveError`, the staged fit's
+    ``UnconvergedStageError`` and ``hwoutils.PrecisionError`` are: the arguments were
+    valid, and the computation did not reach a point a width can be read from.
 
     Attributes:
         newton_decrement: ``0.5 g' A^-1 g`` over the solved entries, in nats.
