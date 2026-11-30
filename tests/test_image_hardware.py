@@ -554,13 +554,18 @@ def test_a_sampling_built_for_another_configuration_is_refused():
         )
 
 
-def test_the_footprint_names_the_pupil_and_detector_of_the_selected_configuration():
-    """A free leaf of the telescope pupil or the detector moves the field of view."""
+def test_the_footprint_names_the_detector_of_the_selected_configuration():
+    """A free leaf of the detector moves the field of view; the pupil has none.
+
+    Fails if the footprint drops the detector, or lists the pupil, whose only leaf
+    (the collecting area) does not move the field of view.
+    """
     model, _ = _model()
     term = _held(model, _observed(model))
     footprint = term.resolved_footprint(model)
     assert "samplings[0].quadrature" in footprint
-    assert canonical_path(model, "observatory.telescope.pupil") in footprint
+    pupil = canonical_path(model, "observatory.telescope.pupil")
+    assert not any(paths_overlap(pupil, p) for p in footprint)
     assert any("detector" in p for p in footprint)
     held = ImageTerm(
         term.observed_e,
@@ -586,19 +591,24 @@ def test_the_hardware_footprint_lies_within_the_reads_of_the_selected_view():
         for p in term.resolved_footprint(model)
         if p.startswith(canonical_path(model, term.observatory_path))
     ]
-    assert len(hardware) == 2
+    assert len(hardware) == 1
     assert all(any(paths_overlap(r, p) for r in reads) for p in hardware)
 
 
-def test_the_pupil_diameter_is_a_footprint_leaf_checked_at_both_ends():
-    """A free pupil leaf is checked like a quadrature: unbounded or off-frame fails."""
+def test_a_pupil_diameter_cannot_be_freed():
+    """A pupil diameter is a static field; the collecting area is the free leaf.
+
+    Fails if a fit accepts a free pupil diameter, which the static lambda/D frame of
+    the coronagraph cannot follow, or refuses a free collecting area as a leaf that
+    moves the field of view (an unbounded prior).
+    """
     model, _ = _model()
     term = _held(model, _observed(model))
     path = "observatory.telescope.pupil.circumscribed_diameter_m"
-    with pytest.raises(ValueError, match="unbounded"):
-        Fit(model, {path: Normal(6.0, 0.1)}, (term,))
-    with pytest.raises(ValueError, match="pupil circumscribed diameter"):
+    with pytest.raises(ValueError, match="static field that fixes structure"):
         Fit(model, {path: Uniform(3.0, 6.0)}, (term,))
+    area = "observatory.telescope.pupil.collecting_area_m2"
+    Fit(model, {area: Normal(40.0, 1.0)}, (term,))
 
 
 def _layout_term(model, observed, exposure, mask):
