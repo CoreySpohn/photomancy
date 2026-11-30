@@ -120,14 +120,19 @@ both take the trajectory of the telescope that measured the data, an orbix
 the Earth.
 
 - `FieldAstrometryTerm(data, observer, scene_path="")` takes the observer that measured the
-  rows. A fit that also has image terms passes `observatory.observer`, the same object.
+  rows. A record taken with the fit's own telescope passes `observatory.observer`; a record
+  from another facility, such as Gaia or ground-based epochs, states its own.
+- The terms of one `Fit` may state different observers, and each applies the parallax of
+  its own vantage. `AbstractTerm.observers(model)` reports the observers a term reads.
+- `AbstractTerm.own_vantage` (a class attribute, default `False`) marks a term whose data
+  are a record with its own stated observer rather than a render through the model's
+  observatory. `FieldAstrometryTerm` sets it `True`; a custom record term does the same.
 - `bound_vs_background` takes a required `observer=` keyword. A missing value or one that is
   not an `AbstractObserver` raises `TypeError`, as `FieldAstrometryTerm` does.
 - The observer passed to `bound_vs_background` is the vantage of the candidate position
-  measured in the images, so it must equal the observatory observer of every image term in
-  the fit (a mismatch raises `ValueError`). Astrometric record terms (`FieldAstrometryTerm`)
-  state their own observer, so records from another facility, such as Gaia or ground-based
-  epochs, may sit in the same fit; each term applies the parallax of its own vantage.
+  measured in the images, so it must equal the observer of every term whose `own_vantage`
+  is `False` (the image terms, which then agree with each other); a mismatch raises
+  `ValueError`. Record terms are not compared and are scored from their own vantage.
 - `GeocentricObserver()` reproduces the old Earth observer, whose positions now include the
   barycentric offset of the Sun; `L2HaloObserver.from_default()` is a telescope at L2.
 
