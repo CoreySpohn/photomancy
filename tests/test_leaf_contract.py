@@ -5,6 +5,7 @@ import numpy as np
 from hwoutils.leaves import canonical, check_tree
 from hwoutils.precision import float_dtype, precision_of
 
+from photomancy.image import ImageTerm
 from photomancy.infer.backends.base import BackendDraws
 from photomancy.infer.backends.grid import Grid
 from photomancy.infer.backends.nuts import NUTSInfo
@@ -75,3 +76,24 @@ def test_likelihoods_from_float32_data_hold_one_working_precision():
         assert check_tree(like) == ()
         assert precision_of(like) == float_dtype()
         assert like.data.dtype == like.sigma.dtype == np.float32
+
+
+def test_image_term_frame_is_a_strong_working_precision_leaf():
+    """A weak or Python-list frame is stored as a strong working-precision array.
+
+    Truth source: the leaf rule; ``jnp.full`` of a Python float is weakly typed.
+    Tolerance basis: exact dtype and value comparisons.
+    Fails if: ``ImageTerm`` stores the frame with ``jnp.asarray``, which keeps the
+    weak type the leaf contract refuses.
+    """
+    paths = {
+        "scene_path": "scenes[0]",
+        "observatory_path": "observatory",
+        "exposure_path": "exposure",
+        "sampling_path": "samplings[0]",
+    }
+    mask = jnp.ones((1, 2, 2), bool)
+    for frame in (jnp.full((1, 2, 2), -7.0), [[[-7.0, -7.0], [-7.0, -7.0]]]):
+        term = ImageTerm(frame, mask, **paths)
+        _strong(term.observed_e, _working())
+        assert np.all(np.asarray(term.observed_e) == -7.0)

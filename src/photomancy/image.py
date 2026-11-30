@@ -929,7 +929,7 @@ class ImageTerm(_Sources, AbstractTerm):
             )
             _check_image(observed_e, detector, exposure)
             observed_e = observed_e.data
-        self.observed_e = jnp.asarray(observed_e)
+        self.observed_e = as_float_leaf(observed_e)
         if mask is None and data_valid is None:
             raise ValueError(
                 "give a boolean mask or use ImageTerm.on_support(model, ...)"
