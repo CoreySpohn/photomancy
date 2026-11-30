@@ -28,7 +28,9 @@ def _fit(law, target=0.5, shape=()):
 
 
 def _optimum(run_fit, **override):
-    stage = MAPStage(12, ("x",), solver=optax.lbfgs(), **override)
+    stage = MAPStage(
+        12, ("x",), solver=optax.lbfgs(), require_converged=False, **override
+    )
     backend = MAP(labels={"x": "x"}, stages=(stage,), init={"x": jnp.array(0.5)})
     return run(run_fit, backend, jax.random.key(0)).samples["x"]
 
@@ -275,7 +277,9 @@ def test_alias_prior_paths_keep_coordinate_names_across_stages():
     fit = Fit(named_model(), {named: Normal(0.0, 1.0)})
     first = fit.with_priors({named: Normal(1.0, 1.0)})
     second = fit.with_priors({numbered: Normal(2.0, 1.0)})
-    stages = (MAPStage(0, (), fit=first), MAPStage(0, (), fit=second))
+    stages = tuple(
+        MAPStage(0, (), fit=view, require_converged=False) for view in (first, second)
+    )
     posterior = run(fit, MAP(stages=stages, init={named: 0.5}), jax.random.key(0))
     assert posterior.samples.keys() == {named}
     flat, unravel = ravel_samples(posterior, keys=(named,))

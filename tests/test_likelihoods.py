@@ -659,7 +659,7 @@ def test_map_with_a_float32_forward():
     )
     narrow = Fit(model, fit.free, fit.terms)
     start = {"mu": jnp.zeros_like(data)}
-    backend = MAP(n_steps=16, init=start)
+    backend = MAP(n_steps=16, init=start, require_converged=False)
     expected = run(fit, backend, jax.random.key(0)).samples["mu"]
     with pytest.warns(UserWarning, match=r"unscaled.*model\.mu"):
         post = run(narrow, backend, jax.random.key(0))

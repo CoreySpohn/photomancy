@@ -133,7 +133,12 @@ def test_fit_density_matches_the_legacy_density_up_to_the_gaussian_constant():
 @pytest.mark.float64_only(reason="float64 Fit coordinates")
 @pytest.mark.parametrize("backend", ["map", "laplace"])
 def test_fit_recovers_abundances(backend):
-    """MAP and Laplace recover the two abundances from a noisy toy spectrum."""
+    """MAP and Laplace recover the two abundances from a noisy toy spectrum.
+
+    The default MAP must report convergence. On this fit its first stage can stall
+    with the scaled gradient just above its gate (the scale is taken at the start);
+    ``MAP`` then restarts it once with the scale taken where it stalled.
+    """
     data, sigma = _toy_data()
     init = _atmo(float(jnp.log(0.5)) + 0.5, float(jnp.log(0.2)) - 0.5)
     fit = _fit(init, data, sigma)
@@ -141,6 +146,7 @@ def test_fit_recovers_abundances(backend):
     assert jnp.isfinite(fit.log_density(x0))
     if backend == "map":
         post = run(fit, MAP(n_steps=500, init=x0), jax.random.key(0))
+        assert post.info.converged
         mean = {p: v[0] for p, v in post.samples.items()}
     else:
         post = run(fit, Laplace(n_draws=512, n_steps=500, init=x0), jax.random.key(0))

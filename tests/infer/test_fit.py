@@ -1468,7 +1468,8 @@ def test_curvature_checks_layer_installed_by_block(operation):
     path = r"model\.a\.fields\['optional'\]\.weight"
     if operation == "MAP":
         with pytest.warns(UserWarning, match=rf"unscaled.*{path}"):
-            post = run(fit, MAP(n_steps=1, init=start), key)
+            backend = MAP(n_steps=1, init=start, require_converged=False)
+            post = run(fit, backend, key)
         assert "model.a.fields['optional'].weight" in post.info.scale_fallback_reason
         assert np.isfinite(post.log_target).all()
         return

@@ -1,9 +1,12 @@
 """Staged MAP fitting over a PyTree: parameter groups, stages and per-group optimizers.
 
 A fit is a sequence of stages. Each stage frees some named parameter groups and
-runs a fixed number of optimizer steps on a log-density; the next stage continues
+runs optimizer steps on a log-density, up to its cap; the next stage continues
 from the current values, and, unless it brings its own transforms, from the current
-optimizer state. This module holds the pieces a staged fit is described with:
+optimizer state. Every stage ends with a status (:attr:`StageTrace.status`), and a
+stage that requires convergence and ends without it raises
+:class:`UnconvergedStageError` before the next stage starts. This module holds the
+pieces a staged fit is described with:
 
 - :func:`group_labels` names the groups of a parameter PyTree from explicit selectors,
 - :func:`rescaled_transform` runs a transform on ``params / scale`` so a leaf keeps
@@ -16,6 +19,7 @@ leaves only), so a group's state is exactly what ``optax.multi_transform`` would
 hold for it, and a stage that does not free a group can leave its state alone.
 """
 
+import dataclasses
 import warnings
 from collections.abc import Callable
 from typing import Any
@@ -36,6 +40,7 @@ from photomancy.infer.posterior import Posterior
 
 __all__ = [
     "MAP",
+    "MAX_DECREMENT",
     "UNLABELED",
     "EarlyStopping",
     "MAPInfo",
@@ -43,6 +48,7 @@ __all__ = [
     "MAPStage",
     "StageTrace",
     "StepRecord",
+    "UnconvergedStageError",
     "group_labels",
     "map_fit",
     "rescaled_transform",
@@ -50,6 +56,14 @@ __all__ = [
 
 UNLABELED = ""
 """Label of a leaf that belongs to no group (never optimized)."""
+
+MAX_DECREMENT = 1e-3  # tol: statistical, 1e-3 nat, about 0.045 formal widths
+"""Largest log-density gap, in nats, that a converged point may leave unexplained.
+
+``measure`` takes it as the largest Newton decrement of a converged estimate, and a
+staged fit as the most a ``"converged"`` stage may end above the best point it
+reached.
+"""
 
 _GRAD_TOL = 1e-3
 """Scaled gradient norm below which a stalled default :class:`MAP` stage has converged.
@@ -185,7 +199,12 @@ class EarlyStopping(eqx.Module):
     and ``grad_scale`` the stage stops only when the loss has stalled **and** the
     gradient norm in the scaled coordinates, ``|grad * grad_scale|`` at the step read,
     is below ``grad_tol``; a stalled stage whose gradient is still large runs on.
-    The gate needs a ``solver`` stage (the gradient is recorded by the solver step).
+    The gate works in solver stages and in transform stages alike.
+
+    Only a rule with ``grad_tol`` and ``grad_scale`` can certify a stage as
+    ``"converged"`` (:attr:`StageTrace.status`): a raw gradient norm depends on the
+    units of the parameters and certifies nothing, so a stage whose rule has no scale
+    ends ``"stalled"`` or ``"step_cap"``.
 
     Attributes:
         patience: Consecutive non-improving steps that end the stage.
@@ -214,6 +233,13 @@ class EarlyStopping(eqx.Module):
 
 class MAPStage(eqx.Module):
     """One stage of a staged fit: run ``n_steps`` optimizer steps with some groups free.
+
+    A stage requires convergence by default: unless it ends with
+    :attr:`StageTrace.status` ``"converged"``, which needs an :class:`EarlyStopping`
+    with ``grad_tol`` and ``grad_scale``, :func:`map_fit` raises
+    :class:`UnconvergedStageError` before the next stage starts. A warm-up or a
+    fixed-length cycle is written ``MAPStage(..., require_converged=False)``; its status
+    is still recorded.
 
     Attributes:
         n_steps: Number of optimizer steps in the stage (the most, with early stopping).
@@ -251,6 +277,10 @@ class MAPStage(eqx.Module):
             the current parameters, with the structure of ``init``. The returned
             density is used for this and later stages until another stage supplies
             ``prepare`` or ``fit``. Excludes ``fit`` on the same stage.
+        require_converged: Raise :class:`UnconvergedStageError` at the end of the
+            stage unless its status is ``"converged"``. A ``"failed"`` stage is
+            refused whatever this says. A stage of zero steps runs nothing, ends
+            ``"step_cap"`` with NaN numbers, and is never refused.
     """
 
     n_steps: int = eqx.field(static=True)
@@ -263,6 +293,7 @@ class MAPStage(eqx.Module):
     solver: Any = None
     name: str = ""
     prepare: Callable | None = None
+    require_converged: bool = eqx.field(static=True, default=True)
 
     def __check_init__(self):
         """Validate the step count and the group names."""
@@ -286,44 +317,111 @@ class MAPStage(eqx.Module):
             raise ValueError("a stage takes either prepare or fit, not both")
 
 
+STATUSES = ("converged", "stalled", "step_cap", "regressed", "failed")
+"""The values of :attr:`StageTrace.status`."""
+
+
 class StageTrace(eqx.Module):
-    """What one stage recorded.
+    """What one stage recorded, and how it ended.
+
+    ``status`` is evaluated at the point the stage returns, however the stage ended,
+    so a stage that meets its rule on its last allowed step is ``"converged"``:
+
+    - ``"converged"``: the loss half of the stage's rule was met (its stall rule
+      fired, its line search stalled, or the objective changed by at most
+      ``min_delta`` over the last ``patience`` steps) and the scaled gradient norm at
+      the returned point is below ``grad_tol``. Only a rule with ``grad_tol`` and
+      ``grad_scale`` can certify.
+    - ``"stalled"``: the loss half was met but the rule has no gradient gate, or the
+      gradient at the returned point is above ``grad_tol`` after the stage ended
+      before its cap (a stalled line search far from the optimum).
+    - ``"step_cap"``: the stage ran all its steps without meeting its rule, or has no
+      rule.
+    - ``"regressed"``: the loss at the returned point is worse than the best loss in
+      the trace by more than the stall tolerance (the larger of ``STOP_MIN_DELTA`` and
+      1e-10 of the best). The returned point is the last iterate, not the best one. A
+      point the rule certifies stays ``"converged"`` when it lies at most
+      ``MAX_DECREMENT`` (1e-3, in objective units) above that best loss.
+    - ``"failed"``: the stage met a non-finite loss. A stage with early stopping ends
+      at the check that reads it (at most ``check_every`` steps after it); a stage
+      without reads its trace once at the end. The parameters returned are the last
+      iterate, which can be non-finite then. It is also the status when the loss at
+      the returned point (``final_loss``) is non-finite, which the trace alone cannot
+      show because it holds the loss before each step.
 
     Attributes:
         name: The stage name.
         start: Global index of the stage's first step.
-        n_steps: Steps actually run (fewer than planned after an early stop).
-        stopped_early: Whether early stopping ended the stage. For the default
-            :class:`MAP` stage this means converged: the loss stalled and the scaled
-            gradient norm was below its tolerance. Never true when ``failed``.
+        n_steps: Steps actually run (fewer than ``max_steps`` after an early stop).
+        max_steps: The stage's cap, ``MAPStage.n_steps``.
+        status: One of :data:`STATUSES`.
         loss: Per-step objective (``-objective_scale * log_density`` before the step),
             a host array of length ``n_steps``.
         metrics: ``{name: host array of length n_steps}`` for each metric.
-        failed: Whether the stage met a non-finite loss. A stage with early stopping
-            ends at the check that reads it (at most ``check_every`` steps after it);
-            a stage without reads its trace once at the end. The parameters returned
-            are the last iterate, which can be non-finite then. It is also set when the
-            loss at the returned point (``final_loss``) is non-finite, which the trace
-            alone cannot show because it holds the loss before each step.
-        regressed: Whether the loss at the returned point is worse than the best loss
-            in the trace by more than the stall tolerance (the larger of
-            ``STOP_MIN_DELTA`` and 1e-10 of the best). The returned point is the last
-            iterate, not the best one: check ``regressed``, or use
-            :func:`photomancy.detection.measure`, which reports it as not converged.
         final_loss: The objective evaluated once at the returned point (NaN for a stage
             that ran no step). ``loss`` holds the value before each step, so this is
             the one number that says where the last step landed.
+        grad_norm: The gradient norm of the objective over the stage's free groups at
+            the returned point, in the rule's scaled coordinates (``grad *
+            grad_scale``) when it has a scale; NaN for a stage that ran no step.
+        grad_scaled: Whether ``grad_norm`` and ``step_norm`` are in scaled
+            coordinates.
+        step_norm: The norm of the last update of the stage's free groups, in the
+            coordinates of ``grad_norm`` (``update / grad_scale`` when scaled). Zero
+            when the stage ended on a line search that failed its decrease condition:
+            that step is undone, and the stage returns the point before it.
+        objective_change: The objective at the start of the last ``patience`` steps of
+            the rule (the last step for a stage without one, or every step when fewer
+            ran) minus ``final_loss``, in the stage's objective units: the gain over
+            that window.
     """
 
     name: str = eqx.field(static=True)
     start: int = eqx.field(static=True)
     n_steps: int = eqx.field(static=True)
-    stopped_early: bool = eqx.field(static=True)
+    max_steps: int = eqx.field(static=True)
+    status: str = eqx.field(static=True)
     loss: jax.Array = eqx.field(converter=as_float_leaf)
     metrics: dict = eqx.field(converter=_leaves_or_none)
-    failed: bool = eqx.field(static=True, default=False)
-    regressed: bool = eqx.field(static=True, default=False)
     final_loss: jax.Array = eqx.field(default=float("nan"), converter=as_float_leaf)
+    grad_norm: jax.Array = eqx.field(default=float("nan"), converter=as_float_leaf)
+    grad_scaled: bool = eqx.field(static=True, default=False)
+    step_norm: jax.Array = eqx.field(default=float("nan"), converter=as_float_leaf)
+    objective_change: jax.Array = eqx.field(
+        default=float("nan"), converter=as_float_leaf
+    )
+
+    def __check_init__(self):
+        """Validate the status."""
+        if self.status not in STATUSES:
+            raise ValueError(f"status must be one of {STATUSES}, got {self.status!r}")
+
+    @property
+    def converged(self) -> bool:
+        """Whether the stage ended ``"converged"``."""
+        return self.status == "converged"
+
+    @property
+    def stopped_early(self) -> bool:
+        """Whether the stage's rule ended it before its step cap.
+
+        True when ``n_steps < max_steps`` and the rule was met: ``"converged"``, or
+        ``"stalled"`` for a rule without a gradient gate (the loss stall, which is all
+        such a rule asks). Never true when ``failed`` or ``regressed``, or for a stage
+        that ran all its steps.
+        """
+        met = self.converged or (self.status == "stalled" and not self.grad_scaled)
+        return met and self.n_steps < self.max_steps
+
+    @property
+    def failed(self) -> bool:
+        """Whether the stage met a non-finite loss (status ``"failed"``)."""
+        return self.status == "failed"
+
+    @property
+    def regressed(self) -> bool:
+        """Whether the returned point is worse than the trace's best."""
+        return self.status == "regressed"
 
 
 class StepRecord(eqx.Module):
@@ -364,6 +462,145 @@ class MAPResult(eqx.Module):
     opt_states: dict
 
 
+class UnconvergedStageError(RuntimeError):
+    """A stage ended without the convergence it requires, or at an unusable point.
+
+    Raised by :func:`map_fit` at the end of the stage, before the next stage starts,
+    when the stage requires convergence (``MAPStage.require_converged``) and its
+    status is not ``"converged"``, and for a ``"failed"`` stage (a non-finite loss)
+    whatever the flag says. The message states the four numbers of the trace and the
+    remedies.
+
+    Attributes:
+        stage: The name of the stage.
+        trace: Its :class:`StageTrace`.
+        result: The :class:`MAPResult` so far: the parameters where the stage ended,
+            the traces of every stage run up to and including this one, and the
+            optimizer states, so a caller can inspect the point or resume from it.
+    """
+
+    stage: str
+    trace: StageTrace
+    result: MAPResult
+
+    def __init__(self, message, *, stage, trace, result):
+        """Store the stage name, its trace and the result so far with the message.
+
+        Args:
+            message: The error message.
+            stage: The name of the stage.
+            trace: Its :class:`StageTrace`.
+            result: The :class:`MAPResult` so far.
+        """
+        super().__init__(message)
+        self.stage = stage
+        self.trace = trace
+        self.result = result
+
+    def __reduce__(self):
+        """Pickle by the message and the keyword-only attributes.
+
+        Returns:
+            The rebuilding function and its arguments.
+        """
+        return (_unconverged, (self.args[0], self.stage, self.trace, self.result))
+
+
+def _unconverged(message, stage, trace, result):
+    """Rebuild a pickled :class:`UnconvergedStageError`."""
+    return UnconvergedStageError(message, stage=stage, trace=trace, result=result)
+
+
+def _trace_numbers(stage, trace):
+    """The four numbers of ``trace`` as one line of text."""
+    stopping = stage.early_stopping
+    coordinates = "scaled" if trace.grad_scaled else "unscaled"
+    tol = (
+        ""
+        if stopping is None or stopping.grad_tol is None
+        else f" (tolerance {stopping.grad_tol:.3g})"
+    )
+    window = 1 if stopping is None else stopping.patience
+    return (
+        f"steps {trace.n_steps} of {trace.max_steps}; {coordinates} gradient norm "
+        f"{float(trace.grad_norm):.3g}{tol}; step norm {float(trace.step_norm):.3g}; "
+        f"objective change over the last {min(window, trace.n_steps)} steps "
+        f"{float(trace.objective_change):.3g}"
+    )
+
+
+def _refusal(index, stage, trace):
+    """The message of an :class:`UnconvergedStageError` for ``trace``."""
+    stopping = stage.early_stopping
+    numbers = _trace_numbers(stage, trace)
+    label = f"stage {index} ({stage.name!r})" if stage.name else f"stage {index}"
+    if trace.status == "failed":
+        return (
+            f"{label} met a non-finite loss (status 'failed'; {numbers}). The point "
+            "is not usable and is refused whatever require_converged says: lower the "
+            "step size or the learning rate, or rescale the coordinates."
+        )
+    if trace.status == "regressed":
+        remedy = (
+            "The point returned is worse than the best the stage reached: lower the "
+            "step size or the learning rate, add a stopping rule, or mark a warm-up "
+            "or fixed-length stage with require_converged=False."
+        )
+    elif stopping is None or stopping.grad_scale is None:
+        remedy = (
+            "The stage cannot certify convergence: give it an EarlyStopping with "
+            "grad_tol and grad_scale, or mark a warm-up or fixed-length stage with "
+            "require_converged=False."
+        )
+    else:
+        remedy = (
+            "Raise n_steps or resume from error.result.params, improve the scaling "
+            "(grad_scale, rescaled_transform), or mark the stage with "
+            "require_converged=False."
+        )
+    return f"{label} ended {trace.status!r}, not 'converged' ({numbers}). {remedy}"
+
+
+def _stage_status(stopping, n_run, cap, fired, search_stalled, grad_norm, change):
+    """The status of a stage that neither failed nor regressed, at its returned point.
+
+    Args:
+        stopping: The stage's :class:`EarlyStopping`, or ``None``.
+        n_run: Steps run.
+        cap: The stage's ``n_steps``.
+        fired: Whether the stall rule ended the stage on a host check.
+        search_stalled: Whether a stalled line search ended the stage.
+        grad_norm: The gradient norm at the returned point.
+        change: ``objective_change`` of the trace.
+
+    Returns:
+        ``"converged"``, ``"stalled"`` or ``"step_cap"``.
+    """
+    if stopping is None or n_run == 0:
+        return "step_cap"
+    loss_met = (
+        fired
+        or search_stalled
+        or (n_run >= stopping.patience and change <= stopping.min_delta)
+    )
+    certifies = stopping.grad_scale is not None
+    if loss_met and certifies and grad_norm < stopping.grad_tol:
+        return "converged"
+    if loss_met and (not certifies or search_stalled or n_run < cap):
+        return "stalled"
+    return "step_cap"
+
+
+def _scaled_norm(tree, scale, op):
+    """``|op(tree, scale)|`` over every leaf, or ``|tree|`` when ``scale`` is None."""
+    if scale is not None:
+        tree = jax.tree.map(op, tree, scale)
+    total = jnp.zeros(())
+    for x in jax.tree.leaves(tree):
+        total = total + jnp.sum(x**2)
+    return jnp.sqrt(total)
+
+
 _POLICIES = ("hold", "zero_gradient", "drop_update")
 
 
@@ -385,16 +622,30 @@ def _device_copy(tree):
     return jax.tree.map(lambda x: _strong_copy(x) if eqx.is_array(x) else x, tree)
 
 
+def _zoom_state(state):
+    """The ``optax.ScaleByZoomLinesearchState`` inside a solver state, or ``None``."""
+    found = jax.tree.leaves(
+        state, is_leaf=lambda x: isinstance(x, optax.ScaleByZoomLinesearchState)
+    )
+    for part in found:
+        if isinstance(part, optax.ScaleByZoomLinesearchState):
+            return part
+    return None
+
+
 def _line_search_stalled(state):
     """Whether the last zoom line search ended without meeting its conditions.
 
     Reads the public ``info`` (``optax.ZoomLinesearchInfo``) of the
     ``optax.ScaleByZoomLinesearchState`` inside ``optax.lbfgs``: a positive decrease
-    must exceed objective roundoff to resolve a stall. The curvature error is
-    the slope excess per unit of the dimensionless line-search parameter.
-    Compare that unit-step scale to objective roundoff independently of the
-    final learning rate, which may come from a different trial.
-    This assumes the zoom search's default tolerance of zero
+    or curvature error must exceed objective roundoff to count. The curvature error
+    is the slope excess per unit of the dimensionless line-search parameter; compare
+    that unit-step scale to objective roundoff independently of the final learning
+    rate, which may come from a different trial. The errors describe the last trial,
+    not necessarily the step the search applied (after a failure optax may apply an
+    earlier trial that met the decrease condition), so they say only that the search
+    stalled; whether the applied step went uphill is read from the value at it
+    (:func:`_step_rose`). This assumes the zoom search's default tolerance of zero
     (``optax.scale_by_zoom_linesearch(tol=0.0)``), which the state does not record.
     A solver without a zoom line search never stalls.
 
@@ -402,23 +653,45 @@ def _line_search_stalled(state):
         state: The optax state of a solver stage after a step.
 
     Returns:
-        True when the search failed to meet its conditions.
+        True when the search failed either condition.
     """
-    found = jax.tree.leaves(
-        state, is_leaf=lambda x: isinstance(x, optax.ScaleByZoomLinesearchState)
+    part = _zoom_state(state)
+    if part is None:
+        return False
+    info = part.info
+    decrease = float(info.decrease_error)
+    curvature = float(info.curvature_error)
+    if int(info.num_linesearch_steps) == 0 or (decrease == curvature == 0.0):
+        return False
+    floor = float(roundoff(jnp.abs(part.value)))
+    return not (np.isfinite(decrease) and np.isfinite(curvature)) or (
+        max(decrease, curvature) > floor
     )
-    for part in found:
-        if isinstance(part, optax.ScaleByZoomLinesearchState):
-            info = part.info
-            decrease = float(info.decrease_error)
-            curvature = float(info.curvature_error)
-            if int(info.num_linesearch_steps) == 0 or (decrease == curvature == 0.0):
-                return False
-            if not np.isfinite(decrease) or not np.isfinite(curvature):
-                return True
-            floor = float(roundoff(jnp.abs(part.value)))
-            return max(decrease, curvature) > floor
-    return False
+
+
+def _step_rose(state, loss):
+    """Whether the step a zoom line search applied ended above ``loss``.
+
+    Traceable. The search stores the objective at the point it applied
+    (``ScaleByZoomLinesearchState.value``); the step rose when that value is not
+    finite or exceeds the objective before the step by more than the roundoff of
+    the two evaluations. An accepted step can rise: optax's approximate decrease
+    condition admits a rise of up to ``approx_dec_rtol`` times the objective.
+
+    Args:
+        state: The optax state of a solver stage after a step.
+        loss: The objective before the step.
+
+    Returns:
+        A boolean scalar, false for a solver without a zoom line search or a search
+        that ran no trial.
+    """
+    part = _zoom_state(state)
+    if part is None:
+        return jnp.zeros((), bool)
+    value = part.value
+    rose = ~jnp.isfinite(value) | (value > loss + roundoff(jnp.abs(loss), n_ops=2))
+    return rose & (part.info.num_linesearch_steps > 0)
 
 
 def map_fit(
@@ -439,7 +712,13 @@ def map_fit(
     entry. Unlabeled leaves retain their original dtype.
 
     Each stage optimizes the groups it frees (``MAPStage.groups``) with the group's
-    transform for ``n_steps`` steps, minimizing ``-objective_scale * logdensity``.
+    transform for at most ``n_steps`` steps, minimizing ``-objective_scale *
+    logdensity``. At its end the stage is evaluated once more at the point it returns
+    (the objective and its gradient over the free groups) and given a status
+    (:attr:`StageTrace.status`). A stage that requires convergence and does not end
+    ``"converged"``, or that ends ``"failed"`` (whatever ``require_converged``
+    says), raises :class:`UnconvergedStageError` before the next stage starts; the
+    error carries the result so far.
     The optimizer state of every group persists across stages unless a stage brings
     its own transforms. The parameters are never mutated: ``init`` stays valid and
     the result holds fresh buffers. There is no randomness, and on CPU a repeated run
@@ -460,7 +739,8 @@ def map_fit(
     whose ``fit`` has a different PyTree structure compiles its own program.
     Densities returned by ``prepare`` reuse the same step when their static values,
     PyTree structure, array shapes and dtypes match; changing array values does not
-    recompile.
+    recompile. The objective at a stage's returned point is one more program per
+    density and set of free groups.
 
     Args:
         logdensity: A callable ``params -> scalar``, or an object with
@@ -501,12 +781,16 @@ def map_fit(
             copy of the parameters every step.
 
     Returns:
-        A :class:`MAPResult`. The parameters are the last iterate, not the best one.
-        A stage that meets a non-finite loss ends with ``StageTrace.failed`` true and
-        ``stopped_early`` false, whatever else its rule said. Each stage's loss is also
-        evaluated once at the point returned (``StageTrace.final_loss``): non-finite
-        sets ``failed``, and worse than the trace's best by more than the stall
-        tolerance sets ``regressed``.
+        A :class:`MAPResult`. The parameters are the last iterate, not the best one,
+        except that a solver stage with early stopping that ends on a line search
+        that failed its decrease condition returns the point before that step.
+
+    Raises:
+        UnconvergedStageError: At the end of a stage that requires convergence and
+            does not end ``"converged"`` (``"regressed"`` included: the returned
+            point is worse than the trace's best by more than the stall tolerance),
+            or of a stage that ends ``"failed"`` (a non-finite loss, in the trace or
+            at the returned point), with or without ``require_converged``.
     """
     require_float64("map_fit")
     if freeze not in _POLICIES:
@@ -584,9 +868,20 @@ def map_fit(
     steps, keep_alive = {}, []
 
     @eqx.filter_jit
-    def final_objective(static_args, arrays):
+    def final_objective(static_args, free, arrays):
+        # The objective at the returned point and its gradient over the stage's free
+        # groups only (a group never freed is not differentiated): one program per
+        # density and free set.
         ld, scale, _ = static_args
-        return -scale * _value_and_aux(ld, rebuild(arrays))[0]
+
+        def objective(fit):
+            full = list(arrays)
+            for g in free:
+                for k, v in zip(members[g], fit[g], strict=True):
+                    full[k] = v
+            return -scale * _value_and_aux(ld, rebuild(full))[0]
+
+        return jax.value_and_grad(objective)(group_slices(arrays, free))
 
     def get_step(table, free, closed_form):
         key = (id(table), free, id(closed_form))
@@ -597,7 +892,7 @@ def map_fit(
 
         @eqx.filter_jit(donate="all-except-first")
         def step(static_args, arrays, states, bufs, count):
-            ld, scale, _ = static_args
+            ld, scale, grad_scale = static_args
             fit = group_slices(arrays, active)
 
             def objective(fit):
@@ -629,6 +924,10 @@ def map_fit(
                     for k, (arr, old) in enumerate(zip(is_arr, new_arrays, strict=True))
                 ]
             record = {"loss": loss}
+            if grad_scale is not None:
+                record["grad_norm"] = _scaled_norm(
+                    {g: grads[g] for g in free}, grad_scale, jnp.multiply
+                )
             if metrics:
                 pre = rebuild(arrays)
                 record.update({name: fn(pre, aux) for name, fn in metrics.items()})
@@ -642,19 +941,25 @@ def map_fit(
                 )
                 for name in bufs
             }
+            moved = _scaled_norm(
+                {g: tuple(new_arrays[k] - arrays[k] for k in members[g]) for g in free},
+                grad_scale,
+                jnp.divide,
+            )
             return (
                 tuple(new_arrays),
                 new_states,
                 bufs,
                 count + 1,
                 aux if want_aux else None,
+                moved,
             )
 
         steps[key] = step
         return step
 
-    def get_solver_step(solver, free):
-        key = ("solver", id(solver), free)
+    def get_solver_step(solver, free, keep_previous):
+        key = ("solver", id(solver), free, keep_previous)
         if key in steps:
             return steps[key]
         keep_alive.append(solver)
@@ -688,10 +993,7 @@ def map_fit(
                     new_arrays[k] = v
             record = {"loss": loss}
             if grad_scale is not None:
-                scaled = jax.tree.map(lambda g, s: g * s, grads, grad_scale)
-                record["grad_norm"] = jnp.sqrt(
-                    sum(jnp.sum(x**2) for x in jax.tree.leaves(scaled))
-                )
+                record["grad_norm"] = _scaled_norm(grads, grad_scale, jnp.multiply)
             if metrics:
                 pre = rebuild(arrays)
                 record.update({name: fn(pre, aux) for name, fn in metrics.items()})
@@ -705,12 +1007,22 @@ def map_fit(
                 )
                 for name in bufs
             }
+            moved = _scaled_norm(
+                {g: tuple(new_arrays[k] - arrays[k] for k in members[g]) for g in free},
+                grad_scale,
+                jnp.divide,
+            )
             return (
                 tuple(new_arrays),
                 state,
                 bufs,
                 count + 1,
                 aux if want_aux else None,
+                (
+                    (moved, _step_rose(state, loss), tuple(fit[g] for g in free))
+                    if keep_previous
+                    else moved
+                ),
             )
 
         steps[key] = step
@@ -721,7 +1033,7 @@ def map_fit(
 
     table = transforms
     states = init_states(table, dyn)
-    offset, records = 0, []
+    offset, traces = 0, []
     prepared = False
     density = logdensity
     for stage in stages:
@@ -738,7 +1050,9 @@ def map_fit(
         solver_state = None
         if stage.solver is not None:
             free = tuple(stage.groups)
-            step = get_solver_step(stage.solver, free)
+            # a stage with a rule keeps the pre-step point, so a step taken by a
+            # line search that failed can be undone when the stage ends on it
+            step = get_solver_step(stage.solver, free, stage.early_stopping is not None)
             # fresh buffers: a solver state may hold one array in two places, and
             # the step donates its inputs
             solver_state = jax.tree.map(
@@ -755,18 +1069,21 @@ def map_fit(
         )
         count = jnp.asarray(offset, jnp.int32)
         best, bad, checked, stopped, failed = np.inf, 0, 0, False, False
-        n_run = 0
+        search_stalled = False
+        n_run, moved = 0, None
         for j in range(stage.n_steps):
             gi = offset + j
             pre = _device_copy(rebuild(dyn)) if want_aux and due(gi) else None
             if solver_state is None:
-                dyn, states, bufs, count, aux = step(
+                dyn, states, bufs, count, aux, moved = step(
                     static_args, dyn, states, bufs, count
                 )
             else:
-                dyn, solver_state, bufs, count, aux = step(
+                dyn, solver_state, bufs, count, aux, moved = step(
                     static_args, dyn, solver_state, bufs, count
                 )
+                if stopping is not None:
+                    moved, rose, previous = moved
             n_run = j + 1
             if pre is not None:
                 callback(
@@ -783,11 +1100,20 @@ def map_fit(
             # Only a stage with an early-stopping rule ends here: without one the
             # stage runs its n_steps (a failed search in badly scaled coordinates
             # can be followed by steps that make progress).
-            stalled = (
-                stopping is not None
-                and solver_state is not None
-                and _line_search_stalled(solver_state)
-            )
+            stalled = False
+            if stopping is not None and solver_state is not None:
+                stalled = _line_search_stalled(solver_state)
+                if bool(rose):
+                    # The step the search applied went uphill (a failed search, or
+                    # an accepted step under the approximate decrease condition): the
+                    # stage returns the point before it and ends, as for a failed
+                    # search, since the solver's memory now holds that step.
+                    full = list(dyn)
+                    for g, group in zip(free, previous, strict=True):
+                        for k, v in zip(members[g], group, strict=True):
+                            full[k] = v
+                    dyn, moved, stalled = tuple(full), jnp.zeros(()), True
+            search_stalled = search_stalled or stalled
             if stopping is not None and (
                 n_run % stopping.check_every == 0 or n_run == stage.n_steps or stalled
             ):
@@ -817,45 +1143,81 @@ def map_fit(
                 # The line search ended without meeting its conditions: direct
                 # evidence that the loss has stalled, so the loss half of the
                 # rule is taken as met and only the gradient half is evaluated, at
-                # the last recorded iterate. A small scaled gradient means
-                # converged; otherwise the stage ends not converged.
-                stopped = stopping.grad_tol is None or float(norm) < stopping.grad_tol
+                # the returned point (below): a small scaled gradient means
+                # converged; otherwise the stage ends stalled.
                 break
+        host = {name: np.asarray(bufs[name])[offset : offset + n_run] for name in bufs}
         if not failed and stopping is None and n_run:
-            failed = not np.all(
-                np.isfinite(np.asarray(bufs["loss"])[offset : offset + n_run])
-            )
-        final, regressed = float("nan"), False
+            failed = not np.all(np.isfinite(host["loss"]))
+        nan = float("nan")
+        final, grad_norm, step_norm, change, regressed = nan, nan, nan, nan, False
+        excess = nan
         if n_run:
-            final = float(final_objective(static_args, dyn))
-            seen = np.asarray(bufs["loss"])[offset : offset + n_run]
-            seen = seen[np.isfinite(seen)]
+            final, grads = final_objective(static_args, tuple(stage.groups), dyn)
+            grad_norm = _scaled_norm(grads, static_args[2], jnp.multiply)
+            final, grad_norm, step_norm = float(final), float(grad_norm), float(moved)
+            window = min(1 if stopping is None else stopping.patience, n_run)
+            change = float(host["loss"][n_run - window]) - final
+            seen = host["loss"][np.isfinite(host["loss"])]
             if not np.isfinite(final):
                 failed = True
             elif seen.size:
+                # The objective is -objective_scale * log density; the excess and
+                # its tolerances are compared in nats of log density.
+                per_nat = abs(float(stage.objective_scale))
                 best_seen = float(seen.min())
-                tolerance = max(STOP_MIN_DELTA, STOP_REL_DELTA * abs(best_seen))
-                regressed = final > best_seen + tolerance
-            stopped = stopped and not failed
-        records.append((stage.name, offset, n_run, stopped, failed, regressed, final))
-        offset += n_run
-
-    host = {name: np.asarray(buf) for name, buf in bufs.items()}
-    traces = tuple(
-        StageTrace(
-            name=name,
-            start=start,
-            n_steps=n,
-            stopped_early=stopped,
-            loss=host["loss"][start : start + n],
-            metrics={m: host[m][start : start + n] for m in metrics},
-            failed=failed,
-            regressed=regressed,
+                excess = (final - best_seen) / per_nat
+                tolerance = max(
+                    STOP_MIN_DELTA, STOP_REL_DELTA * abs(best_seen) / per_nat
+                )
+                regressed = excess > tolerance
+        if failed:
+            status = "failed"
+        else:
+            # A point the rule certifies stays converged when an earlier iterate was
+            # higher in log density by more than the stall tolerance but by at most
+            # MAX_DECREMENT nats:
+            # such an excess is summation order, while a larger one at a small
+            # gradient marks a saddle or a worse stationary point.
+            status = _stage_status(
+                stopping,
+                n_run,
+                stage.n_steps,
+                stopped,
+                search_stalled,
+                grad_norm,
+                change,
+            )
+            if regressed and (status != "converged" or excess > MAX_DECREMENT):
+                status = "regressed"
+        trace = StageTrace(
+            name=stage.name,
+            start=offset,
+            n_steps=n_run,
+            max_steps=stage.n_steps,
+            status=status,
+            loss=host["loss"],
+            metrics={m: host[m] for m in metrics},
             final_loss=final,
+            grad_norm=grad_norm,
+            grad_scaled=stopping is not None and stopping.grad_scale is not None,
+            step_norm=step_norm,
+            objective_change=change,
         )
-        for name, start, n, stopped, failed, regressed, final in records
-    )
-    return MAPResult(params=rebuild(dyn), stages=traces, opt_states=states)
+        traces.append(trace)
+        offset += n_run
+        required = stage.require_converged and stage.n_steps > 0
+        if status == "failed" or (required and status != "converged"):
+            raise UnconvergedStageError(
+                _refusal(len(traces) - 1, stage, trace),
+                stage=stage.name,
+                trace=trace,
+                result=MAPResult(
+                    params=rebuild(dyn), stages=tuple(traces), opt_states=states
+                ),
+            )
+
+    return MAPResult(params=rebuild(dyn), stages=tuple(traces), opt_states=states)
 
 
 STOP_PATIENCE = 5
@@ -871,18 +1233,20 @@ STOP_CHECK_EVERY = 5
 """Steps between the stopping checks of a default stage."""
 
 
-def default_stage(n_steps, solver, scale):
+def default_stage(n_steps, solver, scale, require_converged=True):
     """The default L-BFGS stage over every parameter.
 
     With a ``scale`` (the ``information_scale`` entry dict of ``photomancy.infer``)
     the solver runs in the scaled coordinates and the stage stops when the loss has
     stalled for ``STOP_PATIENCE`` steps (read every ``STOP_CHECK_EVERY``) and the scaled
-    gradient norm is below ``_GRAD_TOL``. Without one the stage runs ``n_steps``.
+    gradient norm is below ``_GRAD_TOL``. Without one the stage runs ``n_steps`` and
+    cannot certify convergence, so it ends ``"step_cap"``.
 
     Args:
         n_steps: The most iterations.
         solver: The optax solver to run, usually ``optax.lbfgs()``.
         scale: The information scale entry dict, or ``None`` for an unscaled stage.
+        require_converged: ``MAPStage.require_converged`` of the stage.
 
     Returns:
         The :class:`MAPStage` named ``"lbfgs"`` over the group ``"all"``.
@@ -899,7 +1263,12 @@ def default_stage(n_steps, solver, scale):
             grad_scale=table,
         )
     return MAPStage(
-        n_steps, ("all",), solver=solver, early_stopping=stopping, name="lbfgs"
+        n_steps,
+        ("all",),
+        solver=solver,
+        early_stopping=stopping,
+        name="lbfgs",
+        require_converged=require_converged,
     )
 
 
@@ -982,10 +1351,23 @@ class MAPInfo(eqx.Module):
         stages: One :class:`StageTrace` per stage, in order.
         scale_fallback_reason: Precision diagnostic naming the forward leaf that
             prevented Fisher scaling, or ``None`` if no precision fallback occurred.
+        restarted: Whether the scaled default stage stalled and was run once more
+            from where it ended, with the information scale taken there.
     """
 
     stages: tuple[StageTrace, ...]
     scale_fallback_reason: str | None = eqx.field(static=True, default=None)
+    restarted: bool = eqx.field(static=True, default=False)
+
+    @property
+    def converged(self) -> bool:
+        """Whether every stage ended ``"converged"``.
+
+        After a restart of the default stage the stalled first trace is superseded by
+        the second and is not counted.
+        """
+        stages = self.stages[1:] if self.restarted else self.stages
+        return all(trace.converged for trace in stages)
 
 
 def _init_leaves(init):
@@ -1001,6 +1383,10 @@ class MAP(AbstractBackend):
     log volume of the map from the stored coordinates (the density a gradient sampler
     sees), so the optimum is its mode there. The result is a one-draw posterior at the
     optimum with weight one, no evidence and ``info = MAPInfo`` (the stage traces).
+    A stage that requires convergence and ends without it raises
+    :class:`UnconvergedStageError` (from ``run``); its ``result.params`` is the
+    unconstrained entry dict where the stage ended, so
+    ``MAP(init=fit.from_real(error.result.params)[0])`` resumes from it.
     The optimizer is :func:`map_fit` and is host-driven, so ``MAP`` runs one fit at a
     time and is not mapped over a stack of worlds. A fit with walls
     (:attr:`Fit.walls`) is not refused: an optimum inside the support is unaffected
@@ -1016,14 +1402,22 @@ class MAP(AbstractBackend):
     maximizes. On the scaled path the stage stops early only when it has converged:
     five consecutive steps (read every five) fail to lower the best objective by more
     than 1e-7 **and** the gradient norm in the scaled coordinates is below
-    1e-3 (a Newton decrement near 5e-7 nat); the stage trace reports
-    ``stopped_early=True`` for that and only that. A loss stall alone does not stop
-    it, because L-BFGS in badly scaled coordinates stalls and then speeds up. A fit
+    1e-3 (a Newton decrement near 5e-7 nat); the stage then ends ``"converged"``. A
+    loss stall alone does not stop it, because L-BFGS in badly scaled coordinates
+    stalls and then speeds up. A scaled stage that ends ``"stalled"`` (its line search
+    failed with the scaled gradient still above 1e-3, which a scale taken far from the
+    optimum can cause) is run once more from where it ended, with the information
+    scale taken there and the steps that remain; ``info.stages`` then holds both
+    traces and ``info.restarted`` is true (the restarted stage has a new solver and
+    scale, so it compiles its own step). A second stall, or a stage that reaches
+    ``n_steps`` without converging, raises :class:`UnconvergedStageError` unless
+    ``require_converged=False``. A fit
     with a term that lacks a Fisher root runs unscaled, as does one with
     ``scale=False``. A float32 forward owner also runs unscaled, with a warning
     naming the leaf and the reason recorded in ``info.scale_fallback_reason``.
-    The unscaled stage runs all ``n_steps`` and never reports
-    ``stopped_early``.
+    The unscaled stage runs all ``n_steps`` and cannot certify convergence, so it
+    raises at its cap unless ``require_converged=False``; the remedies are a Fisher
+    root on every term, a float64 forward, or ``require_converged=False``.
     Explicit ``stages`` are never rescaled: their transforms are written in the
     coordinates of ``fit.to_real`` (use :func:`rescaled_transform`
     to change them). Pass ``labels``, ``transforms``
@@ -1060,6 +1454,9 @@ class MAP(AbstractBackend):
         init: ``None`` for a prior draw, one constrained draw (a dict of the fit's
             entries), or a ``Posterior`` whose highest-``log_target`` draw starts it.
         scale: Scale the default stage by the information at the start (see above).
+        require_converged: Whether the default stage raises
+            :class:`UnconvergedStageError` when it does not end ``"converged"``.
+            Explicit ``stages`` carry their own ``MAPStage.require_converged``.
     """
 
     n_steps: int = eqx.field(static=True, default=200)
@@ -1072,6 +1469,7 @@ class MAP(AbstractBackend):
     callback_every: int | Callable = eqx.field(static=True, default=1)
     init: Posterior | dict | None = eqx.field(default=None, converter=_init_leaves)
     scale: bool = eqx.field(static=True, default=True)
+    require_converged: bool = eqx.field(static=True, default=True)
 
     def _start(self, fit, key):
         if self.init is None:
@@ -1095,6 +1493,7 @@ class MAP(AbstractBackend):
         stages = self.stages
         transforms = self.transforms
         scale_fallback_reason = None
+        unscaled = None
         if stages is None:
             scale = None
             if self.scale:
@@ -1105,19 +1504,40 @@ class MAP(AbstractBackend):
                         UserWarning,
                         stacklevel=2,
                     )
-            stages = (default_stage(self.n_steps, optax.lbfgs(), scale),)
+            if scale is None:
+                unscaled = scale_fallback_reason or (
+                    "MAP was built with scale=False."
+                    if not self.scale
+                    else "A term of the fit has no Fisher root."
+                )
+            stages = (
+                default_stage(
+                    self.n_steps, optax.lbfgs(), scale, self.require_converged
+                ),
+            )
         stages = tuple(_real_stage(stage, fit) for stage in stages)
-        result = map_fit(
-            _RealLogProb(fit),
-            start,
-            labels,
-            {} if transforms is None else transforms,
-            stages,
-            freeze=self.freeze,
-            metrics=self.metrics,
-            callback=self.callback,
-            callback_every=self.callback_every,
-        )
+        restartable = self.stages is None and unscaled is None
+        if restartable:
+            # the refusal is decided below, after a stalled stage has had its restart
+            stages = (dataclasses.replace(stages[0], require_converged=False),)
+        try:
+            result = self._map_fit(fit, start, labels, transforms, stages, 0)
+        except UnconvergedStageError as err:
+            if unscaled is None or err.trace.status != "step_cap":
+                raise
+            numbers = _trace_numbers(stages[0], err.trace)
+            raise UnconvergedStageError(
+                f"The default MAP stage ran unscaled and cannot certify convergence "
+                f"(it ended 'step_cap': {numbers}). {unscaled} Remedies: give every "
+                "term a Fisher root, run the forward in float64, or pass "
+                "require_converged=False.",
+                stage=err.stage,
+                trace=err.trace,
+                result=err.result,
+            ) from err
+        restarted = False
+        if restartable:
+            result, restarted = self._finish_default(fit, labels, stages[0], result)
         x, _ = fit.from_real(result.params)
         return BackendDraws(
             samples=jax.tree.map(lambda a: jnp.asarray(a)[None], x),
@@ -1125,7 +1545,90 @@ class MAP(AbstractBackend):
             log_evidence=jnp.asarray(jnp.nan),
             log_evidence_se=jnp.asarray(jnp.nan),
             info=MAPInfo(
-                stages=result.stages, scale_fallback_reason=scale_fallback_reason
+                stages=result.stages,
+                scale_fallback_reason=scale_fallback_reason,
+                restarted=restarted,
             ),
             kind="monte_carlo",
         )
+
+    def _map_fit(self, fit, init, labels, transforms, stages, first_step):
+        """:func:`map_fit` of the run objective, numbering steps from ``first_step``."""
+        callback, every = self.callback, self.callback_every
+        if first_step and callback is not None:
+            user_callback, user_every = callback, every
+
+            def callback(record):
+                shifted = dataclasses.replace(record, step=record.step + first_step)
+                user_callback(shifted)
+
+            if callable(user_every):
+
+                def every(step):
+                    return user_every(step + first_step)
+
+            else:
+
+                def every(step):
+                    return (step + first_step) % int(user_every) == 0
+
+        return map_fit(
+            _RealLogProb(fit),
+            init,
+            labels,
+            {} if transforms is None else transforms,
+            stages,
+            freeze=self.freeze,
+            metrics=self.metrics,
+            callback=callback,
+            callback_every=every,
+        )
+
+    def _finish_default(self, fit, labels, stage, result):
+        """Restart a stalled scaled default stage once, then apply the refusal.
+
+        Returns:
+            ``(result, restarted)``: the result with one trace, or two after a
+            restart.
+
+        Raises:
+            UnconvergedStageError: When the run does not converge and requires it.
+        """
+        trace = result.stages[0]
+        remaining = self.n_steps - trace.n_steps
+        scale = reason = None
+        if trace.status == "stalled" and remaining > 0:
+            scale, reason = _map_scale(fit, result.params)
+        if scale is None:
+            if self.require_converged and self.n_steps > 0 and not trace.converged:
+                message = _refusal(0, stage, trace)
+                if reason is not None:
+                    message += f" The stage could not be rescaled to restart: {reason}"
+                raise UnconvergedStageError(
+                    message, stage=stage.name, trace=trace, result=result
+                )
+            return result, False
+        again = dataclasses.replace(
+            default_stage(remaining, optax.lbfgs(), scale, self.require_converged),
+            name="lbfgs_rescaled",
+        )
+
+        def joined(part):
+            later = dataclasses.replace(part.stages[0], start=trace.n_steps)
+            return MAPResult(
+                params=part.params, stages=(trace, later), opt_states=part.opt_states
+            )
+
+        try:
+            second = self._map_fit(
+                fit, result.params, labels, None, (again,), trace.n_steps
+            )
+        except UnconvergedStageError as err:
+            both = joined(err.result)
+            raise UnconvergedStageError(
+                _refusal(1, again, both.stages[1]),
+                stage=err.stage,
+                trace=both.stages[1],
+                result=both,
+            ) from err
+        return joined(second), True

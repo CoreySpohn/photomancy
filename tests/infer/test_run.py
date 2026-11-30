@@ -17,6 +17,7 @@ import numpy as np
 import pytest
 from hwoutils.leaves import as_float_leaf
 from hwoutils.precision import PrecisionError
+from hwoutils.testing import ulps
 from jax.flatten_util import ravel_pytree
 from priorities import Normal, Uniform
 from skyscapes.physical_model import LambertianPhysicalModel
@@ -50,8 +51,10 @@ from photomancy.infer import (
     Pathfinder,
     Posterior,
     PriorProposal,
+    UnconvergedStageError,
     run,
 )
+from photomancy.infer.backends import staged
 from photomancy.infer.backends._flat import draw_template, start_points
 from photomancy.infer.backends.base import AbstractBackend, BackendDraws
 from photomancy.infer.backends.grid import gauss_legendre_rule, midpoint_rule
@@ -575,9 +578,13 @@ def test_pathfinder_importance_weights_target_the_fit():
 
 @pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 def test_map_finds_the_mode():
-    """MAP returns one draw at the optimum."""
+    """MAP returns one draw at the optimum.
+
+    The term has no Fisher root, so the unscaled default stage cannot certify
+    convergence and the run opts out of the refusal.
+    """
     fit = _leaf_fit()
-    post = run(fit, MAP(n_steps=100), jax.random.key(0))
+    post = run(fit, MAP(n_steps=100, require_converged=False), jax.random.key(0))
     assert post.log_weights.shape == (1,)
     assert np.isnan(float(post.log_evidence))
     # the optimum of the real-line density, which carries the logit volume
@@ -658,7 +665,10 @@ def test_map_scales_its_coordinates_by_the_information(monkeypatch):
     at a step set by last-bit rounding of the CPU math library, which differs
     between hosts and JAX releases.
 
-    With the gradient tolerance set to 1e-30, both scaled paths use every step.
+    With the gradient tolerance set to 1e-30, neither scaled path converges or
+    stops early: at the optimum a step that rose by rounding ends the stage
+    ``stalled`` (the default stage restarts once and stalls again), still within
+    the 1e-9 nat bound.
     MAP for a term without a Fisher root equals ``scale=False`` bit for bit.
     For that term, ``measure`` reports convergence only after Newton polishing.
 
@@ -673,26 +683,27 @@ def test_map_scales_its_coordinates_by_the_information(monkeypatch):
     def gap(backend, fit=fit):
         post = run(fit, backend, jax.random.key(0))
         best = jax.tree.map(lambda a: a[0], post.samples)
-        return top - float(fit.log_likelihood(best)), post.info.stages[0]
+        return top - float(fit.log_likelihood(best)), post.info.stages[-1]
 
     budget = 200
     scaled, trace = gap(MAP(n_steps=budget, init=start))
     assert abs(scaled) < 1e-9 and trace.stopped_early and trace.n_steps < budget
-    unscaled = run(fit, MAP(n_steps=600, init=start, scale=False), jax.random.key(0))
+    loose = dict(init=start, require_converged=False)
+    unscaled = run(fit, MAP(n_steps=600, scale=False, **loose), jax.random.key(0))
     trace = unscaled.info.stages[0]
     assert np.isfinite(trace.final_loss) and trace.final_loss < trace.loss[0]
     assert not trace.stopped_early and trace.n_steps == 600
-    cut, trace = gap(MAP(n_steps=40, init=start, scale=False))
+    cut, trace = gap(MAP(n_steps=40, scale=False, **loose))
     assert cut > 1.0 and not trace.stopped_early
-    # Near the optimum the Wolfe residual is smaller than the rounding of
-    # the loss. A closed gradient gate must then run to the exact budget.
+    # A closed gradient gate cannot certify: the stage ends without converging.
     monkeypatch.setattr("photomancy.infer.backends.staged._GRAD_TOL", 1e-30)
-    _, trace = gap(MAP(n_steps=budget, init=start))
-    assert not trace.stopped_early and trace.n_steps == budget
+    closed, trace = gap(MAP(n_steps=budget, **loose))
+    assert not trace.stopped_early and not trace.converged and abs(closed) < 1e-9
     monkeypatch.undo()
     rootless, start_r, _ = _badly_scaled_fit(rootless=True)
-    a = run(rootless, MAP(n_steps=10, init=start_r), jax.random.key(0))
-    b = run(rootless, MAP(n_steps=10, init=start_r, scale=False), jax.random.key(0))
+    loose_r = dict(init=start_r, require_converged=False)
+    a = run(rootless, MAP(n_steps=10, **loose_r), jax.random.key(0))
+    b = run(rootless, MAP(n_steps=10, scale=False, **loose_r), jax.random.key(0))
     np.testing.assert_array_equal(a.samples["mu"], b.samples["mu"])
 
     # Disable polishing to check the scaled stage's own convergence.
@@ -701,7 +712,7 @@ def test_map_scales_its_coordinates_by_the_information(monkeypatch):
     assert bool(est.stopped_early) and int(est.n_steps) < budget and bool(est.converged)
     monkeypatch.setattr("photomancy.infer.backends.staged._GRAD_TOL", 1e-30)
     shut = measure(fit, start, n_steps=budget, n_newton=0)
-    assert int(shut.n_steps) == budget and not bool(shut.stopped_early)
+    assert not bool(shut.stopped_early)
     monkeypatch.undo()
     rootless, start_r, best_r = _badly_scaled_fit(rootless=True)
     top_r = float(rootless.log_likelihood({"mu": jnp.asarray(best_r)}))
@@ -710,6 +721,109 @@ def test_map_scales_its_coordinates_by_the_information(monkeypatch):
     assert not bool(est.converged)
     est = measure(rootless, start_r, n_steps=200, n_newton=4)
     assert abs(top_r - float(est.log_likelihood)) < 1e-9 and bool(est.regular)
+
+
+@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
+@pytest.mark.medium(
+    reason="three short MAP runs and a measure with its information matrix, 7 s cold"
+)
+def test_map_refuses_a_capped_default_stage_and_measure_does_not():
+    """Two default L-BFGS steps cannot converge: ``MAP`` raises, ``measure`` reports.
+
+    Truth source: the badly scaled linear fit of the scaling tests, whose scaled
+    default stage needs far more than two steps, and the same fit without a Fisher
+    root, whose unscaled stage cannot certify convergence at all.
+    Tolerance basis: exact-algebra (statuses, flags and exceptions).
+    Fails if: the default stage does not refuse at its cap, the opt-out is ignored or
+    reports convergence, the unscaled refusal does not name the missing Fisher root,
+    or ``measure`` lets the stage refusal escape instead of reporting
+    ``converged=False``.
+    """
+    fit, start, _ = _badly_scaled_fit()
+    key = jax.random.key(0)
+    with pytest.raises(UnconvergedStageError, match="'step_cap'") as caught:
+        run(fit, MAP(n_steps=2, init=start), key)
+    assert caught.value.trace.grad_scaled
+    loose = run(fit, MAP(n_steps=2, init=start, require_converged=False), key)
+    assert loose.info.stages[0].status == "step_cap" and not loose.info.converged
+    rootless, start_r, _ = _badly_scaled_fit(rootless=True)
+    with pytest.raises(UnconvergedStageError, match="Fisher root"):
+        run(rootless, MAP(n_steps=2, init=start_r), key)
+    est = measure(fit, start, n_steps=2, n_newton=0)
+    assert not bool(est.converged) and not bool(est.stopped_early)
+    assert int(est.n_steps) == 2
+
+
+@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
+@pytest.mark.medium(reason="three default MAP runs with their scale passes, 8 s cold")
+def test_a_stalled_default_stage_restarts_once_with_a_new_scale(monkeypatch):
+    """A stall of the scaled default stage is rescaled and run again, once.
+
+    Truth source: the badly scaled linear fit, whose scaled default stage converges
+    well inside 200 steps; a stall is forced by reporting a stalled line search on
+    chosen reads (the steps went downhill, so nothing is undone).
+    Tolerance basis: exact-algebra (statuses, step offsets, exceptions, the identity
+    of the scale handed to the second stage); floating-point for the restart point
+    (the objective there, evaluated by two programs, to 4 ulps).
+    Fails if: a stall of the default stage is refused without the restart, the
+    restart starts anywhere but where the first stage ended or keeps the first
+    scale, loses the first trace or its step offset, a second stall is accepted, or
+    the refusal of a second stall drops either trace.
+    """
+    fit, start, _ = _badly_scaled_fit()
+    key = jax.random.key(0)
+    real = staged._line_search_stalled
+    real_scale, real_stage = staged._map_scale, staged.default_stage
+
+    def stall_on(reads):
+        calls = []
+
+        def stalled(state):
+            calls.append(1)
+            return len(calls) in reads or real(state)
+
+        monkeypatch.setattr(staged, "_line_search_stalled", stalled)
+
+    scales, stage_scales = [], []
+
+    def spy_scale(fit, params):
+        out = real_scale(fit, params)
+        scales.append((params, out[0]))
+        return out
+
+    def spy_stage(n_steps, solver, scale, require_converged=True):
+        stage_scales.append(scale)
+        return real_stage(n_steps, solver, scale, require_converged)
+
+    monkeypatch.setattr(staged, "_map_scale", spy_scale)
+    monkeypatch.setattr(staged, "default_stage", spy_stage)
+    stall_on({3})
+    post = run(fit, MAP(init=start), key)
+    first, second = post.info.stages
+    assert (first.status, first.n_steps) == ("stalled", 3)
+    assert second.status == "converged" and second.start == 3
+    assert second.max_steps == 200 - 3
+    assert post.info.restarted and post.info.converged
+    # the restart starts where the first stage ended, with the scale taken there
+    np.testing.assert_allclose(
+        second.loss[0], first.final_loss, rtol=0, atol=float(ulps(4, first.final_loss))
+    )
+    (_, before), (end, after) = scales
+    assert len(stage_scales) == 2
+    assert stage_scales[0] is before and stage_scales[1] is after
+    np.testing.assert_allclose(
+        -float(fit.real_log_prob(end)),
+        first.final_loss,
+        rtol=0,
+        atol=float(ulps(4, first.final_loss)),
+    )
+
+    stall_on({3, 4})
+    with pytest.raises(UnconvergedStageError, match="'stalled'") as caught:
+        run(fit, MAP(init=start), key)
+    err = caught.value
+    assert [t.status for t in err.result.stages] == ["stalled", "stalled"]
+    assert err.trace is err.result.stages[1] and err.trace.start == 3
 
 
 @pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
@@ -737,7 +851,7 @@ def test_laplace_finds_the_mode_with_the_default_map_stage():
     mode = jax.tree.map(lambda a: a[0], laplace.info.modes)
     assert abs(top - float(fit.log_likelihood(mode))) < 1e-9
     reference = run(fit, MAP(n_steps=40, init=start), key)
-    assert reference.info.stages[0].stopped_early
+    assert reference.info.stages[-1].stopped_early and reference.info.converged
     np.testing.assert_allclose(
         laplace.info.flat_means[0],
         fit.to_flat(jax.tree.map(lambda a: a[0], reference.samples)),

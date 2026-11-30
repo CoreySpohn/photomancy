@@ -1,5 +1,6 @@
 """Staged MAP backend: groups, rescaled transforms and the staged fit loop."""
 
+import pickle
 from typing import ClassVar
 
 import equinox as eqx
@@ -19,13 +20,37 @@ from photomancy.infer.backends.staged import (
     UNLABELED,
     EarlyStopping,
     MAPStage,
+    UnconvergedStageError,
     _line_search_stalled,
+    _step_rose,
     group_labels,
     map_fit,
     rescaled_transform,
 )
 from photomancy.infer.fit import AbstractTerm, Fit
 from photomancy.infer.run import run
+
+
+def _fixed(*args, **kwargs):
+    """A stage that does not require convergence.
+
+    Most tests here pin what the optimizer does in a given number of steps, not
+    whether it converged, so their stages opt out of the refusal.
+    """
+    return MAPStage(*args, require_converged=False, **kwargs)
+
+
+def _refused(*args, **kwargs):
+    """The error of a one-stage ``map_fit`` that is refused as failed.
+
+    A failed stage is refused whatever ``require_converged`` says, and the error
+    carries the trace and the result so far.
+    """
+    with pytest.raises(UnconvergedStageError, match="not usable") as caught:
+        map_fit(*args, **kwargs)
+    err = caught.value
+    assert err.result.stages == (err.trace,)
+    return err
 
 
 class _Tree(eqx.Module):
@@ -148,10 +173,10 @@ def test_hold_leaves_frozen_leaves_and_moments_bitwise_unchanged():
         map_fit(
             lambda p: _toy_logdensity(p).astype(jnp.float32),
             init,
-            stages=[MAPStage(1, ("a",))],
+            stages=[_fixed(1, ("a",))],
             **kwargs,
         )
-    after_a = map_fit(_toy_logdensity, init, stages=[MAPStage(20, ("a",))], **kwargs)
+    after_a = map_fit(_toy_logdensity, init, stages=[_fixed(20, ("a",))], **kwargs)
     assert after_a.params.a.dtype == after_a.params.b.dtype == jnp.float64
     assert after_a.params.fixed.dtype == jnp.float32
     np.testing.assert_array_equal(after_a.params.b, init.b)
@@ -168,13 +193,13 @@ def test_hold_leaves_frozen_leaves_and_moments_bitwise_unchanged():
     both = map_fit(
         _toy_logdensity,
         init,
-        stages=[MAPStage(20, ("a",)), MAPStage(15, ("b",)), MAPStage(10, ("a",))],
+        stages=[_fixed(20, ("a",)), _fixed(15, ("b",)), _fixed(10, ("a",))],
         **kwargs,
     )
     mid = map_fit(
         _toy_logdensity,
         init,
-        stages=[MAPStage(20, ("a",)), MAPStage(15, ("b",))],
+        stages=[_fixed(20, ("a",)), _fixed(15, ("b",))],
         **kwargs,
     )
     # Stage three freezes b, so it equals b after stage two; the trace lengths follow.
@@ -203,7 +228,7 @@ def test_map_fit_does_not_consume_init_and_reaches_the_optimum():
         init,
         labels,
         {"a": optax.adam(0.05), "b": optax.adam(0.05)},
-        [MAPStage(600, ("a", "b"))],
+        [_fixed(600, ("a", "b"))],
     )
     np.testing.assert_allclose(result.params.a, [1.0, 2.0, 3.0], atol=1e-3)
     np.testing.assert_allclose(result.params.b, [0.5, -0.5], atol=1e-3)
@@ -275,7 +300,7 @@ def test_legacy_freeze_policies_match_a_hand_written_optax_loop(policy):
     """
     init = _toy_init()
     labels = group_labels(init, _TOY_GROUPS)
-    stages = [MAPStage(n, free) for n, free in _STAGES]
+    stages = [_fixed(n, free) for n, free in _STAGES]
     got = map_fit(
         _toy_logdensity, init, labels, _legacy_transforms(), stages, freeze=policy
     )
@@ -306,8 +331,8 @@ def test_freeze_policies_differ_where_they_should():
     """
     init = _toy_init()
     labels = group_labels(init, _TOY_GROUPS)
-    one = [MAPStage(10, ("a",))]
-    two = [*one, MAPStage(5, ("b",))]
+    one = [_fixed(10, ("a",))]
+    two = [*one, _fixed(5, ("b",))]
     runs = {}
     for policy in ("hold", "zero_gradient", "drop_update"):
         args = (_toy_logdensity, init, labels, _toy_transforms())
@@ -375,7 +400,7 @@ def test_closed_form_sees_the_pre_step_aux_and_runs_after_the_update():
         return eqx.tree_at(lambda t: t.y, params, aux)
 
     run = lambda n: map_fit(  # noqa: E731
-        ld, init, labels, tx, [MAPStage(n, ("x",), closed_form=closed_form)]
+        ld, init, labels, tx, [_fixed(n, ("x",), closed_form=closed_form)]
     )
     short, full = run(4), run(5)
     np.testing.assert_array_equal(full.params.y, short.params.x)
@@ -412,13 +437,13 @@ def test_early_stopping_ends_a_stage_at_the_expected_step():
 
     def run(check_every):
         stages = [
-            MAPStage(
+            _fixed(
                 50,
                 ("x",),
                 early_stopping=EarlyStopping(3, check_every=check_every),
                 name="s1",
             ),
-            MAPStage(2, ("x",), name="s2"),
+            _fixed(2, ("x",), name="s2"),
         ]
         return map_fit(ld, init, labels, tx, stages)
 
@@ -438,7 +463,7 @@ def test_early_stopping_ends_a_stage_at_the_expected_step():
     # of 10 moves it to j = 10 (11 steps).
     def gated(scale, tol):
         gate = {} if tol is None else {"grad_tol": tol, "grad_scale": {"x": (scale,)}}
-        stage = MAPStage(
+        stage = _fixed(
             50,
             ("x",),
             solver=optax.sgd(0.5),
@@ -456,13 +481,14 @@ def test_early_stopping_ends_a_stage_at_the_expected_step():
     # ``x = 1`` steps down by ``0.5 / sqrt(x)`` until ``x`` leaves the domain, and the
     # loss is NaN from then on; the stall rule would read the NaN as five non-improving
     # steps and report a stop. The stage ends at the check that reads the NaN, with
-    # ``failed`` true and ``stopped_early`` false, with or without early stopping.
+    # ``failed`` true and ``stopped_early`` false, with or without early stopping, and
+    # is refused although the stage opts out of the convergence refusal.
     root = _Q(x=jnp.ones(2), y=jnp.zeros(2))
     root_ld = _SqrtLoss()
 
     def broken(stopping):
-        stage = MAPStage(50, ("x",), early_stopping=stopping)
-        return map_fit(root_ld, root, labels, tx_one, [stage]).stages[0]
+        stage = _fixed(50, ("x",), early_stopping=stopping)
+        return _refused(root_ld, root, labels, tx_one, [stage]).trace
 
     tx_one = {"x": optax.sgd(1.0)}
     checked = broken(EarlyStopping(3, check_every=1))
@@ -495,24 +521,32 @@ def test_a_stage_reports_the_loss_at_the_point_it_returns():
     second step leaves the domain: the trace is finite, the returned loss is NaN.
     Tolerance basis: exact-algebra (rtol 1e-12 on ``final_loss``; flags are boolean).
     Fails if the loss at the returned point is not evaluated (``regressed`` and
-    ``failed`` stay false), or ``stopped_early`` survives a failed stage.
+    ``failed`` stay false), ``stopped_early`` survives a failed stage, a failed stage
+    is let through because it opted out of the convergence refusal, or a regressed
+    stage that requires convergence is let through.
     """
     init = _Q(x=jnp.ones(2), y=jnp.zeros(2))
     labels = group_labels(init, _Q_GROUPS)
 
-    def stage(logdensity, lr, steps, **kwargs):
-        stages = [MAPStage(steps, ("x",), **kwargs)]
-        out = map_fit(logdensity, init, labels, {"x": optax.sgd(lr)}, stages)
-        return out.stages[0]
+    def stage(logdensity, lr, steps, *, failed=False, **kwargs):
+        args = (logdensity, init, labels, {"x": optax.sgd(lr)})
+        stages = [_fixed(steps, ("x",), **kwargs)]
+        if failed:
+            return _refused(*args, stages).trace
+        return map_fit(*args, stages).stages[0]
 
     rose = stage(_Parabola(), 2.5, 1)
+    with pytest.raises(UnconvergedStageError, match="'regressed'"):
+        map_fit(_Parabola(), init, labels, {"x": optax.sgd(2.5)}, [MAPStage(1, ("x",))])
     assert rose.regressed and not rose.failed
     np.testing.assert_array_equal(rose.loss, [1.0])
     np.testing.assert_allclose(rose.final_loss, 2.25, rtol=1e-12)
     calm = stage(_Parabola(), 0.5, 1)
     assert not calm.regressed and not calm.failed
     np.testing.assert_allclose(calm.final_loss, 0.25, rtol=1e-12)
-    left = stage(_SqrtLoss(), 1.0, 2, early_stopping=EarlyStopping(1, check_every=1))
+    left = stage(
+        _SqrtLoss(), 1.0, 2, failed=True, early_stopping=EarlyStopping(1, check_every=1)
+    )
     assert np.all(np.isfinite(left.loss)) and not np.isfinite(left.final_loss)
     assert left.failed and not left.stopped_early
 
@@ -534,15 +568,15 @@ def test_callbacks_metrics_scale_and_stage_logdensity():
     labels = group_labels(init, _Q_GROUPS)
     seen = []
     stages = [
-        MAPStage(2, ("x",), objective_scale=0.5, name="first"),
-        MAPStage(
+        _fixed(2, ("x",), objective_scale=0.5, name="first"),
+        _fixed(
             2,
             ("x",),
             fit=_PreStepAux(jnp.asarray([4.0, 4.0])),
             objective_scale=0.5,
             name="second",
         ),
-        MAPStage(1, ("x",), objective_scale=0.5, name="third"),
+        _fixed(1, ("x",), objective_scale=0.5, name="third"),
     ]
     result = map_fit(
         _PreStepAux(jnp.asarray([2.0, 2.0])),
@@ -618,12 +652,12 @@ def test_prepare_uses_current_host_parameters_and_reuses_the_step(
     solver = optax.with_extra_args_support(tx["x"]) if solver_stage else None
     zero = _PreStepAux(jnp.zeros(2))
     stages = [
-        MAPStage(1, ("x",), solver=solver),
-        MAPStage(1, ("x",), solver=solver, prepare=prepare),
-        MAPStage(1, ("x",), solver=solver),
-        MAPStage(1, ("x",), solver=solver, prepare=prepare),
-        MAPStage(1, ("x",), solver=solver, fit=zero),
-        MAPStage(1, ("x",), solver=solver),
+        _fixed(1, ("x",), solver=solver),
+        _fixed(1, ("x",), solver=solver, prepare=prepare),
+        _fixed(1, ("x",), solver=solver),
+        _fixed(1, ("x",), solver=solver, prepare=prepare),
+        _fixed(1, ("x",), solver=solver, fit=zero),
+        _fixed(1, ("x",), solver=solver),
     ]
     result = map_fit(
         zero,
@@ -668,7 +702,7 @@ def test_first_step_group_rates_match_the_analytic_adam_step():
         "x": optax.adam(lr_x),
         "y": rescaled_transform(optax.adam(lr_y), scale),
     }
-    got = map_fit(ld, init, labels, tx, [MAPStage(1, ("x", "y"))])
+    got = map_fit(ld, init, labels, tx, [_fixed(1, ("x", "y"))])
     gx, gy = np.asarray(init.x) - 1.0, np.asarray(init.y) + 1.0
     want_x = np.asarray(init.x) - lr_x * gx / (np.abs(gx) + eps)
     want_y = np.asarray(init.y) - scale * lr_y * (scale * gy) / (
@@ -681,12 +715,12 @@ def test_first_step_group_rates_match_the_analytic_adam_step():
 @pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_one_compile_per_stage_configuration_and_fresh_transforms():
-    """Four stages over three configurations trace thrice; fresh transforms restart.
+    """Four stages over three configurations trace six times; fresh transforms restart.
 
     Truth source: the number of times the log-density body runs, which is once per
     trace (a Python side effect at trace time). Stages differ in length and scale
     but two share their free set, transform table and closed form.
-    The returned point's loss is evaluated by one more program, traced once for the run.
+    The returned point's loss is evaluated by one more program per free set.
     Tolerance basis: exact-algebra (integer counts).
     Fails if: a stage length, scale or repeated configuration retraces the step
     (six compiles per run would become one per stage), or a stage that supplies
@@ -702,23 +736,24 @@ def test_one_compile_per_stage_configuration_and_fresh_transforms():
     labels = group_labels(init, {"x": lambda t: t.x, "y": lambda t: t.y})
     tx = {"x": optax.adam(0.1), "y": optax.adam(0.1)}
     stages = [
-        MAPStage(4, ("x",)),
-        MAPStage(3, ("y",)),
-        MAPStage(6, ("x",), objective_scale=0.5),
-        MAPStage(2, ("x", "y")),
+        _fixed(4, ("x",)),
+        _fixed(3, ("y",)),
+        _fixed(6, ("x",), objective_scale=0.5),
+        _fixed(2, ("x", "y")),
     ]
     map_fit(ld, init, labels, tx, stages)
-    # (x), (y), (x, y): the third stage repeats the first; plus the final evaluation
-    assert len(traces) == 4 - 1 + 1
+    # (x), (y), (x, y): the third stage repeats the first; each free set also has
+    # its program for the objective at the returned point
+    assert len(traces) == 2 * (4 - 1)
 
     fresh = {"x": optax.adam(0.1), "y": optax.adam(0.1)}
-    cont = map_fit(ld, init, labels, tx, [MAPStage(3, ("x",)), MAPStage(1, ("x",))])
+    cont = map_fit(ld, init, labels, tx, [_fixed(3, ("x",)), _fixed(1, ("x",))])
     restarted = map_fit(
         ld,
         init,
         labels,
         tx,
-        [MAPStage(3, ("x",)), MAPStage(1, ("x",), transforms=fresh)],
+        [_fixed(3, ("x",)), _fixed(1, ("x",), transforms=fresh)],
     )
     count = lambda r: int(r.opt_states["x"][0].count)  # noqa: E731
     assert count(cont) == 4 and count(restarted) == 1
@@ -787,16 +822,16 @@ def test_map_stage_fit_view_equals_a_hand_restriction():
     fit = _bowl_fit()
     view = Fit(fit.model, fit.free, fit.terms[:1])
     key = jax.random.key(0)
-    viewed = run(fit, _bowl_backend(MAPStage(20, ("x",), fit=view)), key)
-    alone = run(view, _bowl_backend(MAPStage(20, ("x",))), key)
-    full = run(fit, _bowl_backend(MAPStage(20, ("x",))), key)
+    viewed = run(fit, _bowl_backend(_fixed(20, ("x",), fit=view)), key)
+    alone = run(view, _bowl_backend(_fixed(20, ("x",))), key)
+    full = run(fit, _bowl_backend(_fixed(20, ("x",))), key)
     np.testing.assert_allclose(
         viewed.samples["x"][0], alone.samples["x"][0], rtol=1e-12
     )
     assert not np.allclose(viewed.samples["x"][0], full.samples["x"][0], rtol=1e-3)
     via_prepare = run(
         fit,
-        _bowl_backend(MAPStage(20, ("x",), prepare=lambda params: view)),
+        _bowl_backend(_fixed(20, ("x",), prepare=lambda params: view)),
         key,
     )
     np.testing.assert_allclose(
@@ -819,9 +854,9 @@ def test_map_refuses_a_stage_fit_with_a_different_free_set():
     other = Fit(fit.model, {"x": fit.free["x"]}, fit.terms[:1])
     key = jax.random.key(0)
     with pytest.raises(ValueError, match="free entries"):
-        run(fit, _bowl_backend(MAPStage(2, ("x",), fit=other)), key)
+        run(fit, _bowl_backend(_fixed(2, ("x",), fit=other)), key)
     with pytest.raises(ValueError, match="free entries"):
-        run(fit, _bowl_backend(MAPStage(2, ("x",), prepare=lambda p: other)), key)
+        run(fit, _bowl_backend(_fixed(2, ("x",), prepare=lambda p: other)), key)
 
 
 @pytest.mark.float64_only(reason="float64 Fit coordinates")
@@ -837,11 +872,11 @@ def test_map_refuses_a_stage_density_that_is_not_a_fit():
     fit = _bowl_fit()
     key = jax.random.key(0)
     with pytest.raises(TypeError, match="must be a Fit"):
-        run(fit, _bowl_backend(MAPStage(2, ("x",), fit=lambda u: 0.0)), key)
+        run(fit, _bowl_backend(_fixed(2, ("x",), fit=lambda u: 0.0)), key)
     with pytest.raises(TypeError, match="must be a Fit"):
         run(
             fit,
-            _bowl_backend(MAPStage(2, ("x",), prepare=lambda p: lambda u: 0.0)),
+            _bowl_backend(_fixed(2, ("x",), prepare=lambda p: lambda u: 0.0)),
             key,
         )
 
@@ -865,7 +900,7 @@ def test_map_closed_form_receives_the_pre_step_predictions():
 
     post = run(
         fit,
-        _bowl_backend(MAPStage(1, ("x",), closed_form=closed_form)),
+        _bowl_backend(_fixed(1, ("x",), closed_form=closed_form)),
         jax.random.key(0),
     )
     assert float(post.samples["y"][0]) == 4.0
@@ -932,7 +967,7 @@ def test_solver_stage_reaches_the_mode_of_an_ill_conditioned_coupled_quadratic()
             init,
             labels,
             _toy_transforms(),
-            [MAPStage(n, ("a", "b"), solver=optax.lbfgs())],
+            [_fixed(n, ("a", "b"), solver=optax.lbfgs())],
         )
 
     mid = solve(30)
@@ -951,11 +986,310 @@ def test_solver_stage_reaches_the_mode_of_an_ill_conditioned_coupled_quadratic()
         init,
         labels,
         _toy_transforms(),
-        [MAPStage(60, ("a", "b"))],
+        [_fixed(60, ("a", "b"))],
     )
     assert np.max(np.abs(np.concatenate([adam.params.a, adam.params.b]) - _MODE)) > 0.1
     assert solved.stages[0].loss.shape == (60,)
     assert solved.stages[0].loss[-1] < solved.stages[0].loss[0]
+
+
+_STEP_SCALE = 1.0 / np.sqrt(np.diag(_CURV))
+_GATE = 1e-6
+
+
+def _scale_table():
+    """Per-coordinate scale ``1 / sqrt(H_ii)`` of the coupled quadratic, by group."""
+    return {"a": (jnp.asarray(_STEP_SCALE[:3]),), "b": (jnp.asarray(_STEP_SCALE[3:]),)}
+
+
+def _scaled_stage(n_steps, name="", **kwargs):
+    """A scaled L-BFGS stage over both groups whose rule can certify convergence."""
+    scale = _scale_table()
+    stopping = EarlyStopping(
+        3, min_delta=1e-10, check_every=1, grad_tol=_GATE, grad_scale=scale
+    )
+    return MAPStage(
+        n_steps,
+        ("a", "b"),
+        solver=rescaled_transform(optax.lbfgs(), scale),
+        early_stopping=stopping,
+        name=name,
+        **kwargs,
+    )
+
+
+def _scaled_norm(tree):
+    """``|v * scale|`` over the two groups, the scaled coordinates of the rule."""
+    return np.sqrt(
+        np.sum((np.asarray(tree.a) * _STEP_SCALE[:3]) ** 2)
+        + np.sum((np.asarray(tree.b) * _STEP_SCALE[3:]) ** 2)
+    )
+
+
+@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
+@vv.case("scene-fits", "code-verification", basis="mutation")
+def test_a_capped_stage_is_refused_and_its_numbers_are_those_of_the_returned_point():
+    """Three scaled L-BFGS steps end ``step_cap`` and raise; enough steps converge.
+
+    Truth source: independent evaluations at the returned point. The scaled gradient
+    norm is ``|grad(-log density) * s|`` at ``result.params`` with ``s = 1 /
+    sqrt(H_ii)`` of the coupled quadratic (condition 1e4); the step norm is
+    ``|(params - pre) / s|`` with ``pre`` the parameters before the last step (read by
+    the callback); the objective change is ``loss[n - 3] - final_loss`` of the trace.
+    Tolerance basis: floating-point (rtol 1e-10 on order-one to 1e2 values computed by
+    a different program; the objective change is the same host subtraction, exact).
+    Fails if: the refusal is removed or off by default, a stage that ends at its cap
+    is reported converged, the gradient is read before the last step instead of at
+    the returned point, the recorded gradient is unscaled while ``grad_scaled`` says
+    scaled, or a stage that meets its rule on its last allowed step is not converged.
+    """
+    init = _toy_init()
+    labels = group_labels(init, _TOY_GROUPS)
+    with pytest.raises(UnconvergedStageError, match="'step_cap'") as caught:
+        map_fit(_coupled_quadratic, init, labels, {}, [_scaled_stage(3)])
+    capped = caught.value.trace
+    assert capped.status == "step_cap" and capped.n_steps == capped.max_steps == 3
+    assert capped.grad_scaled and float(capped.grad_norm) > _GATE
+
+    seen = []
+    result = map_fit(
+        _coupled_quadratic,
+        init,
+        labels,
+        {},
+        [_scaled_stage(3, require_converged=False)],
+        callback=lambda record: seen.append(record.params),
+        callback_every=lambda step: step == 2,
+    )
+    trace = result.stages[0]
+    assert trace.status == "step_cap" and not trace.converged
+    grad = jax.grad(lambda p: -_coupled_quadratic(p))(result.params)
+    np.testing.assert_allclose(trace.grad_norm, _scaled_norm(grad), rtol=1e-10)
+    moved = jax.tree.map(lambda a, b: a - b, result.params, seen[0])
+    step = np.sqrt(
+        np.sum((np.asarray(moved.a) / _STEP_SCALE[:3]) ** 2)
+        + np.sum((np.asarray(moved.b) / _STEP_SCALE[3:]) ** 2)
+    )
+    np.testing.assert_allclose(trace.step_norm, step, rtol=1e-10)
+    np.testing.assert_allclose(
+        trace.final_loss, -_coupled_quadratic(result.params), rtol=1e-10
+    )
+    assert float(trace.objective_change) == float(trace.loss[0]) - float(
+        trace.final_loss
+    )
+
+    solved = map_fit(_coupled_quadratic, init, labels, {}, [_scaled_stage(60)])
+    done = solved.stages[0]
+    assert done.status == "converged" and done.n_steps < done.max_steps
+    assert float(done.grad_norm) < _GATE and float(done.objective_change) <= 1e-10
+    at_cap = map_fit(
+        _coupled_quadratic, init, labels, {}, [_scaled_stage(done.n_steps)]
+    ).stages[0]
+    assert at_cap.status == "converged" and at_cap.n_steps == at_cap.max_steps
+
+
+@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
+@vv.case("scene-fits", "code-verification", basis="mutation")
+def test_an_unconverged_stage_is_refused_before_the_next_stage_runs():
+    """The error comes at the stage boundary and carries a result that resumes.
+
+    Truth source: the same first stage run alone with the refusal off, whose last
+    iterate the error's result must hold bitwise, and the mode of the quadratic,
+    which a resumed scaled stage reaches (atol 1e-8, as the solver test above).
+    Tolerance basis: exact-algebra (bitwise iterate, integer step counts) and
+    floating-point for the mode.
+    Fails if: the error is raised after all stages (the second stage then takes
+    steps), the error drops the result, or the result is not where the stage ended.
+    """
+    init = _toy_init()
+    labels = group_labels(init, _TOY_GROUPS)
+    stages_seen = []
+    with pytest.raises(UnconvergedStageError) as caught:
+        map_fit(
+            _coupled_quadratic,
+            init,
+            labels,
+            {},
+            [_scaled_stage(3, name="first"), _scaled_stage(60, name="second")],
+            callback=lambda record: stages_seen.append(record.stage.name),
+        )
+    err = caught.value
+    assert stages_seen == ["first"] * 3
+    assert err.stage == "first" and err.result.stages == (err.trace,)
+    alone = map_fit(
+        _coupled_quadratic,
+        init,
+        labels,
+        {},
+        [_scaled_stage(3, require_converged=False)],
+    )
+    for got, want in zip(
+        jax.tree.leaves(err.result.params), jax.tree.leaves(alone.params), strict=True
+    ):
+        np.testing.assert_array_equal(got, want)
+    resumed = map_fit(
+        _coupled_quadratic, err.result.params, labels, {}, [_scaled_stage(60)]
+    )
+    assert resumed.stages[0].converged
+    got = np.concatenate([resumed.params.a, resumed.params.b])
+    np.testing.assert_allclose(got, _MODE, rtol=0, atol=1e-8)
+
+
+@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
+@vv.case("scene-fits", "code-verification", basis="mutation")
+def test_a_loss_stall_alone_is_refused_and_an_opted_out_warm_up_is_not():
+    """A rule without a gradient gate ends ``stalled``; a fixed warm-up may precede.
+
+    Truth source: the definition of the status. Unscaled L-BFGS on the coupled
+    quadratic stalls (no gain of 1e-10 over three steps) well inside 50 steps, and its
+    rule has no scale, so it cannot certify. Ten Adam steps opted out of the refusal
+    and then the scaled stage pass, with statuses ``step_cap`` and ``converged``.
+    Tolerance basis: exact-algebra (statuses and an exception).
+    Fails if: a loss stall alone counts as convergence, or an opted-out stage is
+    refused.
+    """
+    init = _toy_init()
+    labels = group_labels(init, _TOY_GROUPS)
+    stall = MAPStage(
+        50,
+        ("a", "b"),
+        solver=optax.lbfgs(),
+        early_stopping=EarlyStopping(3, min_delta=1e-10, check_every=1),
+    )
+    with pytest.raises(UnconvergedStageError, match="'stalled'") as caught:
+        map_fit(_coupled_quadratic, init, labels, {}, [stall])
+    trace = caught.value.trace
+    assert trace.status == "stalled" and trace.n_steps < 50
+    assert trace.stopped_early and not trace.grad_scaled
+    warmed = map_fit(
+        _coupled_quadratic,
+        init,
+        labels,
+        _toy_transforms(),
+        [_fixed(10, ("a", "b")), _scaled_stage(60)],
+    )
+    assert [t.status for t in warmed.stages] == ["step_cap", "converged"]
+
+
+@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
+def test_a_rule_met_only_at_the_cap_did_not_stop_early():
+    """A loss stall read only at the last step ends ``stalled``, not stopped early.
+
+    Truth source: the definition of ``stopped_early`` (the rule ended the stage before
+    its cap). SGD with rate zero never gains; checked every ten steps, a five-step
+    stage reads its stall only after its last step.
+    Tolerance basis: exact-algebra (status, flags, step counts).
+    Fails if: ``stopped_early`` is true for a stage that ran all its steps.
+    """
+    init = {"x": jnp.asarray(1.0)}
+    labels = group_labels(init, {"x": lambda p: p["x"]})
+    trace = map_fit(
+        lambda p: -(p["x"] ** 2),
+        init,
+        labels,
+        {"x": optax.sgd(0.0)},
+        [_fixed(5, ("x",), early_stopping=EarlyStopping(3, check_every=10))],
+    ).stages[0]
+    assert trace.status == "stalled" and trace.n_steps == trace.max_steps == 5
+    assert not trace.stopped_early
+
+
+@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
+def test_a_zero_step_stage_is_not_refused_and_the_error_pickles():
+    """A stage of zero steps passes through; an ``UnconvergedStageError`` pickles.
+
+    Truth source: the documented exemption (a zero-step stage runs nothing and is
+    never refused) and the pickle protocol.
+    Tolerance basis: exact-algebra (statuses, the message, bitwise parameters).
+    Fails if: a zero-step stage that requires convergence is refused, or the error
+    cannot be pickled with its stage, trace and result.
+    """
+    init = _toy_init()
+    labels = group_labels(init, _TOY_GROUPS)
+    empty = map_fit(_coupled_quadratic, init, labels, {}, [_scaled_stage(0)])
+    (trace,) = empty.stages
+    assert trace.status == "step_cap" and trace.n_steps == 0
+    np.testing.assert_array_equal(empty.params.a, init.a)
+    with pytest.raises(UnconvergedStageError) as caught:
+        map_fit(_coupled_quadratic, init, labels, {}, [_scaled_stage(3, name="s")])
+    err = caught.value
+    back = pickle.loads(pickle.dumps(err))
+    assert type(back) is UnconvergedStageError and str(back) == str(err)
+    assert back.stage == "s" and back.trace.status == err.trace.status
+    assert len(back.result.stages) == 1
+    for got, want in zip(
+        jax.tree.leaves(back.result.params),
+        jax.tree.leaves(err.result.params),
+        strict=True,
+    ):
+        np.testing.assert_array_equal(got, want)
+
+
+def _two_wells(shallow):
+    """Wells of depth 1 at x = 0 and ``shallow`` at x = 5 (log density, unit widths)."""
+
+    def logdensity(p):
+        x = p["x"]
+        return jnp.exp(-0.5 * x**2) + shallow * jnp.exp(-0.5 * (x - 5.0) ** 2)
+
+    return logdensity
+
+
+@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
+@vv.case("scene-fits", "code-verification", basis="mutation")
+@pytest.mark.parametrize("objective_scale", [1.0, 1e-3])
+@pytest.mark.parametrize(
+    ("shallow", "status"), [(0.5, "regressed"), (1.0 - 5e-4, "converged")]
+)
+def test_a_certified_point_above_an_earlier_iterate_is_regressed_beyond_the_bound(
+    shallow, status, objective_scale
+):
+    """A stage that converges in a shallower well regresses past 1e-3 nat.
+
+    Truth source: closed forms. The start, x = -0.01, lies 5e-5 below the top of the
+    deep well; one SGD step of rate ``490 / objective_scale`` jumps to about 4.89, in
+    the well at 5, and the rate ``1 / (objective_scale * shallow)`` (the inverse
+    curvature of the objective there) settles it, so the stage ends certified (scaled
+    gradient under ``1e-6 * objective_scale``) above its start by about ``1 - shallow -
+    5e-5`` nat: 0.5 for the first well and 4.5e-4 for the second, inside the bound.
+    With ``objective_scale`` 1e-3 the first excess is 5e-4 in objective units, so
+    the bound must be applied in nats.
+    Tolerance basis: exact-algebra (statuses; the excess is checked against the stall
+    tolerance and the bound so each case means what it says).
+    Fails if: a certified point outranks a regression of any size (a worse stationary
+    point is reported converged), a sub-bound excess at a certified point is
+    reported regressed, or the bound is applied in objective units.
+    """
+    init = {"x": jnp.asarray(-0.01)}
+    labels = group_labels(init, {"x": lambda p: p["x"]})
+    rate = optax.piecewise_constant_schedule(
+        490.0 / objective_scale, {1: 1.0 / (490.0 * shallow)}
+    )
+    stopping = EarlyStopping(
+        3,
+        min_delta=1e-12 * objective_scale,
+        check_every=1,
+        grad_tol=1e-6 * objective_scale,
+        grad_scale={"x": (1.0,)},
+    )
+    trace = map_fit(
+        _two_wells(shallow),
+        init,
+        labels,
+        {"x": optax.sgd(rate)},
+        [
+            _fixed(
+                60,
+                ("x",),
+                early_stopping=stopping,
+                objective_scale=objective_scale,
+            )
+        ],
+    ).stages[0]
+    excess = (float(trace.final_loss) - float(np.min(trace.loss))) / objective_scale
+    assert float(trace.grad_norm) < 1e-6 * objective_scale and excess > 1e-7
+    assert (excess > 1e-3) == (status == "regressed")
+    assert trace.status == status
 
 
 @pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
@@ -972,13 +1306,13 @@ def test_solver_stage_leaves_other_groups_and_their_transform_states_untouched()
     init = _toy_init()
     labels = group_labels(init, _TOY_GROUPS)
     kwargs = dict(labels=labels, transforms=_toy_transforms(), freeze="drop_update")
-    before = map_fit(_toy_logdensity, init, stages=[MAPStage(10, ("a",))], **kwargs)
+    before = map_fit(_toy_logdensity, init, stages=[_fixed(10, ("a",))], **kwargs)
     after = map_fit(
         _toy_logdensity,
         init,
         stages=[
-            MAPStage(10, ("a",)),
-            MAPStage(8, ("b",), solver=optax.lbfgs()),
+            _fixed(10, ("a",)),
+            _fixed(8, ("b",), solver=optax.lbfgs()),
         ],
         **kwargs,
     )
@@ -995,9 +1329,9 @@ def test_solver_stage_leaves_other_groups_and_their_transform_states_untouched()
         _toy_logdensity,
         init,
         stages=[
-            MAPStage(10, ("a",)),
-            MAPStage(8, ("b",), solver=optax.lbfgs()),
-            MAPStage(5, ("a",)),
+            _fixed(10, ("a",)),
+            _fixed(8, ("b",), solver=optax.lbfgs()),
+            _fixed(5, ("a",)),
         ],
         **kwargs,
     )
@@ -1009,13 +1343,13 @@ def test_solver_stage_leaves_other_groups_and_their_transform_states_untouched()
 def test_solver_stage_rejects_a_closed_form_transforms_or_an_unknown_group():
     """Fails if incompatible stage options or unknown groups are silently accepted."""
     with pytest.raises(ValueError, match="either prepare or fit"):
-        MAPStage(1, ("a",), fit=_toy_logdensity, prepare=lambda p: _toy_logdensity)
+        _fixed(1, ("a",), fit=_toy_logdensity, prepare=lambda p: _toy_logdensity)
     with pytest.raises(ValueError, match="no closed_form"):
-        MAPStage(1, ("a",), closed_form=lambda p, aux: p, solver=optax.lbfgs())
+        _fixed(1, ("a",), closed_form=lambda p, aux: p, solver=optax.lbfgs())
     with pytest.raises(ValueError, match="no closed_form"):
-        MAPStage(1, ("a",), transforms=_toy_transforms(), solver=optax.lbfgs())
+        _fixed(1, ("a",), transforms=_toy_transforms(), solver=optax.lbfgs())
     with pytest.raises(ValueError, match="at least one group"):
-        MAPStage(1, (), solver=optax.lbfgs())
+        _fixed(1, (), solver=optax.lbfgs())
     init = _toy_init()
     with pytest.raises(ValueError, match="unknown"):
         map_fit(
@@ -1023,7 +1357,7 @@ def test_solver_stage_rejects_a_closed_form_transforms_or_an_unknown_group():
             init,
             group_labels(init, _TOY_GROUPS),
             _toy_transforms(),
-            [MAPStage(1, ("z",), solver=optax.lbfgs())],
+            [_fixed(1, ("z",), solver=optax.lbfgs())],
         )
 
 
@@ -1098,7 +1432,9 @@ def _rippled_quadratic(amplitude, frequency, evaluations):
 def _stalling_oracle(logdensity, x0, n_steps, stop_on_stall):
     """The plain optax L-BFGS loop, ending at the first failed line search if asked.
 
-    Returns the iterate, the number of steps taken and the stall flag per step.
+    Returns the iterate, the number of steps taken, the stall flag per step (any
+    positive Wolfe error) and the stall as the staged fit reads it (an error above
+    objective roundoff).
     """
 
     def f(v):
@@ -1115,16 +1451,17 @@ def _stalling_oracle(logdensity, x0, n_steps, stop_on_stall):
         )
         return optax.apply_updates(x, update), state
 
-    x, state, stalls = x0, solver.init(x0), []
+    x, state, stalls, resolved = x0, solver.init(x0), [], []
     for _ in range(n_steps):
         x, state = step(x, state)
         info = optax.tree.get(state, "info")
         stalls.append(
             bool(max(float(info.decrease_error), float(info.curvature_error)) > 0)
         )
+        resolved.append(_line_search_stalled(state))
         if stop_on_stall and stalls[-1]:
             break
-    return np.asarray(x), len(stalls), stalls
+    return np.asarray(x), len(stalls), stalls, resolved
 
 
 def _ripple_stage(logdensity, stopping, n_steps=60):
@@ -1134,45 +1471,34 @@ def _ripple_stage(logdensity, stopping, n_steps=60):
         init,
         group_labels(init, _TOY_GROUPS),
         _toy_transforms(),
-        [MAPStage(n_steps, ("a", "b"), solver=optax.lbfgs(), early_stopping=stopping)],
+        [_fixed(n_steps, ("a", "b"), solver=optax.lbfgs(), early_stopping=stopping)],
     )
-
-
-def _rule_converged(loss, patience, min_delta):
-    """The loss-stall rule evaluated independently on a stage's loss trace."""
-    best, bad = np.inf, 0
-    for value in loss:
-        if value < best - min_delta:
-            best, bad = value, 0
-        else:
-            bad += 1
-        if bad >= patience:
-            return True
-    return False
 
 
 @pytest.mark.float64_only(reason="float64 rounding-scale perturbation")
 @vv.case("scene-fits", "code-verification", basis="mutation")
-def test_subroundoff_line_search_error_preserves_the_patience_count():
-    """A subroundoff Wolfe error near the optimum leaves the patience rule in charge.
+def test_subroundoff_wolfe_errors_do_not_stall_and_a_rising_step_ends_the_stage():
+    """Subroundoff Wolfe errors are no stall; a step that rose ends the stage.
 
-    A plain Optax loop reports its first positive error at step 12 on the
-    rounding-scale ripple. The decrease error is zero and the curvature
-    error is below one rounding of the loss even across the full step.
-    The loss then reaches its third consecutive nonimproving step at step 14.
-    The stage must terminate at that exact host check, or the following
-    five-step check. Tolerance basis: the mode bound follows the maximum
-    ripple gradient, 1e-13 times 1e6 per coordinate, with three terms on b0.
-    Fails if the stage treats the sign of a Wolfe error as a failed search
-    without resolving it, or ignores the loss-stall rule.
+    A plain Optax loop on the rounding-scale ripple reports its first positive
+    Wolfe error at step 12; that error and the next (step 14) are curvature errors
+    below one rounding of the loss (about 1.5e-13), so the staged fit does not read
+    them as a stall. The step of step 9 is accepted under the approximate decrease
+    condition although the objective rose by about 2e-23, above the roundoff of the
+    loss: the stage returns the point before it and ends there (9 steps, 19
+    evaluations, pinned for float64 on CPU), with either check interval.
+    Tolerance basis: the mode bound follows the maximum ripple gradient, 1e-13
+    times 1e6 per coordinate, with three terms on b0.
+    Fails if the stage treats the sign of a Wolfe error as a failed search without
+    resolving it, or keeps a step that rose.
     """
     amplitude, frequency = 1e-13, 1e6
     x0 = jnp.concatenate([_toy_init().a, _toy_init().b])
-    _, first_positive, stalls = _stalling_oracle(
-        _rippled_quadratic(amplitude, frequency, []), x0, 80, True
+    _, _, stalls, resolved = _stalling_oracle(
+        _rippled_quadratic(amplitude, frequency, []), x0, 14, False
     )
-    assert stalls[-1] and not any(stalls[:-1]) and first_positive == 12
-    for check_every, expected_steps, evaluations in ((1, 14, 67), (5, 15, 69)):
+    assert stalls.index(True) == 11 and stalls[13] and not any(resolved)
+    for check_every in (1, 5):
         calls = []
         result = _ripple_stage(
             _rippled_quadratic(amplitude, frequency, calls),
@@ -1180,9 +1506,8 @@ def test_subroundoff_line_search_error_preserves_the_patience_count():
             80,
         )
         trace = result.stages[0]
-        assert trace.n_steps == expected_steps and len(calls) == evaluations
-        assert _rule_converged(trace.loss, 3, 0.0)
-        assert not _rule_converged(trace.loss[:13], 3, 0.0)
+        assert trace.n_steps == 9 and len(calls) == 19
+        assert trace.status == "stalled" and float(trace.step_norm) == 0.0
         assert trace.stopped_early and not trace.failed
         got = np.concatenate([result.params.a, result.params.b])
         np.testing.assert_allclose(
@@ -1221,7 +1546,10 @@ def test_stalled_line_search_far_from_the_optimum_reports_not_converged():
     for float64 on CPU) and is not converged; a stage that ignores the stall runs 27
     steps and 110 evaluations and reports converged, so the test fails if the stall is
     ignored or reported as convergence.
-    Fails if: the stall is reported as convergence, or does not end the stage.
+    The search fails only its curvature condition, so its step went downhill and the
+    stage keeps it: the last step norm is positive and the final loss is not above the
+    last loss of the trace (to 4 ulps, the same arithmetic in two programs).
+    Fails if: the stall is reported as convergence or does not end the stage.
     """
     calls = []
     result = _ripple_stage(
@@ -1237,6 +1565,9 @@ def test_stalled_line_search_far_from_the_optimum_reports_not_converged():
     trace = result.stages[0]
     assert trace.n_steps == 8 and len(calls) == 39
     assert not trace.stopped_early and not trace.failed
+    assert trace.status == "stalled" and float(trace.step_norm) > 0.0
+    last = float(trace.loss[-1])
+    assert float(trace.final_loss) <= last + float(ulps(4, last))
     distance = np.max(
         np.abs(np.concatenate([result.params.a, result.params.b]) - _RIPPLE_MODE)
     )
@@ -1252,7 +1583,7 @@ def test_solver_stage_without_a_stall_runs_as_before():
         EarlyStopping(3, min_delta=1e-12, check_every=1),
     )
     n_steps = result.stages[0].n_steps
-    _, _, stalls = _stalling_oracle(
+    _, _, stalls, _ = _stalling_oracle(
         _rippled_quadratic(0.0, 1.0, []), x0, n_steps, False
     )
     assert not any(stalls)
@@ -1263,8 +1594,10 @@ def test_zoom_at_a_tiny_step_still_reports_a_curvature_failure(precision):
     """A constant unit slope violates Wolfe curvature at any step length.
 
     Optax uses a curvature factor of 0.9. Its error of 0.1 allows two
-    roundings at unit slope for the product and subtraction. Fails if even
-    a resolved slope violation is ignored because the recorded step is tiny.
+    roundings at unit slope for the product and subtraction. The step the search
+    applied went downhill, so the staged fit keeps it.
+    Fails if even a resolved slope violation is ignored because the recorded
+    step is tiny, or a downhill step of a stalled search is undone.
     """
     zoom = optax.scale_by_zoom_linesearch(
         max_linesearch_steps=2, max_learning_rate=2.0**-54
@@ -1287,6 +1620,7 @@ def test_zoom_at_a_tiny_step_still_reports_a_curvature_failure(precision):
             state.info.curvature_error, 0.1, rtol=0, atol=float(ulps(2, state.value))
         )
         assert _line_search_stalled(state)
+        assert not bool(_step_rose(state, jnp.asarray(1, dtype=precision)))
 
     if precision == np.float64:
         init = {"x": jnp.zeros(1)}
@@ -1297,7 +1631,7 @@ def test_zoom_at_a_tiny_step_still_reports_a_curvature_failure(precision):
             labels,
             {"x": optax.identity()},
             [
-                MAPStage(
+                _fixed(
                     5,
                     ("x",),
                     solver=optax.lbfgs(linesearch=zoom),
@@ -1312,6 +1646,101 @@ def test_zoom_at_a_tiny_step_still_reports_a_curvature_failure(precision):
         )
         trace = result.stages[0]
         assert trace.n_steps == 1 and not trace.stopped_early and not trace.failed
+        assert float(trace.step_norm) > 0.0 and float(result.params["x"][0]) < 0.0
+
+        # A slope reported with the wrong sign sends every trial uphill, so the
+        # step the search applies rose and the stage undoes it.
+        @jax.custom_jvp
+        def lying(x):
+            return x
+
+        @lying.defjvp
+        def _lying_jvp(primals, tangents):
+            return primals[0], -tangents[0]
+
+        uphill = map_fit(
+            lambda p: -lying(p["x"][0]),
+            init,
+            labels,
+            {"x": optax.identity()},
+            [
+                MAPStage(
+                    5,
+                    ("x",),
+                    solver=optax.lbfgs(),
+                    early_stopping=EarlyStopping(
+                        2, check_every=1, grad_tol=0.5, grad_scale={"x": (1.0,)}
+                    ),
+                    require_converged=False,
+                )
+            ],
+        )
+        undone = uphill.stages[0]
+        assert undone.status == "stalled" and float(undone.step_norm) == 0.0
+        assert float(uphill.params["x"][0]) == 0.0
+
+
+def _one_step_stage(objective, solver):
+    """``map_fit`` of ``-objective`` from x = 0 with a gated stall rule."""
+    init = {"x": jnp.zeros(1)}
+    labels = group_labels(init, {"x": lambda p: p["x"]})
+    return map_fit(
+        lambda p: -objective(p["x"][0]),
+        init,
+        labels,
+        {"x": optax.identity()},
+        [
+            _fixed(
+                10,
+                ("x",),
+                solver=solver,
+                early_stopping=EarlyStopping(
+                    2, check_every=1, grad_tol=0.5, grad_scale={"x": (1.0,)}
+                ),
+            )
+        ],
+    )
+
+
+@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
+@vv.case("scene-fits", "code-verification", basis="mutation")
+def test_the_undo_follows_the_step_the_search_applied():
+    """A failed search's downhill safe step is kept; an accepted rising step is undone.
+
+    Truth source: closed forms. ``-x + 1e-3 softplus(1e6 (x - 2.5))`` has slope -1
+    left of a wall at 2.5; a three-trial zoom search from 0 overshoots the wall, fails,
+    and applies its safe step to x = 2 (objective -2), while its info reports the
+    last trial's decrease error (about 1496). ``1e6 + x / 2`` with a reported slope of
+    -1 below x = 0.5 and 0 above makes the default L-BFGS search accept x = 1 under
+    the approximate decrease condition (a rise of 0.5, within 1e-6 of 1e6).
+    Tolerance basis: exact-algebra (x = 2 and x = 0 are exact in float64).
+    Fails if: the undo reads the last trial instead of the applied step (the safe
+    step is discarded), or an accepted step that rose is kept.
+    """
+
+    def wall(x):
+        return -x + 1e3 * jax.nn.softplus(1e6 * (x - 2.5)) / 1e6
+
+    safe = _one_step_stage(
+        wall, optax.lbfgs(linesearch=optax.scale_by_zoom_linesearch(3))
+    )
+    kept = safe.stages[0]
+    assert kept.status == "stalled" and kept.n_steps == 1
+    assert float(safe.params["x"][0]) == 2.0 and float(kept.final_loss) == -2.0
+
+    @jax.custom_jvp
+    def rising(x):
+        return 1e6 + 0.5 * x
+
+    @rising.defjvp
+    def _rising_jvp(primals, tangents):
+        (x,), (t,) = primals, tangents
+        return rising(x), jnp.where(x < 0.5, -1.0, 0.0) * t
+
+    accepted = _one_step_stage(rising, optax.lbfgs())
+    undone = accepted.stages[0]
+    assert undone.status == "stalled" and undone.n_steps == 1
+    assert float(accepted.params["x"][0]) == 0.0 and float(undone.step_norm) == 0.0
 
 
 @pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
@@ -1336,7 +1765,7 @@ def test_stall_read_ignores_group_names_and_other_line_searches():
             init,
             labels,
             {"info": optax.adam(0.05), "b": optax.adam(0.02)},
-            [MAPStage(5, ("info", "b"), solver=solver, early_stopping=stopping)],
+            [_fixed(5, ("info", "b"), solver=solver, early_stopping=stopping)],
         )
         assert result.stages[0].n_steps >= 1
 

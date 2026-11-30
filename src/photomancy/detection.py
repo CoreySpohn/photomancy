@@ -52,8 +52,10 @@ from priorities import AbstractDistribution
 from photomancy.infer._precision import _as_wide
 from photomancy.infer._scale import information_scale
 from photomancy.infer.backends.staged import (
+    MAX_DECREMENT,
     STOP_MIN_DELTA,
     STOP_REL_DELTA,
+    UnconvergedStageError,
     default_stage,
     map_fit,
 )
@@ -979,7 +981,7 @@ def measure(
     n_newton: int = 4,
     batch_size: int | None = 1,
     max_bytes: int | None = DEFAULT_MAX_BYTES,
-    max_decrement: float = 1e-3,
+    max_decrement: float = MAX_DECREMENT,
 ) -> LikelihoodEstimate:
     """Maximize a fit's likelihood from ``start`` and take the covariance there.
 
@@ -1070,9 +1072,15 @@ def measure(
     )
     u = fit.to_real(start)
     scale = information_scale(fit, u, include_prior=False)
-    stage = default_stage(n_steps, optax.lbfgs(), scale)
+    # measure certifies with its own Newton decrement at the final point, so the
+    # stage's refusal is off; a failed run is refused whatever the flag says, and
+    # measure reports it through its own flags instead.
+    stage = default_stage(n_steps, optax.lbfgs(), scale, require_converged=False)
     labels = jax.tree.map(lambda _: "all", u)
-    result = map_fit(_LikelihoodInReal(fit), u, labels, {}, (stage,))
+    try:
+        result = map_fit(_LikelihoodInReal(fit), u, labels, {}, (stage,))
+    except UnconvergedStageError as err:
+        result = err.result
     trace = result.stages[0]
     u = jax.tree.map(_as_wide, result.params)
     width = flat.size

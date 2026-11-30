@@ -88,6 +88,13 @@ labels = group_labels(
 A stage names the groups it frees, and every group has an `optax` transform. A group that a
 stage does not free keeps its values and its optimizer state exactly (`freeze="hold"`).
 
+Every stage ends with a status, `"converged"`, `"stalled"`, `"step_cap"`, `"regressed"` or
+`"failed"` (see "When a stage has converged" below), and by default a stage that does not
+end `"converged"` raises {class}`~photomancy.infer.UnconvergedStageError` before the next
+stage starts. The two stages below are fixed-length Adam runs with no stopping rule, so
+they cannot certify convergence and say so with `require_converged=False`; their status is
+still recorded.
+
 The first stage below frees `shape` alone and scores only the first term. Its `fit`
 is a second `Fit` over a subset of the terms, a view of the exposure. A stage may
 change the terms and prior densities while keeping the same free keys, trailing
@@ -106,14 +113,21 @@ backend = MAP(
             groups=("shape",),
             fit=Fit(init, free, (first,)),
             name="first exposure",
+            require_converged=False,
         ),
-        MAPStage(n_steps=600, groups=("offset", "shape"), name="together"),
+        MAPStage(
+            n_steps=600,
+            groups=("offset", "shape"),
+            name="together",
+            require_converged=False,
+        ),
     ),
     init=start,
 )
 posterior = run(fit, backend, jax.random.key(0))
 assert abs(float(posterior.samples["offset"][0]) - 2.0) < 1e-3
 assert jnp.allclose(posterior.samples["shape"][0], jnp.array([4.0, 6.0]), atol=1e-3)
+assert [trace.status for trace in posterior.info.stages] == ["step_cap", "step_cap"]
 ```
 
 `run` returns the optimum as the single draw of `posterior.samples`, under the keys of the
@@ -124,12 +138,48 @@ constrained draw or an earlier `Posterior`, whose highest-density draw is used. 
 free entry. The default stage, which runs in scaled coordinates (see below), stops
 earlier only once it has converged: five consecutive steps (checked every five) fail to
 lower the best objective by more than 1e-7 and the gradient norm in the scaled
-coordinates is below 1e-3, and the stage trace then reports `stopped_early=True`. A loss
-stall alone does not stop it. The unscaled default stage (`scale=False`, or a fit whose
-terms have no Fisher root) runs all `n_steps` and never reports `stopped_early`. Explicit
-`stages` run as written: stopping applies only to a stage that sets `early_stopping`.
-A non-finite loss is a failure, not a stall: the stage ends with `failed=True` on its trace and
-`stopped_early=False`, and the parameters returned are the last iterate, which can be non-finite.
+coordinates is below 1e-3, and the stage trace then reports `status == "converged"`. A
+loss stall alone does not stop it. A scaled default stage that stalls (its line search
+fails while the scaled gradient is still above 1e-3) is run once more from where it
+stopped, with the scale taken there and the steps that remain; `posterior.info.stages`
+then holds both traces and `posterior.info.restarted` is true. The restarted stage has a
+new scale and solver, so it compiles its own step. A second stall, or a
+default stage that reaches `n_steps` first, raises `UnconvergedStageError`; pass
+`MAP(require_converged=False)` to take the point anyway.
+The unscaled default stage (`scale=False`, or a fit whose terms have no Fisher root) runs
+all `n_steps` and cannot certify convergence, so it raises at its cap unless
+`require_converged=False`. Explicit `stages` run as written: stopping applies only to a
+stage that sets `early_stopping`.
+
+## When a stage has converged
+
+At its end a stage is evaluated once more at the point it returns, and its trace records
+four numbers beside the status: `n_steps` against `max_steps`, `grad_norm` (the gradient
+norm over the stage's free groups at the returned point, in the scaled coordinates of its
+rule when `grad_scaled` is true), `step_norm` (the last update, in the same coordinates)
+and `objective_change` (the gain over the last `patience` steps of the rule). The status is
+decided at the returned point:
+
+- `"converged"`: the loss half of the rule was met and the scaled gradient norm at the
+  returned point is below `grad_tol`. Only an `EarlyStopping` with `grad_tol` and
+  `grad_scale` can certify: a raw gradient norm depends on the units of the parameters.
+- `"stalled"`: the loss stalled, but the rule has no gradient gate, or a line search
+  stalled with the gradient still above its tolerance.
+- `"step_cap"`: the stage ran all its steps without meeting its rule, or has no rule.
+- `"regressed"`: the returned point is worse than the best point of the stage. A point
+  that meets the rule stays `"converged"` when the excess is at most `MAX_DECREMENT`
+  (1e-3 nat of log density, that is the objective excess divided by `objective_scale`);
+  a larger excess at a small gradient marks a worse stationary point.
+- `"failed"`: the stage met a non-finite loss; the parameters returned are the last
+  iterate, which can be non-finite.
+
+A stage with `require_converged=True` (the default) that ends any way other than
+`"converged"` raises `UnconvergedStageError` at its end, before the next stage starts. A
+`"failed"` stage is refused whatever the flag says, because its point is not usable. The error carries `stage` (the name), `trace` and `result`, the result so far
+with the parameters where the stage ended, so a fit can be inspected or resumed from
+`result.params`. `posterior.info.converged` is true when every stage converged; after a
+restart of the default stage (below) the stalled first trace is superseded and only the
+second counts, so read `info.converged` and `info.stages[-1]` rather than `stages[0]`.
 
 ## Choices a stage can make
 
@@ -143,7 +193,10 @@ A non-finite loss is a failure, not a stall: the stage ends with `failed=True` o
   callback record.
 - `transforms` replaces the table of optimizers and starts them fresh at the current values.
   Without it the stage continues the optimizer states and their schedule clocks.
-- `early_stopping` ends the stage once the objective stops improving.
+- `early_stopping` ends the stage once the objective stops improving; with `grad_tol` and
+  `grad_scale` it also certifies convergence.
+- `require_converged=False` marks a warm-up or a fixed-length cycle, a stage that is not
+  meant to converge.
 - `solver` swaps the per-group optimizers for one `optax` line-search solver, such as
   `optax.lbfgs()`, that optimizes all the freed groups together.
 
@@ -176,7 +229,14 @@ def closed_form(u, aux):
 formula = MAP(
     labels={"shape": "shape", "offset": ""},
     transforms={"shape": optax.adam(0.2)},
-    stages=(MAPStage(n_steps=800, groups=("shape",), closed_form=closed_form),),
+    stages=(
+        MAPStage(
+            n_steps=800,
+            groups=("shape",),
+            closed_form=closed_form,
+            require_converged=False,
+        ),
+    ),
     init=start,
 )
 posterior = run(fit, formula, jax.random.key(0))
@@ -196,8 +256,9 @@ the same L-BFGS steps in every coordinate. Pass `scale=False` to start from unsc
 coordinates; a fit whose terms have no Fisher root falls back to them. The scaled stage
 stops once it has converged (the loss has stalled and the scaled gradient norm is below
 1e-3), so `n_steps` is the most steps it takes; the unscaled stage has no step-size-free
-convergence test and runs all `n_steps`. `Laplace` finds each mode with the same stage
-and the same stopping rule.
+convergence test, runs all `n_steps` and raises at its cap unless
+`require_converged=False`. `Laplace` finds each mode with the same stage and the same
+stopping rule.
 
 `Fit` converts the leaves of the model it is given with `hwoutils.leaves.canonical`: NumPy
 arrays, NumPy scalars, Python floats and complex numbers, and weakly typed arrays become JAX

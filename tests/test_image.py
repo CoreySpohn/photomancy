@@ -1330,7 +1330,7 @@ def test_map_fits_flux_scale_with_a_narrow_instrument(monkeypatch):
         canonical(model.observatory, precision="float32"),
     )
     start = {path: jnp.asarray(0.9)}
-    backend = MAP(n_steps=8, init=start)
+    backend = MAP(n_steps=8, init=start, require_converged=False)
     key = jax.random.key(0)
     wide = run(Fit(model, free, (term,)), backend, key)
     term = eqx.tree_at(
