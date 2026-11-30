@@ -946,7 +946,8 @@ class Fit(eqx.Module):
 
         Raises:
             PrecisionError: When float64 is unavailable.
-            ValueError: For a held path that is unknown or also free.
+            ValueError: For a held path that is unknown or meets a free entry (the
+                same path, a parent or child of one, or a path a block writes).
         """
         require_float64("Fit")
         kept, rest = eqx.partition(model, _keep_model_leaf, is_leaf=is_foreign)
@@ -965,11 +966,21 @@ class Fit(eqx.Module):
             paths.append((key, self._require_path(key, who)))
         self._canonical = tuple(paths)
         held = tuple(sorted(set(held)))
+        written = list(paths)
+        for key, entry in free.items():
+            if isinstance(entry, AbstractBlock):
+                written.extend(
+                    (key, self._require_path(path, f"block {key!r}"))
+                    for path in (entry.owns, *entry.writes)
+                )
         for path in held:
-            self._require_path(path, "held")
-        both = sorted(set(held) & set(free))
-        if both:
-            raise ValueError(f"paths {both} are both free and held")
+            target = self._require_path(path, "held")
+            for key, source in written:
+                if paths_overlap(source, target):
+                    raise ValueError(
+                        f"held path {path!r} meets free entry {key!r}: a path cannot "
+                        "be both free and held"
+                    )
         self.held = held
 
         self._check_fit()
@@ -1391,6 +1402,25 @@ class Fit(eqx.Module):
 
     def _log_prior_one(self, x):
         return self._walk(x)[1]
+
+    def _from_real_entries(self, u: dict) -> tuple[dict, dict]:
+        """Map some entries of one draw from unconstrained coordinates, one by one.
+
+        The per-entry form of :meth:`from_real`: returns the stored coordinates of
+        the entries in ``u`` and the log volume of each entry's map (zero for a block).
+        """
+        u = _wide_coordinates(u)
+        x, volume = {}, {}
+        for key, value in u.items():
+            entry = self.free[key]
+            if isinstance(entry, AbstractDistribution):
+                x[key], vol = from_real(entry, value)
+                ndim = jnp.ndim(resolve(self.model, key))
+                volume[key] = _sum_leaf(vol, ndim, entry)
+            else:
+                x[key] = _to_cell(entry, value)
+                volume[key] = _as_wide(0.0)
+        return x, volume
 
     def _log_prior_of(self, x, keys):
         """Sum of the prior factors of the free entries ``keys`` at one draw ``x``."""
@@ -2027,7 +2057,7 @@ class Fit(eqx.Module):
         return Fit(self.model, self.free, terms, self._walls, held=self.held)
 
     def digest(self) -> str:
-        """Hash of the free keys, prior records, term kinds and model structure.
+        """Hash of the free keys, prior records, term kinds, held paths and model.
 
         Evaluated on the host from concrete arrays. Equal for fits that share a
         density, so a stored result can be checked against the fit it targets.
@@ -2052,6 +2082,8 @@ class Fit(eqx.Module):
             feed("entry", entry)
         for term in self.terms:
             h.update(f"term={type(term).__module__}.{type(term).__qualname__}".encode())
+        if self.held:  # a fit with nothing held keeps its earlier digest
+            h.update(f"held={self.held}".encode())
         h.update(str(jax.tree.structure(self.model)).encode())
         return h.hexdigest()
 
