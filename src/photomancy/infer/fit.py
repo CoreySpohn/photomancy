@@ -120,12 +120,17 @@ class AbstractTerm(eqx.Module):
             containers are checked for narrow floating leaves. Declare names when
             the forward uses a raw array or when a module holds only observations.
             A held term applies its own declaration recursively.
+        own_vantage: True when the term's data are a record with its own stated
+            observer, not a render through the model's observatory. False by
+            default; :func:`photomancy.bound_vs_background` compares its observer
+            only with the terms where it is False.
     """
 
     reads: eqx.AbstractVar[tuple[str, ...]]
     marginalizes: ClassVar[tuple[str, ...]] = ()
 
     forward_fields: ClassVar[tuple[str, ...] | None] = None
+    own_vantage: ClassVar[bool] = False
 
     def _check_forward_precision(self, operation, path):
         declared = self.forward_fields
@@ -318,6 +323,27 @@ class AbstractTerm(eqx.Module):
             block: A block of the fit.
             model: The model to test, with concrete values.
         """
+
+    def observers(self, model) -> tuple:
+        """The observers the term's data were taken from, as the term reads them.
+
+        An observer is the trajectory a prediction is seen from (an
+        ``orbix.observatory.AbstractObserver``): it sets the parallax of every source
+        the term places on the sky. The terms of one fit may state different
+        observers (images from one facility, astrometry from another), and each
+        applies the parallax of its own. The default returns every observer the
+        term holds in its fields, at any depth, and asks each module it holds that
+        defines ``observers`` (a forward, a render, another term). A term that reads
+        its observer from the model by path (an image term with
+        ``observatory_path``) overrides this to read it there.
+
+        Args:
+            model: The model to read on, with concrete values.
+
+        Returns:
+            The observers, in field order; empty for a term that sees no sky.
+        """
+        return _held_observers(self, model)
 
     def fisher_root(self, model) -> jax.Array:
         """Return a flat vector ``r(model)`` whose Jacobian gives the information.
@@ -788,6 +814,38 @@ def _is_view(node):
         f"{cls.__module__}.{cls.__qualname__}" == _VIEW_TYPE
         for cls in type(node).__mro__
     )
+
+
+_OBSERVER_TYPE = "orbix.observatory.observer.AbstractObserver"
+
+
+def _is_observer(node):
+    """Whether ``node`` is an observer trajectory (by qualified name)."""
+    return any(
+        f"{cls.__module__}.{cls.__qualname__}" == _OBSERVER_TYPE
+        for cls in type(node).__mro__
+    )
+
+
+def _states_observers(node):
+    """Whether ``node`` is a module that answers ``observers(model)`` itself."""
+    return isinstance(node, eqx.Module) and callable(getattr(node, "observers", None))
+
+
+def _held_observers(term, model):
+    """The observers ``term`` holds, and those stated by the modules it holds."""
+    found = []
+    for field in fields(term):
+        nodes = jax.tree_util.tree_leaves(
+            getattr(term, field.name),
+            is_leaf=lambda n: _is_observer(n) or _states_observers(n),
+        )
+        for node in nodes:
+            if _is_observer(node):
+                found.append(node)
+            elif _states_observers(node):
+                found.extend(node.observers(model))
+    return tuple(found)
 
 
 def _check_stored_views(term, index):

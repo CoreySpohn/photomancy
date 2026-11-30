@@ -110,12 +110,16 @@ PRIORS = ("nuisance", "all", "none")
 METHODS = ("auto", "dense", "cg")
 
 
-class NotStationaryError(ValueError):
+class NotStationaryError(RuntimeError):
     """The point is not stationary for the objective whose curvature gives the widths.
+
+    A ``RuntimeError``, as :class:`UnconvergedSolveError`, the staged fit's
+    ``UnconvergedStageError`` and ``hwoutils.PrecisionError`` are: the arguments were
+    valid, and the computation did not reach a point a width can be read from.
 
     Attributes:
         newton_decrement: ``0.5 g' A^-1 g`` over the solved entries, in nats.
-        interest: The largest Newton step ``|(A^-1 g)_i| / sd_i`` over the reported
+        interest: The largest Newton step ``|(A^-1 g)_i| / sigma_i`` over the reported
             scalars, in formal widths.
         nuisance: The same over the nuisance scalars (zero without any).
         with_interest_prior: Under ``prior="nuisance"``, the decrement of the same
@@ -669,7 +673,7 @@ def _solve(problem, method, rtol, max_iterations, batch_size, extra_rhs=True):
     """Curvature solves at the problem's point.
 
     Returns a :class:`_Solution` with ``cov`` (reported block), ``step`` (``A^-1 g``),
-    ``sd`` (widths used to attribute the step), ``decrement``, ``pull`` (``A^-1``
+    ``sigma`` (widths used to attribute the step), ``decrement``, ``pull`` (``A^-1``
     times the left-out prior gradient), ``positive``, ``min_eig``, ``finite`` and the
     solver record.
     """
@@ -687,7 +691,7 @@ def _solve(problem, method, rtol, max_iterations, batch_size, extra_rhs=True):
         return _Solution(
             cov=cov_full[ix][:, ix],
             step=cov_full @ grad,
-            sd=jnp.sqrt(jnp.abs(jnp.diag(cov_full))),
+            sigma=jnp.sqrt(jnp.abs(jnp.diag(cov_full))),
             decrement=decrement,
             pull=(cov_full @ pull_grad)[ix],
             positive=bool(positive),
@@ -723,11 +727,11 @@ def _solve(problem, method, rtol, max_iterations, batch_size, extra_rhs=True):
     block = z[:d][:, ix]
     cov = 0.5 * (block + block.T)
     step = z[d]
-    sd = scale.at[ix].set(jnp.sqrt(jnp.abs(jnp.diag(cov)))) if d else scale
+    sigma = scale.at[ix].set(jnp.sqrt(jnp.abs(jnp.diag(cov)))) if d else scale
     return _Solution(
         cov=cov,
         step=step,
-        sd=sd,
+        sigma=sigma,
         decrement=0.5 * grad @ step,
         pull=z[d + 1][ix] if extra_rhs else None,
         positive=not bool(jnp.any(negative)),
@@ -745,7 +749,9 @@ def _solve(problem, method, rtol, max_iterations, batch_size, extra_rhs=True):
 
 def _attribution(problem, solution):
     """The largest Newton step in formal widths over the interest and nuisance sets."""
-    ratio = jnp.abs(solution.step) / jnp.where(solution.sd > 0.0, solution.sd, 1.0)
+    ratio = jnp.abs(solution.step) / jnp.where(
+        solution.sigma > 0.0, solution.sigma, 1.0
+    )
     mask = np.asarray(problem.mask, bool)
     interest = float(jnp.max(ratio[mask])) if mask.any() else 0.0
     nuisance = float(jnp.max(ratio[~mask])) if (~mask).any() else 0.0
@@ -1110,6 +1116,20 @@ def stationary_point(
     if method not in METHODS:
         raise ValueError(f"method must be one of {METHODS}, got {method!r}")
     method = _choose(method, p, 1, batch_size, max_bytes)
+    return _polish(p, method, n_newton, rtol, max_iterations, batch_size)[0].entries()
+
+
+def _polish(problem, method, n_newton, rtol, max_iterations, batch_size):
+    """The Newton iteration of :func:`stationary_point`, with its record.
+
+    Returns:
+        ``(problem, n_moved, solution)``: the problem at the last point, the number of
+        accepted steps and the last solve. When ``n_moved < n_newton`` the iteration
+        ended on a refusal and the solve (``solution.info`` for a dense one) is at the
+        last point; otherwise it is at the point before the last step. ``solution``
+        is ``None`` when ``n_newton`` is zero.
+    """
+    p, moved_steps, s = problem, 0, None
     for _ in range(n_newton):
         s = _solve(p, method, rtol, max_iterations, batch_size, extra_rhs=False)
         if not (s.finite and s.positive and s.step_converged):
@@ -1128,5 +1148,5 @@ def stationary_point(
             fraction *= 0.5
         if moved is None:
             break
-        p = p.at(moved)
-    return p.entries()
+        p, moved_steps = p.at(moved), moved_steps + 1
+    return p, moved_steps, s

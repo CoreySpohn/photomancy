@@ -34,7 +34,7 @@ from photomancy.detection import (
     profile_amplitude,
 )
 from photomancy.image import ImageTerm
-from photomancy.infer import ForwardTerm, widths
+from photomancy.infer import ForwardTerm, stationary_point, widths
 from photomancy.infer.fit import AbstractTerm, Fit
 from photomancy.infer.likelihoods import (
     gaussian_loglike,
@@ -1469,14 +1469,15 @@ def test_measure_builds_stored_curvature_for_a_bounded_fit():
 
     Truth source: the saddle has stored information diag(1, -1), whereas the
     support map has derivative 2.5 at the origin. Base a103c3f evaluated the
-    likelihood 56 times for the same budget of four steps.
+    likelihood 56 times for the same budget of four steps; the polish stops at the
+    indefinite curvature before it reads the objective, so 7 calls.
     Tolerance basis: exact counts and flags, rtol 1e-10 for curvature.
     Fails if: polishing retries the refusal or substitutes the real-coordinate Hessian.
     """
     calls, estimate, info = _counted_measure(
         _Saddle(), Uniform(-5.0, 5.0), jnp.zeros(2), 4
     )
-    assert calls == 8
+    assert calls == 7
     np.testing.assert_allclose(estimate.value["p"], [0.0, 0.0], rtol=1e-10)
     np.testing.assert_allclose(info, np.diag([1.0, -1.0]), rtol=1e-10)
     np.testing.assert_allclose(estimate.cov, np.diag([1.0, -1.0]), rtol=1e-10)
@@ -1518,8 +1519,9 @@ def test_the_newton_polish_accepts_a_step_only_where_the_likelihood_rises():
     twice gives ``p = -0.5`` (log L -1.118), which raises it, so the polish moves there
     and then toward the peak at 0. For ``log L = exp(-p**2 / 2) - 1`` at ``p = 2`` the
     Hessian of the negative is ``(1 - p**2) exp(-p**2 / 2) < 0`` (indefinite), so the
-    polish does not move and reports no step, where a proposal built on the identity
-    would take the gradient step.
+    polish does not move, where a proposal built on the identity would take the
+    gradient step. The polish is ``stationary_point`` with no prior in the objective,
+    the iteration ``measure`` runs.
     Tolerance basis: exact-algebra (the log likelihood must rise at every accepted
     step; the point must be unchanged when refused).
     Fails if a proposal is accepted without the likelihood check (the first case ends at
@@ -1531,14 +1533,11 @@ def test_the_newton_polish_accepts_a_step_only_where_the_likelihood_rises():
         {"p": Normal(0.0, 10.0)},
         (ForwardTerm(_Identity(), _PseudoHuber()),),
     )
-    start = far.to_real({"p": jnp.asarray(2.0)})
-    ones = jax.tree.map(jnp.ones_like, start)
+    start = {"p": jnp.asarray(2.0)}
     for n in (1, 4):
-        moved, count, _ = detection._newton(far, start, ones, n, 1)
-        x, _ = far.from_real(moved)
-        assert int(count) >= 1
+        x = stationary_point(far, start, of="p", prior="none", n_newton=n)
         assert float(far.log_likelihood(x)) > -np.sqrt(5.0) + 0.5
-    x, _ = far.from_real(detection._newton(far, start, ones, 1, 1)[0])
+    x = stationary_point(far, start, of="p", prior="none", n_newton=1)
     assert float(x["p"]) == pytest.approx(-0.5, abs=1e-12)
     assert float(far.log_likelihood(x)) == pytest.approx(-np.sqrt(1.25), rel=1e-12)
 
@@ -1547,12 +1546,8 @@ def test_the_newton_polish_accepts_a_step_only_where_the_likelihood_rises():
         {"p": Normal(0.0, 10.0)},
         (ForwardTerm(_Identity(), _Bump()),),
     )
-    start = saddle.to_real({"p": jnp.asarray(2.0)})
-    moved, count, _ = detection._newton(
-        saddle, start, jax.tree.map(jnp.ones_like, start), 4, 1
-    )
-    assert int(count) == 0
-    np.testing.assert_array_equal(moved["p"], start["p"])
+    x = stationary_point(saddle, start, of="p", prior="none", n_newton=4)
+    np.testing.assert_array_equal(x["p"], start["p"])
 
 
 class _TwoBumps(eqx.Module):

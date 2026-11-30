@@ -22,13 +22,12 @@ from hwoutils.blocks import AbstractBlock
 from hwoutils.conversions import photons_per_nm_per_m2_to_jy
 from hwoutils.leaves import as_float_leaf, is_traced
 from hwoutils.model_paths import assign_many, canonical_path, join, resolve
+from orbix.observatory import AbstractObserver
 from orbix.system import SkyPositionBlock
 from priorities import AbstractDistribution, Normal
 
-from photomancy.image import _Sources
 from photomancy.infer import Fit, Laplace, run
 from photomancy.infer.posterior import Posterior
-from photomancy.measurements import FieldAstrometryTerm
 
 __all__ = ["BoundBackgroundResult", "FieldSourceBlock", "bound_vs_background"]
 
@@ -437,37 +436,39 @@ def _laplace_evidence(posterior):
     return jnp.where(info.n_modes_kept > 0, log_z, jnp.nan)
 
 
-def _term_observers(term, model) -> list:
-    """The observers a term states: its own, or its observatory's when it renders.
-
-    A forward term is searched through its ``forward`` and a dispersed forward
-    through its ``render``.
-    """
-    if isinstance(term, FieldAstrometryTerm):
-        return [term.observer]
-    if isinstance(term, _Sources):
-        observer = term._hardware(model)[0].observer
-        return [] if observer is None else [observer]
-    for name in ("forward", "render"):
-        inner = getattr(term, name, None)
-        if isinstance(inner, eqx.Module):
-            return _term_observers(inner, model)
-    return []
-
-
 def _require_observer(observer, terms, model, epoch, time_d) -> None:
-    """Refuse an observer the terms contradict or whose span misses ``time_d``.
+    """Refuse an observer the image terms contradict or whose span misses ``time_d``.
+
+    The candidate position was measured in the images, so ``observer`` must equal
+    the observer of every term that renders through the model's observatory (and so
+    those terms agree with each other). A record term (``own_vantage``) may state
+    another; it is scored from its own vantage. Observers are compared by value
+    (``eqx.tree_equal``) on the host, and not at all when one has a traced leaf.
 
     Raises:
-        ValueError: A term states another observer, or ``time_d`` lies outside the
-            observer's trajectory.
+        TypeError: ``observer`` is not an ``orbix.observatory.AbstractObserver``.
+        ValueError: An image term states another observer, or ``time_d`` lies
+            outside the observer's trajectory.
     """
-    for term in terms:
-        for stated in _term_observers(term, model):
-            if not bool(eqx.tree_equal(stated, observer)):
+    if not isinstance(observer, AbstractObserver):
+        raise TypeError(
+            "bound_vs_background needs the observer the candidate position was "
+            "seen from, an orbix.observatory.AbstractObserver (for example "
+            f"L2HaloObserver.from_default()); got {type(observer).__name__}"
+        )
+    stated = [("the observer argument", observer)]
+    for i, term in enumerate(terms):
+        if not term.own_vantage:
+            name = f"terms[{i}] ({type(term).__name__})"
+            stated.extend((name, found) for found in term.observers(model))
+    leaves = jax.tree.leaves([found for _, found in stated])
+    if not any(is_traced(leaf) for leaf in leaves):
+        for name, found in stated[1:]:
+            if not bool(eqx.tree_equal(observer, found)):
                 raise ValueError(
-                    "bound_vs_background: observer differs from the observer of a "
-                    f"{type(term).__name__}; pass the one the data were taken from"
+                    f"bound_vs_background: observer differs between the observer "
+                    f"argument and {name}; the candidate position is seen from the "
+                    "image terms' observer, so pass that one"
                 )
     observer.require_covers(epoch, time_d, "bound_vs_background: the candidate time")
 
@@ -836,8 +837,10 @@ def bound_vs_background(
             wavelengths of a tabulated planet model.
         observer: Trajectory of the telescope the candidate position was seen
             from (``orbix.observatory.AbstractObserver``), the observer of the
-            terms; it sets the parallax that maps the candidate to the stored
-            offset of the background slot.
+            image terms; it sets the parallax that maps the candidate to the stored
+            offset of the background slot. An astrometric record taken with the
+            same telescope takes that observatory's observer; a record from
+            another facility states its own.
         time_d: Epoch of the candidate position, days from the scene epoch.
         planet_group: Group of ``scene.planets`` holding the candidate planet.
         planet_row: Jacobi row of the candidate in the bound model.
@@ -852,10 +855,11 @@ def bound_vs_background(
         and the two posteriors.
 
     Raises:
+        TypeError: ``observer`` is not an ``orbix.observatory.AbstractObserver``.
         ValueError: ``reference_nm`` lies outside a tabulated planet model's
-            wavelengths, the planet shows no light there at ``time_d``, a term
-            states another observer than ``observer``, or ``time_d`` lies outside
-            the observer's trajectory.
+            wavelengths, the planet shows no light there at ``time_d``, an image
+            term states another observer than ``observer``, or ``time_d`` lies
+            outside the observer's trajectory.
     """
     _require_observer(
         observer,

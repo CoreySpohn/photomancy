@@ -427,6 +427,18 @@ class _Sources:
             _held_or_resolved(model, self.sampling, self.sampling_path),
         )
 
+    def observers(self, model) -> tuple:
+        """The observatory's observer, read where the render reads it.
+
+        Args:
+            model: The concrete model, as for :meth:`check`.
+
+        Returns:
+            ``(observatory.observer,)``, or empty when the observatory has none.
+        """
+        observer = self._hardware(model)[0].observer
+        return () if observer is None else (observer,)
+
     def field_source_support(self, model) -> np.ndarray:
         """Which field-source slots lie inside the coronagraph's source domain.
 

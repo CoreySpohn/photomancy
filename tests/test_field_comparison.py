@@ -8,11 +8,13 @@ star at rest at infinity.
 
 import coronagraphoto as cp
 import equinox as eqx
+import ineedvalidation as vv
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from hwoutils.constants import Mearth2kg, Msun2kg
+from hwoutils.testing import ulps
 from image_scene import (
     EPOCH,
     STEP_LOD,
@@ -755,6 +757,8 @@ def test_field_astrometry_term_draw_and_predict_shapes():
     assert np.any(np.asarray(drawn.data.east_arcsec) != 0.0)
 
 
+@vv.seam("orbix", "photomancy")
+@vv.case("scene-fits", "code-verification")
 def test_field_astrometry_term_reads_the_scene_from_its_own_observer():
     """Fails if the term places the field sources from another observer than its own.
 
@@ -928,9 +932,11 @@ def test_planet_flux_coordinate_sets_the_flux_density_at_the_reference_band():
 def test_comparison_refuses_an_observer_the_terms_or_the_time_contradict():
     """Fails if the comparison's observer is not checked against its data.
 
-    Truth: field astrometry taken from the Earth refuses a comparison stated from
-    L2, and an observer table that misses the candidate time refuses it, naming
-    the span. Both are host refusals before any fit; no tolerance.
+    Truth: an observer table that misses the candidate time refuses the comparison,
+    naming the span, and a missing observer is a ``TypeError`` naming what was
+    passed, as the astrometric term's is. Both are host refusals before any fit; no
+    tolerance. The image terms' observer is checked in
+    ``test_a_record_keeps_its_own_vantage_and_the_candidate_follows_the_images``.
     """
     scene = _Wrap(_scene(planet_scale=0.8))
     args = dict(
@@ -940,17 +946,12 @@ def test_comparison_refuses_an_observer_the_terms_or_the_time_contradict():
         flux_jy=FLUX_LAW,
         reference_nm=REFERENCE_NM,
     )
-    rows = FieldAstrometryTerm(
-        _astrometry_data([0], [True]), OBSERVER, scene_path="scenes[0]"
-    )
-    with pytest.raises(ValueError, match="observer differs"):
-        bound_vs_background(
-            scene, scene, (rows,), observer=L2HaloObserver.from_default(), **args
-        )
     with pytest.raises(ValueError, match="covers days 100 to 500"):
         bound_vs_background(
             scene, scene, (), observer=_table_observer(100.0, 500.0), **args
         )
+    with pytest.raises(TypeError, match="got NoneType"):
+        bound_vs_background(scene, scene, (), observer=None, **args)
 
 
 def test_comparison_refuses_a_reference_outside_the_planet_table():
@@ -984,14 +985,17 @@ class _BoundedCoronagraph(GaussianCoronagraph):
         return SourcePSFs(psfs.image, inside)
 
 
-def _bounded_fit(east, *, reach=None, free=True, route="image"):
+def _bounded_fit(
+    east, *, reach=None, free=True, route="image", extra=(), observer=OBSERVER
+):
     """A one-epoch image fit of a field slot shown at ``(east, 0.01)`` arcsec.
 
     ``reach`` makes the east law uniform from 0.01 arcsec below the stored offset to
     ``reach`` above it; otherwise it is a Normal law about the stored offset.
     ``route`` scores the frame with an ``ImageTerm`` (``"image"``), a ``ForwardTerm``
     of an ``ImageForward`` (``"forward"``) or a ``DispersedTerm`` rendered by one
-    (``"dispersed"``).
+    (``"dispersed"``). ``extra`` terms follow the frame's term in the fit, and
+    ``observer`` is the observatory's.
     """
     coronagraph = _BoundedCoronagraph(24)
     grid = coronagraph.grid
@@ -999,7 +1003,7 @@ def _bounded_fit(east, *, reach=None, free=True, route="image"):
     detector = Detector(
         photon_counting=True, pixel_scale_arcsec=scale, shape=(24, 24), qe=0.8
     )
-    observatory = make_observatory(detector, coronagraph=coronagraph, observer=OBSERVER)
+    observatory = make_observatory(detector, coronagraph=coronagraph, observer=observer)
     exposure = make_exposure(time_s=1.0e4)
     stored = _stored_offset((east, 0.01))
     field = _field([stored[0]], [stored[1]], capacity=1)
@@ -1049,7 +1053,7 @@ def _bounded_fit(east, *, reach=None, free=True, route="image"):
         flux_unit="jy",
         reference_nm=REFERENCE_NM,
     )
-    return Fit(model, {block.owns: block} if free else {}, (term,))
+    return Fit(model, {block.owns: block} if free else {}, (term, *extra))
 
 
 def test_a_freed_field_slot_outside_the_source_domain_is_refused():
@@ -1087,6 +1091,46 @@ def test_a_forward_route_over_an_image_render_refuses_the_same_slot(route):
     _bounded_fit(0.03, route=route)
     with pytest.raises(ValueError, match="outside the coronagraph's source domain"):
         _bounded_fit(0.2, route=route)
+
+
+def test_a_record_keeps_its_own_vantage_and_the_candidate_follows_the_images():
+    """Fails if a record is held to the images' observer, or the candidate is not.
+
+    Truth: the image term reads its observatory's L2 halo observer and a field
+    astrometry record of the same slot states the geocentric one. (i) The fit
+    holding both builds, and its log likelihood at the base model is the sum of the
+    two single-term fits' (floating-point basis: 4 roundings at the magnitude of the
+    sum). (ii) ``bound_vs_background`` stated from the geocentric observer refuses,
+    since the candidate position is seen from the image terms' observer. (iii) Stated
+    from the image term's observer with the geocentric record beside it, the observer
+    check passes and the call reaches the next refusal, a reference wavelength
+    outside the planet table. (ii) and (iii) are host refusals; no tolerance.
+    """
+    halo = L2HaloObserver.from_default()
+    record = FieldAstrometryTerm(
+        _astrometry_data([0], [True]), OBSERVER, scene_path="scenes[0]"
+    )
+    fit = _bounded_fit(0.03, observer=halo, extra=(record,))
+    image = fit.terms[0]
+    x = fit.entries_at(fit.model)
+    total = fit.log_likelihood(x)
+    alone = [Fit(fit.model, fit.free, (term,)).log_likelihood(x) for term in fit.terms]
+    np.testing.assert_allclose(total, sum(alone), rtol=0.0, atol=ulps(4, total))
+    args = dict(
+        east_arcsec=0.03,
+        north_arcsec=0.01,
+        position_sigma_arcsec=0.005,
+        flux_jy=FLUX_LAW,
+        reference_nm=800.0,
+    )
+    with pytest.raises(ValueError, match="seen from the image terms' observer"):
+        bound_vs_background(
+            fit.model, fit.model, (image, record), observer=OBSERVER, **args
+        )
+    with pytest.raises(ValueError, match="outside the planet model's wavelengths"):
+        bound_vs_background(
+            fit.model, fit.model, (image, record), observer=halo, **args
+        )
 
 
 def test_field_names_are_exported_at_the_top_level():
