@@ -21,6 +21,7 @@ import numpy as np
 from hwoutils.leaves import as_float_leaf
 from hwoutils.model_paths import resolve
 from hwoutils.precision import require_float64
+from orbix.observatory import AbstractObserver
 from orbix.system import System, sky_design
 
 from photomancy.infer._precision import _as_wide
@@ -587,9 +588,12 @@ class FieldAstrometryData(eqx.Module):
 class FieldAstrometryTerm(AbstractTerm):
     """Score the host-relative offsets of field-source slots at several epochs.
 
-    The term reads a scene's ``field_offsets(time_d)``: the east and north offset of
-    each field source from the host star, which carries the host proper motion and
-    parallax, the source's own motion and the star's reflex. Each data row names a
+    The term reads a scene's ``field_offsets(time_d, observer)``: the east and north
+    offset of each field source from the host star, which carries the host proper
+    motion and parallax, the source's own motion and the star's reflex. The parallax
+    is measured from the facility that took the rows, so the observer belongs to the
+    measurement: a fit that also has image terms passes the observatory's
+    ``observer``, the same object. Each data row names a
     slot of the scene's ``FieldSources`` in its ``slot`` entry; it is the same
     bivariate Gaussian as :class:`RelativeAstrometryTerm`, so a bound planet and a
     background object are scored by one kernel on the same records. Data ``time_d`` is
@@ -599,24 +603,35 @@ class FieldAstrometryTerm(AbstractTerm):
     Attributes:
         data: Relative astrometry in arcsec, with the field-source slot of each
             row.
-        scene_path: Model path of the scene whose ``field_offsets(time_d)`` returns
-            shape ``(2, F, T)``; the empty path is the model itself.
+        observer: Trajectory of the telescope that measured the rows
+            (``orbix.observatory.AbstractObserver``).
+        scene_path: Model path of the scene whose ``field_offsets(time_d,
+            observer)`` returns shape ``(2, F, T)``; the empty path is the model
+            itself.
         forward_fields: Empty tuple because the term differentiates no stored fields.
         reads: Model paths a held build cached. Empty: the term reads the model
             directly.
     """
 
     data: FieldAstrometryData
+    observer: AbstractObserver
     scene_path: str = eqx.field(static=True, default="")
     forward_fields = ()
     reads: ClassVar[tuple[str, ...]] = ()
 
     def __check_init__(self):
-        """Require field-source rows, which name a slot, not a planet."""
+        """Require field-source rows, which name a slot, and an observer."""
         if not isinstance(self.data, FieldAstrometryData):
             raise TypeError(
                 "FieldAstrometryTerm needs FieldAstrometryData, whose rows name a "
                 f"field-source slot; got {type(self.data).__name__}"
+            )
+        if not isinstance(self.observer, AbstractObserver):
+            raise TypeError(
+                "FieldAstrometryTerm needs the observer that measured the rows, an "
+                "orbix.observatory.AbstractObserver (for example "
+                "L2HaloObserver.from_default()); got "
+                f"{type(self.observer).__name__}"
             )
 
     def check(self, model) -> None:
@@ -661,7 +676,7 @@ class FieldAstrometryTerm(AbstractTerm):
             valid=valid,
         )
         scene = resolve(model, self.scene_path)
-        offsets = scene.field_offsets(data.time_d)
+        offsets = scene.field_offsets(data.time_d, self.observer)
         prediction = offsets[:, data.slot, jnp.arange(data.time_d.size)]
         return jnp.where(valid[None, :], prediction, 0.0), data
 

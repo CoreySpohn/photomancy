@@ -23,6 +23,7 @@ from image_scene import (
     make_sampling,
 )
 from optixstuff import Detector, SourcePSFs
+from orbix.observatory import GeocentricObserver, L2HaloObserver
 from priorities import Normal, Uniform
 from skyscapes.physical_model import GridPhysicalModel
 from skyscapes.scene import FieldSources, FlatStar, Planet, Scene
@@ -63,6 +64,8 @@ OBS0 = (-0.04, 0.06928203230275509)
 # to 3600 nats; 100 nats leaves a wide allowance for the sampler and the noise draw.
 MARGIN = 100.0
 N_FIELD = 64  # a field of view wide enough for a 0.1 arcsec yearly drift
+# The telescope the frames and astrometric rows are taken from.
+OBSERVER = GeocentricObserver()
 
 
 def _scene(
@@ -132,7 +135,7 @@ def _field(
 def _stored_offset(observed, time_d=0.0, **kwargs):
     """The stored field offset that shows the source at ``observed`` at ``time_d``."""
     probe = _scene(planet_scale=0.0, field=_field([0.0], [0.0], **kwargs))
-    shift = np.asarray(probe.field_offsets(jnp.asarray(time_d)))[:, 0, 0]
+    shift = np.asarray(probe.field_offsets(jnp.asarray(time_d), OBSERVER))[:, 0, 0]
     return np.asarray(observed) - shift
 
 
@@ -145,7 +148,9 @@ def _detector():
 
 
 def _observatory():
-    return make_observatory(_detector(), coronagraph=GaussianCoronagraph(N_FIELD))
+    return make_observatory(
+        _detector(), coronagraph=GaussianCoronagraph(N_FIELD), observer=OBSERVER
+    )
 
 
 def _model(scene, observatory, exposures):
@@ -230,6 +235,7 @@ def _comparison(
         position_sigma_arcsec=0.005,
         flux_jy=FLUX_LAW,
         reference_nm=REFERENCE_NM,
+        observer=OBSERVER,
         n_draws=N_DRAWS,
         n_steps=N_STEPS,
     )
@@ -405,6 +411,7 @@ def _starts(
         planet_row=0,
         field_slot=0,
         scene_path="scenes[0]",
+        observer=OBSERVER,
     )
     return {
         name: (
@@ -660,7 +667,7 @@ def test_field_astrometry_term_matches_a_hand_computed_gaussian():
         slot=jnp.asarray(slots),
         valid=jnp.asarray(valid),
     )
-    term = FieldAstrometryTerm(data, scene_path="")
+    term = FieldAstrometryTerm(data, OBSERVER, scene_path="")
     cov = np.array([[sx**2, rho * sx * sy], [rho * sx * sy, sy**2]])
     expected = 0.0
     for k in np.flatnonzero(valid):
@@ -724,7 +731,7 @@ def test_field_astrometry_term_refuses_bad_slots_and_scenes(slots, valid, field,
     scene = _scene(
         planet_scale=0.0, field=_field([0.03], [0.01], capacity=2) if field else None
     )
-    term = FieldAstrometryTerm(_astrometry_data(slots, valid), scene_path="")
+    term = FieldAstrometryTerm(_astrometry_data(slots, valid), OBSERVER, scene_path="")
     with pytest.raises(ValueError, match=match):
         term.check(scene)
 
@@ -737,13 +744,52 @@ def test_field_astrometry_term_draw_and_predict_shapes():
     only the invariants are compared, with no tolerance).
     """
     scene = _scene(planet_scale=0.0, field=_field([0.03], [0.01], capacity=2))
-    term = FieldAstrometryTerm(_astrometry_data([0, 0, 0], [True] * 3), scene_path="")
+    term = FieldAstrometryTerm(
+        _astrometry_data([0, 0, 0], [True] * 3), OBSERVER, scene_path=""
+    )
     assert term.predict(scene).shape == (2, 3)
     drawn = term.draw(jax.random.key(0), scene)
     assert drawn.data.east_arcsec.shape == (3,)
     assert np.array_equal(np.asarray(drawn.data.slot), np.zeros(3))
     assert np.array_equal(np.asarray(drawn.data.time_d), np.zeros(3))
     assert np.any(np.asarray(drawn.data.east_arcsec) != 0.0)
+
+
+def test_field_astrometry_term_reads_the_scene_from_its_own_observer():
+    """Fails if the term places the field sources from another observer than its own.
+
+    Truth: ``predict`` of a term holding the L2 halo observer equals
+    ``scene.field_offsets`` seen from that observer, bitwise (one expression). Rows
+    drawn noiselessly from it score lower under a geocentric term by half the
+    chi-square of the two predictions' difference, ``0.5 r^T C^-1 r`` summed over
+    rows, computed here from the two ``field_offsets`` reads; tolerance 1e-9
+    relative, float64 roundoff of a sum of four quadratic forms. A zero-parallax
+    source behind the 10 pc host moves by about 1 mas between the two observers,
+    against 0.1 mas errors, so the chi-square is of order 100.
+    """
+    scene = _scene(planet_scale=0.0, field=_field([0.03], [0.01], parallax=[0.0]))
+    time_d = jnp.array([0.0, 91.0, 183.0, 274.0])
+    halo = L2HaloObserver.from_default()
+    seen = scene.field_offsets(time_d, halo)[:, 0, :]
+    sigma = 1e-4
+    data = FieldAstrometryData(
+        time_d=time_d,
+        east_arcsec=seen[0],
+        north_arcsec=seen[1],
+        east_err_arcsec=jnp.full(4, sigma),
+        north_err_arcsec=jnp.full(4, sigma),
+        corr=jnp.zeros(4),
+        slot=jnp.zeros(4, int),
+        valid=jnp.ones(4, bool),
+    )
+    at_l2 = FieldAstrometryTerm(data, halo, scene_path="")
+    at_earth = FieldAstrometryTerm(data, OBSERVER, scene_path="")
+    assert np.array_equal(np.asarray(at_l2.predict(scene)), np.asarray(seen))
+    residual = np.asarray(seen - scene.field_offsets(time_d, OBSERVER)[:, 0, :])
+    chi2 = float(np.sum(residual**2) / sigma**2)
+    assert chi2 > 10.0
+    drop = float(at_l2(scene) - at_earth(scene))
+    assert drop == pytest.approx(0.5 * chi2, rel=1e-9)
 
 
 def test_background_center_is_the_stored_offset_at_a_later_epoch():
@@ -759,7 +805,7 @@ def test_background_center_is_the_stored_offset_at_a_later_epoch():
     """
     stored = np.array([0.01, -0.02])
     truth = _scene(planet_scale=0.0, field=_field([stored[0]], [stored[1]]))
-    seen = np.asarray(truth.field_offsets(jnp.asarray(YEAR_D)))[:, 0, 0]
+    seen = np.asarray(truth.field_offsets(jnp.asarray(YEAR_D), OBSERVER))[:, 0, 0]
     assert np.hypot(*(seen - stored)) > 0.05
     model = _scene(planet_scale=0.0, field=_field([0.0], [0.0]))
     center = _background_center(
@@ -770,6 +816,7 @@ def test_background_center_is_the_stored_offset_at_a_later_epoch():
         seen[0],
         seen[1],
         YEAR_D,
+        OBSERVER,
     )
     assert np.allclose(np.asarray(center), stored, atol=1e-12)
 
@@ -865,6 +912,7 @@ def test_comparison_refuses_a_reference_outside_the_planet_table():
             position_sigma_arcsec=0.005,
             flux_jy=FLUX_LAW,
             reference_nm=800.0,
+            observer=OBSERVER,
         )
 
 
@@ -893,7 +941,7 @@ def _bounded_fit(east, *, reach=None, free=True, route="image"):
     detector = Detector(
         photon_counting=True, pixel_scale_arcsec=scale, shape=(24, 24), qe=0.8
     )
-    observatory = make_observatory(detector, coronagraph=coronagraph)
+    observatory = make_observatory(detector, coronagraph=coronagraph, observer=OBSERVER)
     exposure = make_exposure(time_s=1.0e4)
     stored = _stored_offset((east, 0.01))
     field = _field([stored[0]], [stored[1]], capacity=1)
@@ -1001,10 +1049,11 @@ def test_field_names_are_exported_at_the_top_level():
 
 
 def test_field_astrometry_term_refuses_planet_astrometry_rows():
-    """Fails if planet-indexed rows reach the field term and fail late or silently.
+    """Fails if planet-indexed rows or a bare position reach the field term.
 
     Truth: ``AstrometryData`` rows name a planet, not a field slot, so the term
-    refuses them at construction with a TypeError naming the expected type.
+    refuses them at construction with a TypeError naming the expected type; an
+    observer must be an orbix observer, not a position array.
     """
     rows = _astrometry_data([0], [True])
     planet_rows = AstrometryData(
@@ -1023,4 +1072,6 @@ def test_field_astrometry_term_refuses_planet_astrometry_rows():
         planet=rows.slot,
     )
     with pytest.raises(TypeError, match="FieldAstrometryData"):
-        FieldAstrometryTerm(planet_rows, scene_path="")
+        FieldAstrometryTerm(planet_rows, OBSERVER, scene_path="")
+    with pytest.raises(TypeError, match="AbstractObserver"):
+        FieldAstrometryTerm(rows, jnp.zeros(3), scene_path="")

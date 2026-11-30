@@ -435,15 +435,16 @@ def _laplace_evidence(posterior):
     return jnp.where(info.n_modes_kept > 0, log_z, jnp.nan)
 
 
-def _background_center(model, field, slot, scene_path, east, north, time_d):
+def _background_center(model, field, slot, scene_path, east, north, time_d, observer):
     """The stored (parallax-free) offset that puts the slot at ``(east, north)``.
 
     ``Scene.field_offsets`` is the stored offset plus a displacement that depends on
-    the time, the host motion and parallax and the star's reflex, not on the stored
-    offset, so the stored offset is the candidate minus that displacement.
+    the time, the observer, the host motion and parallax and the star's reflex, not
+    on the stored offset, so the stored offset is the candidate minus that
+    displacement.
     """
     scene = resolve(model, scene_path)
-    shown = scene.field_offsets(jnp.asarray(time_d))[:, slot, 0]
+    shown = scene.field_offsets(jnp.asarray(time_d), observer)[:, slot, 0]
     stored = jnp.stack(
         [
             resolve(model, join(field, "east_arcsec"))[slot],
@@ -641,6 +642,7 @@ def _hypotheses(
     planet_row,
     field_slot,
     scene_path,
+    observer,
 ):
     """The two fits of :func:`bound_vs_background` and their starts, unrun."""
     # Strong leaves, so a Python float and a NumPy scalar build one program.
@@ -693,7 +695,7 @@ def _hypotheses(
 
     field = join(scene_path, "field_sources")
     center = _background_center(
-        background_model, field, field_slot, scene_path, east, north, time_d
+        background_model, field, field_slot, scene_path, east, north, time_d, observer
     )
     field_block = FieldSourceBlock(
         east_arcsec=Normal(center[0], position_sigma_arcsec),
@@ -729,6 +731,7 @@ def bound_vs_background(
     position_sigma_arcsec,
     flux_jy,
     reference_nm,
+    observer,
     time_d=0.0,
     planet_group=0,
     planet_row=0,
@@ -794,6 +797,10 @@ def bound_vs_background(
             in both models.
         reference_nm: Reference wavelength of ``flux_jy`` in nanometers, inside the
             wavelengths of a tabulated planet model.
+        observer: Trajectory of the telescope the candidate position was seen
+            from (``orbix.observatory.AbstractObserver``), the observer of the
+            terms; it sets the parallax that maps the candidate to the stored
+            offset of the background slot.
         time_d: Epoch of the candidate position, days from the scene epoch.
         planet_group: Group of ``scene.planets`` holding the candidate planet.
         planet_row: Jacobi row of the candidate in the bound model.
@@ -827,6 +834,7 @@ def bound_vs_background(
         planet_row=planet_row,
         field_slot=field_slot,
         scene_path=scene_path,
+        observer=observer,
     )
     post_bound = run(
         fit_bound,
