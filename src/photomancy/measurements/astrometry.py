@@ -593,12 +593,20 @@ class FieldAstrometryTerm(AbstractTerm):
     motion and parallax, the source's own motion and the star's reflex. The parallax
     is measured from the facility that took the rows, so the observer belongs to the
     measurement: a fit that also has image terms passes the observatory's
-    ``observer``, the same object. Each data row names a
+    ``observer``, the same object, and ``Fit`` refuses another one
+    (:meth:`~photomancy.infer.fit.AbstractTerm.observers`). Each data row names a
     slot of the scene's ``FieldSources`` in its ``slot`` entry; it is the same
     bivariate Gaussian as :class:`RelativeAstrometryTerm`, so a bound planet and a
     background object are scored by one kernel on the same records. Data ``time_d`` is
     days from the scene epoch. Invalid rows are sanitized before prediction and
     returned as zeros.
+
+    An invalid row is read at the time of the first valid row, not at its own time,
+    on purpose: :meth:`check` places that time inside the observer's span, while a
+    masked row's own time may lie outside a tabulated observer, whose position there
+    is NaN, and a masked NaN still poisons the gradient. :meth:`check` runs on the
+    host; a traced time outside the table gives NaN, so the caller checks the times
+    on the host.
 
     Attributes:
         data: Relative astrometry in arcsec, with the field-source slot of each

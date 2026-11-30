@@ -319,6 +319,27 @@ class AbstractTerm(eqx.Module):
             model: The model to test, with concrete values.
         """
 
+    def observers(self, model) -> tuple:
+        """The observers the term's data were taken from, as the term reads them.
+
+        An observer is the trajectory a prediction is seen from (an
+        ``orbix.observatory.AbstractObserver``): it sets the parallax of every source
+        the term places on the sky. ``Fit`` calls this on the concrete base model and
+        refuses terms that state different observers, since one source would then be
+        scored from two places. The default returns every observer the term holds
+        in its fields, at any depth, and asks each module it holds that defines
+        ``observers`` (a forward, a render, another term). A term that reads its
+        observer from the model by path (an image term with ``observatory_path``)
+        overrides this to read it there.
+
+        Args:
+            model: The model to read on, with concrete values.
+
+        Returns:
+            The observers, in field order; empty for a term that sees no sky.
+        """
+        return _held_observers(self, model)
+
     def fisher_root(self, model) -> jax.Array:
         """Return a flat vector ``r(model)`` whose Jacobian gives the information.
 
@@ -790,6 +811,73 @@ def _is_view(node):
     )
 
 
+_OBSERVER_TYPE = "orbix.observatory.observer.AbstractObserver"
+
+
+def _is_observer(node):
+    """Whether ``node`` is an observer trajectory (by qualified name)."""
+    return any(
+        f"{cls.__module__}.{cls.__qualname__}" == _OBSERVER_TYPE
+        for cls in type(node).__mro__
+    )
+
+
+def _states_observers(node):
+    """Whether ``node`` is a module that answers ``observers(model)`` itself."""
+    return isinstance(node, eqx.Module) and callable(getattr(node, "observers", None))
+
+
+def _held_observers(term, model):
+    """The observers ``term`` holds, and those stated by the modules it holds."""
+    found = []
+    for field in fields(term):
+        nodes = jax.tree_util.tree_leaves(
+            getattr(term, field.name),
+            is_leaf=lambda n: _is_observer(n) or _states_observers(n),
+        )
+        for node in nodes:
+            if _is_observer(node):
+                found.append(node)
+            elif _states_observers(node):
+                found.extend(node.observers(model))
+    return tuple(found)
+
+
+def _require_one_observer(terms, model, who, observer=None):
+    """Refuse terms that state different observers, or another than ``observer``.
+
+    Observers are compared by value (``eqx.tree_equal``) on the host; the check is
+    skipped when any of them has a traced leaf.
+
+    Args:
+        terms: The data terms.
+        model: The concrete model the terms read.
+        who: The caller, named in the message.
+        observer: The observer the caller states, compared first; ``None`` compares
+            the terms with each other only.
+
+    Raises:
+        ValueError: Two of them differ.
+    """
+    stated = [] if observer is None else [("the observer argument", observer)]
+    for i, term in enumerate(terms):
+        name = f"terms[{i}] ({type(term).__name__})"
+        stated.extend((name, found) for found in term.observers(model))
+    if any(
+        isinstance(leaf, jax.core.Tracer)
+        for leaf in jax.tree.leaves([found for _, found in stated])
+    ):
+        return
+    for name, found in stated[1:]:
+        if not bool(eqx.tree_equal(stated[0][1], found)):
+            raise ValueError(
+                f"{who}: observer differs between {stated[0][0]} and {name}; the "
+                "data of one fit are seen from one observer, so pass the observer "
+                "the data were taken from (an astrometric term beside image terms "
+                "takes the observatory's observer)"
+            )
+
+
 def _check_stored_views(term, index):
     """Refuse a term that stores a ``SelectedInstrument``, which is derived on use."""
     for field in fields(term):
@@ -995,8 +1083,9 @@ class Fit(eqx.Module):
             ValueError: For an unknown path, a leaf law that does not fit its leaf, an
                 entry that breaks a declared tie (``check_ties``), two writers of one
                 path, a block cycle, a free path or block write that meets a term's
-                ``reads``, or two terms that marginalize the same latent
-                (``AbstractTerm.marginalizes``), named in the message.
+                ``reads``, two terms that marginalize the same latent
+                (``AbstractTerm.marginalizes``), or two terms that state different
+                observers (``AbstractTerm.observers``), named in the message.
         """
         _check_path_aliases(self._canonical, "two writers:")
         canonical = self.canonical_keys
@@ -1068,12 +1157,14 @@ class Fit(eqx.Module):
         carries a ``law`` over one unmapped coordinate (a ``Tie``) is checked the same
         way, at the ends of its law written through ``forward``; a block without one
         is not evaluated. Each term's ``check_block`` is also called with each block,
-        so a term can refuse a block's coordinates that it cannot see. A
+        so a term can refuse a block's coordinates that it cannot see. The
+        observers the terms state (:meth:`AbstractTerm.observers`) must be one. A
         model with traced leaves (a fit built inside a transformation) is not
         checked.
         """
         if any(isinstance(x, jax.core.Tracer) for x in jax.tree.leaves(self.model)):
             return
+        _require_one_observer(self.terms, self.model, "Fit")
         for i, term in enumerate(self.terms):
             term.check(self.model)
             footprints = tuple(

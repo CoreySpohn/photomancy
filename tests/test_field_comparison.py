@@ -8,6 +8,7 @@ star at rest at infinity.
 
 import coronagraphoto as cp
 import equinox as eqx
+import ineedvalidation as vv
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -755,6 +756,8 @@ def test_field_astrometry_term_draw_and_predict_shapes():
     assert np.any(np.asarray(drawn.data.east_arcsec) != 0.0)
 
 
+@vv.seam("orbix", "photomancy")
+@vv.case("scene-fits", "code-verification")
 def test_field_astrometry_term_reads_the_scene_from_its_own_observer():
     """Fails if the term places the field sources from another observer than its own.
 
@@ -929,8 +932,9 @@ def test_comparison_refuses_an_observer_the_terms_or_the_time_contradict():
     """Fails if the comparison's observer is not checked against its data.
 
     Truth: field astrometry taken from the Earth refuses a comparison stated from
-    L2, and an observer table that misses the candidate time refuses it, naming
-    the span. Both are host refusals before any fit; no tolerance.
+    L2, an observer table that misses the candidate time refuses it, naming the
+    span, and a missing observer is a ``TypeError`` naming what was passed, as the
+    astrometric term's is. All are host refusals before any fit; no tolerance.
     """
     scene = _Wrap(_scene(planet_scale=0.8))
     args = dict(
@@ -951,6 +955,8 @@ def test_comparison_refuses_an_observer_the_terms_or_the_time_contradict():
         bound_vs_background(
             scene, scene, (), observer=_table_observer(100.0, 500.0), **args
         )
+    with pytest.raises(TypeError, match="got NoneType"):
+        bound_vs_background(scene, scene, (), observer=None, **args)
 
 
 def test_comparison_refuses_a_reference_outside_the_planet_table():
@@ -984,14 +990,14 @@ class _BoundedCoronagraph(GaussianCoronagraph):
         return SourcePSFs(psfs.image, inside)
 
 
-def _bounded_fit(east, *, reach=None, free=True, route="image"):
+def _bounded_fit(east, *, reach=None, free=True, route="image", extra=()):
     """A one-epoch image fit of a field slot shown at ``(east, 0.01)`` arcsec.
 
     ``reach`` makes the east law uniform from 0.01 arcsec below the stored offset to
     ``reach`` above it; otherwise it is a Normal law about the stored offset.
     ``route`` scores the frame with an ``ImageTerm`` (``"image"``), a ``ForwardTerm``
     of an ``ImageForward`` (``"forward"``) or a ``DispersedTerm`` rendered by one
-    (``"dispersed"``).
+    (``"dispersed"``). ``extra`` terms follow the frame's term in the fit.
     """
     coronagraph = _BoundedCoronagraph(24)
     grid = coronagraph.grid
@@ -1049,7 +1055,7 @@ def _bounded_fit(east, *, reach=None, free=True, route="image"):
         flux_unit="jy",
         reference_nm=REFERENCE_NM,
     )
-    return Fit(model, {block.owns: block} if free else {}, (term,))
+    return Fit(model, {block.owns: block} if free else {}, (term, *extra))
 
 
 def test_a_freed_field_slot_outside_the_source_domain_is_refused():
@@ -1087,6 +1093,39 @@ def test_a_forward_route_over_an_image_render_refuses_the_same_slot(route):
     _bounded_fit(0.03, route=route)
     with pytest.raises(ValueError, match="outside the coronagraph's source domain"):
         _bounded_fit(0.2, route=route)
+
+
+def test_a_fit_refuses_terms_that_see_the_sky_from_two_observers():
+    """Fails if one fit scores a source from two observers.
+
+    Truth: the frame's term reads the observatory's geocentric observer, by path for
+    an ``ImageTerm`` and through the render of a ``DispersedTerm``; field astrometry
+    of the same slot stated from the L2 halo is refused when the fit is built, and the
+    same rows stated from the observatory's observer build. Two astrometric terms
+    from the two observers, with no frame, are refused as well. Host refusals, no
+    tolerance.
+    """
+    rows = _astrometry_data([0], [True])
+    halo = L2HaloObserver.from_default()
+    for route in ("image", "dispersed"):
+        _bounded_fit(
+            0.03,
+            route=route,
+            extra=(FieldAstrometryTerm(rows, OBSERVER, scene_path="scenes[0]"),),
+        )
+        with pytest.raises(ValueError, match=r"observer differs .* terms\[1\]"):
+            _bounded_fit(
+                0.03,
+                route=route,
+                extra=(FieldAstrometryTerm(rows, halo, scene_path="scenes[0]"),),
+            )
+    scene = _Wrap(_scene(planet_scale=0.0, field=_field([0.03], [0.01])))
+    terms = tuple(
+        FieldAstrometryTerm(rows, observer, scene_path="scenes[0]")
+        for observer in (OBSERVER, halo)
+    )
+    with pytest.raises(ValueError, match="observer differs"):
+        Fit(scene, {}, terms)
 
 
 def test_field_names_are_exported_at_the_top_level():
