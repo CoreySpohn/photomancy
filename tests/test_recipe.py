@@ -920,9 +920,13 @@ def test_nuts_with_the_real_priors_from_dispersed_starts_mixes(recipe):
     admitted parameters, from 4 chains of 200 warmup and 200 draws. The chains start at
     draws of ``N(estimate, 4 cov)`` (twice the formal width in each coordinate), so
     agreement is the sampler's and not the shared start's. Tolerance basis: monte-carlo,
-    split ``rhat`` below 1.05, the effective size above 100 of the 800 draws per
-    parameter, and the posterior mean of the flux scale within 4 posterior standard
-    deviations of the injection (the prior is a wide log-normal); one seeded run.
+    split ``rhat`` below 1.05 and the effective size above 100 of the 800 draws for the
+    position, and the posterior mean of the flux scale within 4 posterior standard
+    deviations of the injection (the prior is a wide log-normal); one seeded run. The
+    flux scale mixes slowest and its diagnostics swing with the start: across six start
+    draws (keys 7 to 12, and key 7 from an estimate 1e-9 away) its split ``rhat`` ran
+    1.01 to 1.06 and its effective size 69 to 126 (the position 0.997 to 1.006 and
+    above 680), so its bounds are ``rhat`` below 1.1 and an effective size above 50.
     Fails if the chains do not agree, mix too slowly to be useful, or the posterior does
     not cover the truth.
     """
@@ -948,7 +952,8 @@ def test_nuts_with_the_real_priors_from_dispersed_starts_mixes(recipe):
         halves = np.concatenate([grouped[:, :100], grouped[:, 100:]])
         rhat = float(blackjax.diagnostics.potential_scale_reduction(halves))
         size = float(blackjax.diagnostics.effective_sample_size(grouped))
-        assert rhat < 1.05, (name, rhat)
-        assert size > 100.0, (name, size)
+        slow = name == "flux"
+        assert rhat < (1.1 if slow else 1.05), (name, rhat)
+        assert size > (50.0 if slow else 100.0), (name, size)
     flux = np.asarray(flat["flux"])
     assert abs(flux.mean() - BRIGHT) < 4.0 * flux.std()
