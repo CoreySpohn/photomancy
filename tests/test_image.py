@@ -1347,11 +1347,11 @@ def test_map_fits_flux_scale_with_a_narrow_instrument(monkeypatch):
         return mean, variance
 
     monkeypatch.setattr(detector_type, "mean_and_variance", record_moments)
-    leaf = r"model\.observatory\.telescope\.pupil\.circumscribed_diameter_m"
+    leaf = r"model\.observatory\.telescope\.pupil\.collecting_area_m2"
     with pytest.warns(UserWarning, match=rf"unscaled.*{leaf}"):
         post = run(fit, backend, key)
     assert (
-        "model.observatory.telescope.pupil.circumscribed_diameter_m"
+        "model.observatory.telescope.pupil.collecting_area_m2"
         in post.info.scale_fallback_reason
     )
     assert mean_dtypes == {np.dtype("float32")}

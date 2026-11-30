@@ -930,11 +930,11 @@ def test_detect_checks_the_nested_image_owner():
     )
     fit = _fit(_SkyImage(image))
 
-    def diameter(f):
-        return f.terms[0].image.observatory.telescope.pupil.circumscribed_diameter_m
+    def area(f):
+        return f.terms[0].image.observatory.telescope.pupil.collecting_area_m2
 
-    fit = eqx.tree_at(diameter, fit, jnp.asarray(diameter(fit), jnp.float32))
-    path = r"terms\[0\]\.image\.observatory\.telescope\.pupil\.circumscribed_diameter_m"
+    fit = eqx.tree_at(area, fit, jnp.asarray(area(fit), jnp.float32))
+    path = r"terms\[0\]\.image\.observatory\.telescope\.pupil\.collecting_area_m2"
     with pytest.raises(PrecisionError, match=rf"detect.*{path}"):
         detect(fit, {"pa_deg": _PAS}, amplitude="amplitude")
 
