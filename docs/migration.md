@@ -89,6 +89,10 @@ every other free entry, labelled (`Widths.kind`, `marginal_over`, `conditional_o
   (`joint=`), which makes the covariance marginal over the held entries, or the condition
   (`conditional_on=fit.held`), which labels it conditional.
 - `measure` on a fit without held entries returns the same values as before.
+- `photomancy.infer.widths.NotStationaryError`, new in 3.0, derives from `RuntimeError`, like
+  `UnconvergedSolveError`, `UnconvergedStageError` and `hwoutils.PrecisionError`: the
+  arguments were valid but the point is not one a width can be read from. Pre-release builds
+  derived it from `ValueError`; catch `NotStationaryError` (or `RuntimeError`) instead.
   `LikelihoodEstimate` gains `marginal_over`, `conditional_on`, `prior_on`, `joint_entries`
   and `lower_bound`.
 - A driver that builds a smaller fit by hand to measure some entries with the rest frozen
@@ -117,7 +121,8 @@ the Earth.
 
 - `FieldAstrometryTerm(data, observer, scene_path="")` takes the observer that measured the
   rows. A fit that also has image terms passes `observatory.observer`, the same object.
-- `bound_vs_background` takes a required `observer=` keyword.
+- `bound_vs_background` takes a required `observer=` keyword. A missing value or one that is
+  not an `AbstractObserver` raises `TypeError`, as `FieldAstrometryTerm` does.
 - `GeocentricObserver()` reproduces the old Earth observer, whose positions now include the
   barycentric offset of the Sun; `L2HaloObserver.from_default()` is a telescope at L2.
 
