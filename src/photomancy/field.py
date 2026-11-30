@@ -25,8 +25,10 @@ from hwoutils.model_paths import assign_many, canonical_path, join, resolve
 from orbix.system import SkyPositionBlock
 from priorities import AbstractDistribution, Normal
 
+from photomancy.image import _Sources
 from photomancy.infer import Fit, Laplace, run
 from photomancy.infer.posterior import Posterior
+from photomancy.measurements import FieldAstrometryTerm
 
 __all__ = ["BoundBackgroundResult", "FieldSourceBlock", "bound_vs_background"]
 
@@ -435,6 +437,41 @@ def _laplace_evidence(posterior):
     return jnp.where(info.n_modes_kept > 0, log_z, jnp.nan)
 
 
+def _term_observers(term, model) -> list:
+    """The observers a term states: its own, or its observatory's when it renders.
+
+    A forward term is searched through its ``forward`` and a dispersed forward
+    through its ``render``.
+    """
+    if isinstance(term, FieldAstrometryTerm):
+        return [term.observer]
+    if isinstance(term, _Sources):
+        observer = term._hardware(model)[0].observer
+        return [] if observer is None else [observer]
+    for name in ("forward", "render"):
+        inner = getattr(term, name, None)
+        if isinstance(inner, eqx.Module):
+            return _term_observers(inner, model)
+    return []
+
+
+def _require_observer(observer, terms, model, epoch, time_d) -> None:
+    """Refuse an observer the terms contradict or whose span misses ``time_d``.
+
+    Raises:
+        ValueError: A term states another observer, or ``time_d`` lies outside the
+            observer's trajectory.
+    """
+    for term in terms:
+        for stated in _term_observers(term, model):
+            if not bool(eqx.tree_equal(stated, observer)):
+                raise ValueError(
+                    "bound_vs_background: observer differs from the observer of a "
+                    f"{type(term).__name__}; pass the one the data were taken from"
+                )
+    observer.require_covers(epoch, time_d, "bound_vs_background: the candidate time")
+
+
 def _background_center(model, field, slot, scene_path, east, north, time_d, observer):
     """The stored (parallax-free) offset that puts the slot at ``(east, north)``.
 
@@ -816,8 +853,17 @@ def bound_vs_background(
 
     Raises:
         ValueError: ``reference_nm`` lies outside a tabulated planet model's
-            wavelengths, or the planet shows no light there at ``time_d``.
+            wavelengths, the planet shows no light there at ``time_d``, a term
+            states another observer than ``observer``, or ``time_d`` lies outside
+            the observer's trajectory.
     """
+    _require_observer(
+        observer,
+        terms,
+        background_model,
+        resolve(background_model, scene_path).epoch,
+        time_d,
+    )
     key = jax.random.key(0) if key is None else key
     k_bound, k_background = jax.random.split(key)
     fit_bound, start_bound, fit_background, start_background = _hypotheses(

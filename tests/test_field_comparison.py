@@ -23,7 +23,7 @@ from image_scene import (
     make_sampling,
 )
 from optixstuff import Detector, SourcePSFs
-from orbix.observatory import GeocentricObserver, L2HaloObserver
+from orbix.observatory import GeocentricObserver, L2HaloObserver, PrecomputedObserver
 from priorities import Normal, Uniform
 from skyscapes.physical_model import GridPhysicalModel
 from skyscapes.scene import FieldSources, FlatStar, Planet, Scene
@@ -792,6 +792,36 @@ def test_field_astrometry_term_reads_the_scene_from_its_own_observer():
     assert drop == pytest.approx(0.5 * chi2, rel=1e-9)
 
 
+def _table_observer(first_d, last_d):
+    """The geocentric trajectory tabulated every 5 days on the scene epoch."""
+    nodes = jnp.arange(first_d, last_d + 1.0, 5.0)
+    return PrecomputedObserver(nodes, OBSERVER.position_AU(EPOCH, nodes), epoch=EPOCH)
+
+
+def test_a_padded_row_outside_the_observer_table_keeps_gradients_finite():
+    """Fails if a masked row is read where the observer's table is NaN.
+
+    Truth: an observer tabulated on days 100 to 500, valid rows at days 200 and
+    300 and a padded row at day 0. The table is NaN at day 0; the forward masks
+    it, but a NaN read there still poisons the gradient, so every gradient leaf
+    of the scene must be finite (no tolerance). A valid row at day 50 lies
+    outside the table and ``check`` refuses it, naming the table's span.
+    """
+    observer = _table_observer(100.0, 500.0)
+    scene = _scene(planet_scale=0.0, field=_field([0.03], [0.01], parallax=[2.0]))
+    rows = _astrometry_data([0, 0, 0], [True, True, False])
+    rows = eqx.tree_at(lambda d: d.time_d, rows, jnp.array([200.0, 300.0, 0.0]))
+    term = FieldAstrometryTerm(rows, observer, scene_path="")
+    term.check(scene)
+    assert np.isfinite(float(term(scene)))
+    grads = eqx.filter_grad(lambda s: term(s))(scene)
+    leaves = jax.tree.leaves(eqx.filter(grads, eqx.is_inexact_array))
+    assert all(bool(jnp.all(jnp.isfinite(g))) for g in leaves)
+    outside = eqx.tree_at(lambda d: d.time_d, rows, jnp.array([50.0, 300.0, 0.0]))
+    with pytest.raises(ValueError, match="covers days 100 to 500"):
+        FieldAstrometryTerm(outside, observer, scene_path="").check(scene)
+
+
 def test_background_center_is_the_stored_offset_at_a_later_epoch():
     """Fails if the H0 prior is centered on the observed offset, not the stored one.
 
@@ -893,6 +923,34 @@ def test_planet_flux_coordinate_sets_the_flux_density_at_the_reference_band():
     assert photons == pytest.approx(flux_jy * 1.5089e7 / reference, rel=1e-3)
     back = block.inverse(model)["mapped_flux_jy"]
     assert float(back[0]) == pytest.approx(float(x["mapped_flux_jy"]), rel=1e-9)
+
+
+def test_comparison_refuses_an_observer_the_terms_or_the_time_contradict():
+    """Fails if the comparison's observer is not checked against its data.
+
+    Truth: field astrometry taken from the Earth refuses a comparison stated from
+    L2, and an observer table that misses the candidate time refuses it, naming
+    the span. Both are host refusals before any fit; no tolerance.
+    """
+    scene = _Wrap(_scene(planet_scale=0.8))
+    args = dict(
+        east_arcsec=OBS0[0],
+        north_arcsec=OBS0[1],
+        position_sigma_arcsec=0.005,
+        flux_jy=FLUX_LAW,
+        reference_nm=REFERENCE_NM,
+    )
+    rows = FieldAstrometryTerm(
+        _astrometry_data([0], [True]), OBSERVER, scene_path="scenes[0]"
+    )
+    with pytest.raises(ValueError, match="observer differs"):
+        bound_vs_background(
+            scene, scene, (rows,), observer=L2HaloObserver.from_default(), **args
+        )
+    with pytest.raises(ValueError, match="covers days 100 to 500"):
+        bound_vs_background(
+            scene, scene, (), observer=_table_observer(100.0, 500.0), **args
+        )
 
 
 def test_comparison_refuses_a_reference_outside_the_planet_table():

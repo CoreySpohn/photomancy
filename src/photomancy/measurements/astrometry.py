@@ -635,7 +635,7 @@ class FieldAstrometryTerm(AbstractTerm):
             )
 
     def check(self, model) -> None:
-        """Require every valid row to name a real slot of the scene's field sources.
+        """Require every valid row to name a real slot inside the observer's span.
 
         Args:
             model: The model holding the scene at ``scene_path``, with concrete
@@ -643,9 +643,12 @@ class FieldAstrometryTerm(AbstractTerm):
 
         Raises:
             ValueError: For a valid row whose slot is negative, at least the capacity,
-                or a padded slot.
+                or a padded slot, or whose time the observer's trajectory does not
+                cover (its position there is NaN, which poisons the gradient even
+                where the row is masked).
         """
-        field = resolve(model, self.scene_path).field_sources
+        scene = resolve(model, self.scene_path)
+        field = scene.field_sources
         if field is None:
             raise ValueError("FieldAstrometryTerm: the scene has no field sources")
         _check_indices(
@@ -662,11 +665,22 @@ class FieldAstrometryTerm(AbstractTerm):
                 raise ValueError(
                     "FieldAstrometryTerm: a valid row names a padded (invalid) slot"
                 )
+        if _concrete(self.data.time_d, self.data.valid):
+            rows = np.asarray(self.data.valid, bool)
+            self.observer.require_covers(
+                scene.epoch,
+                np.asarray(self.data.time_d)[rows],
+                "FieldAstrometryTerm: the valid rows",
+            )
 
     def _prediction_and_data(self, model):
         valid = self.data.valid
+        # An invalid row is read at the first valid row's time, which check() has
+        # placed inside the observer's span: a time outside it is NaN, and the
+        # masked NaN would still poison the gradient.
+        covered_d = self.data.time_d[jnp.argmax(valid)]
         data = FieldAstrometryData(
-            time_d=jnp.where(valid, self.data.time_d, 0.0),
+            time_d=jnp.where(valid, self.data.time_d, covered_d),
             east_arcsec=jnp.where(valid, self.data.east_arcsec, 0.0),
             north_arcsec=jnp.where(valid, self.data.north_arcsec, 0.0),
             east_err_arcsec=jnp.where(valid, self.data.east_err_arcsec, 1.0),
