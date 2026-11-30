@@ -37,10 +37,10 @@ from photomancy.infer._scale import _map_scale
 from photomancy.infer.backends.base import AbstractBackend, BackendDraws
 from photomancy.infer.fit import Fit
 from photomancy.infer.posterior import Posterior
+from photomancy.infer.widths import MAX_DECREMENT
 
 __all__ = [
     "MAP",
-    "MAX_DECREMENT",
     "UNLABELED",
     "EarlyStopping",
     "MAPInfo",
@@ -56,14 +56,6 @@ __all__ = [
 
 UNLABELED = ""
 """Label of a leaf that belongs to no group (never optimized)."""
-
-MAX_DECREMENT = 1e-3  # tol: statistical, 1e-3 nat, about 0.045 formal widths
-"""Largest log-density gap, in nats, that a converged point may leave unexplained.
-
-``measure`` takes it as the largest Newton decrement of a converged estimate, and a
-staged fit as the most a ``"converged"`` stage may end above the best point it
-reached.
-"""
 
 _GRAD_TOL = 1e-3
 """Scaled gradient norm below which a stalled default :class:`MAP` stage has converged.
@@ -341,7 +333,8 @@ class StageTrace(eqx.Module):
       the trace by more than the stall tolerance (the larger of ``STOP_MIN_DELTA`` and
       1e-10 of the best). The returned point is the last iterate, not the best one. A
       point the rule certifies stays ``"converged"`` when it lies at most
-      ``MAX_DECREMENT`` (1e-3, in objective units) above that best loss.
+      ``MAX_DECREMENT`` (1e-3 nat of log density, the excess divided by
+      ``objective_scale``) above that best loss.
     - ``"failed"``: the stage met a non-finite loss. A stage with early stopping ends
       at the check that reads it (at most ``check_every`` steps after it); a stage
       without reads its trace once at the end. The parameters returned are the last

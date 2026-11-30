@@ -52,7 +52,6 @@ from priorities import AbstractDistribution
 from photomancy.infer._precision import _as_wide
 from photomancy.infer._scale import information_scale
 from photomancy.infer.backends.staged import (
-    MAX_DECREMENT,
     STOP_MIN_DELTA,
     STOP_REL_DELTA,
     UnconvergedStageError,
