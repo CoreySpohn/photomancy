@@ -366,8 +366,8 @@ class StageTrace(eqx.Module):
             coordinates.
         step_norm: The norm of the last update of the stage's free groups, in the
             coordinates of ``grad_norm`` (``update / grad_scale`` when scaled). Zero
-            when the stage ended on a stalled line search: the step that search
-            produced is undone, and the stage returns the point before it.
+            when the stage ended on a line search that failed its decrease condition:
+            that step is undone, and the stage returns the point before it.
         objective_change: The objective at the start of the last ``patience`` steps of
             the rule (the last step for a stage without one, or every step when fewer
             ran) minus ``final_loss``, in the stage's objective units: the gain over
@@ -608,6 +608,18 @@ def _device_copy(tree):
 def _line_search_stalled(state):
     """Whether the last zoom line search ended without meeting its conditions.
 
+    Args:
+        state: The optax state of a solver stage after a step.
+
+    Returns:
+        True when the search failed either condition (see :func:`_line_search_failure`).
+    """
+    return _line_search_failure(state) is not None
+
+
+def _line_search_failure(state):
+    """Which condition the last zoom line search failed, if any.
+
     Reads the public ``info`` (``optax.ZoomLinesearchInfo``) of the
     ``optax.ScaleByZoomLinesearchState`` inside ``optax.lbfgs``: a positive decrease
     must exceed objective roundoff to resolve a stall. The curvature error is
@@ -622,7 +634,9 @@ def _line_search_stalled(state):
         state: The optax state of a solver stage after a step.
 
     Returns:
-        True when the search failed to meet its conditions.
+        ``"decrease"`` when the sufficient-decrease condition failed (the step may have
+        gone uphill), ``"curvature"`` when only the curvature condition failed (the
+        step went downhill), or ``None`` when the search met both.
     """
     found = jax.tree.leaves(
         state, is_leaf=lambda x: isinstance(x, optax.ScaleByZoomLinesearchState)
@@ -633,12 +647,14 @@ def _line_search_stalled(state):
             decrease = float(info.decrease_error)
             curvature = float(info.curvature_error)
             if int(info.num_linesearch_steps) == 0 or (decrease == curvature == 0.0):
-                return False
-            if not np.isfinite(decrease) or not np.isfinite(curvature):
-                return True
+                return None
             floor = float(roundoff(jnp.abs(part.value)))
-            return max(decrease, curvature) > floor
-    return False
+            if not np.isfinite(decrease) or decrease > floor:
+                return "decrease"
+            if not np.isfinite(curvature) or curvature > floor:
+                return "curvature"
+            return None
+    return None
 
 
 def map_fit(
@@ -728,8 +744,8 @@ def map_fit(
 
     Returns:
         A :class:`MAPResult`. The parameters are the last iterate, not the best one,
-        except that a solver stage with early stopping that ends on a stalled line
-        search returns the point before that search's step.
+        except that a solver stage with early stopping that ends on a line search
+        that failed its decrease condition returns the point before that step.
 
     Raises:
         UnconvergedStageError: At the end of a stage that requires convergence and
@@ -1042,15 +1058,17 @@ def map_fit(
             # Only a stage with an early-stopping rule ends here: without one the
             # stage runs its n_steps (a failed search in badly scaled coordinates
             # can be followed by steps that make progress).
-            stalled = (
-                stopping is not None
-                and solver_state is not None
-                and _line_search_stalled(solver_state)
+            failure = (
+                _line_search_failure(solver_state)
+                if stopping is not None and solver_state is not None
+                else None
             )
-            if stalled:
-                # The step a failed line search produced is not one it accepted, so
-                # the stage returns the point before it.
-                search_stalled = True
+            stalled = failure is not None
+            search_stalled = search_stalled or stalled
+            if failure == "decrease":
+                # A step that failed the decrease condition may have gone uphill and
+                # was not accepted, so the stage returns the point before it; a step
+                # that failed only the curvature condition went downhill and stays.
                 dyn, moved = previous, jnp.zeros(())
             if stopping is not None and (
                 n_run % stopping.check_every == 0 or n_run == stage.n_steps or stalled

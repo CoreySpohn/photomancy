@@ -21,6 +21,7 @@ from photomancy.infer.backends.staged import (
     EarlyStopping,
     MAPStage,
     UnconvergedStageError,
+    _line_search_failure,
     _line_search_stalled,
     group_labels,
     map_fit,
@@ -1482,11 +1483,10 @@ def test_stalled_line_search_far_from_the_optimum_reports_not_converged():
     for float64 on CPU) and is not converged; a stage that ignores the stall runs 27
     steps and 110 evaluations and reports converged, so the test fails if the stall is
     ignored or reported as convergence.
-    The stage returns the point before the failed search's step: its final loss is
-    the last loss of the trace to 1e-12 (the same point in two programs) and its last
-    step norm is zero.
-    Fails if: the stall is reported as convergence, does not end the stage, or the
-    step of the failed search is kept.
+    The search fails only its curvature condition, so its step went downhill and the
+    stage keeps it: the last step norm is positive and the final loss is not above the
+    last loss of the trace (to 1e-12, the same arithmetic in two programs).
+    Fails if: the stall is reported as convergence or does not end the stage.
     """
     calls = []
     result = _ripple_stage(
@@ -1502,8 +1502,8 @@ def test_stalled_line_search_far_from_the_optimum_reports_not_converged():
     trace = result.stages[0]
     assert trace.n_steps == 8 and len(calls) == 39
     assert not trace.stopped_early and not trace.failed
-    assert trace.status == "stalled" and float(trace.step_norm) == 0.0
-    np.testing.assert_allclose(trace.final_loss, trace.loss[-1], rtol=1e-12)
+    assert trace.status == "stalled" and float(trace.step_norm) > 0.0
+    assert float(trace.final_loss) <= float(trace.loss[-1]) * (1 + 1e-12)
     distance = np.max(
         np.abs(np.concatenate([result.params.a, result.params.b]) - _RIPPLE_MODE)
     )
@@ -1530,8 +1530,10 @@ def test_zoom_at_a_tiny_step_still_reports_a_curvature_failure(precision):
     """A constant unit slope violates Wolfe curvature at any step length.
 
     Optax uses a curvature factor of 0.9. Its error of 0.1 allows two
-    roundings at unit slope for the product and subtraction. Fails if even
-    a resolved slope violation is ignored because the recorded step is tiny.
+    roundings at unit slope for the product and subtraction. The search met
+    the decrease condition, so the staged fit keeps its (downhill) step.
+    Fails if even a resolved slope violation is ignored because the recorded
+    step is tiny, or a step that failed only the curvature condition is undone.
     """
     zoom = optax.scale_by_zoom_linesearch(
         max_linesearch_steps=2, max_learning_rate=2.0**-54
@@ -1554,6 +1556,7 @@ def test_zoom_at_a_tiny_step_still_reports_a_curvature_failure(precision):
             state.info.curvature_error, 0.1, rtol=0, atol=float(ulps(2, state.value))
         )
         assert _line_search_stalled(state)
+        assert _line_search_failure(state) == "curvature"
 
     if precision == np.float64:
         init = {"x": jnp.zeros(1)}
@@ -1579,6 +1582,38 @@ def test_zoom_at_a_tiny_step_still_reports_a_curvature_failure(precision):
         )
         trace = result.stages[0]
         assert trace.n_steps == 1 and not trace.stopped_early and not trace.failed
+        assert float(trace.step_norm) > 0.0 and float(result.params["x"][0]) < 0.0
+
+        # A slope reported with the wrong sign sends every trial uphill, so the
+        # search fails its decrease condition and the stage undoes the step.
+        @jax.custom_jvp
+        def lying(x):
+            return x
+
+        @lying.defjvp
+        def _lying_jvp(primals, tangents):
+            return primals[0], -tangents[0]
+
+        uphill = map_fit(
+            lambda p: -lying(p["x"][0]),
+            init,
+            labels,
+            {"x": optax.identity()},
+            [
+                MAPStage(
+                    5,
+                    ("x",),
+                    solver=optax.lbfgs(),
+                    early_stopping=EarlyStopping(
+                        2, check_every=1, grad_tol=0.5, grad_scale={"x": (1.0,)}
+                    ),
+                    require_converged=False,
+                )
+            ],
+        )
+        undone = uphill.stages[0]
+        assert undone.status == "stalled" and float(undone.step_norm) == 0.0
+        assert float(uphill.params["x"][0]) == 0.0
 
 
 @pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
