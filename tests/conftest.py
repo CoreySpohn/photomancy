@@ -42,12 +42,12 @@ _CACHE_DIR = Path(
 )
 jax.config.update("jax_compilation_cache_dir", str(_CACHE_DIR))
 jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
-# Keep nearly every program: most compiles are small eager operations that other
-# files and the other worker repeat, and a load is cheaper than a compile. This
-# overrides the workflow's 1 s on purpose. The floor stays above zero because the
-# cache writes without a lock, so a worker can read an entry the other is still
-# writing (a warning, an error here); the trivial programs below it are not cached.
-jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.05)
+# Keep every program: most compiles are small eager operations that other files,
+# the other worker and the next CI run repeat, and a load is cheaper than a compile
+# on the runner. This overrides the workflow's 1 s on purpose. The cache writes
+# without a lock, so the pyproject warning filters ignore the benign read of an
+# entry the other worker is still writing.
+jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.0)
 
 _MODULES_SINCE_CLEAR = 0
 _WORKER_CACHE_RSS_GIB = 2.5
