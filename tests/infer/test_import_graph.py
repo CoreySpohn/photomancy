@@ -396,6 +396,7 @@ PUBLIC_NAMES = (
     "Posterior",
     "PriorProposal",
     "ReweightInfo",
+    "UnconvergedStageError",
     "UpdateInfo",
     "cluster_to_mixture",
     "eig_contrastive",

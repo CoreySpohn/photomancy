@@ -21,7 +21,14 @@ from photomancy.atmosphere import (
     contrast_forward,
     default_abundance_prior,
 )
-from photomancy.infer import MAP, Fit, ForwardTerm, Laplace, run
+from photomancy.infer import (
+    MAP,
+    Fit,
+    ForwardTerm,
+    Laplace,
+    UnconvergedStageError,
+    run,
+)
 from photomancy.infer.diagnostics import weighted_mean
 from photomancy.infer.likelihoods import gaussian_loglike
 
@@ -133,14 +140,25 @@ def test_fit_density_matches_the_legacy_density_up_to_the_gaussian_constant():
 @pytest.mark.float64_only(reason="float64 Fit coordinates")
 @pytest.mark.parametrize("backend", ["map", "laplace"])
 def test_fit_recovers_abundances(backend):
-    """MAP and Laplace recover the two abundances from a noisy toy spectrum."""
+    """MAP and Laplace recover the two abundances from a noisy toy spectrum.
+
+    A refused MAP run is resumed once from where it ended, the remedy the error
+    names: on this fit the default stage can reach the optimum, sit on it while the
+    scaled gradient stays just above its gate, and end on a line-search step that
+    loses a fraction of a micro-nat. The resumed run must converge.
+    """
     data, sigma = _toy_data()
     init = _atmo(float(jnp.log(0.5)) + 0.5, float(jnp.log(0.2)) - 0.5)
     fit = _fit(init, data, sigma)
     x0 = {path: resolve(init, path) for path in fit.free}
     assert jnp.isfinite(fit.log_density(x0))
     if backend == "map":
-        post = run(fit, MAP(n_steps=500, init=x0), jax.random.key(0))
+        try:
+            post = run(fit, MAP(n_steps=500, init=x0), jax.random.key(0))
+        except UnconvergedStageError as err:
+            restart = fit.from_real(err.result.params)[0]
+            post = run(fit, MAP(n_steps=500, init=restart), jax.random.key(0))
+        assert post.info.converged
         mean = {p: v[0] for p, v in post.samples.items()}
     else:
         post = run(fit, Laplace(n_draws=512, n_steps=500, init=x0), jax.random.key(0))

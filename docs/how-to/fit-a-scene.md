@@ -481,7 +481,7 @@ final = Fit(
 )
 posterior = run(final, MAP(init=estimate.value), jax.random.key(0))
 trace = posterior.info.stages[0]
-assert trace.stopped_early  # converged, not the step cap
+assert trace.status == "converged" and posterior.info.converged  # not the step cap
 best_fit = jax.tree.map(lambda a: a[0], posterior.samples)
 
 (residual,) = final.residuals(best_fit)
@@ -496,9 +496,12 @@ assert float(jnp.abs(extra.z).max()) < threshold
 
 Every optimizer call in the recipe stops on convergence. The default `MAP` stage runs in scaled
 coordinates and stops when the loss has stalled and the scaled gradient norm is below 1e-3
-(`stopped_early` is then true); `measure` uses the same stage, then polishes with Newton steps and reports `stopped_early`,
-`n_steps` and `converged`; `Laplace` finds each mode with the same rule. A run that reaches its step count has not
-converged. The unscaled `MAP` stage has no step-size-free test and runs all its steps.
+(its status is then `"converged"`); a stage that reaches its step count has not converged
+and raises {class}`~photomancy.infer.UnconvergedStageError` unless `require_converged=False`.
+`measure` uses the same stage without the refusal, then polishes with Newton steps and reports
+`stopped_early`, `n_steps` and `converged`; `Laplace` finds each mode with the same rule. The
+unscaled `MAP` stage has no step-size-free test, runs all its steps and raises at its cap
+unless `require_converged=False`.
 
 For a disk orientation, or an orbit seen in projection, one point is not always the whole
 answer. {doc}`staged-map-fit` says how to tell an alias from a mode and what to run for

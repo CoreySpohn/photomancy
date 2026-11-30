@@ -33,6 +33,36 @@ free = {
 }
 ```
 
+## Staged fits refuse a stage that did not converge
+
+Every stage of `map_fit` and `MAP` now ends with `StageTrace.status`, one of `"converged"`,
+`"stalled"`, `"step_cap"`, `"regressed"` and `"failed"`, beside `max_steps`, `grad_norm`,
+`grad_scaled`, `step_norm` and `objective_change`. A stage that does not end `"converged"`
+raises `photomancy.infer.UnconvergedStageError` before the next stage starts; the error holds
+`stage`, `trace` and `result` (the result so far). Only an `EarlyStopping` with `grad_tol`
+and `grad_scale` can certify convergence.
+
+- A warm-up or fixed-length stage (Adam for a set number of steps, a stage with no
+  `early_stopping`, a stage whose rule has no gradient gate) needs
+  `MAPStage(..., require_converged=False)`.
+- `MAP` with its default stage raises when the stage reaches `n_steps` first, and always on
+  the unscaled path (`scale=False`, a term without a Fisher root, a float32 forward). Pass
+  `MAP(..., require_converged=False)` to take the point anyway; `info.converged` then says
+  whether it converged.
+- A `"failed"` (non-finite) stage is refused whatever `require_converged` says. Read the
+  point from `error.result` if you need it.
+- `StageTrace.stopped_early`, `failed` and `regressed` are read-only properties of `status`.
+  A `StageTrace` built by hand takes `max_steps` and `status` in place of those three.
+- `measure` and `Laplace` are unchanged: they keep their own convergence verdicts.
+
+```text
+# 2.x
+MAPStage(n_steps=400, groups=("shape",))
+
+# 3.x
+MAPStage(n_steps=400, groups=("shape",), require_converged=False)
+```
+
 ## Dependency floors
 
 photomancy 3.0 requires `hwoutils>=4.0.0`, `optixstuff>=8.0.0`, `orbix>=7.0.0`,

@@ -164,6 +164,7 @@ def _joint_fit(peak_fraction):
             objective_scale=scale,
             closed_form=_window_flux(ref_data, window),
             name="reference star",
+            require_converged=False,
         ),
         MAPStage(
             _N_LONG,
@@ -172,6 +173,7 @@ def _joint_fit(peak_fraction):
             objective_scale=scale,
             closed_form=_window_flux(ref_data, window),
             name="reference seams",
+            require_converged=False,
         ),
         MAPStage(
             _N_TILT,
@@ -181,6 +183,7 @@ def _joint_fit(peak_fraction):
             closed_form=_window_flux(sci_data, window),
             transforms=second,
             name="science star",
+            require_converged=False,
         ),
         MAPStage(
             _N_LONG,
@@ -188,6 +191,7 @@ def _joint_fit(peak_fraction):
             fit=sci,
             objective_scale=0.5 * scale,
             name="science exit seam",
+            require_converged=False,
         ),
     ]
     h0 = _run_map(
@@ -241,6 +245,7 @@ def _joint_fit(peak_fraction):
             objective_scale=scale,
             transforms=planet_lr,
             name="planet",
+            require_converged=False,
         ),
         MAPStage(
             _N_FINAL,
@@ -248,6 +253,7 @@ def _joint_fit(peak_fraction):
             fit=sci,
             objective_scale=scale,
             name="planet and exit seam",
+            require_converged=False,
         ),
     ]
     h1 = _run_map(

@@ -41,10 +41,26 @@ def test_map_init_and_traces_are_strong_leaves():
     start = MAP(init={"x": 1.0}).init
     _strong(start["x"], _working())
     trace = StageTrace(
-        "s", 0, 1, False, np.zeros(1), {"m": np.zeros(1)}, final_loss=0.5
+        "s",
+        0,
+        1,
+        1,
+        "step_cap",
+        np.zeros(1),
+        {"m": np.zeros(1)},
+        final_loss=0.5,
+        grad_norm=2.0,
+        step_norm=0.25,
+        objective_change=0.0,
     )
-    _strong(trace.loss, _working())
-    _strong(trace.final_loss, _working())
+    for leaf in (
+        trace.loss,
+        trace.final_loss,
+        trace.grad_norm,
+        trace.step_norm,
+        trace.objective_change,
+    ):
+        _strong(leaf, _working())
     _strong(trace.metrics["m"], _working())
 
 

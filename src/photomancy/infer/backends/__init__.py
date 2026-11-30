@@ -36,6 +36,7 @@ from photomancy.infer.backends.staged import (
     EarlyStopping,
     MAPInfo,
     MAPStage,
+    UnconvergedStageError,
     group_labels,
     rescaled_transform,
 )
@@ -61,6 +62,7 @@ __all__ = [
     "NestedSampling",
     "Pathfinder",
     "PathfinderInfo",
+    "UnconvergedStageError",
     "gauss_legendre_rule",
     "group_labels",
     "midpoint_rule",

@@ -216,7 +216,8 @@ def test_map_and_laplace_recover_disk_shape_and_orientation(make_system):
     assert np.all(np.diff(trace.loss) <= 1e-9 * abs(trace.loss[0]))
     assert final <= trace.loss.min() + 1e-9 * abs(trace.loss[0])
     check(ours)
-    control = run(fit, MAP(n_steps=800, init=x0, scale=False), jax.random.key(0))
+    unscaled = MAP(n_steps=800, init=x0, scale=False, require_converged=False)
+    control = run(fit, unscaled, jax.random.key(0))
     theirs = {path: leaf[0] for path, leaf in control.samples.items()}
     assert abs(float(fit.log_density(ours)) - float(fit.log_density(theirs))) < 1e-3
 

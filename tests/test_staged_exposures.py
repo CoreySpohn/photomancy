@@ -169,6 +169,7 @@ def _self_fit(companion_peak):
             closed_form=_window_flux(0, ref_data, window),
             objective_scale=1.0 / n_used,
             name="reference star",
+            require_converged=False,
         ),
         MAPStage(
             n_long,
@@ -177,6 +178,7 @@ def _self_fit(companion_peak):
             closed_form=_window_flux(0, ref_data, window),
             objective_scale=1.0 / n_used,
             name="reference seams",
+            require_converged=False,
         ),
         MAPStage(
             _TILT_STEPS,
@@ -186,6 +188,7 @@ def _self_fit(companion_peak):
             transforms=second,
             objective_scale=1.0 / n_used,
             name="science star",
+            require_converged=False,
         ),
         MAPStage(
             n_long,
@@ -193,6 +196,7 @@ def _self_fit(companion_peak):
             fit=sci,
             objective_scale=0.5 / n_used,
             name="science exit seam",
+            require_converged=False,
         ),
     ]
     backend = MAP(labels=labels, transforms=first, stages=tuple(stages), init=x0)
