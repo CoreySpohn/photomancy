@@ -41,6 +41,7 @@ from photomancy.measurements._padding import _pad_1d, _valid_mask
 
 __all__ = [
     "AstrometryData",
+    "FieldAstrometryData",
     "FieldAstrometryTerm",
     "RelativeAstrometryTerm",
     "StellarAstrometryTerm",
@@ -555,21 +556,49 @@ class StellarAstrometryTerm(AbstractTerm):
         return _sample_radec(key, self, self.predict(model))
 
 
+class FieldAstrometryData(eqx.Module):
+    """East/north astrometry in arcsec of field sources relative to the host star.
+
+    The rows of :class:`AstrometryData` with the slot of the scene's
+    ``FieldSources`` in place of the planet index.
+
+    Attributes:
+        time_d: Observation epochs (days). Shape ``(N,)``.
+        east_arcsec: East offset Delta alpha* = Delta RA cos Dec (arcsec).
+            Shape ``(N,)``.
+        north_arcsec: North offset Delta Dec (arcsec). Shape ``(N,)``.
+        east_err_arcsec: RA uncertainty (arcsec). Shape ``(N,)``.
+        north_err_arcsec: DEC uncertainty (arcsec). Shape ``(N,)``.
+        corr: RA/DEC correlation coefficient. Shape ``(N,)``.
+        slot: Field-source slot index per observation. Shape ``(N,)``.
+        valid: Boolean validity mask. Shape ``(N,)``.
+    """
+
+    time_d: jnp.ndarray
+    east_arcsec: jnp.ndarray
+    north_arcsec: jnp.ndarray
+    east_err_arcsec: jnp.ndarray
+    north_err_arcsec: jnp.ndarray
+    corr: jnp.ndarray
+    slot: jnp.ndarray
+    valid: jnp.ndarray
+
+
 class FieldAstrometryTerm(AbstractTerm):
     """Score the host-relative offsets of field-source slots at several epochs.
 
     The term reads a scene's ``field_offsets(time_d)``: the east and north offset of
     each field source from the host star, which carries the host proper motion and
     parallax, the source's own motion and the star's reflex. Each data row names a
-    slot of the scene's ``FieldSources`` in its ``planet`` entry; it is the same
+    slot of the scene's ``FieldSources`` in its ``slot`` entry; it is the same
     bivariate Gaussian as :class:`RelativeAstrometryTerm`, so a bound planet and a
     background object are scored by one kernel on the same records. Data ``time_d`` is
     days from the scene epoch. Invalid rows are sanitized before prediction and
     returned as zeros.
 
     Attributes:
-        data: Relative astrometry in arcsec, with the field-source slot of each row in
-            ``planet``.
+        data: Relative astrometry in arcsec, with the field-source slot of each
+            row.
         scene_path: Model path of the scene whose ``field_offsets(time_d)`` returns
             shape ``(2, F, T)``; the empty path is the model itself.
         forward_fields: Empty tuple because the term differentiates no stored fields.
@@ -577,10 +606,18 @@ class FieldAstrometryTerm(AbstractTerm):
             directly.
     """
 
-    data: AstrometryData
+    data: FieldAstrometryData
     scene_path: str = eqx.field(static=True, default="")
     forward_fields = ()
     reads: ClassVar[tuple[str, ...]] = ()
+
+    def __check_init__(self):
+        """Require field-source rows, which name a slot, not a planet."""
+        if not isinstance(self.data, FieldAstrometryData):
+            raise TypeError(
+                "FieldAstrometryTerm needs FieldAstrometryData, whose rows name a "
+                f"field-source slot; got {type(self.data).__name__}"
+            )
 
     def check(self, model) -> None:
         """Require every valid row to name a real slot of the scene's field sources.
@@ -597,15 +634,15 @@ class FieldAstrometryTerm(AbstractTerm):
         if field is None:
             raise ValueError("FieldAstrometryTerm: the scene has no field sources")
         _check_indices(
-            self.data.planet,
+            self.data.slot,
             self.data.valid,
             field.capacity,
             "FieldAstrometryTerm",
             "slot",
         )
-        if _concrete(self.data.planet, self.data.valid, field.valid):
+        if _concrete(self.data.slot, self.data.valid, field.valid):
             rows = np.asarray(self.data.valid, bool)
-            slots = np.asarray(self.data.planet)[rows]
+            slots = np.asarray(self.data.slot)[rows]
             if not np.all(np.asarray(field.valid)[slots]):
                 raise ValueError(
                     "FieldAstrometryTerm: a valid row names a padded (invalid) slot"
@@ -613,19 +650,19 @@ class FieldAstrometryTerm(AbstractTerm):
 
     def _prediction_and_data(self, model):
         valid = self.data.valid
-        data = AstrometryData(
+        data = FieldAstrometryData(
             time_d=jnp.where(valid, self.data.time_d, 0.0),
             east_arcsec=jnp.where(valid, self.data.east_arcsec, 0.0),
             north_arcsec=jnp.where(valid, self.data.north_arcsec, 0.0),
             east_err_arcsec=jnp.where(valid, self.data.east_err_arcsec, 1.0),
             north_err_arcsec=jnp.where(valid, self.data.north_err_arcsec, 1.0),
             corr=jnp.where(valid, self.data.corr, 0.0),
-            planet=jnp.where(valid, self.data.planet, 0),
+            slot=jnp.where(valid, self.data.slot, 0),
             valid=valid,
         )
         scene = resolve(model, self.scene_path)
         offsets = scene.field_offsets(data.time_d)
-        prediction = offsets[:, data.planet, jnp.arange(data.time_d.size)]
+        prediction = offsets[:, data.slot, jnp.arange(data.time_d.size)]
         return jnp.where(valid[None, :], prediction, 0.0), data
 
     def __call__(self, model):

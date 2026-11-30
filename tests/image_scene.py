@@ -233,15 +233,16 @@ def make_exposure(*, time_s=1.0e4, instrument="imager", bands=BANDS, **kwargs):
     )
 
 
-def make_sampling(observatory, exposure, scene, *, keep_reads=False):
+def make_sampling(observatory, exposure, scene, *, keep_reads=False, **options):
     """The wavelength rule and source operators of the event, built for ``scene``.
 
     The operators of a tabulated source depend on its knot wavelengths, which are
     static, and apply its values live, so the toy fits that free a table's values are
     sound. The builder names the whole table node as read, which a fit refuses; the
     fixture clears the reads unless ``keep_reads`` asks for the builder's own.
+    ``options`` go to ``build_sampling`` (``field_lod``, say).
     """
-    sampling = cp.build_sampling(observatory, exposure, scene=scene)
+    sampling = cp.build_sampling(observatory, exposure, scene=scene, **options)
     return sampling if keep_reads else replace(sampling, reads=())
 
 

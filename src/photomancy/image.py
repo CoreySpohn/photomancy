@@ -71,7 +71,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from coronagraphoto import expected, planet_source_support
+from coronagraphoto import expected, field_source_support, planet_source_support
 from coronagraphoto.simulation import _band_ids
 from hwoutils.epoch import Epoch
 from hwoutils.leaves import as_float_leaf, is_traced
@@ -426,6 +426,43 @@ class _Sources:
             exposure,
             _held_or_resolved(model, self.sampling, self.sampling_path),
         )
+
+    def field_source_support(self, model) -> np.ndarray:
+        """Which field-source slots lie inside the coronagraph's source domain.
+
+        ``coronagraphoto.field_source_support`` of the scene at ``scene_path`` with
+        this term's observatory, event and sampling: entry ``[w, f, t]`` is True
+        where slot ``f`` is a real slot inside the domain at band ``w`` and time
+        ``t``. A slot outside it renders no light, so the term's likelihood does not
+        depend on its offset or flux there. A host read on a concrete model.
+
+        Args:
+            model: The concrete model, as for :meth:`check`.
+
+        Returns:
+            A NumPy Boolean array of shape (W, F, T); F is zero without field
+            sources.
+        """
+        observatory, exposure, sampling = self._hardware(model)
+        return field_source_support(
+            _resolve(model, self.scene_path), observatory, exposure, sampling=sampling
+        )
+
+    def check_block(self, block, model) -> None:
+        """Hand a block that frees field sources this term's source-domain read.
+
+        A block with ``check_field_support(scene_path, support, model)`` (a
+        :class:`photomancy.FieldSourceBlock`) receives this term's scene path and
+        :meth:`field_source_support`, and refuses there a freed slot the term renders
+        as no light. Any other block is accepted.
+
+        Args:
+            block: A block of the fit.
+            model: The concrete model, as for :meth:`check`.
+        """
+        check = getattr(block, "check_field_support", None)
+        if check is not None:
+            check(self.scene_path, self.field_source_support, model)
 
     def _read_products(self, model):
         """``(bound read, product)`` pairs of what the render's held products froze."""

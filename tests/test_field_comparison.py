@@ -17,44 +17,72 @@ from image_scene import (
     EPOCH,
     STEP_LOD,
     GaussianCoronagraph,
+    make_data,
     make_exposure,
     make_observatory,
     make_sampling,
 )
-from optixstuff import Detector
+from optixstuff import Detector, SourcePSFs
 from priorities import Normal, Uniform
 from skyscapes.physical_model import GridPhysicalModel
 from skyscapes.scene import FieldSources, FlatStar, Planet, Scene
 
+import photomancy
+from photomancy.dispersed import DispersedTerm
 from photomancy.field import (
     FieldSourceBlock,
     _background_center,
+    _hypotheses,
     bound_vs_background,
 )
-from photomancy.image import ImageModel, ImageTerm
+from photomancy.image import ImageForward, ImageModel, ImageTerm
 from photomancy.infer import Fit
-from photomancy.measurements import AstrometryData, FieldAstrometryTerm
+from photomancy.infer.likelihoods import MaskedLogLikelihood
+from photomancy.infer.terms import ForwardTerm
+from photomancy.measurements import (
+    AstrometryData,
+    FieldAstrometryData,
+    FieldAstrometryTerm,
+)
 
 pytestmark = pytest.mark.float64_only(reason="float64 Fit coordinates")
 
 YEAR_D = 365.25
 PM_HOST = (100.0, -50.0)  # mas/yr, east and north
 FIELD_FLUX = 2e-3  # ph s^-1 m^-2 nm^-1 of the field source at unit amplitude
+# The planet's contrast table, against the 1e6 star: its unit-amplitude flux is
+# 1.5 times the field source's, so the two flux_scale leaves mean different fluxes.
+PLANET_CONTRAST = 3e-9
+REFERENCE_NM = 550.0
+# The amplitude law of both hypotheses, in janskys at REFERENCE_NM: the candidate
+# fluxes of the cases are 5e-8 to 1.1e-7 Jy.
+FLUX_LAW = Uniform(1e-8, 1e-6)
 # Epoch-0 sky position of the candidate in both cases, arcsec from the host.
 OBS0 = (-0.04, 0.06928203230275509)
-# The log Bayes factor that counts as a clear preference. The realized values are about
-# 1700 nats; 100 nats leaves a wide allowance for the sampler and the noise draw.
+# The log Bayes factor that counts as a clear preference. The realized values are 1700
+# to 3600 nats; 100 nats leaves a wide allowance for the sampler and the noise draw.
 MARGIN = 100.0
 N_FIELD = 64  # a field of view wide enough for a 0.1 arcsec yearly drift
 
 
 def _scene(
-    *, planet_scale, field=None, host_pm=PM_HOST, a_au=0.8, e=0.0, i_deg=0.0, w_deg=0.0
+    *,
+    planet_scale,
+    field=None,
+    host_pm=PM_HOST,
+    a_au=0.8,
+    e=0.0,
+    i_deg=0.0,
+    w_deg=0.0,
+    contrast=PLANET_CONTRAST,
+    table=None,
 ):
     """Star with one planet (circular, face-on, 0.8 AU) and optional field sources."""
     wl = jnp.array([400.0, 500.0, 600.0, 700.0])
     model = GridPhysicalModel(
-        wl, jnp.array([0.0, 90.0, 180.0]), jnp.full((1, 4, 3), FIELD_FLUX / 1e6)
+        wl,
+        jnp.array([0.0, 90.0, 180.0]),
+        jnp.full((1, 4, 3), contrast) if table is None else table,
     )
     scene = Scene.from_classical(
         FlatStar(flux_phot_per_nm_m2=1e6),
@@ -83,7 +111,9 @@ def _scene(
     return scene
 
 
-def _field(east, north, *, capacity=2, scale=1.0, parallax=None, pm=None):
+def _field(
+    east, north, *, capacity=2, scale=1.0, parallax=None, pm=None, flux=FIELD_FLUX
+):
     pm = pm or ([0.0], [0.0])
     field = FieldSources.from_sources(
         east_arcsec=east,
@@ -91,7 +121,7 @@ def _field(east, north, *, capacity=2, scale=1.0, parallax=None, pm=None):
         pm_east_mas_per_yr=pm[0],
         pm_north_mas_per_yr=pm[1],
         parallax_mas=parallax,
-        spectra=[FlatStar(FIELD_FLUX) for _ in np.atleast_1d(east)],
+        spectra=[FlatStar(flux) for _ in np.atleast_1d(east)],
         capacity=capacity,
     )
     return eqx.tree_at(
@@ -119,7 +149,9 @@ def _observatory():
 
 
 def _model(scene, observatory, exposures):
-    sampling = make_sampling(observatory, exposures[0], scene)
+    # The truth and both hypotheses share one rule, so the four band-centre nodes
+    # of field_lod=0 serve the comparison; the wider default costs three times more.
+    sampling = make_sampling(observatory, exposures[0], scene, field_lod=0.0)
     return ImageModel((scene,), observatory, tuple(exposures), (sampling,))
 
 
@@ -148,17 +180,42 @@ def _terms(truth, observatory, exposures, key):
     return tuple(out)
 
 
-def _comparison(truth, *, background_pm=PM_HOST, obs0=OBS0):
-    """The log evidences of the two hypotheses on frames of ``truth``."""
-    observatory = _observatory()
+# Laplace settings of the comparisons: the starts are at the candidate, so a short
+# optimizer run converges, and the importance draws only feed the returned
+# importance estimates, which these tests do not read.
+N_DRAWS, N_STEPS = 32, 60
+
+
+@pytest.fixture(scope="module")
+def setting():
+    """The observatory and the two exposures a Julian year apart, for every case."""
     exposures = [make_exposure(time_s=1.0e4, time_d=t) for t in (0.0, YEAR_D)]
-    terms = _terms(truth, observatory, exposures, jax.random.key(7))
-    bound = _model(_scene(planet_scale=0.8), observatory, exposures)
+    return _observatory(), exposures
+
+
+def _comparison(
+    terms,
+    setting,
+    *,
+    background_pm=PM_HOST,
+    obs0=OBS0,
+    planet_contrast=PLANET_CONTRAST,
+    planet_scale=0.8,
+    field_flux=FIELD_FLUX,
+    field_scale=0.8,
+):
+    """The log evidences of the two hypotheses on the data of ``terms``."""
+    observatory, exposures = setting
+    bound = _model(
+        _scene(planet_scale=planet_scale, contrast=planet_contrast),
+        observatory,
+        exposures,
+    )
     center = _stored_offset(obs0)
     background = _model(
         _scene(
             planet_scale=0.0,
-            field=_field([center[0]], [center[1]], scale=0.8),
+            field=_field([center[0]], [center[1]], scale=field_scale, flux=field_flux),
             host_pm=background_pm,
         ),
         observatory,
@@ -171,25 +228,40 @@ def _comparison(truth, *, background_pm=PM_HOST, obs0=OBS0):
         east_arcsec=obs0[0],
         north_arcsec=obs0[1],
         position_sigma_arcsec=0.005,
-        flux=Uniform(0.1, 10.0),
+        flux_jy=FLUX_LAW,
+        reference_nm=REFERENCE_NM,
+        n_draws=N_DRAWS,
+        n_steps=N_STEPS,
     )
 
 
 @pytest.fixture(scope="module")
-def background_case():
-    """Truth: a field star at rest at infinity, as seen at the two epochs."""
+def background_terms(setting):
+    """Frames of a field star at rest at infinity, as seen at the two epochs."""
     center = _stored_offset(OBS0)
     truth = _scene(planet_scale=0.0, field=_field([center[0]], [center[1]]))
-    return _comparison(truth)
+    observatory, exposures = setting
+    return _terms(truth, observatory, exposures, jax.random.key(7))
 
 
 @pytest.fixture(scope="module")
-def bound_case():
-    """Truth: the planet of the scene at flux scale 1."""
-    return _comparison(_scene(planet_scale=1.0))
+def background_case(background_terms, setting):
+    """The comparison on the field-star frames."""
+    return _comparison(background_terms, setting)
 
 
-@pytest.mark.medium(reason="four 64 x 64 two-epoch image fits with Hessians")
+@pytest.fixture(scope="module")
+def bound_case(setting):
+    """The comparison on frames of the scene's planet at flux scale 1."""
+    observatory, exposures = setting
+    terms = _terms(_scene(planet_scale=1.0), observatory, exposures, jax.random.key(7))
+    return _comparison(terms, setting)
+
+
+@pytest.mark.slow(
+    reason="Laplace fits of both hypotheses: about 60 s of cold compile; the quick "
+    "tier holds the start-point form of this case"
+)
 def test_background_star_is_preferred_over_a_bound_planet(background_case):
     """Fails if a field star under host proper motion is not scored as background.
 
@@ -205,23 +277,29 @@ def test_background_star_is_preferred_over_a_bound_planet(background_case):
     assert np.isfinite(float(result.log_evidence_background_given_motion))
 
 
-@pytest.mark.medium(reason="shares the four fits of the other cases")
+@pytest.mark.slow(
+    reason="Laplace fits of both hypotheses: about 60 s of cold compile; the quick "
+    "tier holds the start-point form of this case"
+)
 def test_bound_planet_is_preferred_over_a_background_object(bound_case):
     """Fails if a planet on a short-period orbit is not scored as bound.
 
     Truth: data are Poisson frames of the scene's planet, whose epoch-two position
     (0.074, -0.031) arcsec differs from the stationary-star prediction
     (-0.14, +0.12) arcsec by 0.26 arcsec. Basis: the preference is stated at MARGIN
-    nats; the realized value is about +1700.
+    nats; the realized value is about +3600.
     """
     result = bound_case
     assert float(result.log_bayes_factor_given_orbit) > MARGIN
     assert np.isfinite(float(result.log_evidence_bound_given_orbit))
 
 
-@pytest.mark.medium(reason="two more fits with the host motion dropped from H0")
+@pytest.mark.slow(
+    reason="Laplace fits of both hypotheses: about 60 s of cold compile; the quick "
+    "tier holds the start-point form of this case"
+)
 def test_dropping_host_motion_from_the_background_model_erases_the_preference(
-    background_case,
+    background_case, background_terms, setting
 ):
     """Mutant: a background model that forgets the host proper motion.
 
@@ -233,10 +311,8 @@ def test_dropping_host_motion_from_the_background_model_erases_the_preference(
     be under a tenth of the correct one in magnitude. It need not change sign,
     because both hypotheses then explain only the first epoch.
     """
-    center = _stored_offset(OBS0)
-    truth = _scene(planet_scale=0.0, field=_field([center[0]], [center[1]]))
     correct = background_case
-    mutant = _comparison(truth, background_pm=(0.0, 0.0))
+    mutant = _comparison(background_terms, setting, background_pm=(0.0, 0.0))
     drop = float(
         correct.log_evidence_background_given_motion
         - mutant.log_evidence_background_given_motion
@@ -245,6 +321,172 @@ def test_dropping_host_motion_from_the_background_model_erases_the_preference(
     assert abs(float(mutant.log_bayes_factor_given_orbit)) < 0.1 * abs(
         float(correct.log_bayes_factor_given_orbit)
     )
+
+
+@pytest.mark.slow(
+    reason="Laplace fits of both hypotheses: about 60 s of cold compile; the quick "
+    "tier holds the start-point form of this case"
+)
+def test_the_comparison_does_not_depend_on_how_the_models_normalize_spectra(
+    background_case, background_terms, setting
+):
+    """Fails if the two hypotheses put the amplitude law on different scales.
+
+    Truth: the evidences belong to the physical hypotheses, not to how a model stores
+    its spectrum against its ``flux_scale``. The same frames are compared with a
+    planet whose contrast table is ten times higher and a field spectrum seven times
+    brighter, each at a ``flux_scale`` lowered to show the same light. On the common
+    amplitude (janskys at the reference wavelength) the posteriors are the same
+    functions of the same coordinates, so both log evidences must equal the first
+    comparison's. Basis: mutation. A law on the two ``flux_scale`` leaves moves the
+    evidences by about the logs of the normalization factors, log 10 = 2.3 and
+    log 7 = 1.9 nats (the rescaled planet amplitude, 0.08, even leaves the former
+    Uniform(0.1, 10) law); 0.05 nats fails that and is far above the rounding of the
+    rescaled forward (the measured change is zero).
+    """
+    rescaled = _comparison(
+        background_terms,
+        setting,
+        planet_contrast=10 * PLANET_CONTRAST,
+        planet_scale=0.08,
+        field_flux=7 * FIELD_FLUX,
+        field_scale=0.8 / 7,
+    )
+    for name in (
+        "log_evidence_bound_given_orbit",
+        "log_evidence_background_given_motion",
+    ):
+        assert float(getattr(rescaled, name)) == pytest.approx(
+            float(getattr(background_case, name)), abs=0.05
+        ), name
+
+
+def _starts(
+    terms,
+    setting,
+    *,
+    background_pm=PM_HOST,
+    planet_contrast=PLANET_CONTRAST,
+    planet_scale=0.8,
+    field_flux=FIELD_FLUX,
+    field_scale=0.8,
+):
+    """The two fits of the comparison and their log likelihood and density at start.
+
+    The models are those of ``_comparison``; nothing is run.
+    """
+    observatory, exposures = setting
+    bound = _model(
+        _scene(planet_scale=planet_scale, contrast=planet_contrast),
+        observatory,
+        exposures,
+    )
+    center = _stored_offset(OBS0)
+    background = _model(
+        _scene(
+            planet_scale=0.0,
+            field=_field([center[0]], [center[1]], scale=field_scale, flux=field_flux),
+            host_pm=background_pm,
+        ),
+        observatory,
+        exposures,
+    )
+    fit_bound, start_bound, fit_background, start_background = _hypotheses(
+        bound,
+        background,
+        terms,
+        east_arcsec=OBS0[0],
+        north_arcsec=OBS0[1],
+        position_sigma_arcsec=0.005,
+        flux_jy=FLUX_LAW,
+        reference_nm=REFERENCE_NM,
+        time_d=0.0,
+        planet_group=0,
+        planet_row=0,
+        field_slot=0,
+        scene_path="scenes[0]",
+    )
+    return {
+        name: (
+            float(fit.log_likelihood(start)),
+            float(fit.log_density(start)),
+        )
+        for name, fit, start in (
+            ("bound", fit_bound, start_bound),
+            ("background", fit_background, start_background),
+        )
+    }
+
+
+@pytest.fixture(scope="module")
+def background_starts(background_terms, setting):
+    """Start-point scores of both hypotheses on the field-star frames."""
+    return _starts(background_terms, setting)
+
+
+def test_each_hypothesis_scores_its_own_frames_best_at_the_candidate(
+    background_starts, setting
+):
+    """Fails if the two fits of the comparison are built on the wrong tracks.
+
+    Truth: at the candidate position and the models' amplitudes (the starts of both
+    Laplace runs), the field-star frames are explained by the background fit and not
+    by the bound one, whose planet sits 0.27 arcsec from the star at the second
+    epoch, and the planet frames the other way round. Basis: MARGIN nats on the log
+    likelihood at the starts; the evidences of the slow form follow from the same
+    two tracks. The quick form of the two preference tests.
+    """
+    on_star = background_starts
+    assert on_star["background"][0] - on_star["bound"][0] > MARGIN
+    observatory, exposures = setting
+    planet_frames = _terms(
+        _scene(planet_scale=1.0), observatory, exposures, jax.random.key(7)
+    )
+    on_planet = _starts(planet_frames, setting)
+    assert on_planet["bound"][0] - on_planet["background"][0] > MARGIN
+
+
+def test_the_background_fit_moves_the_source_with_the_host_motion(
+    background_starts, background_terms, setting
+):
+    """Mutant: a background fit that forgets the host proper motion.
+
+    Truth: the field star moves (-0.1, +0.05) arcsec relative to the host over the
+    year; a background model with the host at rest predicts it where the first epoch
+    shows it, so its log likelihood at the start falls by more than 1000 nats (the
+    slow evidence form falls by about 1600). The quick form of the host-motion
+    mutant.
+    """
+    mutant = _starts(background_terms, setting, background_pm=(0.0, 0.0))
+    assert background_starts["background"][0] - mutant["background"][0] > 1000.0
+
+
+def test_the_fits_do_not_depend_on_how_the_models_normalize_spectra(
+    background_starts, background_terms, setting
+):
+    """Fails if the two hypotheses put the amplitude law on different scales.
+
+    Truth: with the planet's contrast table ten times higher and the field spectrum
+    seven times brighter, each at a ``flux_scale`` lowered to show the same light, the
+    fits on the common janskys amplitude are the same functions of the same
+    coordinates, so the log density at the starts is unchanged. Basis: mutation. A law
+    on the two ``flux_scale`` leaves changes the density by the log of the factors
+    (2.3 and 1.9 nats); 1e-6 nats is far above the rounding of the rescaled forward.
+    The quick form of the normalization test, on the density the evidence
+    integrates.
+    """
+    rescaled = _starts(
+        background_terms,
+        setting,
+        planet_contrast=10 * PLANET_CONTRAST,
+        planet_scale=0.08,
+        field_flux=7 * FIELD_FLUX,
+        field_scale=0.8 / 7,
+    )
+    for name in ("bound", "background"):
+        assert rescaled[name][1] == pytest.approx(
+            background_starts[name][1], abs=1e-6
+        ), name
 
 
 def _fit_of(field, slots, *, flux_unit="scale", reference_nm=0.0, flux=None):
@@ -408,14 +650,14 @@ def test_field_astrometry_term_matches_a_hand_computed_gaussian():
         np.array([[1.0, -0.5, 0.7, 5.0], [-1.2, 0.3, 0.9, 5.0]])
         * np.array([sx, sy])[:, None]
     )
-    data = AstrometryData(
+    data = FieldAstrometryData(
         time_d=jnp.asarray(time_d),
         east_arcsec=jnp.asarray(truth[0] + shift[0]),
         north_arcsec=jnp.asarray(truth[1] + shift[1]),
         east_err_arcsec=jnp.full(4, sx),
         north_err_arcsec=jnp.full(4, sy),
         corr=jnp.full(4, rho),
-        planet=jnp.asarray(slots),
+        slot=jnp.asarray(slots),
         valid=jnp.asarray(valid),
     )
     term = FieldAstrometryTerm(data, scene_path="")
@@ -452,14 +694,14 @@ def test_block_refuses_a_padded_slot():
 
 def _astrometry_data(slots, valid):
     n = len(slots)
-    return AstrometryData(
+    return FieldAstrometryData(
         time_d=jnp.zeros(n),
         east_arcsec=jnp.zeros(n),
         north_arcsec=jnp.zeros(n),
         east_err_arcsec=jnp.full(n, 1e-3),
         north_err_arcsec=jnp.full(n, 1e-3),
         corr=jnp.zeros(n),
-        planet=jnp.asarray(slots),
+        slot=jnp.asarray(slots),
         valid=jnp.asarray(valid),
     )
 
@@ -499,7 +741,7 @@ def test_field_astrometry_term_draw_and_predict_shapes():
     assert term.predict(scene).shape == (2, 3)
     drawn = term.draw(jax.random.key(0), scene)
     assert drawn.data.east_arcsec.shape == (3,)
-    assert np.array_equal(np.asarray(drawn.data.planet), np.zeros(3))
+    assert np.array_equal(np.asarray(drawn.data.slot), np.zeros(3))
     assert np.array_equal(np.asarray(drawn.data.time_d), np.zeros(3))
     assert np.any(np.asarray(drawn.data.east_arcsec) != 0.0)
 
@@ -541,8 +783,11 @@ class _Wrap(eqx.Module):
         self.scenes = (scene,)
 
 
-@pytest.mark.medium(reason="two more 64 x 64 two-epoch image fits with Hessians")
-def test_a_planet_off_the_held_orbit_shape_can_read_as_background():
+@pytest.mark.slow(
+    reason="Laplace fits of both hypotheses on new frames: about 60 s of cold "
+    "compile; it documents an assumption and has no quick form"
+)
+def test_a_planet_off_the_held_orbit_shape_can_read_as_background(setting):
     """Documents that the bound evidence is conditional on the held orbit shape.
 
     Truth: a planet on an eccentric (e = 0.5), inclined (45 deg) orbit of 0.9 AU whose
@@ -551,11 +796,231 @@ def test_a_planet_off_the_held_orbit_shape_can_read_as_background():
     (the similarity map keeps the shape and rescales the period with the radius, so a
     pure period mismatch is not expressible: a circular face-on planet of period 1.0
     yr is recovered as bound), so it misplaces the planet at epoch two and the
-    background object wins. Realized log Bayes factor about -1440; the stated bound
+    background object wins. Realized log Bayes factor about -3000; the stated bound
     is -MARGIN. This is the behavior the held shape implies, not a verdict on the
     planet.
     """
     truth = _scene(planet_scale=1.0, a_au=0.9, e=0.5, i_deg=45.0, w_deg=180.0)
     obs0 = np.asarray(truth.positions(time_d=jnp.asarray([0.0])))[:, 0, 0]
-    result = _comparison(truth, obs0=tuple(obs0))
+    observatory, exposures = setting
+    terms = _terms(truth, observatory, exposures, jax.random.key(7))
+    result = _comparison(terms, setting, obs0=tuple(obs0))
     assert float(result.log_bayes_factor_given_orbit) < -MARGIN
+
+
+def test_planet_flux_coordinate_sets_the_flux_density_at_the_reference_band():
+    """Fails if the bound hypothesis's janskys coordinate gives another flux density.
+
+    Truth: one jansky is 1.5089e7 / lambda_nm photons s^-1 m^-2 nm^-1 (as in the
+    field-source test). The planet's contrast varies with wavelength and phase and
+    its orbit is inclined 60 degrees, so its unit flux at the reference (520 nm, off
+    the 550 nm band centre) and at 100 days differs from the one at the scene epoch
+    or at the band centre by more than 2 percent. After the block's write the planet's
+    flux density there must be the coordinate in those units, to 1e-3 relative (the
+    digits of the constant), and the inverse must return it.
+    """
+    from photomancy.field import _PlanetFluxBlock
+
+    phases = jnp.array([1.0, 0.6, 0.2])
+    table = (PLANET_CONTRAST * jnp.array([0.7, 0.9, 1.2, 1.5]))[None, :, None] * phases
+    scene = _scene(planet_scale=0.8, i_deg=60.0, table=table)
+    time_d, reference = 100.0, 520.0
+    block = _PlanetFluxBlock(
+        flux=FLUX_LAW, group=0, scene="", reference_nm=reference, time_d=time_d
+    )
+
+    def unit(wavelength, at):
+        flux = scene.planet_flux_densities(jnp.asarray(wavelength), jnp.asarray([at]))
+        return float(flux[0, 0]) / 0.8
+
+    here = unit(reference, time_d)
+    assert abs(unit(reference, 0.0) / here - 1) > 0.02
+    assert abs(unit(550.0, time_d) * 550.0 / (here * reference) - 1) > 0.02
+    flux_jy = 2e-7
+    low, high = 1e-8, 1e-6
+    x = {"mapped_flux_jy": jnp.log(flux_jy - low) - jnp.log(high - flux_jy)}
+    written = block.forward({k: jnp.reshape(v, (1,)) for k, v in x.items()}, scene)
+    model = eqx.tree_at(lambda s: s.planets[0].flux_scale, scene, written[block.owns])
+    times = jnp.asarray([time_d])
+    photons = float(model.planet_flux_densities(jnp.asarray(reference), times)[0, 0])
+    assert photons == pytest.approx(flux_jy * 1.5089e7 / reference, rel=1e-3)
+    back = block.inverse(model)["mapped_flux_jy"]
+    assert float(back[0]) == pytest.approx(float(x["mapped_flux_jy"]), rel=1e-9)
+
+
+def test_comparison_refuses_a_reference_outside_the_planet_table():
+    """Fails if the janskys law is read where the planet model extrapolates.
+
+    Truth: the planet's contrast table spans 400 to 700 nm, so a reference of 800 nm
+    is refused before any fit, naming the range. No tolerance.
+    """
+    scene = _Wrap(_scene(planet_scale=0.8))
+    with pytest.raises(ValueError, match=r"outside the planet model's wavelengths"):
+        bound_vs_background(
+            scene,
+            scene,
+            (),
+            east_arcsec=OBS0[0],
+            north_arcsec=OBS0[1],
+            position_sigma_arcsec=0.005,
+            flux_jy=FLUX_LAW,
+            reference_nm=800.0,
+        )
+
+
+class _BoundedCoronagraph(GaussianCoronagraph):
+    """The analytic tables with a source domain of the native square grid."""
+
+    def _native_source_psfs(self, x_lod, y_lod):
+        psfs = super()._native_source_psfs(x_lod, y_lod)
+        half = self.grid.shape[0] * self.grid.step / 2
+        inside = (jnp.abs(x_lod) <= half) & (jnp.abs(y_lod) <= half)
+        return SourcePSFs(psfs.image, inside)
+
+
+def _bounded_fit(east, *, reach=None, free=True, route="image"):
+    """A one-epoch image fit of a field slot shown at ``(east, 0.01)`` arcsec.
+
+    ``reach`` makes the east law uniform from 0.01 arcsec below the stored offset to
+    ``reach`` above it; otherwise it is a Normal law about the stored offset.
+    ``route`` scores the frame with an ``ImageTerm`` (``"image"``), a ``ForwardTerm``
+    of an ``ImageForward`` (``"forward"``) or a ``DispersedTerm`` rendered by one
+    (``"dispersed"``).
+    """
+    coronagraph = _BoundedCoronagraph(24)
+    grid = coronagraph.grid
+    scale = float(grid.frame.lod_to_arcsec(550.0)) * STEP_LOD
+    detector = Detector(
+        photon_counting=True, pixel_scale_arcsec=scale, shape=(24, 24), qe=0.8
+    )
+    observatory = make_observatory(detector, coronagraph=coronagraph)
+    exposure = make_exposure(time_s=1.0e4)
+    stored = _stored_offset((east, 0.01))
+    field = _field([stored[0]], [stored[1]], capacity=1)
+    scene = _scene(planet_scale=0.0, field=field)
+    model = _model(scene, observatory, [exposure])
+    data = cp.observe(
+        jax.random.key(0), scene, observatory, exposure, sampling=model.samplings[0]
+    )
+    if route == "image":
+        term = ImageTerm.on_support(
+            model,
+            data.image,
+            scene_path="scenes[0]",
+            observatory_path="observatory",
+            exposure_path="exposures[0]",
+            sampling_path="samplings[0]",
+        )
+    else:
+        measured = make_data(
+            observatory,
+            exposure,
+            data.image.data,
+            variance=data.image.data + 1.0,
+        )
+        forward = ImageForward.from_exposure_data(
+            measured,
+            observatory=observatory,
+            sampling=model.samplings[0],
+            scene_path="scenes[0]",
+        )
+        term = (
+            ForwardTerm(forward, MaskedLogLikelihood.from_exposure_data(measured))
+            if route == "forward"
+            else DispersedTerm.from_exposure_data(measured, forward)
+        )
+    east_law = (
+        Normal(stored[0], 0.005)
+        if reach is None
+        else Uniform(stored[0] - 0.01, stored[0] + reach)
+    )
+    block = FieldSourceBlock(
+        east_law,
+        Normal(stored[1], 0.005),
+        FLUX_LAW,
+        (0,),
+        "scenes[0].field_sources",
+        flux_unit="jy",
+        reference_nm=REFERENCE_NM,
+    )
+    return Fit(model, {block.owns: block} if free else {}, (term,))
+
+
+def test_a_freed_field_slot_outside_the_source_domain_is_refused():
+    """Fails if a freed slot the coronagraph cannot image is fitted silently.
+
+    Truth: the bounded tables admit sources within 3.6 lambda/D (24 cells of 0.3),
+    0.068 arcsec at 550 nm for the 6 m pupil, and render none outside, where the
+    likelihood is flat in the slot's offset and flux. A freed slot shown at 0.03
+    arcsec builds, one at 0.2 arcsec is refused, a held slot there is not (a far
+    field star is normal), and an east law reaching 0.2 arcsec past the stored offset
+    is refused at its support's corner while one reaching 0.02 arcsec builds. The
+    image term's support read agrees. No tolerance.
+    """
+    inside = _bounded_fit(0.03)
+    support = inside.terms[0].field_source_support(inside.model)
+    assert support.shape == (1, 1, 1) and bool(support.all())
+    with pytest.raises(ValueError, match="outside the coronagraph's source domain"):
+        _bounded_fit(0.2)
+    held = _bounded_fit(0.2, free=False)
+    assert not bool(held.terms[0].field_source_support(held.model).any())
+    with pytest.raises(ValueError, match=r"slot\(s\) \[0\]"):
+        _bounded_fit(0.03, reach=0.2)
+    _bounded_fit(0.03, reach=0.02)
+
+
+@pytest.mark.parametrize("route", ["forward", "dispersed"])
+def test_a_forward_route_over_an_image_render_refuses_the_same_slot(route):
+    """Fails if a forward term hides its render's source domain from the block.
+
+    Truth: a ``ForwardTerm`` of an ``ImageForward`` and a ``DispersedTerm`` rendered by
+    one score the same pixels as the image term, so a freed slot outside the bounded
+    domain (0.068 arcsec) is refused on both routes and one inside builds. No
+    tolerance.
+    """
+    _bounded_fit(0.03, route=route)
+    with pytest.raises(ValueError, match="outside the coronagraph's source domain"):
+        _bounded_fit(0.2, route=route)
+
+
+def test_field_names_are_exported_at_the_top_level():
+    """Fails if the field-source API is not importable from the package root."""
+    for name in (
+        "FieldSourceBlock",
+        "bound_vs_background",
+        "BoundBackgroundResult",
+        "FieldAstrometryTerm",
+        "FieldAstrometryData",
+    ):
+        assert name in photomancy.__all__
+    assert photomancy.FieldSourceBlock is photomancy.field.FieldSourceBlock
+    assert photomancy.bound_vs_background is photomancy.field.bound_vs_background
+    assert photomancy.BoundBackgroundResult is photomancy.field.BoundBackgroundResult
+    assert photomancy.FieldAstrometryTerm is photomancy.measurements.FieldAstrometryTerm
+    assert photomancy.FieldAstrometryData is photomancy.measurements.FieldAstrometryData
+
+
+def test_field_astrometry_term_refuses_planet_astrometry_rows():
+    """Fails if planet-indexed rows reach the field term and fail late or silently.
+
+    Truth: ``AstrometryData`` rows name a planet, not a field slot, so the term
+    refuses them at construction with a TypeError naming the expected type.
+    """
+    rows = _astrometry_data([0], [True])
+    planet_rows = AstrometryData(
+        **{
+            name: getattr(rows, name)
+            for name in (
+                "time_d",
+                "east_arcsec",
+                "north_arcsec",
+                "east_err_arcsec",
+                "north_err_arcsec",
+                "corr",
+                "valid",
+            )
+        },
+        planet=rows.slot,
+    )
+    with pytest.raises(TypeError, match="FieldAstrometryData"):
+        FieldAstrometryTerm(planet_rows, scene_path="")
