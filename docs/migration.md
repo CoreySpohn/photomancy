@@ -63,6 +63,34 @@ MAPStage(n_steps=400, groups=("shape",))
 MAPStage(n_steps=400, groups=("shape",), require_converged=False)
 ```
 
+## Widths say what they are conditional on
+
+`Fit.hold(*keys)` moves free entries out of `free` and records them in `Fit.held`, and
+`Fit.entries_at(model)` reads a model's entries back (the inverse of `model_at`).
+`photomancy.infer.widths(fit, x, of=...)` reports the covariance of some entries marginal over
+every other free entry, labelled (`Widths.kind`, `marginal_over`, `conditional_on`).
+
+- `measure` refuses a fit with held entries unless it is given the fit before the hold
+  (`joint=`), which makes the covariance marginal over the held entries, or the condition
+  (`conditional_on=fit.held`), which labels it conditional.
+- `measure` on a fit without held entries returns the same values as before.
+  `LikelihoodEstimate` gains `marginal_over` and `conditional_on`.
+- A driver that builds a smaller fit by hand to measure some entries with the rest frozen
+  reports widths conditional on the frozen values without a label. Build the smaller fit with
+  `hold` and pass `joint=` for the marginal widths, which are larger wherever the frozen
+  entries correlate with the measured ones.
+
+```text
+# before
+held = Fit(joint.model_at(x), {"flux": law}, joint.terms)
+estimate = measure(held, start)
+
+# after
+held = Fit(joint.model_at(x), joint.free, joint.terms).hold("optics", "pointing")
+estimate = measure(held, start, joint=joint)  # marginal over optics and pointing
+estimate = measure(held, start, conditional_on=held.held)  # labelled conditional
+```
+
 ## Dependency floors
 
 photomancy 3.0 requires `hwoutils>=4.0.0`, `optixstuff>=8.0.0`, `orbix>=7.0.0`,

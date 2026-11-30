@@ -430,6 +430,29 @@ if eigenvalues.min() <= 0.05 or amplitude_widths < threshold:  # a marginal call
 print(eigenvalues.min(), amplitude_widths)  # kept: neither trigger fires
 ```
 
+### Widths with entries held from an earlier stage
+
+The covariance of `measure` is marginal over the fit's own free entries and conditional on
+everything else in the model. When an earlier stage fitted entries that are then held while a
+source is measured (optics coefficients, pointings), the widths are conditional on those
+values and understate wherever they correlate with the source. Hold them with
+{meth}`~photomancy.infer.Fit.hold`, which records them in `Fit.held`, and `measure` refuses to
+report a width on that fit until it is told which statement to make:
+
+```text
+held = Fit(joint.model_at(x_joint), joint.free, joint.terms).hold("optics", "pointing")
+marginal = measure(held, start, joint=joint)  # marginal over the held entries
+conditional = measure(held, start, conditional_on=held.held)  # labelled conditional
+```
+
+With `joint`, the maximum is found on the held fit and the covariance is taken on the joint fit
+at that point by {func}`~photomancy.infer.widths.widths`, with the prior of the held entries inside
+(the integrated likelihood of the measured entries). That point must be stationary for the
+joint objective, so the held values must come from a joint stage that converged; otherwise
+the call raises {class}`~photomancy.infer.widths.NotStationaryError`. `widths` can also be called
+directly on a fit and a point, with `prior="all"` for posterior widths and `method="cg"` for a
+joint fit too large for a dense curvature.
+
 `measure` is for tens of free scalars, not for free pixels. On a full-scene fit with positions
 free for one source and four frames it took about 1200 s (1900 s with another job running) and 6.6 GB in one process. Run it in
 a process of its own, and plan the memory for the compile of its programs, which dominates the

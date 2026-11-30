@@ -34,7 +34,7 @@ from photomancy.detection import (
     profile_amplitude,
 )
 from photomancy.image import ImageTerm
-from photomancy.infer import ForwardTerm
+from photomancy.infer import ForwardTerm, widths
 from photomancy.infer.fit import AbstractTerm, Fit
 from photomancy.infer.likelihoods import (
     gaussian_loglike,
@@ -445,6 +445,8 @@ def test_curvature_entries_refuse_before_evaluation():
         measure(None, {})
     with pytest.raises(PrecisionError, match=r"curvature_block.*Enable x64"):
         curvature_block(None, jnp.ones(1), lambda x: x)
+    with pytest.raises(PrecisionError, match=r"widths.*Enable x64"):
+        widths(None, {}, of="a")
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")

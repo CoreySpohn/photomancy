@@ -391,13 +391,16 @@ PUBLIC_NAMES = (
     "NUTSInfo",
     "NestedInfo",
     "NestedSampling",
+    "NotStationaryError",
     "Pathfinder",
     "PathfinderInfo",
     "Posterior",
     "PriorProposal",
     "ReweightInfo",
+    "UnconvergedSolveError",
     "UnconvergedStageError",
     "UpdateInfo",
+    "Widths",
     "cluster_to_mixture",
     "eig_contrastive",
     "eig_linearized",
@@ -421,6 +424,7 @@ PUBLIC_NAMES = (
     "weighted_cov",
     "weighted_mean",
     "weighted_quantile",
+    "widths",
 )
 
 

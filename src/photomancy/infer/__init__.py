@@ -82,6 +82,12 @@ from photomancy.infer.proposals import (
 from photomancy.infer.run import run
 from photomancy.infer.terms import ForwardTerm
 from photomancy.infer.update import update
+from photomancy.infer.widths import (
+    NotStationaryError,
+    UnconvergedSolveError,
+    Widths,
+    widths,
+)
 
 __all__ = [
     "MAP",
@@ -115,13 +121,16 @@ __all__ = [
     "NUTSInfo",
     "NestedInfo",
     "NestedSampling",
+    "NotStationaryError",
     "Pathfinder",
     "PathfinderInfo",
     "Posterior",
     "PriorProposal",
     "ReweightInfo",
+    "UnconvergedSolveError",
     "UnconvergedStageError",
     "UpdateInfo",
+    "Widths",
     "cluster_to_mixture",
     "eig_contrastive",
     "eig_linearized",
@@ -145,4 +154,5 @@ __all__ = [
     "weighted_cov",
     "weighted_mean",
     "weighted_quantile",
+    "widths",
 ]
