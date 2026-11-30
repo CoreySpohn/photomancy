@@ -123,6 +123,11 @@ the Earth.
   rows. A fit that also has image terms passes `observatory.observer`, the same object.
 - `bound_vs_background` takes a required `observer=` keyword. A missing value or one that is
   not an `AbstractObserver` raises `TypeError`, as `FieldAstrometryTerm` does.
+- The observer passed to `bound_vs_background` is the vantage of the candidate position
+  measured in the images, so it must equal the observatory observer of every image term in
+  the fit (a mismatch raises `ValueError`). Astrometric record terms (`FieldAstrometryTerm`)
+  state their own observer, so records from another facility, such as Gaia or ground-based
+  epochs, may sit in the same fit; each term applies the parallax of its own vantage.
 - `GeocentricObserver()` reproduces the old Earth observer, whose positions now include the
   barycentric offset of the Sun; `L2HaloObserver.from_default()` is a telescope at L2.
 
