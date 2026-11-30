@@ -1,5 +1,6 @@
 """Staged MAP backend: groups, rescaled transforms and the staged fit loop."""
 
+import pickle
 from typing import ClassVar
 
 import equinox as eqx
@@ -1168,6 +1169,60 @@ def test_a_loss_stall_alone_is_refused_and_an_opted_out_warm_up_is_not():
         [_fixed(10, ("a", "b")), _scaled_stage(60)],
     )
     assert [t.status for t in warmed.stages] == ["step_cap", "converged"]
+
+
+@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
+def test_a_rule_met_only_at_the_cap_did_not_stop_early():
+    """A loss stall read only at the last step ends ``stalled``, not stopped early.
+
+    Truth source: the definition of ``stopped_early`` (the rule ended the stage before
+    its cap). SGD with rate zero never gains; checked every ten steps, a five-step
+    stage reads its stall only after its last step.
+    Tolerance basis: exact-algebra (status, flags, step counts).
+    Fails if: ``stopped_early`` is true for a stage that ran all its steps.
+    """
+    init = {"x": jnp.asarray(1.0)}
+    labels = group_labels(init, {"x": lambda p: p["x"]})
+    trace = map_fit(
+        lambda p: -(p["x"] ** 2),
+        init,
+        labels,
+        {"x": optax.sgd(0.0)},
+        [_fixed(5, ("x",), early_stopping=EarlyStopping(3, check_every=10))],
+    ).stages[0]
+    assert trace.status == "stalled" and trace.n_steps == trace.max_steps == 5
+    assert not trace.stopped_early
+
+
+@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
+def test_a_zero_step_stage_is_not_refused_and_the_error_pickles():
+    """A stage of zero steps passes through; an ``UnconvergedStageError`` pickles.
+
+    Truth source: the documented exemption (a zero-step stage runs nothing and is
+    never refused) and the pickle protocol.
+    Tolerance basis: exact-algebra (statuses, the message, bitwise parameters).
+    Fails if: a zero-step stage that requires convergence is refused, or the error
+    cannot be pickled with its stage, trace and result.
+    """
+    init = _toy_init()
+    labels = group_labels(init, _TOY_GROUPS)
+    empty = map_fit(_coupled_quadratic, init, labels, {}, [_scaled_stage(0)])
+    (trace,) = empty.stages
+    assert trace.status == "step_cap" and trace.n_steps == 0
+    np.testing.assert_array_equal(empty.params.a, init.a)
+    with pytest.raises(UnconvergedStageError) as caught:
+        map_fit(_coupled_quadratic, init, labels, {}, [_scaled_stage(3, name="s")])
+    err = caught.value
+    back = pickle.loads(pickle.dumps(err))
+    assert type(back) is UnconvergedStageError and str(back) == str(err)
+    assert back.stage == "s" and back.trace.status == err.trace.status
+    assert len(back.result.stages) == 1
+    for got, want in zip(
+        jax.tree.leaves(back.result.params),
+        jax.tree.leaves(err.result.params),
+        strict=True,
+    ):
+        np.testing.assert_array_equal(got, want)
 
 
 def _two_wells(shallow):

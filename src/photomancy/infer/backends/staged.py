@@ -279,7 +279,8 @@ class MAPStage(eqx.Module):
             ``prepare`` or ``fit``. Excludes ``fit`` on the same stage.
         require_converged: Raise :class:`UnconvergedStageError` at the end of the
             stage unless its status is ``"converged"``. A ``"failed"`` stage is
-            refused whatever this says.
+            refused whatever this says. A stage of zero steps runs nothing, ends
+            ``"step_cap"`` with NaN numbers, and is never refused.
     """
 
     n_steps: int = eqx.field(static=True)
@@ -402,13 +403,15 @@ class StageTrace(eqx.Module):
 
     @property
     def stopped_early(self) -> bool:
-        """Whether the stage's rule was met: ``"converged"``, or ``"stalled"`` unscaled.
+        """Whether the stage's rule ended it before its step cap.
 
-        For a rule with a gradient gate this is ``converged``; for a rule without one
-        it is the loss stall, which is all such a rule asks. Never true when
-        ``failed`` or ``regressed``.
+        True when ``n_steps < max_steps`` and the rule was met: ``"converged"``, or
+        ``"stalled"`` for a rule without a gradient gate (the loss stall, which is all
+        such a rule asks). Never true when ``failed`` or ``regressed``, or for a stage
+        that ran all its steps.
         """
-        return self.converged or (self.status == "stalled" and not self.grad_scaled)
+        met = self.converged or (self.status == "stalled" and not self.grad_scaled)
+        return met and self.n_steps < self.max_steps
 
     @property
     def failed(self) -> bool:
@@ -493,6 +496,19 @@ class UnconvergedStageError(RuntimeError):
         self.stage = stage
         self.trace = trace
         self.result = result
+
+    def __reduce__(self):
+        """Pickle by the message and the keyword-only attributes.
+
+        Returns:
+            The rebuilding function and its arguments.
+        """
+        return (_unconverged, (self.args[0], self.stage, self.trace, self.result))
+
+
+def _unconverged(message, stage, trace, result):
+    """Rebuild a pickled :class:`UnconvergedStageError`."""
+    return UnconvergedStageError(message, stage=stage, trace=trace, result=result)
 
 
 def _trace_numbers(stage, trace):
@@ -1190,7 +1206,8 @@ def map_fit(
         )
         traces.append(trace)
         offset += n_run
-        if status == "failed" or (stage.require_converged and status != "converged"):
+        required = stage.require_converged and stage.n_steps > 0
+        if status == "failed" or (required and status != "converged"):
             raise UnconvergedStageError(
                 _refusal(len(traces) - 1, stage, trace),
                 stage=stage.name,
@@ -1579,16 +1596,16 @@ class MAP(AbstractBackend):
         """
         trace = result.stages[0]
         remaining = self.n_steps - trace.n_steps
-        scale = None
+        scale = reason = None
         if trace.status == "stalled" and remaining > 0:
-            scale, _ = _map_scale(fit, result.params)
+            scale, reason = _map_scale(fit, result.params)
         if scale is None:
-            if self.require_converged and not trace.converged:
+            if self.require_converged and self.n_steps > 0 and not trace.converged:
+                message = _refusal(0, stage, trace)
+                if reason is not None:
+                    message += f" The stage could not be rescaled to restart: {reason}"
                 raise UnconvergedStageError(
-                    _refusal(0, stage, trace),
-                    stage=stage.name,
-                    trace=trace,
-                    result=result,
+                    message, stage=stage.name, trace=trace, result=result
                 )
             return result, False
         again = dataclasses.replace(
