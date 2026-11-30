@@ -71,6 +71,8 @@ from photomancy.infer.widths import (
     CG_RTOL,
     MAX_DECREMENT,
     _correlation_inverse,
+    _polish,
+    _Problem,
     _stationarity,
     _widths,
     stationary_point,
@@ -855,83 +857,6 @@ class _LikelihoodInReal(eqx.Module):
         return _as_wide(self.fit.log_likelihood(x))
 
 
-_BACKTRACKS = 8
-"""Halvings of a Newton step tried before the step is refused."""
-
-
-@eqx.filter_jit
-def _newton(fit, u, scale, n_newton, batch_size):
-    """Newton steps on the likelihood in the support coordinates, where they help.
-
-    A step is taken only where the (scaled) information is positive definite and the
-    step raises the likelihood, so it can neither follow a saddle nor leave the
-    support (the coordinates are unconstrained). A full step that does not raise the
-    likelihood (curvature at the start says little about a point far from the peak) is
-    halved up to ``_BACKTRACKS`` times. A trial that rounds to the same bit pattern as
-    the current vector ends backtracking because smaller updates round there too.
-    A refused step ends polishing because another step at the same point would make
-    the same proposal.
-
-    Args:
-        fit: The fit whose likelihood is maximized.
-        u: Initial entries in the unconstrained coordinates.
-        scale: Per-entry widths used to scale the Newton solve.
-        n_newton: Maximum number of Newton steps.
-        batch_size: Hessian columns per batch, or ``None`` for all at once.
-
-    Returns:
-        The final entries, the number of accepted steps, and the last Hessian in
-        unconstrained coordinates. After a refusal the Hessian is at the final point.
-    """
-    flat, unravel = jax.flatten_util.ravel_pytree(u)
-    width = jax.flatten_util.ravel_pytree(scale)[0]
-    objective = _LikelihoodInReal(fit)
-
-    def negative(theta):
-        return -objective(unravel(theta))
-
-    grad = jax.grad(negative)
-
-    def attempt(theta):
-        info = observed_hessian(negative, theta, batch_size=batch_size)
-        scaled = info * jnp.outer(width, width)
-        ok = jnp.all(jnp.linalg.eigvalsh(scaled) > 0.0)
-        safe = jnp.where(ok, scaled, jnp.eye(theta.size))
-        direction = width * jnp.linalg.solve(safe, width * grad(theta))
-        before = negative(theta)
-        theta_bits = jax.lax.bitcast_convert_type(theta, jnp.uint8)
-
-        def trial(fraction, count):
-            candidate = theta - fraction * direction
-            candidate_bits = jax.lax.bitcast_convert_type(candidate, jnp.uint8)
-            distinct = jnp.any(candidate_bits != theta_bits)
-            value = jax.lax.cond(distinct, negative, lambda _: before, candidate)
-            return fraction, candidate, value, distinct, count
-
-        def halve(carry):
-            fraction, _, _, _, count = carry
-            return trial(0.5 * fraction, count + 1)
-
-        def pending(carry):
-            _, _, value, distinct, count = carry
-            return distinct & (count < _BACKTRACKS) & ~(value < before)
-
-        _, candidate, value, _, _ = jax.lax.while_loop(pending, halve, trial(1.0, 0))
-        moved = ok & (value < before)
-        return jnp.where(moved, candidate, theta), info, ~moved
-
-    def step(carry, _):
-        theta, _, refused = carry
-        carry = jax.lax.cond(refused, lambda _: carry, attempt, theta)
-        return carry, ~carry[2]
-
-    empty = jnp.zeros((flat.size, flat.size), flat.dtype)
-    (theta, info, _), moved = jax.lax.scan(
-        step, (flat, empty, False), None, length=n_newton
-    )
-    return unravel(theta), jnp.sum(moved, dtype=jnp.int32), info
-
-
 def _gradient(fit, x):
     """Gradient of the log likelihood at ``x``, flat in the stored coordinates."""
     flat, unravel = jax.flatten_util.ravel_pytree(x)
@@ -960,11 +885,13 @@ def measure(
     in coordinates scaled by the Fisher information at the start without the prior, and
     stops by the same rule: the loss has stalled and the scaled gradient norm is below
     its tolerance (a fit with a term that has no Fisher root runs unscaled and takes
-    all ``n_steps``). It then polishes with up to ``n_newton`` Newton steps where the
-    information is positive definite and the step (halved up to eight times) raises the
-    likelihood, and returns the last iterate, not the best one. It is for a likelihood
-    summary (a flux and a position per source), not a posterior: a posterior is ``MAP``
-    or a sampler, and neither takes a flag that turns it into this.
+    all ``n_steps``). It then polishes with up to ``n_newton`` Newton steps, the
+    iteration of :func:`photomancy.infer.widths.stationary_point` on the likelihood
+    alone: a step is taken only where the information is positive definite (its
+    correlation-form eigenvalues above 1e-8) and the step (halved up to eight times)
+    raises the likelihood. It returns the last iterate, not the best one. It is for a
+    likelihood summary (a flux and a position per source), not a posterior: a
+    posterior is ``MAP`` or a sampler, and neither takes a flag that turns it into this.
 
     The covariance is the inverse of the observed information
     (:meth:`photomancy.infer.fit.Fit.information` with ``kind="observed"`` and
@@ -1115,13 +1042,19 @@ def measure(
             marginal_over=_marginal_over(fit, joint, conditional_on),
             conditional_on=conditional_on,
         )
-    moved = jnp.asarray(0, jnp.int32)
+    moved = 0
     info = None
+    x, _ = fit.from_real(u)
     if n_newton:
-        unit = jax.tree.map(jnp.ones_like, u)
-        u, moved, last_info = _newton(
-            fit, u, unit if scale is None else scale, n_newton, batch_size
+        # The likelihood alone: every free entry is reported, the held paths are
+        # conditioned on, and no prior is in the objective. The run's own
+        # unconstrained point is kept rather than read back through to_real.
+        problem = _Problem(fit, x, tuple(fit.free), fit.held, "none", "observed")
+        problem, moved, last = _polish(
+            problem.at(u), "dense", n_newton, CG_RTOL, None, batch_size
         )
+        u = problem.u
+        x, _ = fit.from_real(u)
         # Real-support leaves and nonperiodic blocks pass through from_real unchanged.
         identity = type(fit) is Fit and all(
             entry.bounds == "real"
@@ -1129,9 +1062,8 @@ def measure(
             else all(period is None for period in entry.periods)
             for entry in fit.free.values()
         )
-        if identity and int(moved) < n_newton:
-            info = last_info
-    x, _ = fit.from_real(u)
+        if identity and moved < n_newton:
+            info = last.info
     if info is None:
         info = fit.information(
             x,
@@ -1217,7 +1149,7 @@ def measure(
         log_likelihood=likelihood,
         n_steps=jnp.asarray(trace.n_steps, jnp.int32),
         stopped_early=jnp.asarray(trace.stopped_early),
-        n_newton=moved,
+        n_newton=jnp.asarray(moved, jnp.int32),
         assumptions=fit.assumptions,
         marginal_over=_marginal_over(fit, joint, conditional_on),
         conditional_on=conditional_on,
