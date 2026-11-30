@@ -35,7 +35,7 @@ dependencies = [
     "priorities",
     # >=2.1.0: scene states and the disk chart use the same (east, north) sky
     # chart as orbix 3, so an older skyscapes must not install beside photomancy.
-    "skyscapes>=6.0.1",
+    "skyscapes>=7.0.0",
 ]
 
 [project.optional-dependencies]
@@ -85,7 +85,7 @@ test = [
     "physicaloptix>=5.0.0",
     "yippy>=5.0.0",
     # The dispersed-frame seam test observes through the lenslet IFS forward.
-    "coronachrome>=2.0.0",
+    "coronachrome>=3.0.0",
 ]
 # Sampler backends. The Laplace and staged MAP backends need neither.
 # >=1.6: the MCLMC tuner requires logdensity_fn from 1.6 on, and 1.5 does

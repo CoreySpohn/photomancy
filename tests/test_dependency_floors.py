@@ -18,7 +18,7 @@ PYPROJECT = Path(__file__).resolve().parents[1] / "pyproject.toml"
 SKY_FLOORS = {
     # Next releases (not yet on PyPI; see .github/sibling-pins.txt).
     "orbix": Version("7.0.0"),  # sky design and Thiele-Innes block APIs
-    "skyscapes": Version("6.0.1"),  # scene sky frame and local-zodi models
+    "skyscapes": Version("7.0.0"),  # field reads that take the observer
     "coronagraphoto": Version("8.0.0"),  # observatory, exposure and sampling objects
 }
 
@@ -28,7 +28,7 @@ RELEASE_FLOORS = {
     "optixstuff": Version("8.0.0"),  # Observatory, Exposure and SpectralSampling
     "yippy": Version("5.0.0"),  # coronagraph pupil objects
     "physicaloptix": Version("5.0.0"),  # PathCoronagraph tests, test extra only
-    "coronachrome": Version("2.0.0"),  # lenslet IFS forward, test extra only
+    "coronachrome": Version("3.0.0"),  # dispersed observe, test extra only
 }
 
 

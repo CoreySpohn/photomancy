@@ -110,5 +110,5 @@ estimate = measure(held, start, conditional_on=held.held)  # labelled conditiona
 ## Dependency floors
 
 photomancy 3.0 requires `hwoutils>=4.0.0`, `optixstuff>=8.0.0`, `orbix>=7.0.0`,
-`skyscapes>=6.0.1` and `coronagraphoto>=8.0.0`. The test and docs extras require
-`yippy>=5.0.0`, and the test extra requires `physicaloptix>=5.0.0`.
+`skyscapes>=7.0.0` and `coronagraphoto>=8.0.0`. The test and docs extras require
+`yippy>=5.0.0`, and the test extra requires `physicaloptix>=5.0.0` and `coronachrome>=3.0.0`.
