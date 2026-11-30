@@ -52,6 +52,7 @@ from priorities import AbstractDistribution
 from photomancy.infer._precision import _as_wide
 from photomancy.infer._scale import information_scale
 from photomancy.infer.backends.staged import (
+    MAX_DECREMENT,
     STOP_MIN_DELTA,
     STOP_REL_DELTA,
     UnconvergedStageError,
@@ -980,7 +981,7 @@ def measure(
     n_newton: int = 4,
     batch_size: int | None = 1,
     max_bytes: int | None = DEFAULT_MAX_BYTES,
-    max_decrement: float = 1e-3,
+    max_decrement: float = MAX_DECREMENT,
 ) -> LikelihoodEstimate:
     """Maximize a fit's likelihood from ``start`` and take the covariance there.
 

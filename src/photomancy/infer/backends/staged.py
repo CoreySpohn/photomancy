@@ -39,6 +39,7 @@ from photomancy.infer.posterior import Posterior
 
 __all__ = [
     "MAP",
+    "MAX_DECREMENT",
     "UNLABELED",
     "EarlyStopping",
     "MAPInfo",
@@ -54,6 +55,14 @@ __all__ = [
 
 UNLABELED = ""
 """Label of a leaf that belongs to no group (never optimized)."""
+
+MAX_DECREMENT = 1e-3  # tol: statistical, 1e-3 nat, about 0.045 formal widths
+"""Largest log-density gap, in nats, that a converged point may leave unexplained.
+
+``measure`` takes it as the largest Newton decrement of a converged estimate, and a
+staged fit as the most a ``"converged"`` stage may end above the best point it
+reached.
+"""
 
 _GRAD_TOL = 1e-3
 """Scaled gradient norm below which a stalled default :class:`MAP` stage has converged.
@@ -326,11 +335,11 @@ class StageTrace(eqx.Module):
       before its cap (a stalled line search far from the optimum).
     - ``"step_cap"``: the stage ran all its steps without meeting its rule, or has no
       rule.
-    - ``"regressed"``: the stage did not converge and the loss at the returned point
-      is worse than the best loss in the trace by more than the stall tolerance (the
-      larger of ``STOP_MIN_DELTA`` and 1e-10 of the best). The returned point is the
-      last iterate, not the best one. A point the rule certifies is ``"converged"``
-      even if an earlier iterate was lower.
+    - ``"regressed"``: the loss at the returned point is worse than the best loss in
+      the trace by more than the stall tolerance (the larger of ``STOP_MIN_DELTA`` and
+      1e-10 of the best). The returned point is the last iterate, not the best one. A
+      point the rule certifies stays ``"converged"`` when it lies at most
+      ``MAX_DECREMENT`` (1e-3, in objective units) above that best loss.
     - ``"failed"``: the stage met a non-finite loss. A stage with early stopping ends
       at the check that reads it (at most ``check_every`` steps after it); a stage
       without reads its trace once at the end. The parameters returned are the last
@@ -1080,6 +1089,7 @@ def map_fit(
             failed = not np.all(np.isfinite(host["loss"]))
         nan = float("nan")
         final, grad_norm, step_norm, change, regressed = nan, nan, nan, nan, False
+        excess = nan
         if n_run:
             final, grads = final_objective(static_args, dyn)
             grad_norm = _scaled_norm(
@@ -1095,12 +1105,14 @@ def map_fit(
                 best_seen = float(seen.min())
                 tolerance = max(STOP_MIN_DELTA, STOP_REL_DELTA * abs(best_seen))
                 regressed = final > best_seen + tolerance
+                excess = final - best_seen
         if failed:
             status = "failed"
         else:
-            # A point the rule certifies is converged even when an earlier iterate
-            # was lower by more than the stall tolerance: the gradient test at the
-            # returned point already bounds how far it lies below the optimum.
+            # A point the rule certifies stays converged when an earlier iterate was
+            # lower by more than the stall tolerance but by at most MAX_DECREMENT:
+            # such an excess is summation order, while a larger one at a small
+            # gradient marks a saddle or a worse stationary point.
             status = _stage_status(
                 stopping,
                 n_run,
@@ -1110,7 +1122,7 @@ def map_fit(
                 grad_norm,
                 change,
             )
-            if regressed and status != "converged":
+            if regressed and (status != "converged" or excess > MAX_DECREMENT):
                 status = "regressed"
         trace = StageTrace(
             name=stage.name,

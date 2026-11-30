@@ -16,6 +16,7 @@ from priorities import Normal
 
 from photomancy.infer.backends.staged import (
     MAP,
+    MAX_DECREMENT,
     UNLABELED,
     EarlyStopping,
     MAPStage,
@@ -1166,6 +1167,56 @@ def test_a_loss_stall_alone_is_refused_and_an_opted_out_warm_up_is_not():
         [_fixed(10, ("a", "b")), _scaled_stage(60)],
     )
     assert [t.status for t in warmed.stages] == ["step_cap", "converged"]
+
+
+def _two_wells(shallow):
+    """Wells of depth 1 at x = 0 and ``shallow`` at x = 5 (log density, unit widths)."""
+
+    def logdensity(p):
+        x = p["x"]
+        return jnp.exp(-0.5 * x**2) + shallow * jnp.exp(-0.5 * (x - 5.0) ** 2)
+
+    return logdensity
+
+
+@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
+@vv.case("scene-fits", "code-verification", basis="mutation")
+@pytest.mark.parametrize(
+    ("shallow", "status"), [(0.5, "regressed"), (1.0 - 5e-4, "converged")]
+)
+def test_a_certified_point_above_an_earlier_iterate_is_regressed_beyond_the_bound(
+    shallow, status
+):
+    """A stage that converges in a shallower well regresses past ``MAX_DECREMENT``.
+
+    Truth source: closed forms. The start, x = -0.01, lies 5e-5 below the top of the
+    deep well; one SGD step of rate 490 jumps to about 4.89, in the well at 5, and the
+    rate ``1 / shallow`` (the inverse curvature there) settles it, so the stage ends
+    certified (scaled gradient under 1e-6) above its start by about ``1 - shallow -
+    5e-5``: 0.5 for the first well and 4.5e-4 for the second, inside the bound.
+    Tolerance basis: exact-algebra (statuses; the excess is checked against the stall
+    tolerance and the bound so each case means what it says).
+    Fails if: a certified point outranks a regression of any size (a worse stationary
+    point is reported converged), or a sub-bound excess at a certified point is
+    reported regressed.
+    """
+    init = {"x": jnp.asarray(-0.01)}
+    labels = group_labels(init, {"x": lambda p: p["x"]})
+    rate = optax.piecewise_constant_schedule(490.0, {1: 1.0 / (490.0 * shallow)})
+    stopping = EarlyStopping(
+        3, min_delta=1e-12, check_every=1, grad_tol=1e-6, grad_scale={"x": (1.0,)}
+    )
+    trace = map_fit(
+        _two_wells(shallow),
+        init,
+        labels,
+        {"x": optax.sgd(rate)},
+        [_fixed(60, ("x",), early_stopping=stopping)],
+    ).stages[0]
+    excess = float(trace.final_loss) - float(np.min(trace.loss))
+    assert float(trace.grad_norm) < 1e-6 and excess > 1e-7
+    assert (excess > MAX_DECREMENT) == (status == "regressed")
+    assert trace.status == status
 
 
 @pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
