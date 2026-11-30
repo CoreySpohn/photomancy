@@ -139,8 +139,12 @@ free entry. The default stage, which runs in scaled coordinates (see below), sto
 earlier only once it has converged: five consecutive steps (checked every five) fail to
 lower the best objective by more than 1e-7 and the gradient norm in the scaled
 coordinates is below 1e-3, and the stage trace then reports `status == "converged"`. A
-loss stall alone does not stop it. A default stage that reaches `n_steps` first raises
-`UnconvergedStageError`; pass `MAP(require_converged=False)` to take the point anyway.
+loss stall alone does not stop it. A scaled default stage that stalls (its line search
+fails while the scaled gradient is still above 1e-3) is run once more from where it
+stopped, with the scale taken there and the steps that remain; `posterior.info.stages`
+then holds both traces and `posterior.info.restarted` is true. A second stall, or a
+default stage that reaches `n_steps` first, raises `UnconvergedStageError`; pass
+`MAP(require_converged=False)` to take the point anyway.
 The unscaled default stage (`scale=False`, or a fit whose terms have no Fisher root) runs
 all `n_steps` and cannot certify convergence, so it raises at its cap unless
 `require_converged=False`. Explicit `stages` run as written: stopping applies only to a

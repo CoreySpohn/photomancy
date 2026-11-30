@@ -52,6 +52,7 @@ from photomancy.infer import (
     UnconvergedStageError,
     run,
 )
+from photomancy.infer.backends import staged
 from photomancy.infer.backends._flat import draw_template, start_points
 from photomancy.infer.backends.base import AbstractBackend, BackendDraws
 from photomancy.infer.backends.grid import gauss_legendre_rule, midpoint_rule
@@ -744,6 +745,48 @@ def test_map_refuses_a_capped_default_stage_and_measure_does_not():
     est = measure(fit, start, n_steps=2, n_newton=0)
     assert not bool(est.converged) and not bool(est.stopped_early)
     assert int(est.n_steps) == 2
+
+
+@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
+@pytest.mark.medium(reason="three default MAP runs with their scale passes, 8 s cold")
+def test_a_stalled_default_stage_restarts_once_with_a_new_scale(monkeypatch):
+    """A stall of the scaled default stage is rescaled and run again, once.
+
+    Truth source: the badly scaled linear fit, whose scaled default stage converges
+    well inside 200 steps; a stall is forced by reporting a failed curvature
+    condition on chosen line-search reads (a downhill step, so nothing is undone).
+    Tolerance basis: exact-algebra (statuses, step offsets, exceptions).
+    Fails if: a stall of the default stage is refused without the restart, the
+    restart loses the first trace or its step offset, a second stall is accepted, or
+    the refusal of a second stall drops either trace.
+    """
+    fit, start, _ = _badly_scaled_fit()
+    key = jax.random.key(0)
+    real = staged._line_search_failure
+
+    def stall_on(reads):
+        calls = []
+
+        def failure(state):
+            calls.append(1)
+            return "curvature" if len(calls) in reads else real(state)
+
+        monkeypatch.setattr(staged, "_line_search_failure", failure)
+
+    stall_on({3})
+    post = run(fit, MAP(init=start), key)
+    first, second = post.info.stages
+    assert (first.status, first.n_steps) == ("stalled", 3)
+    assert second.status == "converged" and second.start == 3
+    assert second.max_steps == 200 - 3
+    assert post.info.restarted and post.info.converged
+
+    stall_on({3, 4})
+    with pytest.raises(UnconvergedStageError, match="'stalled'") as caught:
+        run(fit, MAP(init=start), key)
+    err = caught.value
+    assert [t.status for t in err.result.stages] == ["stalled", "stalled"]
+    assert err.trace is err.result.stages[1] and err.trace.start == 3
 
 
 @pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")

@@ -19,6 +19,7 @@ leaves only), so a group's state is exactly what ``optax.multi_transform`` would
 hold for it, and a stage that does not free a group can leave its state alone.
 """
 
+import dataclasses
 import warnings
 from collections.abc import Callable
 from typing import Any
@@ -1302,15 +1303,23 @@ class MAPInfo(eqx.Module):
         stages: One :class:`StageTrace` per stage, in order.
         scale_fallback_reason: Precision diagnostic naming the forward leaf that
             prevented Fisher scaling, or ``None`` if no precision fallback occurred.
+        restarted: Whether the scaled default stage stalled and was run once more
+            from where it ended, with the information scale taken there.
     """
 
     stages: tuple[StageTrace, ...]
     scale_fallback_reason: str | None = eqx.field(static=True, default=None)
+    restarted: bool = eqx.field(static=True, default=False)
 
     @property
     def converged(self) -> bool:
-        """Whether every stage ended ``"converged"``."""
-        return all(trace.converged for trace in self.stages)
+        """Whether every stage ended ``"converged"``.
+
+        After a restart of the default stage the stalled first trace is superseded by
+        the second and is not counted.
+        """
+        stages = self.stages[1:] if self.restarted else self.stages
+        return all(trace.converged for trace in stages)
 
 
 def _init_leaves(init):
@@ -1347,8 +1356,13 @@ class MAP(AbstractBackend):
     than 1e-7 **and** the gradient norm in the scaled coordinates is below
     1e-3 (a Newton decrement near 5e-7 nat); the stage then ends ``"converged"``. A
     loss stall alone does not stop it, because L-BFGS in badly scaled coordinates
-    stalls and then speeds up. A stage that reaches ``n_steps`` without converging
-    raises :class:`UnconvergedStageError` unless ``require_converged=False``. A fit
+    stalls and then speeds up. A scaled stage that ends ``"stalled"`` (its line search
+    failed with the scaled gradient still above 1e-3, which a scale taken far from the
+    optimum can cause) is run once more from where it ended, with the information
+    scale taken there and the steps that remain; ``info.stages`` then holds both
+    traces and ``info.restarted`` is true. A second stall, or a stage that reaches
+    ``n_steps`` without converging, raises :class:`UnconvergedStageError` unless
+    ``require_converged=False``. A fit
     with a term that lacks a Fisher root runs unscaled, as does one with
     ``scale=False``. A float32 forward owner also runs unscaled, with a warning
     naming the leaf and the reason recorded in ``info.scale_fallback_reason``.
@@ -1453,18 +1467,12 @@ class MAP(AbstractBackend):
                 ),
             )
         stages = tuple(_real_stage(stage, fit) for stage in stages)
+        restartable = self.stages is None and unscaled is None
+        if restartable:
+            # the refusal is decided below, after a stalled stage has had its restart
+            stages = (dataclasses.replace(stages[0], require_converged=False),)
         try:
-            result = map_fit(
-                _RealLogProb(fit),
-                start,
-                labels,
-                {} if transforms is None else transforms,
-                stages,
-                freeze=self.freeze,
-                metrics=self.metrics,
-                callback=self.callback,
-                callback_every=self.callback_every,
-            )
+            result = self._map_fit(fit, start, labels, transforms, stages, 0)
         except UnconvergedStageError as err:
             if unscaled is None or err.trace.status != "step_cap":
                 raise
@@ -1478,6 +1486,9 @@ class MAP(AbstractBackend):
                 trace=err.trace,
                 result=err.result,
             ) from err
+        restarted = False
+        if restartable:
+            result, restarted = self._finish_default(fit, labels, stages[0], result)
         x, _ = fit.from_real(result.params)
         return BackendDraws(
             samples=jax.tree.map(lambda a: jnp.asarray(a)[None], x),
@@ -1485,7 +1496,90 @@ class MAP(AbstractBackend):
             log_evidence=jnp.asarray(jnp.nan),
             log_evidence_se=jnp.asarray(jnp.nan),
             info=MAPInfo(
-                stages=result.stages, scale_fallback_reason=scale_fallback_reason
+                stages=result.stages,
+                scale_fallback_reason=scale_fallback_reason,
+                restarted=restarted,
             ),
             kind="monte_carlo",
         )
+
+    def _map_fit(self, fit, init, labels, transforms, stages, first_step):
+        """:func:`map_fit` of the run objective, numbering steps from ``first_step``."""
+        callback, every = self.callback, self.callback_every
+        if first_step and callback is not None:
+            user_callback, user_every = callback, every
+
+            def callback(record):
+                shifted = dataclasses.replace(record, step=record.step + first_step)
+                user_callback(shifted)
+
+            if callable(user_every):
+
+                def every(step):
+                    return user_every(step + first_step)
+
+            else:
+
+                def every(step):
+                    return (step + first_step) % int(user_every) == 0
+
+        return map_fit(
+            _RealLogProb(fit),
+            init,
+            labels,
+            {} if transforms is None else transforms,
+            stages,
+            freeze=self.freeze,
+            metrics=self.metrics,
+            callback=callback,
+            callback_every=every,
+        )
+
+    def _finish_default(self, fit, labels, stage, result):
+        """Restart a stalled scaled default stage once, then apply the refusal.
+
+        Returns:
+            ``(result, restarted)``: the result with one trace, or two after a
+            restart.
+
+        Raises:
+            UnconvergedStageError: When the run does not converge and requires it.
+        """
+        trace = result.stages[0]
+        remaining = self.n_steps - trace.n_steps
+        scale = None
+        if trace.status == "stalled" and remaining > 0:
+            scale, _ = _map_scale(fit, result.params)
+        if scale is None:
+            if self.require_converged and not trace.converged:
+                raise UnconvergedStageError(
+                    _refusal(0, stage, trace),
+                    stage=stage.name,
+                    trace=trace,
+                    result=result,
+                )
+            return result, False
+        again = dataclasses.replace(
+            default_stage(remaining, optax.lbfgs(), scale, self.require_converged),
+            name="lbfgs_rescaled",
+        )
+
+        def joined(part):
+            later = dataclasses.replace(part.stages[0], start=trace.n_steps)
+            return MAPResult(
+                params=part.params, stages=(trace, later), opt_states=part.opt_states
+            )
+
+        try:
+            second = self._map_fit(
+                fit, result.params, labels, None, (again,), trace.n_steps
+            )
+        except UnconvergedStageError as err:
+            both = joined(err.result)
+            raise UnconvergedStageError(
+                _refusal(1, again, both.stages[1]),
+                stage=err.stage,
+                trace=both.stages[1],
+                result=both,
+            ) from err
+        return joined(second), True
