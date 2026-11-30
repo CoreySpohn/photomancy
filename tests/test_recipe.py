@@ -920,13 +920,23 @@ def test_nuts_with_the_real_priors_from_dispersed_starts_mixes(recipe):
     admitted parameters, from 4 chains of 200 warmup and 200 draws. The chains start at
     draws of ``N(estimate, 4 cov)`` (twice the formal width in each coordinate), so
     agreement is the sampler's and not the shared start's. Tolerance basis: monte-carlo,
-    split ``rhat`` below 1.05 and the effective size above 100 of the 800 draws for the
-    position, and the posterior mean of the flux scale within 4 posterior standard
-    deviations of the injection (the prior is a wide log-normal); one seeded run. The
-    flux scale mixes slowest and its diagnostics swing with the start: across six start
-    draws (keys 7 to 12, and key 7 from an estimate 1e-9 away) its split ``rhat`` ran
-    1.01 to 1.06 and its effective size 69 to 126 (the position 0.997 to 1.006 and
-    above 680), so its bounds are ``rhat`` below 1.1 and an effective size above 50.
+    from the draw count; one seeded run. Split ``rhat`` is taken over 8 half chains of
+    100 draws. The position mixes fast (effective size above 680 of the 800 draws), so
+    each half chain holds about 85 effective draws, a correct sampler's split ``rhat``
+    is near ``sqrt(1 + 1/85)``, about 1.006, and its bounds are ``rhat`` below 1.05 and
+    an effective size above 100. The flux scale mixes slowest: at an effective size
+    near 100 in total each half chain holds about 12 effective draws, so a correct
+    sampler's split ``rhat`` is near ``sqrt(1 + 1/12)``, about 1.04, with a scatter of
+    the same order as its excess over 1; a bound of 1.05 lies inside that
+    distribution and would reject a correct sampler often. Its bounds are ``rhat``
+    below 1.1, which a chain stuck in another mode or chains a posterior width apart
+    still exceed (they give ``rhat`` well above 1.2), and an effective size above 50,
+    half the expected 100 and far above the few effective draws of a stuck chain. Seven
+    runs agree with this arithmetic (start keys 7 to 12, and key 7 from an estimate
+    1e-9 away): the flux ``rhat`` ran 1.01 to 1.06 and its effective size 69 to 126,
+    the position 0.997 to 1.006 and above 680. The posterior mean of the flux scale
+    must lie within 4 posterior standard deviations of the injection (the prior is a
+    wide log-normal).
     Fails if the chains do not agree, mix too slowly to be useful, or the posterior does
     not cover the truth.
     """
