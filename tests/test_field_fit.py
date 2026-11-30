@@ -12,6 +12,7 @@ from image_scene import (
     make_sampling,
     make_scene,
 )
+from orbix.observatory import GeocentricObserver
 from priorities import LogUniform, Normal
 from skyscapes.scene import FieldSources, FlatStar
 
@@ -58,7 +59,9 @@ def test_an_image_fit_frees_a_field_source_offset_and_flux():
     scaled flux.
     """
     scene = _scene_with_field()
-    observatory = make_observatory(make_detector("poisson"))
+    observatory = make_observatory(
+        make_detector("poisson"), observer=GeocentricObserver()
+    )
     exposure = make_exposure()
     sampling = make_sampling(observatory, exposure, scene)
     model = ImageModel((scene,), observatory, (), (sampling,))

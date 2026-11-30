@@ -149,12 +149,15 @@ def make_detector(kind="poisson", **kwargs):
     return ConstantVarianceDetector(kwargs.get("variance_e2", 1.0), **common)
 
 
-def make_observatory(detector, names=("imager",), *, coronagraph=None, **fields):
+def make_observatory(
+    detector, names=("imager",), *, coronagraph=None, observer=None, **fields
+):
     """40 m2 collecting area and 0.4 shared throughput on one telescope.
 
     Each name is a configuration with ``detector`` and ``coronagraph``, the analytic
     one unless given; ``fields`` (a speckle field, say) go to every configuration.
-    ``detector`` may be a tuple with one detector per name.
+    ``detector`` may be a tuple with one detector per name. ``observer`` is the
+    observatory's trajectory, which a scene with field sources needs.
     """
     detectors = detector if isinstance(detector, tuple) else (detector,) * len(names)
     telescope = Telescope(
@@ -174,6 +177,7 @@ def make_observatory(detector, names=("imager",), *, coronagraph=None, **fields)
             )
             for name, detector in zip(names, detectors, strict=True)
         ),
+        observer,
     )
 
 
