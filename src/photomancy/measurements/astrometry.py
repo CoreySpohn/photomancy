@@ -592,9 +592,10 @@ class FieldAstrometryTerm(AbstractTerm):
     offset of each field source from the host star, which carries the host proper
     motion and parallax, the source's own motion and the star's reflex. The parallax
     is measured from the facility that took the rows, so the observer belongs to the
-    measurement: a fit that also has image terms passes the observatory's
-    ``observer``, the same object, and ``Fit`` refuses another one
-    (:meth:`~photomancy.infer.fit.AbstractTerm.observers`). Each data row names a
+    measurement: a record taken with the fit's own telescope takes that
+    observatory's ``observer``, the same object; a record from another facility
+    states its own, and each term applies the parallax of its own observer. Each
+    data row names a
     slot of the scene's ``FieldSources`` in its ``slot`` entry; it is the same
     bivariate Gaussian as :class:`RelativeAstrometryTerm`, so a bound planet and a
     background object are scored by one kernel on the same records. Data ``time_d`` is
@@ -619,6 +620,7 @@ class FieldAstrometryTerm(AbstractTerm):
         forward_fields: Empty tuple because the term differentiates no stored fields.
         reads: Model paths a held build cached. Empty: the term reads the model
             directly.
+        own_vantage: True: the rows state their own observer.
     """
 
     data: FieldAstrometryData
@@ -626,6 +628,7 @@ class FieldAstrometryTerm(AbstractTerm):
     scene_path: str = eqx.field(static=True, default="")
     forward_fields = ()
     reads: ClassVar[tuple[str, ...]] = ()
+    own_vantage: ClassVar[bool] = True
 
     def __check_init__(self):
         """Require field-source rows, which name a slot, and an observer."""

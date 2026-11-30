@@ -27,7 +27,6 @@ from orbix.system import SkyPositionBlock
 from priorities import AbstractDistribution, Normal
 
 from photomancy.infer import Fit, Laplace, run
-from photomancy.infer.fit import _require_one_observer
 from photomancy.infer.posterior import Posterior
 
 __all__ = ["BoundBackgroundResult", "FieldSourceBlock", "bound_vs_background"]
@@ -438,12 +437,18 @@ def _laplace_evidence(posterior):
 
 
 def _require_observer(observer, terms, model, epoch, time_d) -> None:
-    """Refuse an observer the terms contradict or whose span misses ``time_d``.
+    """Refuse an observer the image terms contradict or whose span misses ``time_d``.
+
+    The candidate position was measured in the images, so ``observer`` must equal
+    the observer of every term that renders through the model's observatory (and so
+    those terms agree with each other). A record term (``own_vantage``) may state
+    another; it is scored from its own vantage. Observers are compared by value
+    (``eqx.tree_equal``) on the host, and not at all when one has a traced leaf.
 
     Raises:
         TypeError: ``observer`` is not an ``orbix.observatory.AbstractObserver``.
-        ValueError: A term states another observer, or ``time_d`` lies outside the
-            observer's trajectory.
+        ValueError: An image term states another observer, or ``time_d`` lies
+            outside the observer's trajectory.
     """
     if not isinstance(observer, AbstractObserver):
         raise TypeError(
@@ -451,7 +456,20 @@ def _require_observer(observer, terms, model, epoch, time_d) -> None:
             "seen from, an orbix.observatory.AbstractObserver (for example "
             f"L2HaloObserver.from_default()); got {type(observer).__name__}"
         )
-    _require_one_observer(terms, model, "bound_vs_background", observer)
+    stated = [("the observer argument", observer)]
+    for i, term in enumerate(terms):
+        if not term.own_vantage:
+            name = f"terms[{i}] ({type(term).__name__})"
+            stated.extend((name, found) for found in term.observers(model))
+    leaves = jax.tree.leaves([found for _, found in stated])
+    if not any(is_traced(leaf) for leaf in leaves):
+        for name, found in stated[1:]:
+            if not bool(eqx.tree_equal(observer, found)):
+                raise ValueError(
+                    f"bound_vs_background: observer differs between the observer "
+                    f"argument and {name}; the candidate position is seen from the "
+                    "image terms' observer, so pass that one"
+                )
     observer.require_covers(epoch, time_d, "bound_vs_background: the candidate time")
 
 
@@ -819,8 +837,10 @@ def bound_vs_background(
             wavelengths of a tabulated planet model.
         observer: Trajectory of the telescope the candidate position was seen
             from (``orbix.observatory.AbstractObserver``), the observer of the
-            terms; it sets the parallax that maps the candidate to the stored
-            offset of the background slot.
+            image terms; it sets the parallax that maps the candidate to the stored
+            offset of the background slot. An astrometric record taken with the
+            same telescope takes that observatory's observer; a record from
+            another facility states its own.
         time_d: Epoch of the candidate position, days from the scene epoch.
         planet_group: Group of ``scene.planets`` holding the candidate planet.
         planet_row: Jacobi row of the candidate in the bound model.
@@ -837,9 +857,9 @@ def bound_vs_background(
     Raises:
         TypeError: ``observer`` is not an ``orbix.observatory.AbstractObserver``.
         ValueError: ``reference_nm`` lies outside a tabulated planet model's
-            wavelengths, the planet shows no light there at ``time_d``, a term
-            states another observer than ``observer``, or ``time_d`` lies outside
-            the observer's trajectory.
+            wavelengths, the planet shows no light there at ``time_d``, an image
+            term states another observer than ``observer``, or ``time_d`` lies
+            outside the observer's trajectory.
     """
     _require_observer(
         observer,
