@@ -124,4 +124,5 @@ def test_plot_eig_total_really_is_the_sum_of_the_parts():
     _, result_dict = _result()
     total = np.asarray(result_dict.total)
     parts = np.asarray(result_dict.alias) + np.asarray(result_dict.geometric)
-    np.testing.assert_allclose(total, parts, rtol=1e-12)
+    rtol = max(1e-12, 16 * np.finfo(total.dtype).eps)
+    np.testing.assert_allclose(total, parts, rtol=rtol)

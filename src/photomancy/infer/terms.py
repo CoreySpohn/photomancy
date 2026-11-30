@@ -33,8 +33,8 @@ def _wide_leaf(x):
 
 def _score_prediction(likelihood, predicted):
     require_float64("ForwardTerm log likelihood")
-    # The built-in densities widen their covariance and normalization together.
-    # Custom scorers receive wide data as well as a wide prediction.
+    # The built-in densities widen their stored observations at use and require
+    # float64 factors. Custom scorers receive wide data as well as a wide prediction.
     likelihood = jax.tree.map(
         _wide_leaf,
         likelihood,

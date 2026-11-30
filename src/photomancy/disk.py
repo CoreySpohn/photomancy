@@ -14,6 +14,7 @@ from typing import ClassVar
 import equinox as eqx
 import jax.numpy as jnp
 from hwoutils.constants import deg2rad, rad2deg
+from hwoutils.leaves import as_float_leaf
 from orbix.system import IsotropicInclination
 from priorities import (
     AbstractDistribution,
@@ -67,8 +68,8 @@ class _RadianceForward(eqx.Module):
         grid: The sky ``PixelGrid`` (arcsec) the radiance is sampled on.
     """
 
-    wavelength_nm: jnp.ndarray
-    time_d: jnp.ndarray
+    wavelength_nm: jnp.ndarray = eqx.field(converter=as_float_leaf)
+    time_d: jnp.ndarray = eqx.field(converter=as_float_leaf)
     grid: object
 
     def __call__(self, system):

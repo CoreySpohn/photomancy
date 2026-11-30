@@ -78,9 +78,9 @@ class RadialVelocityData(eqx.Module):
         rv_reference: Host reference velocities, one per instrument (m/s).
     """
 
-    time_d: jnp.ndarray
-    rv_offset: jnp.ndarray
-    rv_err: jnp.ndarray
+    time_d: jnp.ndarray = eqx.field(converter=as_float_leaf)
+    rv_offset: jnp.ndarray = eqx.field(converter=as_float_leaf)
+    rv_err: jnp.ndarray = eqx.field(converter=as_float_leaf)
     inst_ids: jnp.ndarray
     valid: jnp.ndarray
     instruments: tuple[str, ...] = eqx.field(static=True)

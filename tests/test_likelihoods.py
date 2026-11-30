@@ -8,7 +8,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from hwoutils.leaves import canonical
+from hwoutils.leaves import canonical, check_tree
 from hwoutils.numerics import roundoff
 from hwoutils.precision import PrecisionError
 from hwoutils.testing import assert_precision_closed, precision_pair, ulps
@@ -344,6 +344,9 @@ def test_low_rank_dense_density_and_conditional_mean(storage, monkeypatch):
         like = canonical(like, precision="float32")
         dtype = np.float32
     assert like.data.dtype == like.sigma.dtype == like.U.dtype == dtype
+    # The factors are float64 unless an explicit precision narrowed them.
+    factor_dtype = np.float32 if storage == "wide_to_narrow" else np.float64
+    assert like.whitened.dtype == like.cholesky.dtype == factor_dtype
     data, sigma, basis = (x.astype(dtype) for x in (data, sigma, basis))
 
     def refactor(*args, **kwargs):
@@ -358,11 +361,15 @@ def test_low_rank_dense_density_and_conditional_mean(storage, monkeypatch):
         data[mask], mean=predicted[mask], cov=cov
     )
     masked_prediction = jnp.asarray(np.where(mask, predicted, np.nan))
-    with jax.debug_nans(True):
-        np.testing.assert_allclose(like(masked_prediction), expected, rtol=1e-12)
+    if storage == "wide_to_narrow":
+        with pytest.raises(PrecisionError, match="canonical"):
+            like(masked_prediction)
+    else:
+        with jax.debug_nans(True):
+            np.testing.assert_allclose(like(masked_prediction), expected, rtol=1e-12)
     solved = np.linalg.solve(cov, data[mask] - predicted[mask])
-    # The inverse and conditional mean use the data precision.
-    tolerance = 8 * np.finfo(dtype).eps * np.linalg.cond(cov)
+    # The inverse and conditional mean compute at the precision of the factors.
+    tolerance = 8 * np.finfo(factor_dtype).eps * np.linalg.cond(cov)
     np.testing.assert_allclose(
         like.solve(data - predicted)[mask], solved, rtol=tolerance
     )
@@ -376,10 +383,20 @@ def test_low_rank_dense_density_and_conditional_mean(storage, monkeypatch):
 @pytest.mark.float64_only(reason="inference normalization requires float64")
 @pytest.mark.parametrize("narrow_copy", [False, True])
 def test_masked_normalization_is_prepared_from_stored_noise(monkeypatch, narrow_copy):
-    """A Gaussian scored at its mean equals the sum of its log normalizers."""
+    """A Gaussian scored at its mean equals the sum of its log normalizers.
+
+    Float32 observations keep their storage beside a float64 normalization, and
+    the tree holds one working precision. An explicitly narrowed copy is float32
+    throughout, its normalization the float64 build rounded once, and its log
+    density refuses.
+    Truth source: scipy.stats normal log densities of the float32-rounded noise.
+    Tolerance basis: 4 float64 ULPs of the summed normalization; the narrowed
+    normalization is compared bitwise with one rounding of the float64 build.
+    """
     data, sigma, _, mask = _problem()
     if narrow_copy:
-        like = canonical(gaussian_loglike(data, sigma, mask), precision="float32")
+        wide = gaussian_loglike(data, sigma, mask)
+        like = canonical(wide, precision="float32")
     else:
         like = gaussian_loglike(data.astype(np.float32), sigma.astype(np.float32), mask)
     noise = sigma[mask].astype(np.float32).astype(np.float64)
@@ -390,6 +407,16 @@ def test_masked_normalization_is_prepared_from_stored_noise(monkeypatch, narrow_
 
     monkeypatch.setattr(jnp, "log", unexpected_log)
     assert like.data.dtype == like.sigma.dtype == np.float32
+    if narrow_copy:
+        leaves = jax.tree.leaves(like)
+        floats = {x.dtype for x in leaves if jnp.issubdtype(x.dtype, jnp.inexact)}
+        assert floats == {np.dtype(np.float32)}
+        assert like.log_norm == np.float32(wide.log_norm)
+        with pytest.raises(PrecisionError, match="canonical"):
+            like(like.data)
+        return
+    assert check_tree(like) == ()
+    assert like.log_norm.dtype == np.float64
     np.testing.assert_array_max_ulp(like(like.data), expected, maxulp=4)
 
 
@@ -548,9 +575,12 @@ def test_log_density_refuses_in_float32(name):
 
 @pytest.mark.float64_only(reason="precision_pair and jaxpr audit require x64")
 @pytest.mark.parametrize("low_rank", [False, True])
-def test_detection_score_uses_the_observation_precision(low_rank):
-    """A two-pixel Gaussian objective follows its observations inside an x64 process.
+def test_detection_score_uses_the_precision_of_the_factors(low_rank):
+    """A two-pixel Gaussian objective follows its factors inside an x64 process.
 
+    Float32 observations in a float64 process give float64 factors, so the
+    density and the detection objective are float64. One explicit cast narrows
+    the likelihood for a float32 detection program, which stays float32.
     The unit basis changes one diagonal variance from one to two. Allow 16
     rounded operations along the longer rank-one path: whitening, two triangular
     divisions, prediction of the nuisance amplitude, two squared residuals,
@@ -575,15 +605,41 @@ def test_detection_score_uses_the_observation_precision(low_rank):
     density = narrow(offset)
     assert density.dtype == jnp.float64
     np.testing.assert_array_max_ulp(density, expected, maxulp=4)
-    assert narrow.detection_score(prediction).dtype == np.float32
+    assert narrow.detection_score(prediction).dtype == np.float64
+    narrowed = canonical(narrow, precision="float32")
+    assert narrowed.detection_score(prediction).dtype == np.float32
     assert_precision_closed(
-        lambda obj, x: obj.detection_score(x), narrow, prediction.astype(jnp.float32)
+        lambda obj, x: obj.detection_score(x),
+        narrowed,
+        prediction.astype(jnp.float32),
     )
     precision_pair(
-        lambda x, y: build(x).detection_score(y),
+        lambda x, y: canonical(build(x), precision=x.dtype).detection_score(y),
         (data, prediction),
         bound=float(ulps(16, np.float32(1))),
     )
+
+
+@pytest.mark.float64_only(reason="Fit requires float64")
+def test_fit_keeps_term_factors_at_their_built_precision():
+    """A Fit stores its terms as given, so no cast reaches a likelihood's factors.
+
+    Truth source: the dtypes and bytes of the likelihoods placed in the terms.
+    Tolerance basis: exact identity of dtypes and bitwise equality of factors.
+    Fails if: Fit canonicalizes its terms, widening a narrowed copy's factors or
+    narrowing the float64 factors of float32 observations.
+    """
+    data = jnp.array([1.7, -0.9], jnp.float32)
+    built = gaussian_loglike(data, jnp.float32(1))
+    narrowed = canonical(built, precision="float32")
+    terms = (ForwardTerm(_Mu(), built), ForwardTerm(_Mu(), narrowed))
+    fit = Fit(_ToyScene(jnp.zeros(2)), {"mu": Normal(0.0, 1.0)}, terms)
+    for term, given in zip(fit.terms, (built, narrowed), strict=True):
+        assert term.likelihood.data.dtype == np.float32
+        assert term.likelihood.log_norm.dtype == given.log_norm.dtype
+        assert term.likelihood.log_norm.tobytes() == given.log_norm.tobytes()
+    assert fit.terms[0].likelihood.log_norm.dtype == np.float64
+    assert fit.terms[1].likelihood.log_norm.dtype == np.float32
 
 
 @pytest.mark.float64_only(reason="MAP uses float64 coordinates and log densities")

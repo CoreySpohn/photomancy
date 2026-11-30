@@ -9,6 +9,7 @@ from typing import ClassVar, Self
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from hwoutils.leaves import as_float_leaf
 from hwoutils.model_paths import resolve
 from hwoutils.precision import require_float64
 
@@ -38,11 +39,11 @@ class ProperMotionAnomalyData(eqx.Module):
         n_epochs: Epochs sampled per mission window (static). Default 25.
     """
 
-    t_hip: jnp.ndarray
-    t_gaia: jnp.ndarray
-    gaia_window: jnp.ndarray
-    pm_anomaly: jnp.ndarray
-    pm_anomaly_cov: jnp.ndarray
+    t_hip: jnp.ndarray = eqx.field(converter=as_float_leaf)
+    t_gaia: jnp.ndarray = eqx.field(converter=as_float_leaf)
+    gaia_window: jnp.ndarray = eqx.field(converter=as_float_leaf)
+    pm_anomaly: jnp.ndarray = eqx.field(converter=as_float_leaf)
+    pm_anomaly_cov: jnp.ndarray = eqx.field(converter=as_float_leaf)
     valid: jnp.ndarray
     n_epochs: int = eqx.field(static=True, default=25)
 
@@ -148,7 +149,11 @@ class ProperMotionAnomalyTerm(AbstractTerm):
             t_gaia=jnp.where(valid, self.data.t_gaia, 1.0),
             gaia_window=jnp.where(valid, self.data.gaia_window, 1.0),
             pm_anomaly=jnp.where(valid, self.data.pm_anomaly, 0.0),
-            pm_anomaly_cov=jnp.where(valid, self.data.pm_anomaly_cov, jnp.eye(2)),
+            pm_anomaly_cov=jnp.where(
+                valid,
+                self.data.pm_anomaly_cov,
+                jnp.eye(2, dtype=self.data.pm_anomaly_cov.dtype),
+            ),
             valid=valid,
             n_epochs=self.data.n_epochs,
         )

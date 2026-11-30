@@ -398,11 +398,11 @@ class LeafProposal(eqx.Module):
     """
 
     path: str = eqx.field(static=True)
-    mean: jax.Array
-    sd: jax.Array
-    log_pi: jax.Array
-    low: jax.Array
-    high: jax.Array
+    mean: jax.Array = eqx.field(converter=as_float_leaf)
+    sd: jax.Array = eqx.field(converter=as_float_leaf)
+    log_pi: jax.Array = eqx.field(converter=as_float_leaf)
+    low: jax.Array = eqx.field(converter=as_float_leaf)
+    high: jax.Array = eqx.field(converter=as_float_leaf)
 
     def sample(self, key, low, high, *, widen, uniform):
         """One draw of ``ln(leaf)`` from the widened record: ``(ln_leaf, log_q)``.
@@ -875,7 +875,9 @@ class Fit(eqx.Module):
             are kept as they are. A held path keeps its value here.
         free: Path to leaf law (a ``priorities`` distribution over the whole leaf) or
             to a block (keyed by the path it owns). Keys are static.
-        terms: Data terms, each a normalized log likelihood.
+        terms: Data terms, each a normalized log likelihood. Stored as given and
+            never canonicalized: a cast would turn the once-rounded factors of a
+            narrowed likelihood into float64 arrays with float32 accuracy.
     """
 
     model: eqx.Module

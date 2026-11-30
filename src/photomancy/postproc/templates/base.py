@@ -4,6 +4,7 @@ import abc
 
 import equinox as eqx
 import jax.numpy as jnp
+from hwoutils.leaves import as_float_leaf
 
 
 class AbstractTemplateProvider(eqx.Module):
@@ -55,7 +56,7 @@ class ArrayTemplateProvider(AbstractTemplateProvider):
         Args:
             stamp: (K, K) template stamp.
         """
-        stamp = jnp.asarray(stamp)
+        stamp = as_float_leaf(stamp)
         if stamp.ndim != 2 or stamp.shape[0] != stamp.shape[1]:
             raise ValueError(f"stamp must be square 2D; got shape {stamp.shape}")
         self.stamp = stamp

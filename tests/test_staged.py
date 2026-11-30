@@ -10,7 +10,7 @@ import numpy as np
 import optax
 import pytest
 from hwoutils import PrecisionError
-from hwoutils.leaves import check_tree
+from hwoutils.leaves import as_float_leaf, check_tree
 from hwoutils.testing import ulps
 from priorities import Normal
 
@@ -734,7 +734,7 @@ class _Bowl(eqx.Module):
 class _BowlTerm(AbstractTerm):
     """Log likelihood ``-0.5 |x - target|^2``; the prediction is ``x``."""
 
-    target: jax.Array
+    target: jax.Array = eqx.field(converter=as_float_leaf)
     reads: ClassVar[tuple[str, ...]] = ()
 
     def __call__(self, model):

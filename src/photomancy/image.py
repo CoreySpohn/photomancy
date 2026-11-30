@@ -74,7 +74,7 @@ import numpy as np
 from coronagraphoto import expected, planet_source_support
 from coronagraphoto.simulation import _band_ids
 from hwoutils.epoch import Epoch
-from hwoutils.leaves import is_traced
+from hwoutils.leaves import as_float_leaf, is_traced
 from hwoutils.model_paths import canonical_path, join, resolve
 from hwoutils.precision import require_float64
 from hwoutils.provenance import bind_reads
@@ -691,7 +691,7 @@ class _ImageScore(eqx.Module):
         static_beyond_speckle: Whether the beyond-speckle set is static.
     """
 
-    observed_e: jax.Array
+    observed_e: jax.Array = eqx.field(converter=as_float_leaf)
     mask: jax.Array
     detector: eqx.Module
     plan: eqx.Module

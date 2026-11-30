@@ -3,6 +3,7 @@
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from hwoutils.leaves import as_float_leaf
 
 from photomancy.postproc.core.detection.base import AbstractFilter, AbstractSampler
 from photomancy.postproc.core.geometry import (
@@ -26,8 +27,8 @@ class ApertureSampler(AbstractSampler):
         max_apertures: Static size of the sample buffer.
     """
 
-    fwhm: float
-    exclusion_buffer: float
+    fwhm: jax.Array = eqx.field(converter=as_float_leaf)
+    exclusion_buffer: jax.Array = eqx.field(converter=as_float_leaf)
     max_apertures: int = eqx.field(static=True)
 
     def __init__(
@@ -132,9 +133,9 @@ class AnnulusSampler(AbstractSampler):
             automatic bound.
     """
 
-    fwhm: float
-    annulus_inner: float
-    annulus_outer: float
+    fwhm: jax.Array = eqx.field(converter=as_float_leaf)
+    annulus_inner: jax.Array = eqx.field(converter=as_float_leaf)
+    annulus_outer: jax.Array = eqx.field(converter=as_float_leaf)
 
     def __init__(
         self,

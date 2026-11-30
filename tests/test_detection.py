@@ -9,9 +9,10 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import toy_coronagraph as toy
+from hwoutils.leaves import canonical
 from hwoutils.memory import MemoryLimit
 from hwoutils.precision import PrecisionError
-from hwoutils.testing import precision_pair, ulps
+from hwoutils.testing import assert_precision_closed, precision_pair, ulps
 from image_scene import (
     make_detector,
     make_exposure,
@@ -576,6 +577,45 @@ def test_batched_map_equals_the_unbatched_map():
             rtol=0,
             atol=floor,
         )
+
+
+@pytest.mark.float64_only(reason="a float64 likelihood beside float32 predictions")
+@vv.case("scene-fits", "code-verification", basis="floating-point")
+def test_float32_predictions_narrow_a_float64_likelihood_once():
+    """Float32 base and template profile a float64-factor likelihood in float32.
+
+    Truth source: the same map and profile from the likelihood narrowed by hand
+    with ``canonical(likelihood, precision="float32")``.
+    Tolerance basis: bitwise equality, since both run one float32 program on the
+    same once-rounded factors; the traced program holds no float64 value.
+    Fails if: the map scores in float64, or narrows the likelihood inside the trace.
+    """
+    data, base, template, sigma = _problem(n=20)
+    like = gaussian_loglike(data.astype(np.float32), sigma.astype(np.float32))
+    narrowed = canonical(like, precision="float32")
+    base, template = (jnp.asarray(v, jnp.float32) for v in (base, template))
+    positions = jnp.asarray([1.0, 2.0], jnp.float32)
+
+    def scaled(x):
+        return x * template
+
+    def run(likelihood, b):
+        return likelihood_ratio_map(((likelihood, b, scaled),), positions)
+
+    found = run(like, base)
+    assert found.a_hat.dtype == found.z.dtype == jnp.float32
+    assert_precision_closed(lambda b: run(like, b), base)
+    expected = run(narrowed, base)
+    for got, want in zip(
+        jax.tree.leaves(found), jax.tree.leaves(expected), strict=True
+    ):
+        assert np.asarray(got).tobytes() == np.asarray(want).tobytes()
+    profile = profile_amplitude(like, base, template)
+    for got, want in zip(
+        profile, profile_amplitude(narrowed, base, template), strict=True
+    ):
+        assert got.dtype == want.dtype
+        assert np.asarray(got).tobytes() == np.asarray(want).tobytes()
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")

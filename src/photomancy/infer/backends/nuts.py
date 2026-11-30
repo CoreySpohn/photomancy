@@ -13,6 +13,7 @@ into the compiled kernel as constants.
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from hwoutils.leaves import as_float_leaf, as_leaf
 
 from photomancy.infer.backends._flat import (
     flat_problem,
@@ -39,10 +40,10 @@ class NUTSInfo(eqx.Module):
         thin: Thinning factor: every ``thin``-th transition is stored.
     """
 
-    chain: jax.Array
-    divergent: jax.Array
-    tree_depth: jax.Array
-    step_size: jax.Array
+    chain: jax.Array = eqx.field(converter=as_leaf)
+    divergent: jax.Array = eqx.field(converter=as_leaf)
+    tree_depth: jax.Array = eqx.field(converter=as_leaf)
+    step_size: jax.Array = eqx.field(converter=as_float_leaf)
     thin: int = eqx.field(static=True)
 
 
