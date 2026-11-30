@@ -1,5 +1,6 @@
 """Tests for the coronagraphoto interface module."""
 
+import json
 import math
 import subprocess
 import sys
@@ -216,40 +217,46 @@ def test_template_filter_names_resolve_at_top_level():
         assert name in postproc.__all__, name
 
 
-def test_plain_import_does_not_load_yippy_provider():
+_FRESH_IMPORTS = """
+import json, sys
+import photomancy
+loaded = {"postproc": "photomancy.postproc" in sys.modules}
+import photomancy.postproc
+loaded["yippy_provider"] = "photomancy.postproc.templates.yippy" in sys.modules
+print(json.dumps(loaded))
+"""
+
+
+@pytest.fixture(scope="module")
+def fresh_imports():
+    """The modules a fresh interpreter holds after each import step, in one process.
+
+    ``import photomancy`` runs first and ``import photomancy.postproc`` second, the
+    states each check needs, so one interpreter serves both checks.
+    """
+    result = subprocess.run(
+        [sys.executable, "-c", _FRESH_IMPORTS],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+def test_plain_import_does_not_load_yippy_provider(fresh_imports):
     """Importing photomancy.postproc must not pull in the yippy template provider.
 
     photomancy.postproc.templates.yippy stays unimported until something
     explicitly reaches for it. Checked in a fresh subprocess so an unrelated
     test that already imported it cannot mask a regression here.
     """
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import sys, photomancy.postproc; "
-            "assert 'photomancy.postproc.templates.yippy' not in sys.modules",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert result.returncode == 0, result.stderr
+    assert not fresh_imports["yippy_provider"]
 
 
-def test_plain_photomancy_import_does_not_load_postproc():
+def test_plain_photomancy_import_does_not_load_postproc(fresh_imports):
     """``import photomancy`` stays light: post-processing loads only on request."""
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import sys, photomancy; assert 'photomancy.postproc' not in sys.modules",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert result.returncode == 0, result.stderr
+    assert not fresh_imports["postproc"]
 
 
 @vv.case("postproc-seam", "code-verification")

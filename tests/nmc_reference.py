@@ -6,6 +6,7 @@ validating exactness and upper-bound properties on small toys. Each estimator re
 ``(estimate, standard_error)`` so tests can assert within MC error bars.
 """
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 from jax.scipy.special import logsumexp
@@ -17,6 +18,7 @@ def _mode_loglik(y, means, sds):
     return jnp.sum(norm.logpdf(y[None, :], means, sds), axis=-1)
 
 
+@eqx.filter_jit
 def mixture_mode_mi_mc(key, weights, means, variances, n_samples=20000):
     """MC estimate of I(M; Y) for a diagonal Gaussian mixture.
 
@@ -46,6 +48,7 @@ def mixture_mode_mi_mc(key, weights, means, variances, n_samples=20000):
     return jnp.mean(vals), jnp.std(vals) / jnp.sqrt(n_samples)
 
 
+@eqx.filter_jit
 def probit_site_moments_mc(key, mean, cov, a, b, n_samples=200000):
     """MC moments of the tilted density N(theta; mean, cov) * Phi(a + b @ theta).
 
@@ -67,6 +70,7 @@ def probit_site_moments_mc(key, mean, cov, a, b, n_samples=200000):
     return mass, t_mean, t_cov
 
 
+@eqx.filter_jit
 def detection_channel_mi_mc(key, weights, means, covs, a_arr, b_arr, n_samples=200000):
     """MC estimate of I((M, theta); D) for per-mode linearized detection sites.
 
@@ -99,6 +103,7 @@ def detection_channel_mi_mc(key, weights, means, covs, a_arr, b_arr, n_samples=2
     return jnp.mean(vals), jnp.std(vals) / jnp.sqrt(n_samples)
 
 
+@eqx.filter_jit
 def class_mi_mc(key, weights, class_probs, means, variances, n_samples=20000):
     """MC estimate of I(C; Y) for per-mode class weights over a Gaussian mixture.
 
@@ -140,6 +145,7 @@ def class_mi_mc(key, weights, class_probs, means, variances, n_samples=20000):
     return jnp.mean(vals), jnp.std(vals) / jnp.sqrt(n_samples)
 
 
+@eqx.filter_jit
 def reported_mixture_mode_mi_mc(
     key, weights, means, covs, det_probs=None, n_samples=200000
 ):

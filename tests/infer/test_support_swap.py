@@ -50,15 +50,32 @@ def _fit(low, high, terms=()):
     return Fit(_scene(), {KEY: _block(_law(low, high))}, terms)
 
 
+@eqx.filter_jit
+def _prior_cloud(fit, key, n):
+    """Prior draws, their log likelihood and log density, and the evidence."""
+    x = fit.sample_prior(key, (n,))
+    loglike = fit.log_likelihood(x)
+    return x, loglike, fit.log_density(x), importance_evidence(loglike)
+
+
+@eqx.filter_jit
+def _log_density(fit, samples):
+    return fit.log_density(samples)
+
+
+@eqx.filter_jit
+def _with_priors(post, priors, gate):
+    """``post.with_priors(priors, **gate)`` as one compiled program."""
+    return post.with_priors(priors, **gate)
+
+
 def _cloud(fit, n=N, seed=0):
     """Importance cloud of ``fit`` proposed from its prior."""
-    x = fit.sample_prior(jax.random.key(seed), (n,))
-    loglike = fit.log_likelihood(x)
-    log_z, se = importance_evidence(loglike)
+    x, loglike, log_target, (log_z, se) = _prior_cloud(fit, jax.random.key(seed), n)
     return Posterior(
         samples=x,
         log_weights=loglike - jax.scipy.special.logsumexp(loglike),
-        log_target=fit.log_density(x),
+        log_target=log_target,
         log_evidence=log_z,
         log_evidence_se=se,
         fit=fit,
@@ -70,7 +87,7 @@ def _cloud(fit, n=N, seed=0):
 def _check_target(post):
     np.testing.assert_allclose(
         np.asarray(post.log_target),
-        np.asarray(post.fit.log_density(post.samples)),
+        np.asarray(_log_density(post.fit, post.samples)),
         rtol=1e-10,
         atol=1e-10,
     )
@@ -315,9 +332,8 @@ def test_the_gate_still_refuses_a_swap_that_leaves_few_draws(wide_prior_cloud):
     """The narrow interval leaves live draws below a gate at one tenth of the cloud."""
     cloud = wide_prior_cloud
     floor = len(cloud.log_weights) / 10
-    out = cloud.with_priors(
-        {KEY: _block(_law(1.4, 1.45))}, min_n_eff=floor, max_khat=jnp.inf
-    )
+    gate = {"min_n_eff": floor, "max_khat": jnp.inf}
+    out = _with_priors(cloud, {KEY: _block(_law(1.4, 1.45))}, gate)
     assert 0 < float(out.info.n_eff) < floor
     assert np.all(np.isnan(out.log_weights)) and np.isnan(out.log_evidence)
 

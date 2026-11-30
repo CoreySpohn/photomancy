@@ -42,7 +42,9 @@ _CACHE_DIR = Path(
 )
 jax.config.update("jax_compilation_cache_dir", str(_CACHE_DIR))
 jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
-jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.5)
+# Keep every program: most compiles are small eager operations that other files and
+# the other worker repeat, and a load is cheaper than a compile.
+jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.0)
 
 _MODULES_SINCE_CLEAR = 0
 _WORKER_CACHE_RSS_GIB = 2.5

@@ -66,7 +66,7 @@ def test_contrast_curve_nulls_convert_and_keep_a_finite_gradient():
     assert jnp.allclose(data.dmag0_grid[:3, :40], -2.5 * jnp.log10(contrast))
     assert bool(data.valid[:3].all()) and not bool(data.valid[3:].any())
     assert not bool(data.is_detected.any())
-    grad = jax.grad(lambda ci: loglike_dmag(*_predict(data, ci), data))(0.5)
+    grad = jax.jit(jax.grad(lambda ci: loglike_dmag(*_predict(data, ci), data)))(0.5)
     assert jnp.isfinite(grad)
 
 

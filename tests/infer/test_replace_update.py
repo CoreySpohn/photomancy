@@ -127,8 +127,8 @@ def test_replace_term_removes_the_old_row_and_gates_on_the_combined_weights(clou
     Truth source: weights ``w * exp(new - old)`` computed directly from the draws.
     Fails if: ``replace_term`` adds the new row without removing the old one.
     """
-    first = cloud.replace_term(1, _with_row(1.8), **GATE)
-    second = first.replace_term(1, _with_row(1.6), **GATE)
+    replace = eqx.filter_jit(lambda p, row: p.replace_term(1, row, **GATE))
+    second = replace(replace(cloud, _with_row(1.8)), _with_row(1.6))
     r = np.asarray(cloud.samples[KEY])[:, 0]
     log_ratio = -0.5 * ((r - 1.6) / WIDTH) ** 2
     want = np.asarray(cloud.log_weights) + log_ratio
@@ -446,7 +446,9 @@ def rv_cloud():
     return run(fit, RV_BACKEND, jax.random.key(0))
 
 
+@eqx.filter_jit
 def _rv_update(posterior, term):
+    """``update`` with the importance backend, compiled once per term structure."""
     return update(posterior, term, RV_BACKEND, jax.random.key(1), **RV_GATE)
 
 
@@ -538,7 +540,8 @@ def test_update_refuses_ambiguous_and_unmergeable_shared_latents(rv_cloud):
     with pytest.raises(ValueError, match=r"rv_offset::a.*rv_offset::b"):
         _rv_update(posterior, both_terms)
 
-    cloud = run(rv_cloud.fit.append_term(_Summing()), RV_BACKEND, jax.random.key(0))
+    fit = rv_cloud.fit.append_term(_Summing())
+    cloud = eqx.filter_jit(run)(fit, RV_BACKEND, jax.random.key(0))
     with pytest.raises(NotImplementedError, match="_Summing"):
         _rv_update(cloud, _Summing())
 
