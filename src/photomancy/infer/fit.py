@@ -622,6 +622,29 @@ def _observed_information(fit, x, include_prior, batch_size):
     return observed_hessian(negative, flat, batch_size=batch_size)
 
 
+def _gauss_newton(root, flat, n_root, forward, batch_size):
+    """``J' J`` of ``root`` at ``flat``, by columns (forward) or rows (reverse).
+
+    Forward mode takes one tangent per parameter and suits a root longer than the
+    parameter vector (an image); reverse mode takes one cotangent per root entry and
+    suits a short root (a few astrometric points).
+    """
+    if n_root == 0:
+        return jnp.zeros((flat.size, flat.size), flat.dtype)
+    if forward:
+        columns = _mapped(
+            lambda v: jax.jvp(root, (flat,), (v,))[1],
+            jnp.eye(flat.size, dtype=flat.dtype),
+            batch_size,
+        )
+        return columns @ columns.T
+    _, pullback = jax.vjp(root, flat)
+    rows = _mapped(
+        lambda c: pullback(c)[0], jnp.eye(n_root, dtype=flat.dtype), batch_size
+    )
+    return rows.T @ rows
+
+
 @eqx.filter_jit
 def _fisher_information(fit, x, include_prior, batch_size, forward, n_root):
     flat, unravel = ravel_pytree(x)
@@ -629,21 +652,7 @@ def _fisher_information(fit, x, include_prior, batch_size, forward, n_root):
     def root(theta):
         return fit._root_vector(unravel(theta))
 
-    if n_root == 0:
-        info = jnp.zeros((flat.size, flat.size), flat.dtype)
-    elif forward:
-        columns = _mapped(
-            lambda v: jax.jvp(root, (flat,), (v,))[1],
-            jnp.eye(flat.size, dtype=flat.dtype),
-            batch_size,
-        )
-        info = columns @ columns.T
-    else:
-        _, pullback = jax.vjp(root, flat)
-        rows = _mapped(
-            lambda c: pullback(c)[0], jnp.eye(n_root, dtype=flat.dtype), batch_size
-        )
-        info = rows.T @ rows
+    info = _gauss_newton(root, flat, n_root, forward, batch_size)
     if include_prior:
 
         def negative_prior(theta):
@@ -891,12 +900,19 @@ class Fit(eqx.Module):
         terms: Data terms, each a normalized log likelihood. Stored as given and
             never canonicalized: a cast would turn the once-rounded factors of a
             narrowed likelihood into float64 arrays with float32 accuracy.
+        held: Sorted paths that were free and are held at their values in ``model``
+            (:meth:`hold`). For the density, the optimizers and the samplers a held
+            path is the same as any other path absent from ``free``; the record is
+            what lets :func:`photomancy.infer.widths.widths` and
+            :func:`photomancy.detection.measure` refuse a width that would be
+            conditional on those values without saying so.
     """
 
     model: eqx.Module
     free: dict[str, AbstractDistribution | AbstractBlock]
     terms: tuple[AbstractTerm, ...] = ()
     _walls: tuple[tuple[str, tuple[str, ...]], ...] = eqx.field(static=True)
+    held: tuple[str, ...] = eqx.field(static=True, default=())
     _canonical: tuple[tuple[str, str], ...] = eqx.field(static=True, init=False)
 
     def __init__(
@@ -905,6 +921,7 @@ class Fit(eqx.Module):
         free: dict[str, AbstractDistribution | AbstractBlock],
         terms: tuple[AbstractTerm, ...] = (),
         _walls: tuple[tuple[str, tuple[str, ...]], ...] | None = None,
+        held: tuple[str, ...] = (),
     ):
         """Convert the model and store its entries and the walls of the blocks.
 
@@ -924,9 +941,13 @@ class Fit(eqx.Module):
                 ``((key, walls), ...)``; evaluated from the blocks when omitted. The
                 edits pass the walls of the entries they keep, and
                 ``dataclasses.replace`` passes the stored value.
+            held: Paths held at their model values after an earlier stage freed
+                them; :meth:`hold` sets it. A path may not be both free and held.
 
         Raises:
             PrecisionError: When float64 is unavailable.
+            ValueError: For a held path that is unknown or meets a free entry (the
+                same path, a parent or child of one, or a path a block writes).
         """
         require_float64("Fit")
         kept, rest = eqx.partition(model, _keep_model_leaf, is_leaf=is_foreign)
@@ -944,6 +965,23 @@ class Fit(eqx.Module):
             )
             paths.append((key, self._require_path(key, who)))
         self._canonical = tuple(paths)
+        held = tuple(sorted(set(held)))
+        written = list(paths)
+        for key, entry in free.items():
+            if isinstance(entry, AbstractBlock):
+                written.extend(
+                    (key, self._require_path(path, f"block {key!r}"))
+                    for path in (entry.owns, *entry.writes)
+                )
+        for path in held:
+            target = self._require_path(path, "held")
+            for key, source in written:
+                if paths_overlap(source, target):
+                    raise ValueError(
+                        f"held path {path!r} meets free entry {key!r}: a path cannot "
+                        "be both free and held"
+                    )
+        self.held = held
 
         self._check_fit()
         self._walls = _block_walls(free) if _walls is None else _walls
@@ -1299,22 +1337,27 @@ class Fit(eqx.Module):
             model = assign(model, path, value.astype(leaf.dtype))
         return model
 
-    def _walk(self, x):
+    def _walk(self, x, scored=None):
         """Walk the block chain once: return the model of ``x`` and its log prior.
 
         Leaf laws are assigned first and scored, then each block in order scores its
-        ``log_prob`` on the running model before its writes are applied.
+        ``log_prob`` on the running model before its writes are applied. With
+        ``scored`` (a collection of free keys) only those entries' factors of the
+        prior are summed; the model is the same.
         """
         x = _wide_coordinates(x)
         model = self._assign_leaf_laws(x, self.model)
         total = jnp.zeros(())
         for path, dist in self.leaf_laws.items():
+            if scored is not None and path not in scored:
+                continue
             ndim = jnp.ndim(resolve(self.model, path))
             total = total + _sum_leaf(dist.log_prob(x[path]), ndim, dist)
         blocks = self.blocks
         for key in self.block_order:
             block = blocks[key]
-            total = total + block.log_prob(x[key], model)
+            if scored is None or key in scored:
+                total = total + block.log_prob(x[key], model)
             model = _write_block(
                 model, block.forward(x[key], model), declared_paths=block.writes
             )
@@ -1331,10 +1374,57 @@ class Fit(eqx.Module):
         """
         return self._walk(x)[0]
 
+    def entries_at(self, model: eqx.Module) -> dict:
+        """Return the entries of one draw that ``model`` holds; inverts ``model_at``.
+
+        A leaf law reads its leaf and a block its coordinates (``block.inverse``), in
+        the stored coordinates at float64. ``fit.model_at(fit.entries_at(m))`` is
+        ``m`` on every free path wherever the blocks can represent ``m``, and
+        ``entries_at`` of another fit's model carries values between fits that free
+        different sets of paths of one model (a held fit's estimate into the fit
+        before :meth:`hold`).
+
+        Args:
+            model: A model with the structure of ``fit.model``.
+
+        Returns:
+            Entry dict of one draw, keyed by ``fit.free``.
+        """
+        x = {}
+        for key, entry in self.free.items():
+            if isinstance(entry, AbstractBlock):
+                x[key] = _wide_coordinates(entry.inverse(model))
+            else:
+                x[key] = _as_wide(resolve(model, key))
+        return x
+
     # ----- density ---------------------------------------------------------------
 
     def _log_prior_one(self, x):
         return self._walk(x)[1]
+
+    def _from_real_entries(self, u: dict) -> tuple[dict, dict]:
+        """Map some entries of one draw from unconstrained coordinates, one by one.
+
+        The per-entry form of :meth:`from_real`: returns the stored coordinates of
+        the entries in ``u`` and the log volume of each entry's map (zero for a block).
+        """
+        u = _wide_coordinates(u)
+        x, volume = {}, {}
+        for key, value in u.items():
+            entry = self.free[key]
+            if isinstance(entry, AbstractDistribution):
+                x[key], vol = from_real(entry, value)
+                ndim = jnp.ndim(resolve(self.model, key))
+                volume[key] = _sum_leaf(vol, ndim, entry)
+            else:
+                x[key] = _to_cell(entry, value)
+                volume[key] = _as_wide(0.0)
+        return x, volume
+
+    def _log_prior_of(self, x, keys):
+        """Sum of the prior factors of the free entries ``keys`` at one draw ``x``."""
+        return self._walk(x, scored=frozenset(keys))[1]
 
     def log_prior(self, x: dict, *, batch_size: int | None = None) -> jax.Array:
         """Return the normalized log prior of ``x`` against Lebesgue ``dx``.
@@ -1835,7 +1925,7 @@ class Fit(eqx.Module):
 
     # ----- edits -----------------------------------------------------------------
 
-    def _priors_by_key(self, priors: dict) -> dict:
+    def _priors_by_key(self, priors: dict, who: str = "with_priors") -> dict:
         """Map each replacement path to its free key, refusing the rest."""
         canonical = self.canonical_keys
         by_path = {path: key for key, path in self._canonical}
@@ -1845,16 +1935,16 @@ class Fit(eqx.Module):
                 paths.append((path, path))
                 continue
             try:
-                key = by_path[self._require_path(path, "with_priors")]
+                key = by_path[self._require_path(path, who)]
             except (KeyError, ValueError):
                 extra.append(path)
             else:
                 paths.append((path, key))
         if extra:
             raise ValueError(
-                f"with_priors cannot change the free set; not free: {sorted(extra)}"
+                f"{who} cannot change the free set; not free: {sorted(extra)}"
             )
-        _check_path_aliases(paths, "prior replacements")
+        _check_path_aliases(paths, f"{who} paths")
         return {key: priors[path] for path, key in paths}
 
     def with_priors(self, priors: dict) -> "Fit":
@@ -1897,7 +1987,36 @@ class Fit(eqx.Module):
             for k in free
             if (fresh if k in priors else kept).get(k)
         )
-        return Fit(self.model, free, self.terms, walls)
+        return Fit(self.model, free, self.terms, walls, held=self.held)
+
+    def hold(self, *keys: str) -> "Fit":
+        """Return a fit with ``keys`` moved out of ``free`` and recorded in ``held``.
+
+        A held entry keeps the value ``model`` gives it: to hold the values an earlier
+        stage found, build the fit on that stage's model first
+        (``Fit(joint.model_at(x), joint.free, joint.terms).hold(...)``). For the
+        density, the optimizers and the samplers the held fit is the smaller fit with
+        those paths absent from ``free``. A width taken on it is conditional on the
+        held values, so :func:`photomancy.infer.widths.widths` and
+        :func:`photomancy.detection.measure` refuse it unless they are given the fit
+        before the hold (``joint``) or the condition is named (``conditional_on``).
+
+        Args:
+            *keys: Free keys (or other spellings of their model paths) to hold.
+
+        Returns:
+            A new fit with the same model and terms.
+
+        Raises:
+            ValueError: For no keys, a key that is not free, or two spellings of one
+                entry.
+        """
+        if not keys:
+            raise ValueError("hold needs at least one free key")
+        by_key = self._priors_by_key(dict.fromkeys(keys), who="hold")
+        free = {k: v for k, v in self.free.items() if k not in by_key}
+        walls = tuple((k, w) for k, w in self._walls if k in free)
+        return Fit(self.model, free, self.terms, walls, held=(*self.held, *by_key))
 
     def append_term(self, term: AbstractTerm) -> "Fit":
         """Return a fit with one more term; the free set is unchanged.
@@ -1908,7 +2027,9 @@ class Fit(eqx.Module):
         Returns:
             A new fit with the extra term.
         """
-        return Fit(self.model, self.free, (*self.terms, term), self._walls)
+        return Fit(
+            self.model, self.free, (*self.terms, term), self._walls, held=self.held
+        )
 
     def replace_term(self, index: int, term: AbstractTerm) -> "Fit":
         """Return a fit with ``terms[index]`` replaced; the free set is unchanged.
@@ -1933,10 +2054,10 @@ class Fit(eqx.Module):
                 f"replace_term index {index} outside range({len(self.terms)})"
             )
         terms = (*self.terms[:index], term, *self.terms[index + 1 :])
-        return Fit(self.model, self.free, terms, self._walls)
+        return Fit(self.model, self.free, terms, self._walls, held=self.held)
 
     def digest(self) -> str:
-        """Hash of the free keys, prior records, term kinds and model structure.
+        """Hash of the free keys, prior records, term kinds, held paths and model.
 
         Evaluated on the host from concrete arrays. Equal for fits that share a
         density, so a stored result can be checked against the fit it targets.
@@ -1961,6 +2082,8 @@ class Fit(eqx.Module):
             feed("entry", entry)
         for term in self.terms:
             h.update(f"term={type(term).__module__}.{type(term).__qualname__}".encode())
+        if self.held:  # a fit with nothing held keeps its earlier digest
+            h.update(f"held={self.held}".encode())
         h.update(str(jax.tree.structure(self.model)).encode())
         return h.hexdigest()
 

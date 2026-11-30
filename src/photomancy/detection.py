@@ -67,6 +67,15 @@ from photomancy.infer.fit import (
     _require_wide_owner,
     observed_hessian,
 )
+from photomancy.infer.widths import (
+    _FLAT_GRADIENT,
+    CG_RTOL,
+    MAX_DECREMENT,
+    _correlation_inverse,
+    _stationarity,
+    _widths,
+    stationary_point,
+)
 
 __all__ = [
     "DetectionMap",
@@ -786,6 +795,21 @@ class LikelihoodEstimate(eqx.Module):
         assumptions: The fit's ``Fit.assumptions``, copied because the estimate does
             not hold the fit. An estimate is comparable with another only under the
             same assumptions.
+        marginal_over: The entries the covariance is marginal over beyond the fit's
+            own free set: the free entries of ``joint`` that the measured fit holds
+            (empty without ``joint``). Over the fit's own free set the covariance is
+            always marginal.
+        conditional_on: The held paths the covariance is conditional on, as named
+            by the caller (empty unless the fit holds entries).
+        prior_on: With ``joint``, the entries whose prior (and log volume) is in the
+            objective of the covariance (the held ones); empty otherwise, where the
+            covariance is the likelihood's alone.
+        joint_entries: With ``joint``, every entry of ``joint`` at the point the
+            covariance was taken (the measured entries are ``value``); ``None``
+            otherwise.
+        lower_bound: With ``joint``, true when the covariance came from an
+            unconverged conjugate-gradient solve and is a lower bound; ``regular``
+            is then false.
     """
 
     value: dict
@@ -803,74 +827,16 @@ class LikelihoodEstimate(eqx.Module):
     stopped_early: jax.Array
     n_newton: jax.Array
     assumptions: tuple[str, ...] = eqx.field(static=True, default=())
+    marginal_over: tuple[str, ...] = eqx.field(static=True, default=())
+    conditional_on: tuple[str, ...] = eqx.field(static=True, default=())
+    prior_on: tuple[str, ...] = eqx.field(static=True, default=())
+    joint_entries: dict | None = None
+    lower_bound: bool = eqx.field(static=True, default=False)
 
     @property
     def sigma(self) -> jax.Array:
         """Formal standard errors, shape ``(D,)``; NaN where ``cov`` is negative."""
         return jnp.sqrt(jnp.diag(self.cov))
-
-
-_EIGENVALUE_FLOOR = 1e-8  # tol: algorithm, 1e-8 dimensionless scaled eigenvalue
-"""Smallest correlation-form eigenvalue of a direction the data constrain."""
-
-_FLAT_GRADIENT = 1e-3
-"""Largest scaled gradient along the directions below the floor of a converged point."""
-
-
-def _scaling(info):
-    """``D = sqrt(|diag A|)`` with a zero entry replaced by one."""
-    scale = jnp.sqrt(jnp.abs(jnp.diag(info)))
-    return jnp.where(scale > 0.0, scale, 1.0)
-
-
-def _correlation_inverse(info):
-    """Invert a symmetric matrix in correlation form and classify it.
-
-    Scaling by the square roots of the absolute diagonal, ``C = D^-1 A D^-1``, takes a
-    matrix whose entries span many orders of magnitude (condition number 4e12 on a
-    full-scene fit) to one near unity (3.7 there); the inverse is
-    ``D^-1 C^-1 D^-1``. A congruence by a positive diagonal keeps the signature, so
-    the sign of the eigenvalues of ``C`` is that of ``A`` without the scale's rounding,
-    and the eigenvalues of ``C`` do not depend on the units of the coordinates.
-
-    Returns:
-        ``(cov, corr, positive_definite, min_eigenvalue)``: the inverse, its
-        correlation matrix, whether the smallest eigenvalue of ``C`` is above 1e-8, and
-        that eigenvalue.
-    """
-    scale = _scaling(info)
-    scaled = info / jnp.outer(scale, scale)
-    inverse = jnp.linalg.inv(scaled)
-    cov = inverse / jnp.outer(scale, scale)
-    cov = 0.5 * (cov + cov.T)
-    root = jnp.sqrt(jnp.abs(jnp.diag(inverse)))
-    root = jnp.where(root > 0.0, root, 1.0)
-    corr = inverse / jnp.outer(root, root)
-    smallest = jnp.linalg.eigvalsh(scaled)[0]
-    return cov, 0.5 * (corr + corr.T), smallest > _EIGENVALUE_FLOOR, smallest
-
-
-def _stationarity(info, grad):
-    """Scaled gradient, Newton decrement and the gradient along the flat directions.
-
-    With ``C = D^-1 A D^-1`` and ``g_s = D^-1 g``, the decrement is
-    ``0.5 sum (v_i . g_s)**2 / lambda_i`` over the eigenpairs of ``C`` above the floor
-    (the pseudo-inverse form: finite beside a flat direction), and the projection of
-    ``g_s`` on the eigenvectors below the floor is returned as a norm, so a gradient
-    along a direction the decrement leaves out is still judged.
-
-    Returns:
-        ``(norm of g_s, decrement, norm of the flat projection)``.
-    """
-    scale = _scaling(info)
-    values, vectors = jnp.linalg.eigh(info / jnp.outer(scale, scale))
-    scaled = grad / scale
-    along = vectors.T @ scaled
-    above = values > _EIGENVALUE_FLOOR
-    safe = jnp.where(above, values, 1.0)
-    decrement = 0.5 * jnp.sum(jnp.where(above, along**2 / safe, 0.0))
-    flat = jnp.linalg.norm(jnp.where(above, 0.0, along))
-    return jnp.linalg.norm(scaled), decrement, flat
 
 
 class _LikelihoodInReal(eqx.Module):
@@ -977,6 +943,8 @@ def measure(
     fit: Fit,
     start: dict,
     *,
+    joint: Fit | None = None,
+    conditional_on=(),
     n_steps: int = 100,
     n_newton: int = 4,
     batch_size: int | None = 1,
@@ -1040,12 +1008,47 @@ def measure(
     and is for tens of free scalars, not free pixels. The optimization loop runs on
     the host, so ``measure`` is not itself compiled or vmapped.
 
+    Held entries. Over its own free set the covariance is marginal: every free entry
+    of ``fit`` is inside the inversion. A fit made with
+    :meth:`~photomancy.infer.fit.Fit.hold` records the entries an earlier stage
+    estimated and froze (``fit.held``), and a covariance over the rest is conditional
+    on those values, smaller wherever they are correlated with the measured entries.
+    ``measure`` refuses such a fit unless it is told which statement to make:
+
+    * ``joint=`` the fit before the hold: the maximum is found on ``fit`` as above,
+      then the point ``joint.entries_at(fit.model_at(x_hat))`` is moved by
+      :func:`photomancy.infer.widths.stationary_point` to the maximum of the
+      likelihood plus the prior of the held entries (the measured and the held entries
+      move together, ``n_newton`` steps at the most), and the covariance is
+      :func:`photomancy.infer.widths.widths` there with the measured entries as the
+      interest set, so it is marginal over what was held
+      (``LikelihoodEstimate.marginal_over``). The estimate's ``value`` and
+      ``log_likelihood`` are read at that point, which is returned whole as
+      ``joint_entries``. When the held run converged and the moved point is still not
+      stationary, :class:`photomancy.infer.widths.NotStationaryError` is raised;
+      ``converged`` requires both. A curvature that is not finite, singular or
+      negative, or an unconverged conjugate-gradient solve, is reported through
+      ``finite``, ``positive_definite`` (NaN covariance) and ``lower_bound``, not
+      raised. ``newton_decrement``, ``min_eigenvalue`` (NaN for conjugate gradients)
+      and ``positive_definite`` then describe the joint curvature.
+    * ``conditional_on=fit.held``: the covariance over ``fit.free`` as above, labelled
+      conditional on the held paths (``LikelihoodEstimate.conditional_on``).
+
+    A smaller fit built by hand, without ``hold``, still reports a covariance marginal
+    over its own free set only; the paths it leaves out are then conditioned on
+    without a record, and saying so is the caller's job.
+
     Needs ``jax_enable_x64``.
 
     Args:
         fit: A :class:`~photomancy.infer.fit.Fit`.
         start: Entry dictionary, the format of the fit's ``x`` for one draw, with
             exactly the keys of ``fit.free``, inside every leaf's support.
+        joint: The fit before :meth:`~photomancy.infer.fit.Fit.hold`, freeing every
+            entry of ``fit`` and the held paths not in ``conditional_on``. Its terms
+            must not cache a product of a held path (a term whose ``reads`` meet a
+            free path is refused when the fit is built).
+        conditional_on: Held paths of ``fit`` to condition on, named.
         n_steps: L-BFGS iterations at the most (the default stage's stop rule can end
             the run earlier).
         n_newton: Newton polishing steps.
@@ -1058,12 +1061,18 @@ def measure(
         A :class:`LikelihoodEstimate`.
 
     Raises:
-        ValueError: If the keys of ``start`` are not the free paths.
+        ValueError: If the keys of ``start`` are not the free paths, the fit holds
+            entries that neither ``joint`` frees nor ``conditional_on`` names,
+            ``conditional_on`` names a path the fit does not hold, or ``joint`` does
+            not free an entry of ``fit``.
+        NotStationaryError: If the held run converged and the joint point is not
+            stationary for the joint objective.
         PrecisionError: If float64 is unavailable or a forward owner is narrow.
         MemoryLimit: If the information matrix does not fit ``max_bytes``.
     """
     require_float64("measure")
     _check_entries(start, set(fit.free))
+    conditional_on = _check_held(fit, joint, conditional_on)
     start = jax.tree.map(_as_wide, start)
     fit._require_float64_forward("measure", start)
     flat, _ = jax.flatten_util.ravel_pytree(start)
@@ -1104,6 +1113,8 @@ def measure(
             stopped_early=jnp.asarray(False),
             n_newton=jnp.asarray(0, jnp.int32),
             assumptions=fit.assumptions,
+            marginal_over=_marginal_over(fit, joint, conditional_on),
+            conditional_on=conditional_on,
         )
     moved = jnp.asarray(0, jnp.int32)
     info = None
@@ -1153,11 +1164,51 @@ def measure(
         & ~below
         & (not trace.failed)
     )
+    joint_entries, prior_on, lower_bound = None, (), False
+    if joint is not None and bool(finite):
+        joint_entries = stationary_point(
+            joint,
+            joint.entries_at(fit.model_at(x)),
+            of=tuple(fit.free),
+            conditional_on=conditional_on,
+            n_newton=n_newton,
+            batch_size=batch_size,
+            max_bytes=max_bytes,
+        )
+        found, positive, stationary = _widths(
+            joint,
+            joint_entries,
+            of=tuple(fit.free),
+            conditional_on=conditional_on,
+            curvature="observed",
+            prior="nuisance",
+            method="auto",
+            max_decrement=max_decrement,
+            rtol=CG_RTOL,
+            max_iterations=None,
+            accept_bound=True,
+            batch_size=batch_size,
+            max_bytes=max_bytes,
+            refuse_point=bool(converged),
+            refuse_solve=False,
+        )
+        x = {key: joint_entries[key] for key in fit.free}
+        likelihood = _as_wide(joint.log_likelihood(joint_entries))
+        finite = finite & jnp.all(jnp.isfinite(found.cov)) & jnp.isfinite(likelihood)
+        cov = found.cov
+        root = jnp.sqrt(jnp.abs(jnp.diag(cov)))
+        root = jnp.where(root > 0.0, root, 1.0)
+        corr = cov / jnp.outer(root, root)
+        min_eig = found.min_eigenvalue
+        decrement = found.newton_decrement
+        positive = jnp.asarray(positive)
+        converged = converged & stationary
+        prior_on, lower_bound = found.prior_on, found.lower_bound
     return LikelihoodEstimate(
         value=x,
         cov=jnp.where(finite, cov, jnp.nan),
         corr=jnp.where(finite, corr, jnp.nan),
-        regular=finite & converged & positive,
+        regular=finite & converged & positive & (not lower_bound),
         converged=converged,
         positive_definite=positive,
         finite=finite,
@@ -1169,7 +1220,53 @@ def measure(
         stopped_early=jnp.asarray(trace.stopped_early),
         n_newton=moved,
         assumptions=fit.assumptions,
+        marginal_over=_marginal_over(fit, joint, conditional_on),
+        conditional_on=conditional_on,
+        prior_on=prior_on,
+        joint_entries=joint_entries,
+        lower_bound=lower_bound,
     )
+
+
+def _check_held(fit, joint, conditional_on):
+    """Refuse a measure whose widths would hide a condition; return the sorted names."""
+    conditional_on = (
+        (conditional_on,) if isinstance(conditional_on, str) else tuple(conditional_on)
+    )
+    conditional_on = tuple(sorted(set(conditional_on)))
+    unknown = sorted(set(conditional_on) - set(fit.held))
+    if unknown:
+        raise ValueError(
+            f"conditional_on names paths the fit does not hold: {unknown}; "
+            f"held: {list(fit.held)}"
+        )
+    if joint is None:
+        hidden = sorted(set(fit.held) - set(conditional_on))
+        if hidden:
+            raise ValueError(
+                f"the fit holds {hidden} at values an earlier stage found, so its "
+                "widths would be conditional on them. Pass joint=<the fit before "
+                "hold> for widths marginal over them, or "
+                f"conditional_on={tuple(fit.held)!r} for widths labelled conditional"
+            )
+        return conditional_on
+    missing = sorted(set(fit.free) - set(joint.free))
+    if missing:
+        raise ValueError(f"joint does not free the measured entries {missing}")
+    loose = sorted(set(fit.held) - set(conditional_on) - set(joint.free))
+    if loose:
+        raise ValueError(
+            f"the fit holds {loose} and joint does not free them: pass the fit "
+            "before hold as joint, or name them in conditional_on"
+        )
+    return conditional_on
+
+
+def _marginal_over(fit, joint, conditional_on):
+    """The free entries of ``joint`` outside ``fit.free`` and ``conditional_on``."""
+    if joint is None:
+        return ()
+    return tuple(sorted(set(joint.free) - set(fit.free) - set(conditional_on)))
 
 
 def curvature_block(

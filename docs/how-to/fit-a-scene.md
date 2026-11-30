@@ -430,6 +430,33 @@ if eigenvalues.min() <= 0.05 or amplitude_widths < threshold:  # a marginal call
 print(eigenvalues.min(), amplitude_widths)  # kept: neither trigger fires
 ```
 
+### Widths with entries held from an earlier stage
+
+The covariance of `measure` is marginal over the fit's own free entries and conditional on
+everything else in the model. When an earlier stage fitted entries that are then held while a
+source is measured (optics coefficients, pointings), the widths are conditional on those
+values and understate wherever they correlate with the source. Hold them with
+{meth}`~photomancy.infer.Fit.hold`, which records them in `Fit.held`, and `measure` refuses to
+report a width on that fit until it is told which statement to make:
+
+```text
+held = Fit(joint.model_at(x_joint), joint.free, joint.terms).hold("optics", "pointing")
+marginal = measure(held, start, joint=joint)  # marginal over the held entries
+conditional = measure(held, start, conditional_on=held.held)  # labelled conditional
+```
+
+With `joint`, the maximum is found on the held fit, and then the measured and held entries move
+together, by Newton steps ({func}`~photomancy.infer.widths.stationary_point`), to the maximum of
+the likelihood plus the prior of the held entries (the integrated likelihood of the measured
+entries). The covariance is taken there by {func}`~photomancy.infer.widths.widths`, and the whole
+point is returned as `estimate.joint_entries`. A point that the steps cannot make stationary
+raises {class}`~photomancy.infer.widths.NotStationaryError`, which says whether the point is a
+maximum of the full posterior (a `MAP` point with an informative prior on the measured entries)
+or not a maximum at all. `widths` can also be called directly on a fit and a point, with
+`prior="all"` for posterior widths and `method="cg"` for a joint fit too large for a dense
+curvature. It works in the unconstrained coordinates of each law, so a positive or bounded law
+is measured where `MAP` maximizes, and reports the covariance in the stored units.
+
 `measure` is for tens of free scalars, not for free pixels. On a full-scene fit with positions
 free for one source and four frames it took about 1200 s (1900 s with another job running) and 6.6 GB in one process. Run it in
 a process of its own, and plan the memory for the compile of its programs, which dominates the

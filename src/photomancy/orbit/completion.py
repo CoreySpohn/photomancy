@@ -157,7 +157,7 @@ class Completion(eqx.Module):
         rest = tuple(
             t for t in fit.terms if not isinstance(t, AbstractLinearGaussianTerm)
         )
-        rest = Fit(fit.model, fit.free, rest)
+        rest = Fit(fit.model, fit.free, rest, held=fit.held)
         names, sizes = fit.flat_layout()
         edges = np.concatenate([[0], np.cumsum(sizes)])
         missing = [c for c in CONSTANTS if (key, c) not in names]

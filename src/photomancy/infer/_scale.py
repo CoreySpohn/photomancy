@@ -28,6 +28,46 @@ magnitude (the star flux scale against the epochs), so the span sits above that.
 """
 
 
+def _diagonal(root, prior, flat):
+    """Squared tangent norm of ``root`` along each coordinate, plus ``|prior''|``.
+
+    ``root`` and ``prior`` are functions of the flat vector; ``prior`` may be
+    ``None``. A non-finite entry counts as no curvature. It costs one forward-mode pass
+    of ``root`` per coordinate (and two of ``prior``), in sequence; each unit vector
+    is built inside the loop, so no ``n`` by ``n`` array is held.
+    """
+
+    def unit(i):
+        return jnp.zeros_like(flat).at[i].set(1.0)
+
+    def tangent_norm(i):
+        return jnp.sum(jax.jvp(root, (flat,), (unit(i),))[1] ** 2)
+
+    index = jnp.arange(flat.size)
+    entries = jax.lax.map(tangent_norm, index)
+    if prior is not None:
+
+        def curvature(i):
+            direction = unit(i)
+
+            def slope(theta):
+                return jax.jvp(prior, (theta,), (direction,))[1]
+
+            return jax.jvp(slope, (flat,), (direction,))[1]
+
+        entries = entries + jnp.abs(jax.lax.map(curvature, index))
+    return jnp.where(jnp.isfinite(entries), entries, 0.0)
+
+
+def _scale_of(entries, span=SCALE_SPAN):
+    """``1 / sqrt(entries)``, bounded by ``span`` times the smallest; ones if none."""
+    scale = jnp.where(
+        entries > 0.0, jax.lax.rsqrt(jnp.where(entries > 0.0, entries, 1.0)), jnp.inf
+    )
+    scale = jnp.minimum(scale, span * jnp.min(scale))
+    return jnp.where(jnp.isfinite(scale), scale, 1.0)
+
+
 @eqx.filter_jit
 def _entries(fit, u, include_prior):
     """Squared tangent norm of the Fisher root along each coordinate, plus the prior."""
@@ -37,25 +77,11 @@ def _entries(fit, u, include_prior):
         x, _ = fit.from_real(unravel(theta))
         return fit._root_vector(x, flat.dtype)
 
-    def tangent_norm(direction):
-        return jnp.sum(jax.jvp(root, (flat,), (direction,))[1] ** 2)
+    def prior(theta):
+        x, volume = fit.from_real(unravel(theta))
+        return fit.log_prior(x) + volume
 
-    eye = jnp.eye(flat.size, dtype=flat.dtype)
-    entries = jax.lax.map(tangent_norm, eye)
-    if include_prior:
-
-        def prior(theta):
-            x, volume = fit.from_real(unravel(theta))
-            return fit.log_prior(x) + volume
-
-        def curvature(direction):
-            def slope(theta):
-                return jax.jvp(prior, (theta,), (direction,))[1]
-
-            return jax.jvp(slope, (flat,), (direction,))[1]
-
-        entries = entries + jnp.abs(jax.lax.map(curvature, eye))
-    return jnp.where(jnp.isfinite(entries), entries, 0.0)
+    return _diagonal(root, prior if include_prior else None, flat)
 
 
 def information_scale(fit: Fit, u: dict, *, include_prior: bool, span=SCALE_SPAN):
@@ -110,10 +136,4 @@ def _scale_from_roots(fit, model, u, include_prior, span):
         fit._root_length(model)
     except NotImplementedError:
         return None
-    entries = _entries(fit, u, include_prior)
-    scale = jnp.where(
-        entries > 0.0, jax.lax.rsqrt(jnp.where(entries > 0.0, entries, 1.0)), jnp.inf
-    )
-    scale = jnp.minimum(scale, span * jnp.min(scale))
-    scale = jnp.where(jnp.isfinite(scale), scale, 1.0)
-    return ravel_pytree(u)[1](scale)
+    return ravel_pytree(u)[1](_scale_of(_entries(fit, u, include_prior), span))
