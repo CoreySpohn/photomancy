@@ -443,7 +443,9 @@ def _require_observer(observer, terms, model, epoch, time_d) -> None:
     the observer of every term that renders through the model's observatory (and so
     those terms agree with each other). A record term (``own_vantage``) may state
     another; it is scored from its own vantage. Observers are compared by value
-    (``eqx.tree_equal``) on the host, and not at all when one has a traced leaf.
+    (``eqx.tree_equal``) on the host, and not at all when one has a traced leaf; the
+    span of ``observer`` is checked on the host, and not when it or ``time_d`` is
+    traced.
 
     Raises:
         TypeError: ``observer`` is not an ``orbix.observatory.AbstractObserver``.
@@ -470,7 +472,10 @@ def _require_observer(observer, terms, model, epoch, time_d) -> None:
                     f"argument and {name}; the candidate position is seen from the "
                     "image terms' observer, so pass that one"
                 )
-    observer.require_covers(epoch, time_d, "bound_vs_background: the candidate time")
+    if not any(is_traced(leaf) for leaf in jax.tree.leaves((observer, time_d))):
+        observer.require_covers(
+            epoch, time_d, "bound_vs_background: the candidate time"
+        )
 
 
 def _background_center(model, field, slot, scene_path, east, north, time_d, observer):
