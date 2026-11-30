@@ -36,6 +36,7 @@ from photomancy.field import (
     FieldSourceBlock,
     _background_center,
     _hypotheses,
+    _require_observer,
     bound_vs_background,
 )
 from photomancy.image import ImageForward, ImageModel, ImageTerm
@@ -824,6 +825,32 @@ def test_a_padded_row_outside_the_observer_table_keeps_gradients_finite():
     outside = eqx.tree_at(lambda d: d.time_d, rows, jnp.array([50.0, 300.0, 0.0]))
     with pytest.raises(ValueError, match="covers days 100 to 500"):
         FieldAstrometryTerm(outside, observer, scene_path="").check(scene)
+
+
+def test_a_traced_observer_table_skips_the_host_span_checks():
+    """Fails if a traced observer table reaches the host span check.
+
+    Truth: under ``eqx.filter_jit`` with the observer as the argument and the rows
+    and scene closed over, the table is traced while the times stay concrete. The
+    span cannot be read from a tracer, so ``FieldAstrometryTerm.check`` and the
+    comparison's observer check skip it (as for traced times), and the term's value
+    equals the eager one to 4 rounding operations on its magnitude.
+    """
+    observer = _table_observer(100.0, 500.0)
+    scene = _scene(planet_scale=0.0, field=_field([0.03], [0.01], parallax=[2.0]))
+    rows = _astrometry_data([0, 0], [True, True])
+    rows = eqx.tree_at(lambda d: d.time_d, rows, jnp.array([200.0, 300.0]))
+
+    def score(o):
+        term = FieldAstrometryTerm(rows, o, scene_path="")
+        term.check(scene)
+        _require_observer(o, [], scene, EPOCH, 200.0)
+        return term(scene)
+
+    eager = score(observer)
+    assert np.isfinite(float(eager))
+    traced = eqx.filter_jit(score)(observer)
+    assert abs(float(traced - eager)) <= float(ulps(4, eager))
 
 
 def test_background_center_is_the_stored_offset_at_a_later_epoch():

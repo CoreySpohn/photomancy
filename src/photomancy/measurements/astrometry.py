@@ -648,6 +648,9 @@ class FieldAstrometryTerm(AbstractTerm):
     def check(self, model) -> None:
         """Require every valid row to name a real slot inside the observer's span.
 
+        The span check reads the rows' times and the observer on the host and is
+        skipped when either is traced.
+
         Args:
             model: The model holding the scene at ``scene_path``, with concrete
                 values.
@@ -676,7 +679,7 @@ class FieldAstrometryTerm(AbstractTerm):
                 raise ValueError(
                     "FieldAstrometryTerm: a valid row names a padded (invalid) slot"
                 )
-        if _concrete(self.data.time_d, self.data.valid):
+        if _concrete(self.data.time_d, self.data.valid, self.observer):
             rows = np.asarray(self.data.valid, bool)
             self.observer.require_covers(
                 scene.epoch,
