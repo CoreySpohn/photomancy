@@ -661,7 +661,10 @@ def test_map_scales_its_coordinates_by_the_information(monkeypatch):
     at a step set by last-bit rounding of the CPU math library, which differs
     between hosts and JAX releases.
 
-    With the gradient tolerance set to 1e-30, both scaled paths use every step.
+    With the gradient tolerance set to 1e-30, neither scaled path converges or
+    stops early: at the optimum a step that rose by rounding ends the stage
+    ``stalled`` (the default stage restarts once and stalls again), still within
+    the 1e-9 nat bound.
     MAP for a term without a Fisher root equals ``scale=False`` bit for bit.
     For that term, ``measure`` reports convergence only after Newton polishing.
 
@@ -688,11 +691,10 @@ def test_map_scales_its_coordinates_by_the_information(monkeypatch):
     assert not trace.stopped_early and trace.n_steps == 600
     cut, trace = gap(MAP(n_steps=40, scale=False, **loose))
     assert cut > 1.0 and not trace.stopped_early
-    # Near the optimum the Wolfe residual is smaller than the rounding of
-    # the loss. A closed gradient gate must then run to the exact budget.
+    # A closed gradient gate cannot certify: the stage ends without converging.
     monkeypatch.setattr("photomancy.infer.backends.staged._GRAD_TOL", 1e-30)
-    _, trace = gap(MAP(n_steps=budget, **loose))
-    assert not trace.stopped_early and trace.n_steps == budget
+    closed, trace = gap(MAP(n_steps=budget, **loose))
+    assert not trace.stopped_early and not trace.converged and abs(closed) < 1e-9
     monkeypatch.undo()
     rootless, start_r, _ = _badly_scaled_fit(rootless=True)
     loose_r = dict(init=start_r, require_converged=False)
@@ -706,7 +708,7 @@ def test_map_scales_its_coordinates_by_the_information(monkeypatch):
     assert bool(est.stopped_early) and int(est.n_steps) < budget and bool(est.converged)
     monkeypatch.setattr("photomancy.infer.backends.staged._GRAD_TOL", 1e-30)
     shut = measure(fit, start, n_steps=budget, n_newton=0)
-    assert int(shut.n_steps) == budget and not bool(shut.stopped_early)
+    assert not bool(shut.stopped_early)
     monkeypatch.undo()
     rootless, start_r, best_r = _badly_scaled_fit(rootless=True)
     top_r = float(rootless.log_likelihood({"mu": jnp.asarray(best_r)}))
