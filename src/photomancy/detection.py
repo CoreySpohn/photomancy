@@ -73,6 +73,7 @@ from photomancy.infer.widths import (
     _correlation_inverse,
     _stationarity,
     _widths,
+    stationary_point,
 )
 
 __all__ = [
@@ -799,6 +800,15 @@ class LikelihoodEstimate(eqx.Module):
             always marginal.
         conditional_on: The held paths the covariance is conditional on, as named
             by the caller (empty unless the fit holds entries).
+        prior_on: With ``joint``, the entries whose prior (and log volume) is in the
+            objective of the covariance (the held ones); empty otherwise, where the
+            covariance is the likelihood's alone.
+        joint_entries: With ``joint``, every entry of ``joint`` at the point the
+            covariance was taken (the measured entries are ``value``); ``None``
+            otherwise.
+        lower_bound: With ``joint``, true when the covariance came from an
+            unconverged conjugate-gradient solve and is a lower bound; ``regular``
+            is then false.
     """
 
     value: dict
@@ -818,6 +828,9 @@ class LikelihoodEstimate(eqx.Module):
     assumptions: tuple[str, ...] = eqx.field(static=True, default=())
     marginal_over: tuple[str, ...] = eqx.field(static=True, default=())
     conditional_on: tuple[str, ...] = eqx.field(static=True, default=())
+    prior_on: tuple[str, ...] = eqx.field(static=True, default=())
+    joint_entries: dict | None = None
+    lower_bound: bool = eqx.field(static=True, default=False)
 
     @property
     def sigma(self) -> jax.Array:
@@ -1002,16 +1015,21 @@ def measure(
     ``measure`` refuses such a fit unless it is told which statement to make:
 
     * ``joint=`` the fit before the hold: the maximum is found on ``fit`` as above,
-      then the covariance is :func:`photomancy.infer.widths.widths` on ``joint`` at
-      ``joint.entries_at(fit.model_at(x_hat))`` with the measured entries as the
-      interest set and the default prior policy (the likelihood plus the prior of the
-      held entries), so it is marginal over what was held
-      (``LikelihoodEstimate.marginal_over``). That point must be stationary for the
-      joint objective, which holds when the held values came from a converged joint
-      stage: a converged held run whose joint point is not stationary raises
-      :class:`photomancy.infer.widths.NotStationaryError`. ``newton_decrement``,
-      ``min_eigenvalue`` and ``positive_definite`` then describe the joint curvature
-      (``min_eigenvalue`` is NaN when it was solved by conjugate gradients).
+      then the point ``joint.entries_at(fit.model_at(x_hat))`` is moved by
+      :func:`photomancy.infer.widths.stationary_point` to the maximum of the
+      likelihood plus the prior of the held entries (the measured and the held entries
+      move together, ``n_newton`` steps at the most), and the covariance is
+      :func:`photomancy.infer.widths.widths` there with the measured entries as the
+      interest set, so it is marginal over what was held
+      (``LikelihoodEstimate.marginal_over``). The estimate's ``value`` and
+      ``log_likelihood`` are read at that point, which is returned whole as
+      ``joint_entries``. When the held run converged and the moved point is still not
+      stationary, :class:`photomancy.infer.widths.NotStationaryError` is raised;
+      ``converged`` requires both. A curvature that is not finite, singular or
+      negative, or an unconverged conjugate-gradient solve, is reported through
+      ``finite``, ``positive_definite`` (NaN covariance) and ``lower_bound``, not
+      raised. ``newton_decrement``, ``min_eigenvalue`` (NaN for conjugate gradients)
+      and ``positive_definite`` then describe the joint curvature.
     * ``conditional_on=fit.held``: the covariance over ``fit.free`` as above, labelled
       conditional on the held paths (``LikelihoodEstimate.conditional_on``).
 
@@ -1145,35 +1163,51 @@ def measure(
         & ~below
         & (not trace.failed)
     )
+    joint_entries, prior_on, lower_bound = None, (), False
     if joint is not None and bool(finite):
-        found, positive, _ = _widths(
+        joint_entries = stationary_point(
             joint,
             joint.entries_at(fit.model_at(x)),
             of=tuple(fit.free),
             conditional_on=conditional_on,
-            kind="observed",
+            n_newton=n_newton,
+            batch_size=batch_size,
+            max_bytes=max_bytes,
+        )
+        found, positive, stationary = _widths(
+            joint,
+            joint_entries,
+            of=tuple(fit.free),
+            conditional_on=conditional_on,
+            curvature="observed",
             prior="nuisance",
             method="auto",
             max_decrement=max_decrement,
             rtol=CG_RTOL,
             max_iterations=None,
-            accept_bound=False,
+            accept_bound=True,
             batch_size=batch_size,
             max_bytes=max_bytes,
-            refuse=bool(converged),
+            refuse_point=bool(converged),
+            refuse_solve=False,
         )
+        x = {key: joint_entries[key] for key in fit.free}
+        likelihood = _as_wide(joint.log_likelihood(joint_entries))
+        finite = finite & jnp.all(jnp.isfinite(found.cov)) & jnp.isfinite(likelihood)
         cov = found.cov
         root = jnp.sqrt(jnp.abs(jnp.diag(cov)))
         root = jnp.where(root > 0.0, root, 1.0)
         corr = cov / jnp.outer(root, root)
         min_eig = found.min_eigenvalue
         decrement = found.newton_decrement
-        converged = converged & (decrement <= max_decrement)
+        positive = jnp.asarray(positive)
+        converged = converged & stationary
+        prior_on, lower_bound = found.prior_on, found.lower_bound
     return LikelihoodEstimate(
         value=x,
         cov=jnp.where(finite, cov, jnp.nan),
         corr=jnp.where(finite, corr, jnp.nan),
-        regular=finite & converged & positive,
+        regular=finite & converged & positive & (not lower_bound),
         converged=converged,
         positive_definite=positive,
         finite=finite,
@@ -1187,6 +1221,9 @@ def measure(
         assumptions=fit.assumptions,
         marginal_over=_marginal_over(fit, joint, conditional_on),
         conditional_on=conditional_on,
+        prior_on=prior_on,
+        joint_entries=joint_entries,
+        lower_bound=lower_bound,
     )
 
 

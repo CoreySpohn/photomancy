@@ -68,13 +68,15 @@ MAPStage(n_steps=400, groups=("shape",), require_converged=False)
 `Fit.hold(*keys)` moves free entries out of `free` and records them in `Fit.held`, and
 `Fit.entries_at(model)` reads a model's entries back (the inverse of `model_at`).
 `photomancy.infer.widths(fit, x, of=...)` reports the covariance of some entries marginal over
-every other free entry, labelled (`Widths.kind`, `marginal_over`, `conditional_on`).
+every other free entry, labelled (`Widths.kind`, `marginal_over`, `conditional_on`), and
+`photomancy.infer.stationary_point` moves a point to the maximum of the objective it uses.
 
 - `measure` refuses a fit with held entries unless it is given the fit before the hold
   (`joint=`), which makes the covariance marginal over the held entries, or the condition
   (`conditional_on=fit.held`), which labels it conditional.
 - `measure` on a fit without held entries returns the same values as before.
-  `LikelihoodEstimate` gains `marginal_over` and `conditional_on`.
+  `LikelihoodEstimate` gains `marginal_over`, `conditional_on`, `prior_on`, `joint_entries`
+  and `lower_bound`.
 - A driver that builds a smaller fit by hand to measure some entries with the rest frozen
   reports widths conditional on the frozen values without a label. Build the smaller fit with
   `hold` and pass `joint=` for the marginal widths, which are larger wherever the frozen

@@ -86,6 +86,7 @@ from photomancy.infer.widths import (
     NotStationaryError,
     UnconvergedSolveError,
     Widths,
+    stationary_point,
     widths,
 )
 
@@ -150,6 +151,7 @@ __all__ = [
     "rescaled_transform",
     "run",
     "sigma_from_log_bayes_factor",
+    "stationary_point",
     "update",
     "weighted_cov",
     "weighted_mean",

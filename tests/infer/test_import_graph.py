@@ -73,6 +73,31 @@ def test_infer_imports_no_astronomy_and_no_other_photomancy_module():
     assert not violations, violations
 
 
+def test_widths_does_not_import_the_staged_backend():
+    """Fails if ``infer.widths`` reaches ``infer.backends``, directly or transitively.
+
+    The staged fit imports the stationarity threshold from ``widths``, so an edge the
+    other way would be a cycle.
+    """
+    seen, pending = set(), ["photomancy.infer.widths"]
+    while pending:
+        name = pending.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        path = ROOT.parent.parent.joinpath(*name.split("."))
+        path = path / "__init__.py" if path.is_dir() else path.with_suffix(".py")
+        if not path.is_file():
+            continue
+        pending += [
+            module
+            for module in _imported_modules(path)
+            if module.startswith("photomancy.infer.")
+        ]
+    assert not [name for name in seen if name.startswith("photomancy.infer.backends")]
+    assert "photomancy.infer.fit" in seen
+
+
 def test_scan_catches_function_level_and_relative_imports(tmp_path, monkeypatch):
     """The scan sees a deferred import, a relative import and a bare package."""
     package = tmp_path / "src" / "photomancy" / "infer"
@@ -420,6 +445,7 @@ PUBLIC_NAMES = (
     "rescaled_transform",
     "run",
     "sigma_from_log_bayes_factor",
+    "stationary_point",
     "update",
     "weighted_cov",
     "weighted_mean",
