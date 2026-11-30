@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 from hwoutils.blocks import AbstractBlock
 from priorities import Mixture, Normal, Uniform
-from term_utils import named_model
+from term_utils import grid_run, jit_khat, log_density, named_model, with_priors
 from test_fit import _scene
 from test_run import HIGH, KEY, WIDTH, _Gauss, _leaf_fit, _radius_model
 
@@ -30,7 +30,6 @@ from photomancy.infer import (
     eig_contrastive,
     eig_nested,
     kish_ess,
-    pareto_khat,
     run,
 )
 from photomancy.infer.backends.grid import midpoint_rule
@@ -43,37 +42,19 @@ norm = jax.scipy.stats.norm
 
 
 @eqx.filter_jit
-def _log_density(fit, samples):
-    return fit.log_density(samples)
-
-
-@eqx.filter_jit
-def _with_priors(post, priors, gate):
-    """``post.with_priors(priors, **gate)`` as one compiled program."""
-    return post.with_priors(priors, **gate)
-
-
-@eqx.filter_jit
 def _append(post, term, gate):
     """``post.append_term(term, **gate)`` as one compiled program."""
     return post.append_term(term, **gate)
 
 
-def _grid_run(fit, grid, key=None):
-    """``run(fit, grid, key)`` compiled once; the grid nodes stay on the host."""
-    key = jax.random.key(0) if key is None else key
-    return eqx.filter_jit(lambda f, k: run(f, grid, k))(fit, key)
-
-
 _eig_nested = eqx.filter_jit(eig_nested)
-_jit_khat = eqx.filter_jit(pareto_khat)
 
 
 def _check_target(post):
     """``log_target`` equals the density of the retained fit at the stored draws."""
     np.testing.assert_allclose(
         np.asarray(post.log_target),
-        np.asarray(_log_density(post.fit, post.samples)),
+        np.asarray(log_density(post.fit, post.samples)),
         rtol=1e-11,
         atol=1e-11,
     )
@@ -101,7 +82,7 @@ def _gaussian_cloud(proposal_sd, prior_sd=1.0, n=4000, seed=0):
     x = proposal_sd * jax.random.normal(jax.random.key(seed), (n, 1))
     log_q = jnp.sum(norm.logpdf(x, 0.0, proposal_sd), axis=-1)
     samples = {KEY: x}
-    log_target = _log_density(fit, samples)
+    log_target = log_density(fit, samples)
     return Posterior(
         samples=samples,
         log_weights=jax.nn.log_softmax(log_target - log_q),
@@ -255,7 +236,7 @@ def test_prior_swap_agrees_with_direct_sampling_and_the_exact_evidence(cloud):
     Fails if: the ratio uses the wrong sign or prior, the evidence is not updated or
     ``log_target`` goes stale.
     """
-    swapped = _with_priors(
+    swapped = with_priors(
         cloud, {KEY: Uniform(1.0, 3.0)}, {"min_n_eff": 1000, "max_khat": 0.7}
     )
     exact = _log_z_window(1.0, 3.0)
@@ -263,7 +244,7 @@ def test_prior_swap_agrees_with_direct_sampling_and_the_exact_evidence(cloud):
     assert se > float(cloud.log_evidence_se) and se < 0.05
     assert abs(float(swapped.log_evidence) - exact) < 4 * se
     _check_target(swapped)
-    direct = _grid_run(swapped.fit, Grid({KEY: midpoint_rule(1.0, 3.0, 2000)}))
+    direct = grid_run(swapped.fit, Grid({KEY: midpoint_rule(1.0, 3.0, 2000)}))
     assert abs(float(swapped.log_evidence) - float(direct.log_evidence)) < 4 * se
     (m1, s1), (m2, s2) = _moments(swapped), _moments(direct)
     assert abs(m1 - m2) < 1e-2 and abs(s1 - s2) < 1e-2
@@ -281,7 +262,7 @@ def test_an_identity_swap_leaves_the_evidence_and_its_error_unchanged(cloud):
     error is then counted twice and grows by a factor of sqrt 2).
     """
     assert float(cloud.log_evidence_se) > 0.0
-    same = _with_priors(
+    same = with_priors(
         cloud, {KEY: cloud.fit.free[KEY]}, {"min_n_eff": 1.0, "max_khat": jnp.inf}
     )
     np.testing.assert_allclose(same.log_evidence, cloud.log_evidence, rtol=1e-12)
@@ -291,11 +272,11 @@ def test_an_identity_swap_leaves_the_evidence_and_its_error_unchanged(cloud):
 def test_a_swap_to_a_narrow_prior_is_refused_by_the_size_gate(cloud):
     """A prior that keeps a sliver of the posterior comes back as NaN weights."""
     narrow = {KEY: Uniform(1.49, 1.51)}
-    out = _with_priors(cloud, narrow, {"min_n_eff": 2000, "max_khat": jnp.inf})
+    out = with_priors(cloud, narrow, {"min_n_eff": 2000, "max_khat": jnp.inf})
     assert np.all(np.isnan(out.log_weights)) and np.isnan(out.log_evidence)
     assert np.isnan(out.log_evidence_se)
     _check_target(out)
-    raw = _with_priors(cloud, narrow, {"min_n_eff": 0, "max_khat": jnp.inf})
+    raw = with_priors(cloud, narrow, {"min_n_eff": 0, "max_khat": jnp.inf})
     assert not np.any(np.isnan(raw.log_weights))
     assert abs(float(raw.log_evidence) - _log_z_window(1.49, 1.51)) < 4 * float(
         raw.log_evidence_se
@@ -320,28 +301,26 @@ def test_the_gate_reads_the_combined_weights_not_the_ratio():
     )
     ratio = ratio[:, 0]
     combined = jax.nn.log_softmax(heavy.log_weights + ratio)
-    assert float(_jit_khat(ratio)) < 0.5
-    khat = float(_jit_khat(combined))
+    assert float(jit_khat(ratio)) < 0.5
+    khat = float(jit_khat(combined))
     assert 0.5 < khat < 0.8
     assert 400 < float(kish_ess(combined)) < 1500
-    refused = _with_priors(heavy, role, {"min_n_eff": 100, "max_khat": 0.5})
+    refused = with_priors(heavy, role, {"min_n_eff": 100, "max_khat": 0.5})
     assert np.all(np.isnan(refused.log_weights))
-    loose = _with_priors(heavy, role, {"min_n_eff": 100, "max_khat": 1.0})
+    loose = with_priors(heavy, role, {"min_n_eff": 100, "max_khat": 1.0})
     assert np.all(np.isfinite(loose.log_weights))
     mild = _gaussian_cloud(1.5)
     role = {KEY: Normal(0.0, 1.4)}
-    ok = _with_priors(mild, role, {"min_n_eff": 100, "max_khat": 0.5})
+    ok = with_priors(mild, role, {"min_n_eff": 100, "max_khat": 0.5})
     assert np.all(np.isfinite(ok.log_weights))
-    assert float(_jit_khat(ok.log_weights)) < 0.0
+    assert float(jit_khat(ok.log_weights)) < 0.0
     _check_target(ok)
 
 
 def test_an_identity_swap_on_a_heavy_tailed_cloud_is_refused():
     """The gate also re-gates the input cloud's own tail."""
     heavy = _gaussian_cloud(0.5, n=4000)
-    out = _with_priors(
-        heavy, {KEY: Normal(0.0, 1.0)}, {"min_n_eff": 0, "max_khat": 0.5}
-    )
+    out = with_priors(heavy, {KEY: Normal(0.0, 1.0)}, {"min_n_eff": 0, "max_khat": 0.5})
     assert np.all(np.isnan(out.log_weights))
 
 
@@ -363,8 +342,8 @@ def test_the_gate_accepts_bounded_near_plateau_weights():
     w[above] = rng.uniform(0.67, 1.0, size=above.sum())
     base = _gaussian_cloud(1.0, n=n)
     flat = eqx.tree_at(lambda p: p.log_weights, base, jax.nn.log_softmax(jnp.log(w)))
-    assert float(_jit_khat(flat.log_weights)) <= 0.7
-    out = _with_priors(
+    assert float(jit_khat(flat.log_weights)) <= 0.7
+    out = with_priors(
         flat, {KEY: Normal(0.0, 1.0)}, {"min_n_eff": 500, "max_khat": 0.7}
     )
     assert np.all(np.isfinite(out.log_weights))
@@ -373,7 +352,7 @@ def test_the_gate_accepts_bounded_near_plateau_weights():
 def _bare_grid(high, n=64):
     """A midpoint grid on ``Uniform(0, high)`` for the bare radius prior (no terms)."""
     fit = Fit(_scene(), {KEY: Uniform(0.0, high)})
-    return _grid_run(fit, Grid({KEY: midpoint_rule(0.0, high, n)}))
+    return grid_run(fit, Grid({KEY: midpoint_rule(0.0, high, n)}))
 
 
 def test_a_prior_swap_refuses_a_wider_support_and_reports_the_mass():
@@ -390,14 +369,14 @@ def test_a_prior_swap_refuses_a_wider_support_and_reports_the_mass():
     ``log_mass_ratio``, or a narrowing is refused.
     """
     none = {"min_n_eff": None, "max_khat": None}
-    wide = _with_priors(_bare_grid(1.0), {KEY: Uniform(0.0, 2.0)}, none)
+    wide = with_priors(_bare_grid(1.0), {KEY: Uniform(0.0, 2.0)}, none)
     assert bool(wide.info.refused) and not bool(wide.info.support_covered)
     assert np.all(np.isnan(wide.log_weights))
     assert np.isnan(wide.log_evidence) and np.isnan(wide.log_evidence_se)
     np.testing.assert_allclose(
         wide.info.log_mass_ratio, math.log(0.5), rtol=0, atol=1e-12
     )
-    narrow = _with_priors(_bare_grid(2.0), {KEY: Uniform(0.0, 1.0)}, none)
+    narrow = with_priors(_bare_grid(2.0), {KEY: Uniform(0.0, 1.0)}, none)
     assert bool(narrow.info.support_covered) and not bool(narrow.info.refused)
     assert int(jnp.sum(jnp.isfinite(narrow.log_weights))) == 32
     np.testing.assert_allclose(_moments(narrow)[0], 0.5, rtol=0, atol=1e-12)
@@ -444,7 +423,7 @@ def _point_cloud(entry, theta):
     return Posterior(
         samples=samples,
         log_weights=jnp.full(len(theta), -math.log(len(theta))),
-        log_target=_log_density(fit, samples),
+        log_target=log_density(fit, samples),
         log_evidence=jnp.asarray(0.0, jnp.float64),
         log_evidence_se=jnp.asarray(0.0, jnp.float64),
         fit=fit,
@@ -466,15 +445,15 @@ def test_a_swap_keyed_by_another_spelling_of_a_free_path_replaces_that_entry():
     cloud = Posterior(
         samples=samples,
         log_weights=jnp.full(2, -math.log(2.0)),
-        log_target=_log_density(fit, samples),
+        log_target=log_density(fit, samples),
         log_evidence=jnp.asarray(0.0, jnp.float64),
         log_evidence_se=jnp.asarray(0.0, jnp.float64),
         fit=fit,
         info=None,
         kind="quadrature",
     )
-    by_key = _with_priors(cloud, {"els[first].x": Uniform(0.0, 4.0)}, NO_GATE)
-    by_alias = _with_priors(cloud, {"els[0].x": Uniform(0.0, 4.0)}, NO_GATE)
+    by_key = with_priors(cloud, {"els[first].x": Uniform(0.0, 4.0)}, NO_GATE)
+    by_alias = with_priors(cloud, {"els[0].x": Uniform(0.0, 4.0)}, NO_GATE)
     assert list(by_alias.fit.free) == ["els[first].x"]
     assert by_alias.fit.free["els[first].x"].high == 4.0
     np.testing.assert_array_equal(by_alias.log_weights, by_key.log_weights)
@@ -595,22 +574,22 @@ def test_a_block_refuses_a_change_it_cannot_show_is_contained():
     """
     one, two = jnp.asarray(1.0), jnp.asarray(2.0)
     cloud = _point_cloud(_Box(one), [0.25, 0.75])
-    wide = _with_priors(cloud, {"theta": _Box(two)}, NO_GATE)
+    wide = with_priors(cloud, {"theta": _Box(two)}, NO_GATE)
     assert bool(wide.info.refused) and not bool(wide.info.support_covered)
     assert np.isnan(wide.log_evidence)
     np.testing.assert_allclose(
         wide.info.log_mass_ratio, math.log(0.5), rtol=0, atol=1e-12
     )
-    same = _with_priors(cloud, {"theta": _Box(one)}, NO_GATE)
+    same = with_priors(cloud, {"theta": _Box(one)}, NO_GATE)
     assert bool(same.info.support_covered) and not bool(same.info.refused)
-    back = _with_priors(
+    back = with_priors(
         _point_cloud(_Box(two), [0.25, 0.75]), {"theta": _Box(one)}, NO_GATE
     )
     assert not bool(back.info.support_covered)
     own = _point_cloud(_OwnBox(two), [0.25, 0.75])
-    narrowed = _with_priors(own, {"theta": _OwnBox(one)}, NO_GATE)
+    narrowed = with_priors(own, {"theta": _OwnBox(one)}, NO_GATE)
     assert bool(narrowed.info.support_covered) and not bool(narrowed.info.refused)
-    own_wide = _with_priors(
+    own_wide = with_priors(
         _point_cloud(_OwnBox(one), [0.25, 0.75]), {"theta": _OwnBox(two)}, NO_GATE
     )
     assert not bool(own_wide.info.support_covered)
@@ -627,10 +606,10 @@ def test_gate_arguments_follow_the_kind_and_a_nan_term_refuses(cloud):
         cloud.with_priors({KEY: Uniform(1.0, 3.0)}, min_n_eff=None, max_khat=None)
     with pytest.raises(ValueError, match="cannot change the free set"):
         cloud.with_priors({"other": Uniform(1.0, 3.0)}, min_n_eff=0, max_khat=1.0)
-    grid = _grid_run(_leaf_fit(), Grid({KEY: midpoint_rule(0.0, HIGH, 400)}))
+    grid = grid_run(_leaf_fit(), Grid({KEY: midpoint_rule(0.0, HIGH, 400)}))
     with pytest.raises(ValueError, match="no Monte Carlo gate"):
         grid.with_priors({KEY: Uniform(1.0, 3.0)}, min_n_eff=10, max_khat=0.7)
-    swapped = _with_priors(grid, {KEY: Uniform(1.0, 3.0)}, NO_GATE)
+    swapped = with_priors(grid, {KEY: Uniform(1.0, 3.0)}, NO_GATE)
     assert swapped.kind == "quadrature" and np.isnan(swapped.log_evidence_se)
     assert abs(float(swapped.log_evidence) - _log_z_window(1.0, 3.0)) < 1e-4
     assert not bool(swapped.info.refused)
@@ -666,7 +645,7 @@ def test_append_agrees_with_a_refit_and_the_exact_evidence(cloud):
     out = _append(cloud, extra, {"min_n_eff": 1000, "max_khat": 0.7})
     assert len(out.fit.terms) == 2 and len(cloud.fit.terms) == 1
     _check_target(out)
-    refit = _grid_run(out.fit, Grid({KEY: midpoint_rule(0.0, HIGH, 64)}))
+    refit = grid_run(out.fit, Grid({KEY: midpoint_rule(0.0, HIGH, 64)}))
     se = float(out.log_evidence_se)
     assert 0.0 < se < 0.05
     assert abs(float(out.log_evidence) - float(refit.log_evidence)) < 4 * se
@@ -700,7 +679,8 @@ def test_append_runs_the_static_checks_of_fit(cloud):
     )
     with pytest.raises(ValueError, match=r"orbits\[0\]\.sheet"):
         summed.append_term(_Sums(jnp.asarray(1.8)), min_n_eff=0, max_khat=1.0)
-    _append(summed, _Gauss(jnp.asarray(1.8)), {"min_n_eff": 0, "max_khat": jnp.inf})
+    # Eager: a compiled append skips the host checks this test guards.
+    summed.append_term(_Gauss(jnp.asarray(1.8)), min_n_eff=0, max_khat=jnp.inf)
 
 
 # ----- per-slice refusal under vmap ----------------------------------------------
@@ -862,7 +842,7 @@ def _gaussian_channel(n=2048, sigma=0.7, seed=0):
     """
     fit = Fit(_Toy(jnp.zeros(())), {"theta": Normal(0.0, 1.0)})
     x = eqx.filter_jit(fit.sample_prior)(jax.random.key(seed), (n,))
-    log_target = _log_density(fit, x)
+    log_target = log_density(fit, x)
     post = Posterior(
         samples=x,
         log_weights=jnp.full(n, -math.log(n), jnp.float64),

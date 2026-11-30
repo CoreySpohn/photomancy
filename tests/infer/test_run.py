@@ -21,6 +21,7 @@ from jax.flatten_util import ravel_pytree
 from priorities import Normal, Uniform
 from skyscapes.physical_model import LambertianPhysicalModel
 from skyscapes.scene import Planet
+from term_utils import grid_run
 from test_fit import (
     GOLDEN,
     _block,
@@ -106,12 +107,6 @@ def _exact_log_z(center=1.5):
 
 
 _run = eqx.filter_jit(run)
-
-
-def _grid_run(fit, grid, key=None):
-    """``run(fit, grid, key)`` compiled once; the grid nodes stay on the host."""
-    key = jax.random.key(0) if key is None else key
-    return eqx.filter_jit(lambda f, k: run(f, grid, k))(fit, key)
 
 
 def _moments(post):
@@ -361,7 +356,7 @@ def test_grid_is_quadrature_with_the_exact_evidence():
     fit = _leaf_fit()
     errors = []
     for n in (12, 48):
-        post = _grid_run(fit, Grid({KEY: midpoint_rule(0.0, HIGH, n)}))
+        post = grid_run(fit, Grid({KEY: midpoint_rule(0.0, HIGH, n)}))
         assert post.kind == "quadrature"
         _check_contract(post, fit, n)
         errors.append(abs(float(post.log_evidence) - _exact_log_z()))
@@ -369,7 +364,7 @@ def test_grid_is_quadrature_with_the_exact_evidence():
     assert errors[1] < errors[0] and errors[1] < 1e-5
     mean, sd = _moments(post)
     assert abs(mean - 1.5) < 1e-6 and abs(sd - WIDTH) < 1e-3
-    gl = _grid_run(fit, Grid({KEY: gauss_legendre_rule(0.0, HIGH, 32)}))
+    gl = grid_run(fit, Grid({KEY: gauss_legendre_rule(0.0, HIGH, 32)}))
     assert abs(float(gl.log_evidence) - _exact_log_z()) < 1e-6
     with pytest.raises(ValueError, match="non-positive weight"):
         run(fit, Grid({KEY: (jnp.arange(3.0), jnp.array([1.0, -1.0, 1.0]))}), None)
@@ -939,7 +934,7 @@ def test_a_nan_term_refuses_the_slice_instead_of_zero_weight():
     start = {KEY: jnp.asarray([1.5])}
     laplace = run(fit, Laplace(n_draws=4000, init=start), jax.random.key(0))
     assert np.any(np.isnan(np.asarray(fit.log_density(laplace.samples))))
-    grid = _grid_run(fit, Grid({KEY: midpoint_rule(0.0, HIGH, 200)}))
+    grid = grid_run(fit, Grid({KEY: midpoint_rule(0.0, HIGH, 200)}))
     for post in (laplace, grid):
         assert np.all(np.isnan(np.asarray(post.log_weights)))
         assert np.isnan(float(post.log_evidence))

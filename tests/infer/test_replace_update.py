@@ -446,10 +446,17 @@ def rv_cloud():
     return run(fit, RV_BACKEND, jax.random.key(0))
 
 
-@eqx.filter_jit
 def _rv_update(posterior, term):
-    """``update`` with the importance backend, compiled once per term structure."""
+    """``update`` with the importance backend.
+
+    Eager: merging into a held RV term needs concrete terms, and the refusals of
+    ``update`` are host checks.
+    """
     return update(posterior, term, RV_BACKEND, jax.random.key(1), **RV_GATE)
+
+
+# For updates that append a term without a merge.
+_rv_append = eqx.filter_jit(_rv_update)
 
 
 @pytest.mark.slow(
@@ -469,7 +476,7 @@ def test_update_merges_epochs_of_one_instrument_into_one_term(rv_cloud):
     posterior = rv_cloud
     for time, rv in zip(times, rvs, strict=True):
         posterior = _rv_update(posterior, _rv([time], [rv]))
-    once = _rv_update(rv_cloud, _rv(times, rvs))
+    once = _rv_append(rv_cloud, _rv(times, rvs))
     assert len(posterior.fit.terms) == 2
     held = posterior.fit.terms[1]
     assert int(held.data.valid.sum()) == 4
@@ -494,7 +501,7 @@ def test_update_appends_a_differently_named_instrument(rv_cloud):
     """
     first = _rv([100.0, 200.0], [0.3, 1.1], "a")
     second = _rv([300.0, 400.0], [-0.4, 0.9], "b")
-    two = _rv_update(_rv_update(rv_cloud, first), second)
+    two = _rv_append(_rv_append(rv_cloud, first), second)
     rvs = two.fit.terms[1:]
     assert len(rvs) == 2 and not set(rvs[0].marginalizes) & set(rvs[1].marginalizes)
     combined = RadialVelocityTerm(
@@ -525,8 +532,8 @@ def test_update_refuses_ambiguous_and_unmergeable_shared_latents(rv_cloud):
     Fails if: ``update`` appends (the ``Fit`` check would refuse later, with a worse
     message) or merges into the first hit.
     """
-    posterior = _rv_update(rv_cloud, _rv([100.0], [0.3], "a"))
-    posterior = _rv_update(posterior, _rv([200.0], [0.1], "b"))
+    posterior = _rv_append(rv_cloud, _rv([100.0], [0.3], "a"))
+    posterior = _rv_append(posterior, _rv([200.0], [0.1], "b"))
     both_terms = RadialVelocityTerm(
         RadialVelocityData.pad(
             time_d=[300.0, 400.0],

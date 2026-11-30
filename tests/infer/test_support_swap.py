@@ -15,6 +15,7 @@ from orbix.equations.orbit import mean_motion
 from orbix.system import EccentricityVectorChart, OrbitLaw, SkyPositionBlock
 from orbix.system.core import enclosed_mu
 from priorities import Beta, LogUniform, Uniform
+from term_utils import log_density, with_priors
 from test_fit import _block, _FloatWritingBlock, _scene, _Written
 
 from photomancy.infer import AbstractTerm, Fit, Posterior
@@ -58,17 +59,6 @@ def _prior_cloud(fit, key, n):
     return x, loglike, fit.log_density(x), importance_evidence(loglike)
 
 
-@eqx.filter_jit
-def _log_density(fit, samples):
-    return fit.log_density(samples)
-
-
-@eqx.filter_jit
-def _with_priors(post, priors, gate):
-    """``post.with_priors(priors, **gate)`` as one compiled program."""
-    return post.with_priors(priors, **gate)
-
-
 def _cloud(fit, n=N, seed=0):
     """Importance cloud of ``fit`` proposed from its prior."""
     x, loglike, log_target, (log_z, se) = _prior_cloud(fit, jax.random.key(seed), n)
@@ -87,7 +77,7 @@ def _cloud(fit, n=N, seed=0):
 def _check_target(post):
     np.testing.assert_allclose(
         np.asarray(post.log_target),
-        np.asarray(_log_density(post.fit, post.samples)),
+        np.asarray(log_density(post.fit, post.samples)),
         rtol=1e-10,
         atol=1e-10,
     )
@@ -333,7 +323,7 @@ def test_the_gate_still_refuses_a_swap_that_leaves_few_draws(wide_prior_cloud):
     cloud = wide_prior_cloud
     floor = len(cloud.log_weights) / 10
     gate = {"min_n_eff": floor, "max_khat": jnp.inf}
-    out = _with_priors(cloud, {KEY: _block(_law(1.4, 1.45))}, gate)
+    out = with_priors(cloud, {KEY: _block(_law(1.4, 1.45))}, gate)
     assert 0 < float(out.info.n_eff) < floor
     assert np.all(np.isnan(out.log_weights)) and np.isnan(out.log_evidence)
 
