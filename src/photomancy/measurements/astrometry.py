@@ -574,12 +574,12 @@ class FieldAstrometryData(eqx.Module):
         valid: Boolean validity mask. Shape ``(N,)``.
     """
 
-    time_d: jnp.ndarray
-    east_arcsec: jnp.ndarray
-    north_arcsec: jnp.ndarray
-    east_err_arcsec: jnp.ndarray
-    north_err_arcsec: jnp.ndarray
-    corr: jnp.ndarray
+    time_d: jnp.ndarray = eqx.field(converter=as_float_leaf)
+    east_arcsec: jnp.ndarray = eqx.field(converter=as_float_leaf)
+    north_arcsec: jnp.ndarray = eqx.field(converter=as_float_leaf)
+    east_err_arcsec: jnp.ndarray = eqx.field(converter=as_float_leaf)
+    north_err_arcsec: jnp.ndarray = eqx.field(converter=as_float_leaf)
+    corr: jnp.ndarray = eqx.field(converter=as_float_leaf)
     slot: jnp.ndarray
     valid: jnp.ndarray
 
