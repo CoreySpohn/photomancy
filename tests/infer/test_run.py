@@ -753,8 +753,8 @@ def test_a_stalled_default_stage_restarts_once_with_a_new_scale(monkeypatch):
     """A stall of the scaled default stage is rescaled and run again, once.
 
     Truth source: the badly scaled linear fit, whose scaled default stage converges
-    well inside 200 steps; a stall is forced by reporting a failed curvature
-    condition on chosen line-search reads (a downhill step, so nothing is undone).
+    well inside 200 steps; a stall is forced by reporting a stalled line search on
+    chosen reads (the steps went downhill, so nothing is undone).
     Tolerance basis: exact-algebra (statuses, step offsets, exceptions).
     Fails if: a stall of the default stage is refused without the restart, the
     restart loses the first trace or its step offset, a second stall is accepted, or
@@ -762,16 +762,16 @@ def test_a_stalled_default_stage_restarts_once_with_a_new_scale(monkeypatch):
     """
     fit, start, _ = _badly_scaled_fit()
     key = jax.random.key(0)
-    real = staged._line_search_failure
+    real = staged._line_search_stalled
 
     def stall_on(reads):
         calls = []
 
-        def failure(state):
+        def stalled(state):
             calls.append(1)
-            return "curvature" if len(calls) in reads else real(state)
+            return len(calls) in reads or real(state)
 
-        monkeypatch.setattr(staged, "_line_search_failure", failure)
+        monkeypatch.setattr(staged, "_line_search_stalled", stalled)
 
     stall_on({3})
     post = run(fit, MAP(init=start), key)

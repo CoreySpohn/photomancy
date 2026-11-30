@@ -606,28 +606,30 @@ def _device_copy(tree):
     return jax.tree.map(lambda x: _strong_copy(x) if eqx.is_array(x) else x, tree)
 
 
+def _zoom_state(state):
+    """The ``optax.ScaleByZoomLinesearchState`` inside a solver state, or ``None``."""
+    found = jax.tree.leaves(
+        state, is_leaf=lambda x: isinstance(x, optax.ScaleByZoomLinesearchState)
+    )
+    for part in found:
+        if isinstance(part, optax.ScaleByZoomLinesearchState):
+            return part
+    return None
+
+
 def _line_search_stalled(state):
     """Whether the last zoom line search ended without meeting its conditions.
 
-    Args:
-        state: The optax state of a solver stage after a step.
-
-    Returns:
-        True when the search failed either condition (see :func:`_line_search_failure`).
-    """
-    return _line_search_failure(state) is not None
-
-
-def _line_search_failure(state):
-    """Which condition the last zoom line search failed, if any.
-
     Reads the public ``info`` (``optax.ZoomLinesearchInfo``) of the
     ``optax.ScaleByZoomLinesearchState`` inside ``optax.lbfgs``: a positive decrease
-    must exceed objective roundoff to resolve a stall. The curvature error is
-    the slope excess per unit of the dimensionless line-search parameter.
-    Compare that unit-step scale to objective roundoff independently of the
-    final learning rate, which may come from a different trial.
-    This assumes the zoom search's default tolerance of zero
+    or curvature error must exceed objective roundoff to count. The curvature error
+    is the slope excess per unit of the dimensionless line-search parameter; compare
+    that unit-step scale to objective roundoff independently of the final learning
+    rate, which may come from a different trial. The errors describe the last trial,
+    not necessarily the step the search applied (after a failure optax may apply an
+    earlier trial that met the decrease condition), so they say only that the search
+    stalled; whether the applied step went uphill is read from the value at it
+    (:func:`_step_rose`). This assumes the zoom search's default tolerance of zero
     (``optax.scale_by_zoom_linesearch(tol=0.0)``), which the state does not record.
     A solver without a zoom line search never stalls.
 
@@ -635,27 +637,45 @@ def _line_search_failure(state):
         state: The optax state of a solver stage after a step.
 
     Returns:
-        ``"decrease"`` when the sufficient-decrease condition failed (the step may have
-        gone uphill), ``"curvature"`` when only the curvature condition failed (the
-        step went downhill), or ``None`` when the search met both.
+        True when the search failed either condition.
     """
-    found = jax.tree.leaves(
-        state, is_leaf=lambda x: isinstance(x, optax.ScaleByZoomLinesearchState)
+    part = _zoom_state(state)
+    if part is None:
+        return False
+    info = part.info
+    decrease = float(info.decrease_error)
+    curvature = float(info.curvature_error)
+    if int(info.num_linesearch_steps) == 0 or (decrease == curvature == 0.0):
+        return False
+    floor = float(roundoff(jnp.abs(part.value)))
+    return not (np.isfinite(decrease) and np.isfinite(curvature)) or (
+        max(decrease, curvature) > floor
     )
-    for part in found:
-        if isinstance(part, optax.ScaleByZoomLinesearchState):
-            info = part.info
-            decrease = float(info.decrease_error)
-            curvature = float(info.curvature_error)
-            if int(info.num_linesearch_steps) == 0 or (decrease == curvature == 0.0):
-                return None
-            floor = float(roundoff(jnp.abs(part.value)))
-            if not np.isfinite(decrease) or decrease > floor:
-                return "decrease"
-            if not np.isfinite(curvature) or curvature > floor:
-                return "curvature"
-            return None
-    return None
+
+
+def _step_rose(state, loss):
+    """Whether the step a zoom line search applied ended above ``loss``.
+
+    Traceable. The search stores the objective at the point it applied
+    (``ScaleByZoomLinesearchState.value``); the step rose when that value is not
+    finite or exceeds the objective before the step by more than the roundoff of
+    the two evaluations. An accepted step can rise: optax's approximate decrease
+    condition admits a rise of up to ``approx_dec_rtol`` times the objective.
+
+    Args:
+        state: The optax state of a solver stage after a step.
+        loss: The objective before the step.
+
+    Returns:
+        A boolean scalar, false for a solver without a zoom line search or a search
+        that ran no trial.
+    """
+    part = _zoom_state(state)
+    if part is None:
+        return jnp.zeros((), bool)
+    value = part.value
+    rose = ~jnp.isfinite(value) | (value > loss + roundoff(jnp.abs(loss), n_ops=2))
+    return rose & (part.info.num_linesearch_steps > 0)
 
 
 def map_fit(
@@ -981,7 +1001,11 @@ def map_fit(
                 bufs,
                 count + 1,
                 aux if want_aux else None,
-                (moved, tuple(arrays)) if keep_previous else moved,
+                (
+                    (moved, _step_rose(state, loss), tuple(fit[g] for g in free))
+                    if keep_previous
+                    else moved
+                ),
             )
 
         steps[key] = step
@@ -1042,7 +1066,7 @@ def map_fit(
                     static_args, dyn, solver_state, bufs, count
                 )
                 if stopping is not None:
-                    moved, previous = moved
+                    moved, rose, previous = moved
             n_run = j + 1
             if pre is not None:
                 callback(
@@ -1059,18 +1083,20 @@ def map_fit(
             # Only a stage with an early-stopping rule ends here: without one the
             # stage runs its n_steps (a failed search in badly scaled coordinates
             # can be followed by steps that make progress).
-            failure = (
-                _line_search_failure(solver_state)
-                if stopping is not None and solver_state is not None
-                else None
-            )
-            stalled = failure is not None
+            stalled = False
+            if stopping is not None and solver_state is not None:
+                stalled = _line_search_stalled(solver_state)
+                if bool(rose):
+                    # The step the search applied went uphill (a failed search, or
+                    # an accepted step under the approximate decrease condition): the
+                    # stage returns the point before it and ends, as for a failed
+                    # search, since the solver's memory now holds that step.
+                    full = list(dyn)
+                    for g, group in zip(free, previous, strict=True):
+                        for k, v in zip(members[g], group, strict=True):
+                            full[k] = v
+                    dyn, moved, stalled = tuple(full), jnp.zeros(()), True
             search_stalled = search_stalled or stalled
-            if failure == "decrease":
-                # A step that failed the decrease condition may have gone uphill and
-                # was not accepted, so the stage returns the point before it; a step
-                # that failed only the curvature condition went downhill and stays.
-                dyn, moved = previous, jnp.zeros(())
             if stopping is not None and (
                 n_run % stopping.check_every == 0 or n_run == stage.n_steps or stalled
             ):

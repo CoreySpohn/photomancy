@@ -21,8 +21,8 @@ from photomancy.infer.backends.staged import (
     EarlyStopping,
     MAPStage,
     UnconvergedStageError,
-    _line_search_failure,
     _line_search_stalled,
+    _step_rose,
     group_labels,
     map_fit,
     rescaled_transform,
@@ -1360,7 +1360,9 @@ def _rippled_quadratic(amplitude, frequency, evaluations):
 def _stalling_oracle(logdensity, x0, n_steps, stop_on_stall):
     """The plain optax L-BFGS loop, ending at the first failed line search if asked.
 
-    Returns the iterate, the number of steps taken and the stall flag per step.
+    Returns the iterate, the number of steps taken, the stall flag per step (any
+    positive Wolfe error) and the stall as the staged fit reads it (an error above
+    objective roundoff).
     """
 
     def f(v):
@@ -1377,16 +1379,17 @@ def _stalling_oracle(logdensity, x0, n_steps, stop_on_stall):
         )
         return optax.apply_updates(x, update), state
 
-    x, state, stalls = x0, solver.init(x0), []
+    x, state, stalls, resolved = x0, solver.init(x0), [], []
     for _ in range(n_steps):
         x, state = step(x, state)
         info = optax.tree.get(state, "info")
         stalls.append(
             bool(max(float(info.decrease_error), float(info.curvature_error)) > 0)
         )
+        resolved.append(_line_search_stalled(state))
         if stop_on_stall and stalls[-1]:
             break
-    return np.asarray(x), len(stalls), stalls
+    return np.asarray(x), len(stalls), stalls, resolved
 
 
 def _ripple_stage(logdensity, stopping, n_steps=60):
@@ -1400,41 +1403,30 @@ def _ripple_stage(logdensity, stopping, n_steps=60):
     )
 
 
-def _rule_converged(loss, patience, min_delta):
-    """The loss-stall rule evaluated independently on a stage's loss trace."""
-    best, bad = np.inf, 0
-    for value in loss:
-        if value < best - min_delta:
-            best, bad = value, 0
-        else:
-            bad += 1
-        if bad >= patience:
-            return True
-    return False
-
-
 @pytest.mark.float64_only(reason="float64 rounding-scale perturbation")
 @vv.case("scene-fits", "code-verification", basis="mutation")
-def test_subroundoff_line_search_error_preserves_the_patience_count():
-    """A subroundoff Wolfe error near the optimum leaves the patience rule in charge.
+def test_subroundoff_wolfe_errors_do_not_stall_and_a_rising_step_ends_the_stage():
+    """Subroundoff Wolfe errors are no stall; a step that rose ends the stage.
 
-    A plain Optax loop reports its first positive error at step 12 on the
-    rounding-scale ripple. The decrease error is zero and the curvature
-    error is below one rounding of the loss even across the full step.
-    The loss then reaches its third consecutive nonimproving step at step 14.
-    The stage must terminate at that exact host check, or the following
-    five-step check. Tolerance basis: the mode bound follows the maximum
-    ripple gradient, 1e-13 times 1e6 per coordinate, with three terms on b0.
-    Fails if the stage treats the sign of a Wolfe error as a failed search
-    without resolving it, or ignores the loss-stall rule.
+    A plain Optax loop on the rounding-scale ripple reports its first positive
+    Wolfe error at step 12; that error and the next (step 14) are curvature errors
+    below one rounding of the loss (about 1.5e-13), so the staged fit does not read
+    them as a stall. The step of step 9 is accepted under the approximate decrease
+    condition although the objective rose by about 2e-23, above the roundoff of the
+    loss: the stage returns the point before it and ends there (9 steps, 19
+    evaluations, pinned for float64 on CPU), with either check interval.
+    Tolerance basis: the mode bound follows the maximum ripple gradient, 1e-13
+    times 1e6 per coordinate, with three terms on b0.
+    Fails if the stage treats the sign of a Wolfe error as a failed search without
+    resolving it, or keeps a step that rose.
     """
     amplitude, frequency = 1e-13, 1e6
     x0 = jnp.concatenate([_toy_init().a, _toy_init().b])
-    _, first_positive, stalls = _stalling_oracle(
-        _rippled_quadratic(amplitude, frequency, []), x0, 80, True
+    _, _, stalls, resolved = _stalling_oracle(
+        _rippled_quadratic(amplitude, frequency, []), x0, 14, False
     )
-    assert stalls[-1] and not any(stalls[:-1]) and first_positive == 12
-    for check_every, expected_steps, evaluations in ((1, 14, 67), (5, 15, 69)):
+    assert stalls.index(True) == 11 and stalls[13] and not any(resolved)
+    for check_every in (1, 5):
         calls = []
         result = _ripple_stage(
             _rippled_quadratic(amplitude, frequency, calls),
@@ -1442,9 +1434,8 @@ def test_subroundoff_line_search_error_preserves_the_patience_count():
             80,
         )
         trace = result.stages[0]
-        assert trace.n_steps == expected_steps and len(calls) == evaluations
-        assert _rule_converged(trace.loss, 3, 0.0)
-        assert not _rule_converged(trace.loss[:13], 3, 0.0)
+        assert trace.n_steps == 9 and len(calls) == 19
+        assert trace.status == "stalled" and float(trace.step_norm) == 0.0
         assert trace.stopped_early and not trace.failed
         got = np.concatenate([result.params.a, result.params.b])
         np.testing.assert_allclose(
@@ -1519,7 +1510,7 @@ def test_solver_stage_without_a_stall_runs_as_before():
         EarlyStopping(3, min_delta=1e-12, check_every=1),
     )
     n_steps = result.stages[0].n_steps
-    _, _, stalls = _stalling_oracle(
+    _, _, stalls, _ = _stalling_oracle(
         _rippled_quadratic(0.0, 1.0, []), x0, n_steps, False
     )
     assert not any(stalls)
@@ -1530,10 +1521,10 @@ def test_zoom_at_a_tiny_step_still_reports_a_curvature_failure(precision):
     """A constant unit slope violates Wolfe curvature at any step length.
 
     Optax uses a curvature factor of 0.9. Its error of 0.1 allows two
-    roundings at unit slope for the product and subtraction. The search met
-    the decrease condition, so the staged fit keeps its (downhill) step.
+    roundings at unit slope for the product and subtraction. The step the search
+    applied went downhill, so the staged fit keeps it.
     Fails if even a resolved slope violation is ignored because the recorded
-    step is tiny, or a step that failed only the curvature condition is undone.
+    step is tiny, or a downhill step of a stalled search is undone.
     """
     zoom = optax.scale_by_zoom_linesearch(
         max_linesearch_steps=2, max_learning_rate=2.0**-54
@@ -1556,7 +1547,7 @@ def test_zoom_at_a_tiny_step_still_reports_a_curvature_failure(precision):
             state.info.curvature_error, 0.1, rtol=0, atol=float(ulps(2, state.value))
         )
         assert _line_search_stalled(state)
-        assert _line_search_failure(state) == "curvature"
+        assert not bool(_step_rose(state, jnp.asarray(1, dtype=precision)))
 
     if precision == np.float64:
         init = {"x": jnp.zeros(1)}
@@ -1585,7 +1576,7 @@ def test_zoom_at_a_tiny_step_still_reports_a_curvature_failure(precision):
         assert float(trace.step_norm) > 0.0 and float(result.params["x"][0]) < 0.0
 
         # A slope reported with the wrong sign sends every trial uphill, so the
-        # search fails its decrease condition and the stage undoes the step.
+        # step the search applies rose and the stage undoes it.
         @jax.custom_jvp
         def lying(x):
             return x
@@ -1614,6 +1605,69 @@ def test_zoom_at_a_tiny_step_still_reports_a_curvature_failure(precision):
         undone = uphill.stages[0]
         assert undone.status == "stalled" and float(undone.step_norm) == 0.0
         assert float(uphill.params["x"][0]) == 0.0
+
+
+def _one_step_stage(objective, solver):
+    """``map_fit`` of ``-objective`` from x = 0 with a gated stall rule."""
+    init = {"x": jnp.zeros(1)}
+    labels = group_labels(init, {"x": lambda p: p["x"]})
+    return map_fit(
+        lambda p: -objective(p["x"][0]),
+        init,
+        labels,
+        {"x": optax.identity()},
+        [
+            _fixed(
+                10,
+                ("x",),
+                solver=solver,
+                early_stopping=EarlyStopping(
+                    2, check_every=1, grad_tol=0.5, grad_scale={"x": (1.0,)}
+                ),
+            )
+        ],
+    )
+
+
+@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
+@vv.case("scene-fits", "code-verification", basis="mutation")
+def test_the_undo_follows_the_step_the_search_applied():
+    """A failed search's downhill safe step is kept; an accepted rising step is undone.
+
+    Truth source: closed forms. ``-x + 1e-3 softplus(1e6 (x - 2.5))`` has slope -1
+    left of a wall at 2.5; a three-trial zoom search from 0 overshoots the wall, fails,
+    and applies its safe step to x = 2 (objective -2), while its info reports the
+    last trial's decrease error (about 1496). ``1e6 + x / 2`` with a reported slope of
+    -1 below x = 0.5 and 0 above makes the default L-BFGS search accept x = 1 under
+    the approximate decrease condition (a rise of 0.5, within 1e-6 of 1e6).
+    Tolerance basis: exact-algebra (x = 2 and x = 0 are exact in float64).
+    Fails if: the undo reads the last trial instead of the applied step (the safe
+    step is discarded), or an accepted step that rose is kept.
+    """
+
+    def wall(x):
+        return -x + 1e3 * jax.nn.softplus(1e6 * (x - 2.5)) / 1e6
+
+    safe = _one_step_stage(
+        wall, optax.lbfgs(linesearch=optax.scale_by_zoom_linesearch(3))
+    )
+    kept = safe.stages[0]
+    assert kept.status == "stalled" and kept.n_steps == 1
+    assert float(safe.params["x"][0]) == 2.0 and float(kept.final_loss) == -2.0
+
+    @jax.custom_jvp
+    def rising(x):
+        return 1e6 + 0.5 * x
+
+    @rising.defjvp
+    def _rising_jvp(primals, tangents):
+        (x,), (t,) = primals, tangents
+        return rising(x), jnp.where(x < 0.5, -1.0, 0.0) * t
+
+    accepted = _one_step_stage(rising, optax.lbfgs())
+    undone = accepted.stages[0]
+    assert undone.status == "stalled" and undone.n_steps == 1
+    assert float(accepted.params["x"][0]) == 0.0 and float(undone.step_norm) == 0.0
 
 
 @pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
