@@ -1431,7 +1431,11 @@ def test_stalled_line_search_far_from_the_optimum_reports_not_converged():
     for float64 on CPU) and is not converged; a stage that ignores the stall runs 27
     steps and 110 evaluations and reports converged, so the test fails if the stall is
     ignored or reported as convergence.
-    Fails if: the stall is reported as convergence, or does not end the stage.
+    The stage returns the point before the failed search's step: its final loss is
+    the last loss of the trace to 1e-12 (the same point in two programs) and its last
+    step norm is zero.
+    Fails if: the stall is reported as convergence, does not end the stage, or the
+    step of the failed search is kept.
     """
     calls = []
     result = _ripple_stage(
@@ -1447,6 +1451,8 @@ def test_stalled_line_search_far_from_the_optimum_reports_not_converged():
     trace = result.stages[0]
     assert trace.n_steps == 8 and len(calls) == 39
     assert not trace.stopped_early and not trace.failed
+    assert trace.status == "stalled" and float(trace.step_norm) == 0.0
+    np.testing.assert_allclose(trace.final_loss, trace.loss[-1], rtol=1e-12)
     distance = np.max(
         np.abs(np.concatenate([result.params.a, result.params.b]) - _RIPPLE_MODE)
     )

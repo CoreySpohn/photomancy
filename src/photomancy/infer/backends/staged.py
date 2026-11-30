@@ -356,7 +356,9 @@ class StageTrace(eqx.Module):
         grad_scaled: Whether ``grad_norm`` and ``step_norm`` are in scaled
             coordinates.
         step_norm: The norm of the last update of the stage's free groups, in the
-            coordinates of ``grad_norm`` (``update / grad_scale`` when scaled).
+            coordinates of ``grad_norm`` (``update / grad_scale`` when scaled). Zero
+            when the stage ended on a stalled line search: the step that search
+            produced is undone, and the stage returns the point before it.
         objective_change: The objective at the start of the last ``patience`` steps of
             the rule (the last step for a stage without one, or every step when fewer
             ran) minus ``final_loss``, in the stage's objective units: the gain over
@@ -716,7 +718,9 @@ def map_fit(
             copy of the parameters every step.
 
     Returns:
-        A :class:`MAPResult`. The parameters are the last iterate, not the best one.
+        A :class:`MAPResult`. The parameters are the last iterate, not the best one,
+        except that a solver stage with early stopping that ends on a stalled line
+        search returns the point before that search's step.
 
     Raises:
         UnconvergedStageError: At the end of a stage that requires convergence and
@@ -891,8 +895,8 @@ def map_fit(
         steps[key] = step
         return step
 
-    def get_solver_step(solver, free):
-        key = ("solver", id(solver), free)
+    def get_solver_step(solver, free, keep_previous):
+        key = ("solver", id(solver), free, keep_previous)
         if key in steps:
             return steps[key]
         keep_alive.append(solver)
@@ -951,7 +955,7 @@ def map_fit(
                 bufs,
                 count + 1,
                 aux if want_aux else None,
-                moved,
+                (moved, tuple(arrays)) if keep_previous else moved,
             )
 
         steps[key] = step
@@ -979,7 +983,9 @@ def map_fit(
         solver_state = None
         if stage.solver is not None:
             free = tuple(stage.groups)
-            step = get_solver_step(stage.solver, free)
+            # a stage with a rule keeps the pre-step point, so a step taken by a
+            # line search that failed can be undone when the stage ends on it
+            step = get_solver_step(stage.solver, free, stage.early_stopping is not None)
             # fresh buffers: a solver state may hold one array in two places, and
             # the step donates its inputs
             solver_state = jax.tree.map(
@@ -1009,6 +1015,8 @@ def map_fit(
                 dyn, solver_state, bufs, count, aux, moved = step(
                     static_args, dyn, solver_state, bufs, count
                 )
+                if stopping is not None:
+                    moved, previous = moved
             n_run = j + 1
             if pre is not None:
                 callback(
@@ -1030,6 +1038,11 @@ def map_fit(
                 and solver_state is not None
                 and _line_search_stalled(solver_state)
             )
+            if stalled:
+                # The step a failed line search produced is not one it accepted, so
+                # the stage returns the point before it.
+                search_stalled = True
+                dyn, moved = previous, jnp.zeros(())
             if stopping is not None and (
                 n_run % stopping.check_every == 0 or n_run == stage.n_steps or stalled
             ):
@@ -1061,7 +1074,6 @@ def map_fit(
                 # rule is taken as met and only the gradient half is evaluated, at
                 # the returned point (below): a small scaled gradient means
                 # converged; otherwise the stage ends stalled.
-                search_stalled = True
                 break
         host = {name: np.asarray(bufs[name])[offset : offset + n_run] for name in bufs}
         if not failed and stopping is None and n_run:
