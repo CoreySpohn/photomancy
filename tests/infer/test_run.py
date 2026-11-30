@@ -17,6 +17,7 @@ import numpy as np
 import pytest
 from hwoutils.leaves import as_float_leaf
 from hwoutils.precision import PrecisionError
+from hwoutils.testing import ulps
 from jax.flatten_util import ravel_pytree
 from priorities import Normal, Uniform
 from skyscapes.physical_model import LambertianPhysicalModel
@@ -675,7 +676,7 @@ def test_map_scales_its_coordinates_by_the_information(monkeypatch):
     def gap(backend, fit=fit):
         post = run(fit, backend, jax.random.key(0))
         best = jax.tree.map(lambda a: a[0], post.samples)
-        return top - float(fit.log_likelihood(best)), post.info.stages[0]
+        return top - float(fit.log_likelihood(best)), post.info.stages[-1]
 
     budget = 200
     scaled, trace = gap(MAP(n_steps=budget, init=start))
@@ -755,14 +756,18 @@ def test_a_stalled_default_stage_restarts_once_with_a_new_scale(monkeypatch):
     Truth source: the badly scaled linear fit, whose scaled default stage converges
     well inside 200 steps; a stall is forced by reporting a stalled line search on
     chosen reads (the steps went downhill, so nothing is undone).
-    Tolerance basis: exact-algebra (statuses, step offsets, exceptions).
+    Tolerance basis: exact-algebra (statuses, step offsets, exceptions, the identity
+    of the scale handed to the second stage); floating-point for the restart point
+    (the objective there, evaluated by two programs, to 4 ulps).
     Fails if: a stall of the default stage is refused without the restart, the
-    restart loses the first trace or its step offset, a second stall is accepted, or
+    restart starts anywhere but where the first stage ended or keeps the first
+    scale, loses the first trace or its step offset, a second stall is accepted, or
     the refusal of a second stall drops either trace.
     """
     fit, start, _ = _badly_scaled_fit()
     key = jax.random.key(0)
     real = staged._line_search_stalled
+    real_scale, real_stage = staged._map_scale, staged.default_stage
 
     def stall_on(reads):
         calls = []
@@ -773,6 +778,19 @@ def test_a_stalled_default_stage_restarts_once_with_a_new_scale(monkeypatch):
 
         monkeypatch.setattr(staged, "_line_search_stalled", stalled)
 
+    scales, stage_scales = [], []
+
+    def spy_scale(fit, params):
+        out = real_scale(fit, params)
+        scales.append((params, out[0]))
+        return out
+
+    def spy_stage(n_steps, solver, scale, require_converged=True):
+        stage_scales.append(scale)
+        return real_stage(n_steps, solver, scale, require_converged)
+
+    monkeypatch.setattr(staged, "_map_scale", spy_scale)
+    monkeypatch.setattr(staged, "default_stage", spy_stage)
     stall_on({3})
     post = run(fit, MAP(init=start), key)
     first, second = post.info.stages
@@ -780,6 +798,19 @@ def test_a_stalled_default_stage_restarts_once_with_a_new_scale(monkeypatch):
     assert second.status == "converged" and second.start == 3
     assert second.max_steps == 200 - 3
     assert post.info.restarted and post.info.converged
+    # the restart starts where the first stage ended, with the scale taken there
+    np.testing.assert_allclose(
+        second.loss[0], first.final_loss, rtol=0, atol=float(ulps(4, first.final_loss))
+    )
+    (_, before), (end, after) = scales
+    assert len(stage_scales) == 2
+    assert stage_scales[0] is before and stage_scales[1] is after
+    np.testing.assert_allclose(
+        -float(fit.real_log_prob(end)),
+        first.final_loss,
+        rtol=0,
+        atol=float(ulps(4, first.final_loss)),
+    )
 
     stall_on({3, 4})
     with pytest.raises(UnconvergedStageError, match="'stalled'") as caught:
@@ -814,7 +845,7 @@ def test_laplace_finds_the_mode_with_the_default_map_stage():
     mode = jax.tree.map(lambda a: a[0], laplace.info.modes)
     assert abs(top - float(fit.log_likelihood(mode))) < 1e-9
     reference = run(fit, MAP(n_steps=40, init=start), key)
-    assert reference.info.stages[0].stopped_early and reference.info.converged
+    assert reference.info.stages[-1].stopped_early and reference.info.converged
     np.testing.assert_allclose(
         laplace.info.flat_means[0],
         fit.to_flat(jax.tree.map(lambda a: a[0], reference.samples)),

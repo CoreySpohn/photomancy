@@ -831,8 +831,10 @@ def test_every_optimizer_call_reports_convergence_by_the_shared_rule(
     (rises under 1e-9 of the first value).
     Fails if a call runs to its step cap, or reports a point that is not stationary.
     """
-    trace = recipe["posterior"].info.stages[0]
-    assert trace.stopped_early and trace.n_steps < STEPS
+    info = recipe["posterior"].info
+    trace = info.stages[-1]
+    assert info.converged and trace.stopped_early
+    assert trace.start + trace.n_steps < STEPS
     assert np.all(np.diff(trace.loss) <= 1e-9 * abs(trace.loss[0]))
 
     seen = []
@@ -879,7 +881,7 @@ def test_disk_aliases_after_map_have_equal_likelihood(make_system):
     init = make_system(**INIT)
     fit = _fit(init, data, sigma, forward)
     point = run(fit, MAP(n_steps=800, init=_x(init)), jax.random.key(0))
-    assert point.info.stages[0].stopped_early
+    assert point.info.converged and point.info.stages[-1].stopped_early
     x = {path: leaf[0] for path, leaf in point.samples.items()}
 
     def alias(i, pa, a_in, a_out):

@@ -53,6 +53,20 @@ and `grad_scale` can certify convergence.
   point from `error.result` if you need it.
 - `StageTrace.stopped_early`, `failed` and `regressed` are read-only properties of `status`.
   A `StageTrace` built by hand takes `max_steps` and `status` in place of those three.
+  `stopped_early` is true only when the rule ended the stage before its cap.
+- A scaled default `MAP` stage that stalls is run once more from where it ended, with the
+  information scale taken there and the remaining steps. `info.stages` then holds two
+  traces and `MAPInfo.restarted` is true, so read `info.converged` and `info.stages[-1]`
+  rather than `info.stages[0]`.
+- A solver stage with a rule returns the point before a step whose objective rose (a failed
+  line search, or a step the approximate decrease condition accepted) and ends there.
+- A stage without a solver now records its scaled gradient norm, so an `EarlyStopping` with
+  `grad_tol` and `grad_scale` can stop and certify it; before, such a stage never met the
+  gradient gate and ran all its steps.
+- A point the rule certifies but that ends above the best point of the stage by more than
+  `MAX_DECREMENT` (1e-3 nat of log density) is `"regressed"`; `measure(max_decrement=...)`
+  defaults to the same constant.
+- A stage of zero steps ends `"step_cap"` and is never refused.
 - `measure` and `Laplace` are unchanged: they keep their own convergence verdicts.
 
 ```text

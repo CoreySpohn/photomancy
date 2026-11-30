@@ -480,7 +480,7 @@ final = Fit(
     (term,),
 )
 posterior = run(final, MAP(init=estimate.value), jax.random.key(0))
-trace = posterior.info.stages[0]
+trace = posterior.info.stages[-1]  # the last trace: a stalled stage may restart
 assert trace.status == "converged" and posterior.info.converged  # not the step cap
 best_fit = jax.tree.map(lambda a: a[0], posterior.samples)
 

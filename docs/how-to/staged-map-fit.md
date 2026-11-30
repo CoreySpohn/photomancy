@@ -177,7 +177,9 @@ A stage with `require_converged=True` (the default) that ends any way other than
 `"converged"` raises `UnconvergedStageError` at its end, before the next stage starts. A
 `"failed"` stage is refused whatever the flag says, because its point is not usable. The error carries `stage` (the name), `trace` and `result`, the result so far
 with the parameters where the stage ended, so a fit can be inspected or resumed from
-`result.params`. `posterior.info.converged` is true only when every stage converged.
+`result.params`. `posterior.info.converged` is true when every stage converged; after a
+restart of the default stage (below) the stalled first trace is superseded and only the
+second counts, so read `info.converged` and `info.stages[-1]` rather than `stages[0]`.
 
 ## Choices a stage can make
 
