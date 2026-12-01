@@ -18,7 +18,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.leaves import as_float_leaf
+from hwoutils.leaves import as_float_leaf, is_concrete
 from hwoutils.model_paths import resolve
 from hwoutils.precision import require_float64
 from orbix.observatory import AbstractObserver
@@ -33,7 +33,6 @@ from photomancy.infer.fit import (
 from photomancy.measurements._observables import (
     _check_indices,
     _check_planets,
-    _concrete,
     _relative_positions,
     _sky_positions,
     _stellar_reflex,
@@ -672,14 +671,14 @@ class FieldAstrometryTerm(AbstractTerm):
             "FieldAstrometryTerm",
             "slot",
         )
-        if _concrete(self.data.slot, self.data.valid, field.valid):
+        if is_concrete(self.data.slot, self.data.valid, field.valid):
             rows = np.asarray(self.data.valid, bool)
             slots = np.asarray(self.data.slot)[rows]
             if not np.all(np.asarray(field.valid)[slots]):
                 raise ValueError(
                     "FieldAstrometryTerm: a valid row names a padded (invalid) slot"
                 )
-        if _concrete(self.data.time_d, self.data.valid, self.observer):
+        if is_concrete(self.data.time_d, self.data.valid, self.observer):
             rows = np.asarray(self.data.valid, bool)
             self.observer.require_covers(
                 scene.epoch,

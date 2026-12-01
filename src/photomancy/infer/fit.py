@@ -59,8 +59,10 @@ from hwoutils.constants import two_pi
 from hwoutils.leaves import (
     as_float_leaf,
     canonical,
+    is_concrete,
     is_foreign,
     is_param,
+    is_traced,
     require_tree,
 )
 from hwoutils.memory import DEFAULT_MAX_BYTES, MemoryLimit, largest_batch
@@ -70,6 +72,7 @@ from jax.flatten_util import ravel_pytree
 from jax.scipy.special import log_ndtr, logsumexp
 from priorities import AbstractDistribution, from_real, to_real
 
+from photomancy.infer._batch import map_batch
 from photomancy.infer._precision import _as_wide
 
 __all__ = [
@@ -950,7 +953,7 @@ def _leaf_map_difference(old, new, shape):
         return f"transform families differ ({old.bounds} and {new.bounds})"
     with jax.ensure_compile_time_eval():
         for a, b in zip(old.support(), new.support(), strict=True):
-            if isinstance(a, jax.core.Tracer) or isinstance(b, jax.core.Tracer):
+            if is_traced(a) or is_traced(b):
                 return "traced support bounds cannot be compared"
             try:
                 same = np.array_equal(
@@ -1147,7 +1150,7 @@ class Fit(eqx.Module):
         model with traced leaves (a fit built inside a transformation) is not
         checked.
         """
-        if any(isinstance(x, jax.core.Tracer) for x in jax.tree.leaves(self.model)):
+        if not is_concrete(self.model):
             return
         for i, term in enumerate(self.terms):
             term.check(self.model)
@@ -1268,11 +1271,7 @@ class Fit(eqx.Module):
         cached = dict(self._walls)
         walls = {}
         for key, block in self.blocks.items():
-            names = (
-                cached.get(key, ())
-                if any(isinstance(x, jax.core.Tracer) for x in jax.tree.leaves(block))
-                else block.walls
-            )
+            names = cached.get(key, ()) if not is_concrete(block) else block.walls
             if names:
                 walls[key] = tuple(names)
         return walls
@@ -1391,14 +1390,7 @@ class Fit(eqx.Module):
         With ``batch_size`` the outermost axis runs as a ``jax.lax.map`` of that chunk
         size (memory bounded by the chunk), the inner axes as ``vmap``.
         """
-        ndim = self._batch_ndim(x)
-        if batch_size is None or ndim == 0:
-            for _ in range(ndim):
-                fn = jax.vmap(fn)
-            return fn(x)
-        for _ in range(ndim - 1):
-            fn = jax.vmap(fn)
-        return jax.lax.map(fn, x, batch_size=batch_size)
+        return map_batch(fn, self._batch_ndim(x), x, batch_size=batch_size)
 
     # ----- the model at a draw ---------------------------------------------------
 

@@ -9,14 +9,13 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.leaves import as_float_leaf, canonical
+from hwoutils.leaves import as_float_leaf, canonical, is_concrete
 from hwoutils.model_paths import resolve
 from hwoutils.precision import require_float64
 from orbix.system import System
 
 from photomancy.infer._precision import _as_wide
 from photomancy.infer.fit import AbstractTerm
-from photomancy.measurements._observables import _concrete
 from photomancy.measurements._padding import _pad_1d, _valid_mask
 
 __all__ = ["RadialVelocityData", "RadialVelocityTerm", "loglike_rv_marginalized"]
@@ -41,7 +40,7 @@ def _cast_references(references, dtype):
 
 def _instrument_ids_and_mask(ids, valid, n_inst):
     message = f"inst_ids of valid rows must lie in [0, {n_inst})"
-    if _concrete(ids, valid):
+    if is_concrete(ids, valid):
         kept = np.asarray(ids)[np.asarray(valid, dtype=bool)]
         if np.any((kept < 0) | (kept >= n_inst)):
             raise ValueError(f"{message}; got {np.unique(kept).tolist()}")
@@ -130,11 +129,11 @@ class RadialVelocityData(eqx.Module):
             self.rv_reference = tuple(rv_reference)
             with jax.ensure_compile_time_eval():
                 self.rv_offset = as_float_leaf(rv_offset)
-        elif isinstance(rv, jax.Array) or not _concrete(rv):
+        elif isinstance(rv, jax.Array) or not is_concrete(rv):
             self.rv_reference = (0.0,) * len(instruments)
             self.rv_offset = as_float_leaf(rv)
         else:
-            if not _concrete(valid, inst_ids):
+            if not is_concrete(valid, inst_ids):
                 raise ValueError(
                     "Condition host RVs with concrete instrument IDs and validity"
                 )
@@ -182,7 +181,7 @@ class RadialVelocityData(eqx.Module):
             raise ValueError("RV references must match the instrument names")
         dtype = self.rv_offset.dtype
         origins = _cast_references(self.rv_reference, dtype)
-        if any(self.rv_reference) and _concrete(
+        if any(self.rv_reference) and is_concrete(
             self.inst_ids, self.valid, self.rv_offset
         ):
             valid = np.asarray(self.valid)
@@ -217,10 +216,10 @@ class RadialVelocityData(eqx.Module):
             rows.
         """
         n = len(time_d)
-        host = not isinstance(rv, jax.Array) and _concrete(rv)
-        if host and not _concrete(inst_ids):
+        host = not isinstance(rv, jax.Array) and is_concrete(rv)
+        if host and not is_concrete(inst_ids):
             raise ValueError("Condition host RVs with concrete instrument IDs")
-        concrete_ids = _concrete(inst_ids)
+        concrete_ids = is_concrete(inst_ids)
         return cls(
             time_d=_pad_1d(time_d, max_n),
             rv=np.pad(np.asarray(rv), (0, max_n - n)) if host else _pad_1d(rv, max_n),
@@ -409,7 +408,7 @@ class RadialVelocityTerm(AbstractTerm):
                 ``jitter_path`` also needs identical instruments, since its leaf has
                 one entry per instrument); or when a shared name has two fixed jitters.
         """
-        if not _concrete(self, other):
+        if not is_concrete(self, other):
             raise ValueError(
                 "merged reads the rows on the host, so both terms must be concrete; "
                 "inside jit, replace the held term yourself with update(..., index=i)"

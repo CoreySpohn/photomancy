@@ -24,6 +24,8 @@ from hwoutils.leaves import as_float_leaf
 from hwoutils.precision import float_dtype, require_float64
 from jax.scipy.special import logsumexp
 
+from photomancy.infer._batch import map_batch
+
 __all__ = [
     "khat_threshold",
     "kish_ess",
@@ -62,10 +64,12 @@ def _over_batch(fn, log_weights, *values, center_host=False, **kwargs):
     log_weights = jnp.asarray(log_weights, dtype=float_dtype())
     if log_weights.ndim < 1:
         raise ValueError("log_weights needs a draw axis")
-    mapped = functools.partial(fn, **kwargs)
-    for _ in range(log_weights.ndim - 1):
-        mapped = jax.vmap(mapped)
-    return mapped(log_weights, *(jnp.asarray(v) for v in values))
+    return map_batch(
+        functools.partial(fn, **kwargs),
+        log_weights.ndim - 1,
+        log_weights,
+        *(jnp.asarray(v) for v in values),
+    )
 
 
 def _shift_log_weights(log_weights):

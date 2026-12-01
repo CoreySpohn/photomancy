@@ -1,8 +1,8 @@
 """Observables read from a system or scene, shared by terms and reports."""
 
-import jax
 import jax.numpy as jnp
 import numpy as np
+from hwoutils.leaves import is_concrete, is_traced
 from orbix.system import System
 
 
@@ -16,11 +16,6 @@ def _sky_positions(system, time_d):
     return system.positions(time_d=time_d)
 
 
-def _concrete(*values):
-    """True when no value is a tracer, so a host range check can read it."""
-    return not any(isinstance(x, jax.core.Tracer) for x in jax.tree.leaves(values))
-
-
 def _planet_count(system, forward=None):
     """Number of planets of a system or scene, read on the host, or ``None``.
 
@@ -32,7 +27,7 @@ def _planet_count(system, forward=None):
         return int(system.orbits.a_AU.size)
     if hasattr(system, "n_planets"):
         count = system.n_planets
-        return None if isinstance(count, jax.core.Tracer) else int(count)
+        return None if is_traced(count) else int(count)
     return int(forward())
 
 
@@ -43,7 +38,7 @@ def _check_indices(selected, valid, count, name, what):
     on concrete values only, compared on the host: under a trace the indices are
     unknown and nothing is tested.
     """
-    if count is not None and _concrete(selected, valid):
+    if count is not None and is_concrete(selected, valid):
         chosen = np.asarray(selected)[np.asarray(valid, bool)]
         if np.any((chosen < 0) | (chosen >= count)):
             raise ValueError(
@@ -59,7 +54,7 @@ def _check_planets(system, planet, valid, name, forward=None, time_d=None):
     called at the valid rows' epochs ``time_d``, and not at all when no valid row
     selects a planet.
     """
-    if not _concrete(planet, valid, time_d):
+    if not is_concrete(planet, valid, time_d):
         return
     live = np.asarray(valid, bool)
     if not live.any():
