@@ -865,13 +865,34 @@ def _check_stored_views(term, index):
                 )
 
 
-def _require_path(model, path, who):
+def resolve_or_explain(model, path, who=None, *, canonical=False):
+    """Resolve ``path`` in ``model``, naming the model's fields when it is malformed.
+
+    Args:
+        model: The pytree that gives the path meaning.
+        path: Dotted attribute path.
+        who: What stated the path, named in the error when given.
+        canonical: Return the canonical spelling of the path, not the value it names.
+
+    Returns:
+        The value at ``path``, or its canonical spelling when ``canonical`` is true.
+
+    Raises:
+        ValueError: If the path does not resolve. Without ``who``, a failure with
+            nothing to add to the model's own error propagates unchanged.
+    """
     try:
-        return canonical_path(model, path)
+        return (canonical_path if canonical else resolve)(model, path)
     except (AttributeError, IndexError, TypeError, ValueError) as err:
-        raise ValueError(
-            f"unknown model path {path!r} (from {who}){_root_hint(model, path)}"
-        ) from err
+        hint = _root_hint(model, path)
+        if who is None and not hint:
+            raise
+        origin = "" if who is None else f" (from {who})"
+        raise ValueError(f"unknown model path {path!r}{origin}{hint}") from err
+
+
+def _require_path(model, path, who):
+    return resolve_or_explain(model, path, who, canonical=True)
 
 
 def _wide_coordinates(x):
@@ -1992,9 +2013,8 @@ class Fit(eqx.Module):
             if path in canonical:
                 paths.append((path, path))
                 continue
-            try:
-                key = by_path[self._require_path(path, who)]
-            except (KeyError, ValueError):
+            key = by_path.get(self._require_path(path, who))
+            if key is None:
                 extra.append(path)
             else:
                 paths.append((path, key))
@@ -2023,8 +2043,9 @@ class Fit(eqx.Module):
             A new fit with the replacements and the same terms.
 
         Raises:
-            ValueError: For a key outside the free set, two paths for one entry,
-                a replacement of the other kind, or a block of another layout.
+            ValueError: For a malformed path, a key outside the free set, two paths
+                for one entry, a replacement of the other kind, or a block of another
+                layout.
         """
         priors = self._priors_by_key(priors)
         for key, new in priors.items():

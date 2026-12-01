@@ -75,7 +75,7 @@ from coronagraphoto import expected, field_source_support, planet_source_support
 from coronagraphoto.simulation import _band_ids
 from hwoutils.epoch import Epoch
 from hwoutils.leaves import as_float_leaf, is_traced
-from hwoutils.model_paths import canonical_path, join, resolve
+from hwoutils.model_paths import canonical_path, join
 from hwoutils.precision import require_float64
 from hwoutils.provenance import bind_reads
 from optixstuff import (
@@ -94,7 +94,7 @@ from optixstuff.spectral import Band
 from skyscapes.scene import Scene
 
 from photomancy.infer._precision import _as_wide
-from photomancy.infer.fit import AbstractTerm, _root_hint
+from photomancy.infer.fit import AbstractTerm, resolve_or_explain
 
 __all__ = ["ImageForward", "ImageModel", "ImageTerm", "ObservationLayout"]
 
@@ -249,19 +249,8 @@ def _lit_planets_outside(scene, observatory, exposure, sampling):
     return int(outside.sum())
 
 
-def _resolve(model, path):
-    """``resolve(model, path)``, naming the model's fields when the root is missing."""
-    try:
-        return resolve(model, path)
-    except (AttributeError, IndexError, TypeError, ValueError) as error:
-        hint = _root_hint(model, path)
-        if not hint:
-            raise
-        raise ValueError(f"unknown model path {path!r}{hint}") from error
-
-
 def _held_or_resolved(model, held, path):
-    return held if path is None else _resolve(model, path)
+    return held if path is None else resolve_or_explain(model, path)
 
 
 @dataclass(frozen=True)
@@ -368,7 +357,7 @@ def _render(
     sampling = _held_or_resolved(model, sampling, sampling_path)
     selected = observatory.select(exposure.instrument)
     rates = expected(
-        _resolve(model, scene_path),
+        resolve_or_explain(model, scene_path),
         observatory,
         exposure,
         sampling=sampling,
@@ -457,7 +446,10 @@ class _Sources:
         """
         observatory, exposure, sampling = self._hardware(model)
         return field_source_support(
-            _resolve(model, self.scene_path), observatory, exposure, sampling=sampling
+            resolve_or_explain(model, self.scene_path),
+            observatory,
+            exposure,
+            sampling=sampling,
         )
 
     def check_block(self, block, model) -> None:
@@ -479,7 +471,7 @@ class _Sources:
     def _read_products(self, model):
         """``(bound read, product)`` pairs of what the render's held products froze."""
         observatory, exposure, sampling = self._hardware(model)
-        scene = _resolve(model, self.scene_path)
+        scene = resolve_or_explain(model, self.scene_path)
         roots = {
             "scene": self.scene_path,
             "observatory": self.observatory_path,
@@ -623,7 +615,9 @@ def _check_planets(scene, observatory, exposure, sampling):
 def _check_sources(model, source):
     """Refuse a lit planet outside the source domain."""
     observatory, exposure, sampling = source._hardware(model)
-    _check_planets(_resolve(model, source.scene_path), observatory, exposure, sampling)
+    _check_planets(
+        resolve_or_explain(model, source.scene_path), observatory, exposure, sampling
+    )
 
 
 def _check_exclusive(source):
@@ -1026,7 +1020,7 @@ class ImageTerm(_Sources, AbstractTerm):
         """
         observatory, exposure, sampling = self._hardware(model)
         strict, static = _flags(
-            _resolve(model, self.scene_path), observatory, exposure, sampling
+            resolve_or_explain(model, self.scene_path), observatory, exposure, sampling
         )
         return static if self.static_beyond_speckle else strict
 
@@ -1052,7 +1046,7 @@ class ImageTerm(_Sources, AbstractTerm):
                 layout, a scored pixel lacks support, or a lit planet lies outside
                 the source domain at a band centre.
         """
-        scene = _resolve(model, self.scene_path)
+        scene = resolve_or_explain(model, self.scene_path)
         observatory, exposure, sampling = self._hardware(model)
         detector = observatory.select(exposure.instrument).detector
         shape = (len(exposure.bands), *detector.shape)

@@ -413,6 +413,26 @@ def test_refuses_unknown_paths_and_bad_entries():
 
 
 @pytest.mark.float64_only(reason="float64 Fit coordinates")
+def test_with_priors_raises_on_a_malformed_path():
+    """A malformed replacement path raises its hint, not "not free".
+
+    Truth source: definitional. ``"planets[0].radius"`` and ``"nope.x"`` name nothing
+    in the model, so they are errors in the path, which is a different refusal from a
+    valid path that is merely not free (``planets[0].physical_model.Ag``).
+    Fails if: ``with_priors`` swallows the path error and reports the free set instead.
+    """
+    fit = Fit(_scene(), {"planets[0].Rp_Rearth": LogUniform(0.5, 4.0)})
+    with pytest.raises(
+        ValueError, match=r"unknown model path 'nope.x' \(from with_priors\)"
+    ):
+        fit.with_priors({"nope.x": Uniform(0.0, 1.0)})
+    with pytest.raises(ValueError, match=r"unknown model path 'planets.radius'"):
+        fit.with_priors({"planets.radius": Uniform(0.0, 1.0)})
+    with pytest.raises(ValueError, match="cannot change the free set"):
+        fit.with_priors({"planets[0].physical_model.Ag": Uniform(0.0, 1.0)})
+
+
+@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_refuses_an_index_into_an_array_leaf():
     """``leaf[0]`` into an array is not a path: refused as an unknown path."""
     with pytest.raises(ValueError, match="unknown model path"):

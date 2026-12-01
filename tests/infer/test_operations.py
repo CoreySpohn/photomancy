@@ -605,7 +605,11 @@ def test_gate_arguments_follow_the_kind_and_a_nan_term_refuses(cloud):
     with pytest.raises(ValueError, match="required"):
         cloud.with_priors({KEY: Uniform(1.0, 3.0)}, min_n_eff=None, max_khat=None)
     with pytest.raises(ValueError, match="cannot change the free set"):
-        cloud.with_priors({"other": Uniform(1.0, 3.0)}, min_n_eff=0, max_khat=1.0)
+        cloud.with_priors(
+            {"planets[0].physical_model.Ag": Uniform(0.0, 1.0)},
+            min_n_eff=0,
+            max_khat=1.0,
+        )
     grid = grid_run(_leaf_fit(), Grid({KEY: midpoint_rule(0.0, HIGH, 400)}))
     with pytest.raises(ValueError, match="no Monte Carlo gate"):
         grid.with_priors({KEY: Uniform(1.0, 3.0)}, min_n_eff=10, max_khat=0.7)

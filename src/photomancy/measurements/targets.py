@@ -89,7 +89,7 @@ class TargetData:
             curves = tuple(mapping[name] for name in self.band_names)
             bands = tuple(_nonzero_band(curve) for curve in curves)
             rule = Quadrature.build(bands, *curves)
-            resolution = _resolve(system, rule)
+            resolution = _build_resolution(system, rule)
             result.append(
                 PhotometryTerm(
                     self.photometry,
@@ -120,7 +120,7 @@ def _nonzero_band(curve):
     return Band(float(low), float(high))
 
 
-def _resolve(system, quadrature):
+def _build_resolution(system, quadrature):
     """Build the Resolution of the system's tabulated spectra on ``quadrature``.
 
     A disk calibrated under the bolometric luminosity rule averages a tabulated
