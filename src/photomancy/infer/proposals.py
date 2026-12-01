@@ -36,6 +36,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from hwoutils.leaves import require_range
 from jax.flatten_util import ravel_pytree
 from jax.scipy.linalg import solve_triangular
 from jax.scipy.special import logsumexp
@@ -525,8 +526,9 @@ class DefensiveProposal(AbstractDensityProposal):
 
     def __check_init__(self):
         """Refuse a fraction outside the open unit interval."""
-        if not 0.0 < self.fraction < 1.0:
-            raise ValueError(f"fraction must be in (0, 1), got {self.fraction}")
+        require_range(
+            "fraction", self.fraction, 0.0, 1.0, open_low=True, open_high=True
+        )
 
     def log_prob(self, z, fit):
         """Log density of the two-component mixture.

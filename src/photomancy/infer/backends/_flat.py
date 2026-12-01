@@ -9,6 +9,7 @@ of one draw's entry dict (sorted keys), so ``unravel(z)`` is a valid argument to
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from hwoutils.leaves import is_concrete
 from jax.flatten_util import ravel_pytree
 
 from photomancy.infer.posterior import Posterior
@@ -61,9 +62,7 @@ def require_no_walls(fit, name, key=None):
     walls = fit.walls
     for entry, block in fit.blocks.items():
         flags = getattr(block, "wall_flags", None)
-        if flags is None or not any(
-            isinstance(x, jax.core.Tracer) for x in jax.tree.leaves(block)
-        ):
+        if flags is None or is_concrete(block):
             continue
         walls.pop(entry, None)
         current = flags()

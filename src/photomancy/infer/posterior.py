@@ -33,7 +33,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.blocks import AbstractBlock
-from hwoutils.leaves import as_float_leaf
+from hwoutils.leaves import as_float_leaf, is_traced
 from hwoutils.precision import PrecisionError
 from jax.flatten_util import ravel_pytree
 from priorities import AbstractDistribution, Mixture, MultivariateNormal
@@ -509,7 +509,7 @@ class Posterior(eqx.Module):
         for name, value in (("min_n_eff", min_n_eff), ("max_khat", max_khat)):
             if (
                 value is not None
-                and not isinstance(value, jax.core.Tracer)
+                and not is_traced(value)
                 and bool(np.isnan(np.asarray(value)))
             ):
                 raise ValueError(

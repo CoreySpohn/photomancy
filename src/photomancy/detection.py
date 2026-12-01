@@ -42,7 +42,7 @@ import jax
 import jax.flatten_util
 import jax.numpy as jnp
 import optax
-from hwoutils.leaves import canonical
+from hwoutils.leaves import canonical, is_traced
 from hwoutils.memory import DEFAULT_MAX_BYTES
 from hwoutils.model_paths import resolve
 from hwoutils.numerics import roundoff
@@ -716,7 +716,7 @@ def detect(
         raise ValueError(f"the leaf at {amplitude!r} must have one element")
     _check_entries(trials, set(fit.free) - {amplitude})
     found, linear = _detect(fit, trials, amplitude, n_newton, batch_size, True)
-    if isinstance(linear, jax.core.Tracer):
+    if is_traced(linear):
         # inside a transformation the check cannot choose a path on the host
         return _detect(fit, trials, amplitude, n_newton, batch_size, False)[0]
     if not bool(jnp.all(linear)):

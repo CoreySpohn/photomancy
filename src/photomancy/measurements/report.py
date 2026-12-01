@@ -19,7 +19,7 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.epoch import Epoch
 from hwoutils.interpolation import interp_linear
-from hwoutils.leaves import as_float_leaf
+from hwoutils.leaves import as_float_leaf, require_range
 from hwoutils.model_paths import resolve
 from hwoutils.numerics import COARSEST
 from hwoutils.precision import float_dtype, require_float64
@@ -72,10 +72,8 @@ class ReportRule(eqx.Module):
         """Validate positive finite scales and a proper correlation."""
         for name in ("threshold", "kappa"):
             value = getattr(self, name)
-            if not math.isfinite(value) or value <= 0:
-                raise ValueError(f"{name} must be finite and positive")
-        if not math.isfinite(self.corr) or not -1 < self.corr < 1:
-            raise ValueError("corr must be finite and lie in (-1, 1)")
+            require_range(name, value, 0.0, open_low=True)
+        require_range("corr", self.corr, -1.0, 1.0, open_low=True, open_high=True)
 
     def detection_limit(self, limit_counts):
         """Minimum reported counts for a detection at the given noise level.

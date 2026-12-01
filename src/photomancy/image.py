@@ -176,7 +176,7 @@ def _check_image(image, detector, exposure):
                 f"{grid}: score data on the observatory's own pixels"
             )
     roll = None if exposure is None else exposure.pointing.roll_deg
-    if roll is None or isinstance(roll, jax.core.Tracer):
+    if roll is None or is_traced(roll):
         return
     have = image.grid.orientation
     if have is None:
@@ -200,7 +200,7 @@ def _python_bool(value, name):
         return bool(value)
     if (
         isinstance(value, jax.Array)
-        and not isinstance(value, jax.core.Tracer)
+        and not is_traced(value)
         and value.shape == ()
         and value.dtype == jnp.bool_
     ):

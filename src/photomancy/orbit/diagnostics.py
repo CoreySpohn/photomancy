@@ -2,6 +2,7 @@
 
 import jax
 import jax.numpy as jnp
+from hwoutils.leaves import is_traced
 from hwoutils.model_paths import resolve
 
 
@@ -34,7 +35,7 @@ def classical_elements(posterior, key, n, *, orbit_path, planet=0):
     def one(x):
         orbits = resolve(posterior.fit.model_at(x), orbit_path)
         count = jax.tree.leaves(orbits)[0].shape[0]
-        if not isinstance(planet, jax.core.Tracer):
+        if not is_traced(planet):
             host = int(planet)
             if not 0 <= host < count:
                 raise ValueError(

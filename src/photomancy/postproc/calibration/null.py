@@ -3,6 +3,7 @@
 import math
 
 import numpy as np
+from hwoutils.leaves import require_range
 
 
 def n_resolution_elements(r_min: float, r_max: float, fwhm: float) -> int:
@@ -68,10 +69,8 @@ def false_alarm_band(n: int, fpf: float, level: float = 0.99) -> tuple[int, int]
     Returns:
         Tuple (lo, hi) of counts.
     """
-    if not 0.0 <= fpf <= 1.0:
-        raise ValueError("fpf must lie in [0, 1]")
-    if not 0.0 < level < 1.0:
-        raise ValueError("level must lie in (0, 1)")
+    require_range("fpf", fpf, 0.0, 1.0)
+    require_range("level", level, 0.0, 1.0, open_low=True, open_high=True)
     if n < 0:
         raise ValueError("n must be non-negative")
     if fpf == 0.0:

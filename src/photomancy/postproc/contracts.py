@@ -303,7 +303,7 @@ class FrameSet(eqx.Module):
             offsets = xp.where(xp.abs(signed[0]) <= 90, signed, half_turn)
             spread = xp.max(offsets) - xp.min(offsets)
             same = spread <= COARSEST(_ROLL_TOLERANCE_DEG)
-        if not isinstance(angles, jax.core.Tracer) and not bool(same):
+        if not is_traced(angles) and not bool(same):
             raise ValueError(
                 f"telescope_pa_deg angles {np.asarray(angles).tolist()} must share "
                 f"one orientation; spread {float(spread)} degrees"

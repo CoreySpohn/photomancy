@@ -20,7 +20,7 @@ import numpy as np
 import priorities
 from hwoutils.blocks import AbstractBlock
 from hwoutils.conversions import photons_per_nm_per_m2_to_jy
-from hwoutils.leaves import as_float_leaf, is_traced
+from hwoutils.leaves import as_float_leaf, holds_tracer, is_concrete
 from hwoutils.model_paths import assign_many, canonical_path, join, resolve
 from orbix.observatory import AbstractObserver
 from orbix.system import SkyPositionBlock
@@ -156,7 +156,7 @@ class FieldSourceBlock(AbstractBlock):
 
     def _check_slots(self, model) -> None:
         """Refuse a freed slot the model's field sources lack."""
-        if any(is_traced(x) for x in jax.tree.leaves(model)):
+        if not is_concrete(model):
             return
         field = resolve(model, self.field)
         capacity = field.capacity
@@ -384,7 +384,7 @@ class FieldSourceBlock(AbstractBlock):
                 return False
             if a.bounds == "real":
                 continue
-            if any(is_traced(v) for v in (*a.support(), *b.support())):
+            if holds_tracer((*a.support(), *b.support())):
                 return False
             if not all(
                 bool(jnp.array_equal(p, q))
@@ -463,8 +463,7 @@ def _require_observer(observer, terms, model, epoch, time_d) -> None:
         if not term.own_vantage:
             name = f"terms[{i}] ({type(term).__name__})"
             stated.extend((name, found) for found in term.observers(model))
-    leaves = jax.tree.leaves([found for _, found in stated])
-    if not any(is_traced(leaf) for leaf in leaves):
+    if is_concrete([found for _, found in stated]):
         for name, found in stated[1:]:
             if not bool(eqx.tree_equal(observer, found)):
                 raise ValueError(
@@ -472,7 +471,7 @@ def _require_observer(observer, terms, model, epoch, time_d) -> None:
                     f"argument and {name}; the candidate position is seen from the "
                     "image terms' observer, so pass that one"
                 )
-    if not any(is_traced(leaf) for leaf in jax.tree.leaves((observer, time_d))):
+    if is_concrete(observer, time_d):
         observer.require_covers(
             epoch, time_d, "bound_vs_background: the candidate time"
         )
@@ -662,7 +661,7 @@ class _PlanetFluxBlock(AbstractBlock):
         if self.flux.bounds == "real":
             return True
         ends = (*self.flux.support(), *other.flux.support())
-        if any(is_traced(v) for v in ends):
+        if holds_tracer(ends):
             return False
         return all(
             bool(jnp.array_equal(p, q))
