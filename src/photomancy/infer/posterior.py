@@ -675,9 +675,11 @@ class Posterior(eqx.Module):
             :class:`ReweightInfo`.
 
         Raises:
-            ValueError: On the host, for a static fault in ``priors``, a NaN
-                ``min_n_eff`` or ``max_khat``, or gate arguments that do not match
-                ``kind``.
+            ValueError: On the host, for a malformed path in ``priors`` ("unknown
+                model path ... (from with_priors)"), a valid path outside
+                ``fit.free`` ("cannot change the free set"), another static fault in
+                ``priors``, a NaN ``min_n_eff`` or ``max_khat``, or gate arguments
+                that do not match ``kind``.
         """
         self._require_slice("with_priors")
         priors = self.fit._priors_by_key(priors)

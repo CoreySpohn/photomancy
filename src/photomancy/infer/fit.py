@@ -865,24 +865,14 @@ def _check_stored_views(term, index):
                 )
 
 
-def resolve_or_explain(model, path, who=None, *, canonical=False):
-    """Resolve ``path`` in ``model``, naming the model's fields when it is malformed.
+def _explained(lookup, model, path, who):
+    """Apply ``lookup(model, path)``; a malformed path names the model's fields.
 
-    Args:
-        model: The pytree that gives the path meaning.
-        path: Dotted attribute path.
-        who: What stated the path, named in the error when given.
-        canonical: Return the canonical spelling of the path, not the value it names.
-
-    Returns:
-        The value at ``path``, or its canonical spelling when ``canonical`` is true.
-
-    Raises:
-        ValueError: If the path does not resolve. Without ``who``, a failure with
-            nothing to add to the model's own error propagates unchanged.
+    Without ``who``, a failure with nothing to add to the model's own error
+    propagates unchanged.
     """
     try:
-        return (canonical_path if canonical else resolve)(model, path)
+        return lookup(model, path)
     except (AttributeError, IndexError, TypeError, ValueError) as err:
         hint = _root_hint(model, path)
         if who is None and not hint:
@@ -891,8 +881,14 @@ def resolve_or_explain(model, path, who=None, *, canonical=False):
         raise ValueError(f"unknown model path {path!r}{origin}{hint}") from err
 
 
+def _resolve_or_explain(model, path, who=None):
+    """The value at ``path`` in ``model``; a malformed path raises with a hint."""
+    return _explained(resolve, model, path, who)
+
+
 def _require_path(model, path, who):
-    return resolve_or_explain(model, path, who, canonical=True)
+    """The canonical spelling of ``path`` in ``model``, with the same error as above."""
+    return _explained(canonical_path, model, path, who)
 
 
 def _wide_coordinates(x):
@@ -2043,9 +2039,10 @@ class Fit(eqx.Module):
             A new fit with the replacements and the same terms.
 
         Raises:
-            ValueError: For a malformed path, a key outside the free set, two paths
-                for one entry, a replacement of the other kind, or a block of another
-                layout.
+            ValueError: For a malformed path ("unknown model path ... (from
+                with_priors)"), a valid path outside the free set ("cannot change the
+                free set"), two paths for one entry, a replacement of the other kind,
+                or a block of another layout.
         """
         priors = self._priors_by_key(priors)
         for key, new in priors.items():
@@ -2087,8 +2084,9 @@ class Fit(eqx.Module):
             A new fit with the same model and terms.
 
         Raises:
-            ValueError: For no keys, a key that is not free, or two spellings of one
-                entry.
+            ValueError: For no keys, a malformed path ("unknown model path ... (from
+                hold)"), a valid path that is not free ("cannot change the free set"),
+                or two spellings of one entry.
         """
         if not keys:
             raise ValueError("hold needs at least one free key")

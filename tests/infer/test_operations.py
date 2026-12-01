@@ -459,6 +459,10 @@ def test_a_swap_keyed_by_another_spelling_of_a_free_path_replaces_that_entry():
     np.testing.assert_array_equal(by_alias.log_weights, by_key.log_weights)
     with pytest.raises(ValueError, match="cannot change the free set"):
         cloud.with_priors({"els[1].x": Uniform(0.0, 4.0)}, **NO_GATE)
+    with pytest.raises(
+        ValueError, match=r"unknown model path 'nope.x' \(from with_priors\)"
+    ):
+        cloud.with_priors({"nope.x": Uniform(0.0, 4.0)}, **NO_GATE)
 
 
 def _stack(*posteriors):

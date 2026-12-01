@@ -430,6 +430,11 @@ def test_with_priors_raises_on_a_malformed_path():
         fit.with_priors({"planets.radius": Uniform(0.0, 1.0)})
     with pytest.raises(ValueError, match="cannot change the free set"):
         fit.with_priors({"planets[0].physical_model.Ag": Uniform(0.0, 1.0)})
+    # hold shares the path check: same split between malformed and not free.
+    with pytest.raises(ValueError, match=r"unknown model path 'nope.x' \(from hold\)"):
+        fit.hold("nope.x")
+    with pytest.raises(ValueError, match="hold cannot change the free set"):
+        fit.hold("planets[0].physical_model.Ag")
 
 
 @pytest.mark.float64_only(reason="float64 Fit coordinates")

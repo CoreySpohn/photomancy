@@ -94,7 +94,7 @@ from optixstuff.spectral import Band
 from skyscapes.scene import Scene
 
 from photomancy.infer._precision import _as_wide
-from photomancy.infer.fit import AbstractTerm, resolve_or_explain
+from photomancy.infer.fit import AbstractTerm, _resolve_or_explain
 
 __all__ = ["ImageForward", "ImageModel", "ImageTerm", "ObservationLayout"]
 
@@ -250,7 +250,7 @@ def _lit_planets_outside(scene, observatory, exposure, sampling):
 
 
 def _held_or_resolved(model, held, path):
-    return held if path is None else resolve_or_explain(model, path)
+    return held if path is None else _resolve_or_explain(model, path)
 
 
 @dataclass(frozen=True)
@@ -357,7 +357,7 @@ def _render(
     sampling = _held_or_resolved(model, sampling, sampling_path)
     selected = observatory.select(exposure.instrument)
     rates = expected(
-        resolve_or_explain(model, scene_path),
+        _resolve_or_explain(model, scene_path),
         observatory,
         exposure,
         sampling=sampling,
@@ -446,7 +446,7 @@ class _Sources:
         """
         observatory, exposure, sampling = self._hardware(model)
         return field_source_support(
-            resolve_or_explain(model, self.scene_path),
+            _resolve_or_explain(model, self.scene_path),
             observatory,
             exposure,
             sampling=sampling,
@@ -471,7 +471,7 @@ class _Sources:
     def _read_products(self, model):
         """``(bound read, product)`` pairs of what the render's held products froze."""
         observatory, exposure, sampling = self._hardware(model)
-        scene = resolve_or_explain(model, self.scene_path)
+        scene = _resolve_or_explain(model, self.scene_path)
         roots = {
             "scene": self.scene_path,
             "observatory": self.observatory_path,
@@ -616,7 +616,7 @@ def _check_sources(model, source):
     """Refuse a lit planet outside the source domain."""
     observatory, exposure, sampling = source._hardware(model)
     _check_planets(
-        resolve_or_explain(model, source.scene_path), observatory, exposure, sampling
+        _resolve_or_explain(model, source.scene_path), observatory, exposure, sampling
     )
 
 
@@ -1020,7 +1020,7 @@ class ImageTerm(_Sources, AbstractTerm):
         """
         observatory, exposure, sampling = self._hardware(model)
         strict, static = _flags(
-            resolve_or_explain(model, self.scene_path), observatory, exposure, sampling
+            _resolve_or_explain(model, self.scene_path), observatory, exposure, sampling
         )
         return static if self.static_beyond_speckle else strict
 
@@ -1046,7 +1046,7 @@ class ImageTerm(_Sources, AbstractTerm):
                 layout, a scored pixel lacks support, or a lit planet lies outside
                 the source domain at a band centre.
         """
-        scene = resolve_or_explain(model, self.scene_path)
+        scene = _resolve_or_explain(model, self.scene_path)
         observatory, exposure, sampling = self._hardware(model)
         detector = observatory.select(exposure.instrument).detector
         shape = (len(exposure.bands), *detector.shape)
