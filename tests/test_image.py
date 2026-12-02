@@ -1,6 +1,7 @@
 """The pixel likelihood ``ImageTerm`` over ``coronagraphoto.expected``."""
 
 import copy
+import warnings
 from dataclasses import replace
 
 import coronagraphoto as cp
@@ -14,6 +15,7 @@ from hwoutils.epoch import Epoch
 from hwoutils.leaves import canonical
 from hwoutils.model_paths import resolve
 from hwoutils.precision import PrecisionError
+from hwoutils.provenance import UnverifiedWarning
 from hwoutils.testing import ulps
 from image_scene import (
     BANDS,
@@ -31,6 +33,7 @@ from optixstuff import (
     Detector,
     ExposureData,
     Rates,
+    build_facts,
     quadrature_facts,
     stack_exposure_data,
 )
@@ -921,7 +924,16 @@ def test_source_domain_uses_fractional_center_with_integer_nodes(nodes):
     ):
         band = Band(550.0, high)
         exposure = make_exposure(bands=(band,))
-        sampling = SpectralSampling(Quadrature((band,), nodes, [[0.5, 0.5]]))
+        rule = Quadrature((band,), nodes, [[0.5, 0.5]])
+        sampling = SpectralSampling(
+            rule,
+            built_at=build_facts(
+                rule,
+                instrument="imager",
+                selected=observatory.select("imager"),
+                scene=scene,
+            ),
+        )
         model = ImageModel((scene,), observatory, (), (sampling,))
         term = _scored(model, exposure, observed)
         if admitted:
@@ -1865,3 +1877,34 @@ def test_a_forward_term_reports_the_forwards_footprint_and_check(poisson_image):
                 term.check(bounded)
         else:
             term.check(bounded)
+
+
+def test_a_term_holding_an_unverifiable_event_warns_and_is_silent_when_staged():
+    """Fails if a held sampling with no stamps is admitted silently, or warns under jit.
+
+    Truth: a sampling built by hand carries no stamps, so its event facts cannot
+    be verified. Building the term on concrete inputs warns ``UnverifiedWarning``
+    and points at the caller; building it from a traced sampling stays silent.
+    """
+    band = Band(550.0, 560.0)
+    observatory = make_observatory(make_detector())
+    exposure = make_exposure(bands=(band,))
+    hand = SpectralSampling(Quadrature((band,), jnp.array([[555.0]]), [[10.0]]))
+    shape = (1, *make_detector().shape)
+
+    def term(sampling):
+        return ImageTerm(
+            jnp.zeros(shape),
+            jnp.ones(shape, bool),
+            observatory=observatory,
+            exposure=exposure,
+            sampling=sampling,
+            scene_path="scenes[0]",
+        )
+
+    with pytest.warns(UnverifiedWarning, match="spectral sampling") as seen:
+        term(hand)
+    assert seen[0].filename == __file__
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UnverifiedWarning)
+        eqx.filter_jit(lambda s: term(s).observed_e)(hand)

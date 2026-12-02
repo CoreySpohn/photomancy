@@ -26,7 +26,7 @@ from image_scene import (
     make_sampling,
     make_scene,
 )
-from optixstuff import Detector, SelectedInstrument, quadrature_facts
+from optixstuff import Detector, SelectedInstrument, build_facts, quadrature_facts
 from optixstuff.sampling import SpectralSampling
 from optixstuff.spectral import Band, Quadrature
 from priorities import LogUniform, Normal, Uniform
@@ -440,8 +440,15 @@ def test_a_node_prior_on_a_table_free_scene_has_the_central_difference_gradient(
     observatory = make_observatory(make_detector())
     scene = make_scene(model=LambertianPhysicalModel(jnp.ones(1)), sky_pa_deg=40.0)
     exposure = make_exposure(bands=(band,))
+    rule = Quadrature((band,), jnp.array([[520.0, 580.0]]), jnp.array([[50.0, 50.0]]))
     sampling = SpectralSampling(
-        Quadrature((band,), jnp.array([[520.0, 580.0]]), jnp.array([[50.0, 50.0]]))
+        rule,
+        built_at=build_facts(
+            rule,
+            instrument="imager",
+            selected=observatory.select("imager"),
+            scene=scene,
+        ),
     )
     model = ImageModel((scene,), observatory, (exposure,), (sampling,))
     term = _held(model, _observed(model))

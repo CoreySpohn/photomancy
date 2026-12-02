@@ -78,10 +78,10 @@ from coronagraphoto import (
     routed_coronagraph_indices,
 )
 from hwoutils.epoch import Epoch
-from hwoutils.leaves import as_float_leaf, is_traced
+from hwoutils.leaves import as_float_leaf, is_concrete, is_traced
 from hwoutils.model_paths import canonical_path, join
 from hwoutils.precision import require_float64
-from hwoutils.provenance import bind_reads
+from hwoutils.provenance import bind_reads, warn_unverified
 from optixstuff import (
     ELECTRON_COUNT_QUANTITIES,
     AbstractDetector,
@@ -645,7 +645,15 @@ def _check_exclusive(source):
     if source.observatory is not None and source.exposure is not None:
         selected = source.observatory.select(source.exposure.instrument)
         if source.sampling is not None:
-            source.sampling.check_event(source.exposure, selected=selected)
+            unverified = source.sampling.check_event(source.exposure, selected=selected)
+            if is_concrete(source.observatory, source.exposure, source.sampling):
+                # The scene is not held here: the render that reads the term
+                # checks the scene layout against its scene and warns then.
+                warn_unverified(
+                    tuple(x for x in unverified if x != "scene_layout"),
+                    what="spectral sampling",
+                    stacklevel=5,
+                )
 
 
 def _data_grid(grid):
