@@ -75,7 +75,7 @@ from coronagraphoto import (
     expected,
     field_source_support,
     planet_source_support,
-    routed_coronagraphs,
+    routed_coronagraph_indices,
 )
 from hwoutils.epoch import Epoch
 from hwoutils.leaves import as_float_leaf, is_traced
@@ -91,7 +91,6 @@ from optixstuff import (
     SpectralSampling,
 )
 from optixstuff.coronagraph import MultiBandCoronagraph
-from optixstuff.detector import _floored
 from optixstuff.grids import Image, Measure, SkyOrientation
 from optixstuff.rates import floor_rate
 from optixstuff.spectral import Band
@@ -378,7 +377,7 @@ def _coronagraph_children(coronagraph, scene, sampling, root):
     """
     if not isinstance(coronagraph, MultiBandCoronagraph):
         return [(coronagraph, root)]
-    chosen = dict.fromkeys(routed_coronagraphs(coronagraph, scene, sampling))
+    chosen = dict.fromkeys(routed_coronagraph_indices(coronagraph, scene, sampling))
     return [
         (
             coronagraph.coronagraphs[i],
@@ -1161,7 +1160,7 @@ class ImageTerm(_Sources, AbstractTerm):
         observed = jnp.where(self.mask, self.observed_e, 0)
         preserve_floor = type(detector).log_prob is AbstractDetector.log_prob
         rates = _masked_rates(rates, self.mask, preserve_floor=preserve_floor)
-        floored, bad = _floored(rates)
+        floored, bad = rates.floor()
         mean, variance = detector.mean_and_variance(floored, plan)
         dtype = jnp.result_type(observed, mean, variance)
         mean, variance = mean.astype(dtype), variance.astype(dtype)
