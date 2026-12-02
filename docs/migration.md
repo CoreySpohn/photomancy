@@ -254,17 +254,22 @@ term = ImageTerm.on_support(
 ```
 
 A strict run turns the warning into an error with the standard filter, active while the terms
-are built:
+are built. The block below shows the filter turning an unverified warning into an exception:
 
 ```python
 import warnings
 
-from hwoutils.provenance import UnverifiedWarning
+from hwoutils.provenance import UnverifiedWarning, warn_unverified
 
 with warnings.catch_warnings():
     warnings.simplefilter("error", UnverifiedWarning)
-    # Build the terms here; a hand-built sampling raises UnverifiedWarning.
+    try:
+        warn_unverified(("spectral sampling",), what="terms")
+    except UnverifiedWarning as err:
+        print(type(err).__name__)
 ```
+
+Put the construction of the terms inside that `with` block to make a hand-built sampling raise.
 
 ## Dependency floors
 
