@@ -65,7 +65,6 @@ electrons per pixel with read noise.
 """
 
 import os
-import sys
 from dataclasses import dataclass, replace
 from typing import Self
 
@@ -625,17 +624,14 @@ def _check_sources(model, source):
     )
 
 
-def _caller_depth() -> int:
-    """Give the stack level of the first frame outside this package and equinox.
-
-    The level counts from ``warn_unverified``, so a classmethod constructor blames
-    the caller's line as a direct construction does.
-    """
-    skip = (os.path.dirname(__file__), os.path.dirname(eqx.__file__))
-    depth, frame = 1, sys._getframe(1)
-    while frame is not None and frame.f_code.co_filename.startswith(skip):
-        depth, frame = depth + 1, frame.f_back
-    return depth + 1
+# Frames the unverified-stamp warning never blames: this package and equinox,
+# whose metaclass ``__call__`` frame sits between a caller and ``__check_init__``
+# in every construction path, so skipping this package alone would blame equinox.
+# The warning lands on the caller's line.
+_SKIP_FRAMES = (
+    os.path.join(os.path.dirname(__file__), ""),
+    os.path.join(os.path.dirname(eqx.__file__), ""),
+)
 
 
 def _check_exclusive(source):
@@ -667,7 +663,7 @@ def _check_exclusive(source):
                 warn_unverified(
                     tuple(x for x in unverified if x != "scene_layout"),
                     what="spectral sampling",
-                    stacklevel=_caller_depth(),
+                    skip_file_prefixes=_SKIP_FRAMES,
                 )
 
 
