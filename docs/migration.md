@@ -225,6 +225,47 @@ free = {"instrument.primary.circumscribed_diameter_m": prior}
 free = {"observatory.telescope.pupil.collecting_area_m2": prior}
 ```
 
+## Image terms warn about a sampling that cannot be verified
+
+`ImageTerm` and `ImageForward` check the held sampling against the held observatory and
+exposure when they are built. A sampling written by hand, or one built before the stamps
+existed, carries no record of the facts the check needs, so the term emits
+`hwoutils.provenance.UnverifiedWarning` at construction, pointing at the line that built
+the term. The warning is silent under `jit`, so build terms on the host.
+
+Build the sampling with `coronagraphoto.build_sampling`, which stamps the facts of the
+observatory, event and scene it was built from, and pass that sampling to the term:
+
+This block needs a scene, an observatory and an exposure built for the fit, so it does not run
+standalone.
+
+```python notest
+import coronagraphoto as cp
+
+sampling = cp.build_sampling(observatory, exposure, scene=scene)
+term = ImageTerm.on_support(
+    model,
+    counts,
+    exposure=exposure,
+    observatory=observatory,
+    sampling=sampling,
+    scene_path="scenes[0]",
+)
+```
+
+A strict run turns the warning into an error with the standard filter, active while the terms
+are built:
+
+```python
+import warnings
+
+from hwoutils.provenance import UnverifiedWarning
+
+with warnings.catch_warnings():
+    warnings.simplefilter("error", UnverifiedWarning)
+    # Build the terms here; a hand-built sampling raises UnverifiedWarning.
+```
+
 ## Dependency floors
 
 photomancy 3.0 requires `hwoutils>=4.0.0`, `optixstuff>=8.0.0`, `orbix>=7.0.0`,
