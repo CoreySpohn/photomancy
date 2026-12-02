@@ -338,6 +338,14 @@ class CountRateTable(eqx.Module):
     Diffraction scales have shape (n_modes,). ``epoch`` is the static origin of
     the report times; a predictor raises if the model's epoch differs.
 
+    On the report path the table is the instrument: it states what the hardware
+    delivers, supplied with the data. No read of the table receives the
+    telescope, coronagraph or detector, so the table is not checked against
+    them, and pairing it with rows is the caller's statement. A table built
+    from a scene froze that scene's star and distance in its rates, so rebuild
+    it for another target; a table written by hand from no scene carries no such
+    freeze.
+
     Attributes:
         separation_arcsec: Separation knots of each mode (arcsec). Shape
             ``(n_modes, P)``.
@@ -381,6 +389,11 @@ class CountRateTable(eqx.Module):
 
 class PrecomputedReportPredictor(AbstractReportPredictor):
     """Read the bare system model using the astrometry/photometry term helpers.
+
+    ``model`` is the bare system: the read uses its epoch, sky positions and
+    band contrasts, and never receives the telescope, coronagraph or detector.
+    The table therefore stands in for the hardware, as described on
+    ``CountRateTable``.
 
     Attributes:
         table: The count-rate table to interpolate.
