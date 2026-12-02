@@ -1908,3 +1908,33 @@ def test_a_term_holding_an_unverifiable_event_warns_and_is_silent_when_staged():
     with warnings.catch_warnings():
         warnings.simplefilter("error", UnverifiedWarning)
         eqx.filter_jit(lambda s: term(s).observed_e)(hand)
+
+
+@pytest.mark.parametrize(
+    "entry", ["term", "on_support", "term_from_data", "forward", "from_exposure_data"]
+)
+def test_every_construction_path_blames_the_callers_line_for_an_unverified_event(
+    entry, measured
+):
+    """Fails if a constructor reports the library file for the unverified-event warning.
+
+    Truth: the warning comes from the check every constructor runs, and the user
+    wrote the call, so ``filename`` is this file whether the term or forward is
+    built directly or through a classmethod.
+    """
+    model, exposure, data, counts = measured
+    hand = replace(model.samplings[0], built_at=())
+    held = dict(observatory=model.observatory, sampling=hand, scene_path="scenes[0]")
+    mask = jnp.ones(counts.shape, bool)
+    builds = {
+        "term": lambda: ImageTerm(counts, mask, exposure=exposure, **held),
+        "on_support": lambda: ImageTerm.on_support(
+            model, counts, exposure=exposure, **held
+        ),
+        "term_from_data": lambda: ImageTerm(data, **held),
+        "forward": lambda: ImageForward(exposure=exposure, **held),
+        "from_exposure_data": lambda: ImageForward.from_exposure_data(data, **held),
+    }
+    with pytest.warns(UnverifiedWarning, match="spectral sampling") as seen:
+        builds[entry]()
+    assert seen[0].filename == __file__

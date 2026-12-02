@@ -64,6 +64,8 @@ Count regime. The Poisson form needs integer counts, and a detector that is not
 electrons per pixel with read noise.
 """
 
+import os
+import sys
 from dataclasses import dataclass, replace
 from typing import Self
 
@@ -623,6 +625,19 @@ def _check_sources(model, source):
     )
 
 
+def _caller_depth() -> int:
+    """Give the stack level of the first frame outside this package and equinox.
+
+    The level counts from ``warn_unverified``, so a classmethod constructor blames
+    the caller's line as a direct construction does.
+    """
+    skip = (os.path.dirname(__file__), os.path.dirname(eqx.__file__))
+    depth, frame = 1, sys._getframe(1)
+    while frame is not None and frame.f_code.co_filename.startswith(skip):
+        depth, frame = depth + 1, frame.f_back
+    return depth + 1
+
+
 def _check_exclusive(source):
     for name in ("observatory", "exposure", "sampling"):
         held, path = getattr(source, name), getattr(source, f"{name}_path")
@@ -652,7 +667,7 @@ def _check_exclusive(source):
                 warn_unverified(
                     tuple(x for x in unverified if x != "scene_layout"),
                     what="spectral sampling",
-                    stacklevel=5,
+                    stacklevel=_caller_depth(),
                 )
 
 
