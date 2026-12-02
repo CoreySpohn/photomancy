@@ -71,8 +71,12 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from coronagraphoto import expected, field_source_support, planet_source_support
-from coronagraphoto.simulation import _band_ids
+from coronagraphoto import (
+    expected,
+    field_source_support,
+    planet_source_support,
+    routed_coronagraphs,
+)
 from hwoutils.epoch import Epoch
 from hwoutils.leaves import as_float_leaf, is_traced
 from hwoutils.model_paths import canonical_path, join
@@ -374,7 +378,7 @@ def _coronagraph_children(coronagraph, scene, sampling, root):
     """
     if not isinstance(coronagraph, MultiBandCoronagraph):
         return [(coronagraph, root)]
-    chosen = dict.fromkeys(_band_ids(coronagraph, scene, sampling.quadrature))
+    chosen = dict.fromkeys(routed_coronagraphs(coronagraph, scene, sampling))
     return [
         (
             coronagraph.coronagraphs[i],
