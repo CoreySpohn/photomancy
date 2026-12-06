@@ -171,6 +171,19 @@ class ForwardTerm(AbstractTerm):
         """
         return self.forward(model)
 
+    def predict_and_value(self, model):
+        """Return the forward's output at ``model`` and its log likelihood, one render.
+
+        Args:
+            model: The model at one draw, every leaf an array.
+
+        Returns:
+            ``(prediction, value)``, with ``value`` equal to ``self(model)``.
+        """
+        require_float64("ForwardTerm log likelihood")
+        predicted, score = self.split(model)
+        return predicted, _as_wide(score(predicted))
+
     def split(self, model):
         """Return the forward's output at ``model`` and the likelihood that scores it.
 
@@ -197,14 +210,17 @@ class ForwardTerm(AbstractTerm):
         require_float64("ForwardTerm log likelihood")
         return _score_prediction(self.likelihood, self.forward(model))
 
-    def fisher_root(self, model):
+    def fisher_root(self, model, curvature="expected"):
         """Return the likelihood's Fisher root of the forward model's output.
 
         Available when the likelihood is a :class:`MaskedLogLikelihood` (the Gaussian
         and the robust builders); any other likelihood raises ``NotImplementedError``.
+        ``curvature="irls"`` gives the reweighted root of a robust law (see
+        :meth:`MaskedLogLikelihood.fisher_root`).
 
         Args:
             model: The model at one draw, every leaf an array.
+            curvature: ``"expected"`` or ``"irls"``.
 
         Returns:
             The likelihood's flat Fisher root of the forward output.
@@ -213,7 +229,7 @@ class ForwardTerm(AbstractTerm):
             raise NotImplementedError(
                 f"{type(self.likelihood).__name__} has no closed-form Fisher root"
             )
-        return self.likelihood.fisher_root(self.forward(model))
+        return self.likelihood.fisher_root(self.forward(model), curvature=curvature)
 
     def residual(self, model):
         """Return the likelihood's whitened residual of the forward model's output.

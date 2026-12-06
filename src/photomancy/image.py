@@ -1204,7 +1204,7 @@ class ImageTerm(_Sources, AbstractTerm):
         )
         return wide.residual(model)
 
-    def fisher_root(self, model) -> jax.Array:
+    def fisher_root(self, model, curvature="expected") -> jax.Array:
         """Return the detector's Fisher root of the expected rates, flat and masked.
 
         The detector's own :meth:`optixstuff.AbstractDetector.fisher_root` (``2
@@ -1217,11 +1217,20 @@ class ImageTerm(_Sources, AbstractTerm):
         Args:
             model: The model PyTree holding the scene, and the observatory, exposure
                 and sampling at their paths when they are not held by the term.
+            curvature: ``"expected"``; the detector likelihood has no reweighted
+                curvature.
 
         Returns:
             Flat vector holding the Fisher root of every pixel of every frame of
             ``observed_e``, zero where ``mask`` is false.
+
+        Raises:
+            NotImplementedError: ``curvature="irls"``.
         """
+        if curvature != "expected":
+            raise NotImplementedError(
+                f"the detector likelihood has no {curvature!r} curvature root"
+            )
         detector, rates, plan = self._rates(model)
         root = detector.fisher_root(_masked_rates(rates, self.mask), plan)
         parts = root if root.ndim == 4 else root[None]

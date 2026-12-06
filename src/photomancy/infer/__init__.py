@@ -34,6 +34,7 @@ from photomancy.infer.backends import (
     gauss_legendre_rule,
     group_labels,
     midpoint_rule,
+    newton_cg,
     rescaled_transform,
 )
 from photomancy.infer.diagnostics import (
@@ -144,6 +145,7 @@ __all__ = [
     "kish_temperature",
     "mc_se",
     "midpoint_rule",
+    "newton_cg",
     "normalize_log_weights",
     "pareto_khat",
     "ratio_mc_se",

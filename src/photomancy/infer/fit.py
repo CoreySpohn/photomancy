@@ -181,6 +181,25 @@ class AbstractTerm(eqx.Module):
         """
         raise NotImplementedError(f"{type(self).__name__} has no prediction")
 
+    def predict_and_value(self, model) -> tuple:
+        """Return the prediction at ``model`` (or ``None``) and ``self(model)``.
+
+        The default renders twice (:meth:`predict`, then the term itself); a term
+        whose likelihood scores its prediction overrides it to render once, with the
+        same value as ``self(model)``.
+
+        Args:
+            model: The model at one draw, every leaf an array.
+
+        Returns:
+            ``(prediction, value)``; the prediction is ``None`` for a term without one.
+        """
+        try:
+            prediction = self.predict(model)
+        except NotImplementedError:
+            prediction = None
+        return prediction, self(model)
+
     def merged(self, other) -> Self:
         """Return the term scoring the union of both terms' data under shared latents.
 
@@ -348,7 +367,7 @@ class AbstractTerm(eqx.Module):
         """
         return _held_observers(self, model)
 
-    def fisher_root(self, model) -> jax.Array:
+    def fisher_root(self, model, curvature="expected") -> jax.Array:
         """Return a flat vector ``r(model)`` whose Jacobian gives the information.
 
         With ``J = d r / d theta`` for any parameters ``theta`` of the model, ``J^T J``
@@ -363,8 +382,13 @@ class AbstractTerm(eqx.Module):
         any term of the fit lacks a root, because a sum of expected and observed pieces
         is neither matrix.
 
+        ``curvature="irls"`` asks for the root of the curvature reweighted at the
+        current residual of a robust law (outliers count less than in the expected
+        information); a term that has no such root raises ``NotImplementedError``.
+
         Args:
             model: The model at one draw, every leaf an array.
+            curvature: ``"expected"`` or ``"irls"``.
 
         Returns:
             Flat vector ``r(model)`` of the term, with zero at masked entries.
@@ -1590,12 +1614,22 @@ class Fit(eqx.Module):
 
     # ----- curvature -------------------------------------------------------------
 
-    def _root_vector(self, x, dtype=jnp.float64):
-        """Concatenated Fisher roots of every term at the draw ``x``, in ``dtype``."""
+    def _root_vector(self, x, dtype=jnp.float64, curvature="expected"):
+        """Concatenated Fisher roots of every term at the draw ``x``, in ``dtype``.
+
+        With ``curvature="irls"`` each term gives its reweighted root
+        (:meth:`AbstractTerm.fisher_root`) instead of the expected-information one.
+        """
         model = self.model_at(x)
-        parts = [
-            jnp.ravel(term.fisher_root(model)).astype(dtype) for term in self.terms
-        ]
+        if curvature == "expected":
+            roots = [term.fisher_root(model) for term in self.terms]
+        elif curvature == "irls":
+            roots = [term.fisher_root(model, curvature="irls") for term in self.terms]
+        else:
+            raise ValueError(
+                f"curvature must be 'expected' or 'irls', got {curvature!r}"
+            )
+        parts = [jnp.ravel(root).astype(dtype) for root in roots]
         return jnp.concatenate(parts) if parts else jnp.zeros((0,), dtype)
 
     def _root_length(self, model):
@@ -1876,6 +1910,32 @@ class Fit(eqx.Module):
             volume of the map, with the batch shape of ``z``.
         """
         return self.from_real(self.unravel(z))
+
+    def real_log_prob_and_predictions(self, u: dict) -> tuple:
+        """Return :meth:`real_log_prob` of one draw with the prediction of every term.
+
+        The model is built once and each term renders once: the prediction and the
+        log likelihood come from the same render
+        (:meth:`AbstractTerm.predict_and_value`). The value equals
+        ``real_log_prob(u)`` for one draw.
+
+        Args:
+            u: Entry dict of one draw in unconstrained coordinates.
+
+        Returns:
+            ``(value, predictions)``: the scalar density in ``u`` and the tuple of
+            per-term predictions (``None`` for a term without one).
+        """
+        x, volume = self.from_real(u)
+        model, prior = self._walk(x)
+        total = jnp.zeros(())
+        predictions = []
+        for term in self.terms:
+            prediction, value = term.predict_and_value(model)
+            predictions.append(prediction)
+            total = total + value
+        total = jnp.where(jnp.isneginf(prior), -jnp.inf, prior + total)
+        return total + volume, tuple(predictions)
 
     def real_log_prob(self, u: dict) -> jax.Array:
         """Return the density in ``u``: the density of ``from_real(u)`` plus volume.
