@@ -585,7 +585,7 @@ def test_callbacks_metrics_scale_and_stage_logdensity():
         {"x": optax.sgd(2.0)},
         stages,
         metrics={"x0": lambda p, aux: aux[0]},
-        callback=seen.append,
+        callback=_wants_aux(seen.append),
         callback_every=2,
     )
     np.testing.assert_array_equal(result.params.x, [2.0, 2.0])
@@ -1122,9 +1122,6 @@ def test_an_unconverged_stage_is_refused_before_the_next_stage_runs():
         labels,
         {},
         [_scaled_stage(3, require_converged=False)],
-        # the run above evaluates afresh at every step (its callback reads aux); the
-        # reused line-search values differ from a fresh pass by rounding
-        reuse_line_search=False,
     )
     for got, want in zip(
         jax.tree.leaves(err.result.params), jax.tree.leaves(alone.params), strict=True
@@ -1806,6 +1803,25 @@ def test_map_fit_refuses_float32_coordinates_when_float64_is_unavailable():
         map_fit(_toy_logdensity, init, group_labels(init, _TOY_GROUPS), {}, ())
 
 
+def _wants_aux(callback):
+    """``callback`` as a function that declares it reads ``StepRecord.aux``."""
+
+    def declared(record):
+        callback(record)
+
+    declared.needs_aux = True
+    return declared
+
+
+def _unmarked(solver):
+    """``solver`` behind a wrapper with no gradient-mapping marker (fails closed)."""
+
+    def update(*args, **kwargs):
+        return solver.update(*args, **kwargs)
+
+    return optax.GradientTransformationExtraArgs(solver.init, update)
+
+
 def _counted(logdensity, evaluations):
     """``logdensity`` that appends one entry per executed evaluation (host callback)."""
 
@@ -1836,17 +1852,18 @@ def test_reusing_the_line_search_gradient_keeps_the_fit_and_saves_a_pass_per_ste
 ):
     """The reused value and gradient give the same L-BFGS fit, one pass fewer a step.
 
-    Truth source: the same stage with ``reuse_line_search=False`` (a fresh value and
-    gradient at the top of every step), and the number of objective evaluations
-    counted by a host callback inside the density.
+    Truth source: the same solver behind a wrapper with no gradient-mapping marker
+    (a fresh value and gradient at the top of every step, see ``_unmarked``), and the
+    number of objective evaluations counted by a host callback inside the density.
     Tolerance basis: floating-point. Unscaled, the carried values are the ones the
     fresh pass would compute at the same point: bitwise. Scaled, the search evaluates
     at ``u / s + dq`` and the step applies ``u + s dq``, and the gradient is divided by
     ``s``: a few float64 ulps of the loss scale (2.2e-16) per step, compared at 1e-10
     of the start loss over the 25 steps of this conditioning.
     Fails if: the scaled gradient is used without ``unscale_grad`` (it is wrong by the
-    scale), the first step reuses an unset (infinite) value, or the carried loss is
-    recorded against a different point.
+    scale), a solver without a marker reuses the carried values, the first step
+    reuses an unset (infinite) value, or the carried loss is recorded against a
+    different point.
     """
     n = 25
     solver = optax.lbfgs()
@@ -1854,9 +1871,7 @@ def test_reusing_the_line_search_gradient_keeps_the_fit_and_saves_a_pass_per_ste
     if scaled:
         solver = rescaled_transform(solver, _scale_table())
     fresh_count, reuse_count = [], []
-    fresh = _lbfgs_run(
-        _counted(logdensity, fresh_count), solver, n, reuse_line_search=False
-    )
+    fresh = _lbfgs_run(_counted(logdensity, fresh_count), _unmarked(solver), n)
     reused = _lbfgs_run(_counted(logdensity, reuse_count), solver, n)
     assert len(fresh_count) - len(reuse_count) == n - 1
     a, b = fresh.stages[0].loss, reused.stages[0].loss
@@ -1881,12 +1896,12 @@ def test_reusing_the_line_search_gradient_keeps_the_fit_and_saves_a_pass_per_ste
 def test_steps_that_read_the_predictions_evaluate_afresh_and_scalar_callbacks_do_not():
     """A callback that reads ``aux`` costs a fresh pass on its steps; a scalar one none.
 
-    Truth source: the evaluation counts of the same stage with no callback (reuse on)
-    and with ``reuse_line_search=False``.
+    Truth source: the evaluation counts of the same stage with no callback (reuse on).
     Tolerance basis: exact-algebra (integer counts and bitwise equal losses).
     Fails if: a step that needs ``aux`` reuses the line-search value (``aux`` would
-    be ``None`` or stale), ``callback_aux=False`` still evaluates the predictions, or
-    the callback changes the trajectory.
+    be stale), a callback that does not declare ``needs_aux`` evaluates the
+    predictions or reads ``aux`` without an error, or the callback changes the
+    trajectory.
     """
     n = 12
     plain = []
@@ -1900,21 +1915,24 @@ def test_steps_that_read_the_predictions_evaluate_afresh_and_scalar_callbacks_do
             jax.debug.callback(lambda: self.evaluations.append(1))
             return _toy_logdensity(p), p.a
 
-    def run_with(callback_aux, every):
+    def run_with(needs_aux, every):
         count, seen = [], []
+        callback = _wants_aux(seen.append) if needs_aux else seen.append
         result = _lbfgs_run(
             _Aux(count),
             optax.lbfgs(),
             n,
-            callback=seen.append,
+            callback=callback,
             callback_every=every,
-            callback_aux=callback_aux,
         )
         return result, count, seen
 
     scalar, scalar_count, scalar_seen = run_with(False, 1)
     assert len(scalar_count) == len(plain)
-    assert all(r.aux is None for r in scalar_seen) and len(scalar_seen) == n
+    assert len(scalar_seen) == n
+    for record in scalar_seen:
+        with pytest.raises(RuntimeError, match="needs_aux"):
+            _ = record.aux
     needy, needy_count, needy_seen = run_with(True, 4)
     due = [0, 4, 8]
     assert [r.step for r in needy_seen] == due
@@ -1926,3 +1944,54 @@ def test_steps_that_read_the_predictions_evaluate_afresh_and_scalar_callbacks_do
         np.testing.assert_array_equal(result.stages[0].loss, base.stages[0].loss)
     seen_aux = {r.step: np.asarray(r.aux) for r in needy_seen}
     np.testing.assert_array_equal(seen_aux[0], _toy_init().a)
+
+
+@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
+@vv.case("scene-fits", "code-verification", basis="floating-point")
+def test_reused_line_search_values_survive_a_failing_zero_step_search():
+    """A line search that fails or takes no step still gives the fresh values.
+
+    Truth source: the same solver behind a wrapper with no gradient-mapping marker
+    (fresh value and gradient every step), on a density with an oscillation of
+    amplitude 30 on top of a quadratic and a one-trial search, so the search fails its
+    decrease conditions and the loss rises on about half the steps.
+    Tolerance basis: floating-point (the carried point is the applied point; 1e-10 of
+    the start loss).
+    Fails if: the carried value or gradient is read from a rejected trial instead of
+    the applied point, a zero step is read as a moved one, or a solver without a
+    marker reuses the carried values.
+    """
+
+    def rough(p):
+        return _toy_logdensity(p) + 30.0 * jnp.sum(jnp.sin(40.0 * p.a))
+
+    n = 30
+    short = optax.lbfgs(
+        linesearch=optax.scale_by_zoom_linesearch(max_linesearch_steps=1)
+    )
+    fresh_count, reuse_count = [], []
+    fresh = _lbfgs_run(_counted(rough, fresh_count), _unmarked(short), n)
+    reused = _lbfgs_run(_counted(rough, reuse_count), short, n)
+    assert len(reuse_count) < len(fresh_count)
+    a, b = fresh.stages[0].loss, reused.stages[0].loss
+    assert np.sum(np.diff(a) >= 0) >= 5  # the search does fail on this density
+    np.testing.assert_allclose(b, a, rtol=0, atol=1e-10 * np.abs(a[0]))
+    np.testing.assert_allclose(reused.params.a, fresh.params.a, rtol=0, atol=1e-9)
+    np.testing.assert_allclose(reused.params.b, fresh.params.b, rtol=0, atol=1e-9)
+
+
+@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
+@vv.case("scene-fits", "code-verification", basis="exact-algebra")
+def test_a_solver_without_a_gradient_marker_evaluates_afresh_every_step():
+    """Only the unwrapped L-BFGS and a marked wrapper reuse the line-search values.
+
+    Truth source: evaluation counts by a host callback (one per step and one per line
+    search trial).
+    Tolerance basis: exact-algebra (integer counts).
+    Fails if: reuse is on for a wrapper that carries no ``unscale_grad`` marker.
+    """
+    n = 12
+    marked, unmarked = [], []
+    _lbfgs_run(_counted(_toy_logdensity, marked), optax.lbfgs(), n)
+    _lbfgs_run(_counted(_toy_logdensity, unmarked), _unmarked(optax.lbfgs()), n)
+    assert len(unmarked) - len(marked) == n - 1

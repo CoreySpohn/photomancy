@@ -172,7 +172,7 @@ def rescaled_transform(transform, scale):
         )
         return _scaled(out, scale, lambda x, s: x * s), state
 
-    for name in ("needs_curvature", "stat_names", "stats", "curvature_weights"):
+    for name in ("needs_curvature", "stat_names", "stats", "curvature"):
         if hasattr(transform.update, name):
             setattr(update, name, getattr(transform.update, name))
     # a gradient the solver stored in the scaled variable, back in the leaf units
@@ -436,6 +436,16 @@ class StageTrace(eqx.Module):
         return self.status == "regressed"
 
 
+class _NoAux:
+    """The ``reported_aux`` of a step that did not evaluate the predictions."""
+
+    def __repr__(self):
+        return "<predictions not evaluated>"
+
+
+_NO_AUX = _NoAux()
+
+
 class StepRecord(eqx.Module):
     """What a callback receives: the state at one step, as JAX arrays.
 
@@ -447,7 +457,10 @@ class StepRecord(eqx.Module):
         stage_step: Step index within the stage.
         params: The parameter PyTree before the step (JAX arrays).
         loss: The scaled objective at ``params``.
-        aux: The ``aux`` of the log-density at ``params`` (JAX arrays).
+        reported_aux: The ``aux`` of the log-density at ``params`` (JAX arrays), or a
+            marker when the step did not evaluate the predictions. Read it through the
+            ``aux`` property, which raises ``RuntimeError`` for a callback that did
+            not declare ``needs_aux``.
         metrics: ``{name: float}``: the metrics at ``params`` and the solver's
             per-step statistics (``stat_names``) of the step taken from ``params``.
     """
@@ -457,8 +470,18 @@ class StepRecord(eqx.Module):
     stage_step: int = eqx.field(static=True)
     params: Any
     loss: jax.Array = eqx.field(converter=as_float_leaf)
-    aux: Any
+    reported_aux: Any
     metrics: dict = eqx.field(converter=_leaves_or_none)
+
+    @property
+    def aux(self):
+        """The per-term predictions at ``params``; raises if not asked for."""
+        if self.reported_aux is _NO_AUX:
+            raise RuntimeError(
+                "StepRecord.aux was not evaluated: declare the need with "
+                "callback.needs_aux = True"
+            )
+        return self.reported_aux
 
 
 class MAPResult(eqx.Module):
@@ -661,6 +684,29 @@ def _zoom_state(state):
     return None
 
 
+def _carried_gradient_map(solver):
+    """How to read the line search's stored gradient as the step's own, or ``None``.
+
+    The zoom search of a solver stage stores the value and gradient at the point it
+    accepted, in the solver's variable. The step may take them instead of evaluating
+    afresh only when that variable is known: a solver built directly from ``optax``
+    (the unwrapped L-BFGS) works in the variable the stage hands it, so the map is the
+    identity; :func:`rescaled_transform` carries ``unscale_grad`` to map a gradient in
+    the scaled variable back. Any other wrapper has no positive marker, so the stage
+    evaluates afresh (fail closed).
+
+    Returns:
+        A callable mapping the stored gradient to leaf units, or ``None`` for no reuse.
+    """
+    update = solver.update
+    unscale = getattr(update, "unscale_grad", None)
+    if unscale is not None:
+        return unscale
+    if getattr(update, "__module__", "").split(".")[0] == "optax":
+        return lambda grad: grad
+    return None
+
+
 def _line_search_stalled(state):
     """Whether the last zoom line search ended without meeting its conditions.
 
@@ -733,8 +779,6 @@ def map_fit(
     metrics=None,
     callback=None,
     callback_every=1,
-    callback_aux=True,
-    reuse_line_search=True,
 ):
     """Run a staged MAP fit of ``logdensity`` over the PyTree ``init``.
 
@@ -809,18 +853,21 @@ def map_fit(
             ``step -> bool`` on the global step index (for example a set's
             ``__contains__``), so a fit can report at stage boundaries without a
             copy of the parameters every step.
-        callback_aux: Whether the callback reads ``StepRecord.aux``. With false a
-            step that only feeds the callback does not evaluate the predictions
-            (``aux`` is ``None`` in the record), so the callback costs the copy of the
-            parameters and nothing else. ``closed_form`` and ``metrics`` still
-            receive ``aux`` whatever this says.
-        reuse_line_search: Whether a solver stage with a zoom line search (L-BFGS)
-            takes the objective and gradient at the start of a step from the search
-            that accepted the previous step instead of evaluating them again. The
-            values agree to rounding (the search evaluates at ``(q + dq)`` in the
-            scaled variable, the step applies ``u + scale * dq``). A step that needs
-            the predictions (a callback with ``callback_aux``, a metric) and the
-            first step of a stage evaluate afresh. Pass false to evaluate every step.
+
+    A callback that reads ``StepRecord.aux`` (the per-term predictions) declares it by
+    setting ``callback.needs_aux = True``, as a solver's ``update`` declares
+    ``needs_curvature``. Only the steps that
+    feed such a callback evaluate the predictions; for any other callback
+    ``StepRecord.aux`` raises ``RuntimeError`` when read. ``closed_form`` and
+    ``metrics`` always receive ``aux``.
+
+    A solver stage whose line search is the unwrapped optax L-BFGS or carries
+    ``unscale_grad`` (:func:`rescaled_transform`) takes the objective and gradient at
+    the start of a step from the search that accepted the previous step instead of
+    evaluating them again. The values agree to rounding (the search evaluates at
+    ``(q + dq)`` in the scaled variable, the step applies ``u + scale * dq``). A step
+    that needs the predictions (a callback that reads ``aux``, a metric), the first
+    step of a stage and any solver whose gradient mapping is unknown evaluate afresh.
 
     Returns:
         A :class:`MAPResult`. The parameters are the last iterate, not the best one,
@@ -909,6 +956,7 @@ def map_fit(
     names = ("loss", *metrics, *(("grad_norm",) if gated else ()), *solver_names)
     bufs = {name: jnp.full((total,), jnp.nan, dtype) for name in names}
     want_aux = callback is not None
+    needs_aux = bool(getattr(callback, "needs_aux", False))
 
     def rebuild(arrays):
         full = [
@@ -1023,12 +1071,12 @@ def map_fit(
         # step may take its objective and gradient from the previous line search
         reported_aux = with_aux
         with_aux = with_aux or bool(metrics)
-        reuse = reuse_line_search and not with_aux
+        carried_map = _carried_gradient_map(solver)
+        reuse = carried_map is not None and not with_aux
         key = ("solver", id(solver), free, keep_previous, with_aux, reuse, reported_aux)
         if key in steps:
             return steps[key]
         keep_alive.append(solver)
-        unscale = getattr(solver.update, "unscale_grad", None)
         curvature = bool(getattr(solver.update, "needs_curvature", False))
         solver_stats = getattr(solver.update, "stats", None)
 
@@ -1051,7 +1099,7 @@ def map_fit(
             else:
                 # The search that accepted the last step evaluated the objective and
                 # gradient at the point it applied (in the solver's variable, which
-                # ``unscale_grad`` maps back); a stage's first step, a step that ran
+                # ``carried_map`` maps back); a stage's first step, a step that ran
                 # no trial and a non-finite value evaluate afresh.
                 aux = None
                 known = (
@@ -1061,7 +1109,7 @@ def map_fit(
                 )
 
                 def carried():
-                    grad = held.grad if unscale is None else unscale(held.grad)
+                    grad = carried_map(held.grad)
                     return jnp.asarray(held.value, dtype), grad
 
                 def fresh():
@@ -1083,16 +1131,10 @@ def map_fit(
                             full[k] = v
                     return rebuild(full)
 
-                weights = getattr(solver.update, "curvature_weights", "expected")
-                if weights == "expected":
+                kind = getattr(solver.update, "curvature", "expected")
 
-                    def root(f):
-                        return ld.fisher_root(rebuilt(f))
-
-                else:
-
-                    def root(f):
-                        return ld.fisher_root(rebuilt(f), weights=weights)
+                def root(f):
+                    return ld.fisher_root(rebuilt(f), curvature=kind)
 
                 extra = dict(
                     root_fn=lambda f: jnp.sqrt(scale) * root(f),
@@ -1202,7 +1244,7 @@ def map_fit(
             gi = offset + j
             reported = want_aux and due(gi)
             pre = _device_copy(rebuild(dyn)) if reported else None
-            with_aux = reported and callback_aux
+            with_aux = reported and needs_aux
             if solver_state is None:
                 dyn, states, bufs, count, aux, moved = plain_step(with_aux)(
                     static_args, dyn, states, bufs, count
@@ -1222,7 +1264,7 @@ def map_fit(
                         stage_step=j,
                         params=pre,
                         loss=float(bufs["loss"][gi]),
-                        aux=aux,
+                        reported_aux=aux if with_aux else _NO_AUX,
                         metrics={
                             name: float(bufs[name][gi])
                             for name in (*metrics, *solver_names)
@@ -1429,7 +1471,7 @@ class _RealLogProb(eqx.Module):
     def __call__(self, u):
         return self.fit.real_log_prob(u)
 
-    def fisher_root(self, u, weights="expected"):
+    def fisher_root(self, u, curvature="expected"):
         """The concatenated Fisher roots of the terms at ``u`` (float64).
 
         Its Jacobian ``J`` gives the expected information ``J^T J`` of the likelihood
@@ -1437,9 +1479,9 @@ class _RealLogProb(eqx.Module):
 
         Args:
             u: Unconstrained entry dict of one draw.
-            weights: ``"expected"`` for the expected information, ``"irls"`` for the
+            curvature: ``"expected"`` for the expected information, ``"irls"`` for the
                 curvature reweighted at ``u`` by the residuals (see
-                :meth:`photomancy.infer.fit.AbstractTerm.irls_root`).
+                :meth:`photomancy.infer.fit.AbstractTerm.fisher_root`).
 
         Returns:
             The root vector of every term, concatenated.
@@ -1447,7 +1489,7 @@ class _RealLogProb(eqx.Module):
         Raises:
             NotImplementedError: A term has no Fisher root.
         """
-        return self.fit._root_vector(self.fit.from_real(u)[0], jnp.float64, weights)
+        return self.fit._root_vector(self.fit.from_real(u)[0], jnp.float64, curvature)
 
     def real_log_prior(self, u):
         """The log prior of ``from_real(u)`` plus the log volume of the map in ``u``.
@@ -1600,9 +1642,9 @@ class MAP(AbstractBackend):
     law). A step that reads the predictions renders each term once, the prediction and
     the log likelihood coming from the same render
     (:meth:`~photomancy.infer.fit.AbstractTerm.predict_and_value`); a step that does
-    not (``callback_aux=False``, no metric or closed form) skips them, and an L-BFGS
-    step takes its objective and gradient from the previous line search
-    (``reuse_line_search``). A stage's ``fit``, or what its
+    not (a callback that does not declare ``needs_aux``, no metric or closed form)
+    skips them, and an L-BFGS step takes its objective and gradient from the previous
+    line search. A stage's ``fit``, or what its
     ``prepare`` returns, may change terms and prior densities. It must have the
     same free keys, trailing shapes and coordinate maps as the run fit. A
     difference raises ``ValueError`` on the host. During tracing a leaf support
@@ -1622,9 +1664,6 @@ class MAP(AbstractBackend):
         metrics: ``{name: fn(params, aux) -> scalar}`` recorded every step.
         callback: ``callback(StepRecord)`` called every ``callback_every`` steps.
         callback_every: Steps between callbacks, or a predicate on the global step.
-        callback_aux: Whether the callback reads ``StepRecord.aux`` (the per-term
-            predictions). With false the steps that feed only the callback skip the
-            predictions and ``aux`` is ``None``; see :func:`map_fit`.
         init: ``None`` for a prior draw, one constrained draw (a dict of the fit's
             entries), or a ``Posterior`` whose highest-``log_target`` draw starts it.
         scale: Scale the default stage by the information at the start (see above).
@@ -1641,7 +1680,6 @@ class MAP(AbstractBackend):
     metrics: dict | None = None
     callback: Callable | None = None
     callback_every: int | Callable = eqx.field(static=True, default=1)
-    callback_aux: bool = eqx.field(static=True, default=True)
     init: Posterior | dict | None = eqx.field(default=None, converter=_init_leaves)
     scale: bool = eqx.field(static=True, default=True)
     require_converged: bool = eqx.field(static=True, default=True)
@@ -1737,6 +1775,8 @@ class MAP(AbstractBackend):
                 shifted = dataclasses.replace(record, step=record.step + first_step)
                 user_callback(shifted)
 
+            callback.needs_aux = getattr(user_callback, "needs_aux", False)
+
             if callable(user_every):
 
                 def every(step):
@@ -1757,7 +1797,6 @@ class MAP(AbstractBackend):
             metrics=self.metrics,
             callback=callback,
             callback_every=every,
-            callback_aux=self.callback_aux,
         )
 
     def _finish_default(self, fit, labels, stage, result):
