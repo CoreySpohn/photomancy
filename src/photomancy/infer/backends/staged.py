@@ -143,7 +143,11 @@ def rescaled_transform(transform, scale):
         sees the scaled variable. The extra arguments of a line-search solver are
         mapped the same way: ``grad`` is multiplied by ``scale`` and ``value_fn``
         takes the scaled variable (``value`` is unchanged), so a solver stage with
-        ``rescaled_transform(optax.lbfgs(), scale)`` runs L-BFGS in ``q``.
+        ``rescaled_transform(optax.lbfgs(), scale)`` runs L-BFGS in ``q``. The
+        curvature callables ``root_fn`` and ``prior_fn`` of a solver like
+        :func:`~photomancy.infer.backends.newton.newton_cg` take the scaled variable
+        too, and the solver's ``needs_curvature``, ``stat_names`` and ``stats``
+        attributes are kept.
     """
 
     def init(params):
@@ -156,11 +160,9 @@ def rescaled_transform(transform, scale):
         extra = dict(extra_args)
         if extra.get("grad") is not None:
             extra["grad"] = _scaled(extra["grad"], scale, lambda x, s: x * s)
-        if extra.get("value_fn") is not None:
-            value_fn = extra["value_fn"]
-            extra["value_fn"] = lambda q: value_fn(
-                _scaled(q, scale, lambda x, s: x * s)
-            )
+        for name in ("value_fn", "root_fn", "prior_fn"):
+            if extra.get(name) is not None:
+                extra[name] = _in_scaled(extra[name], scale)
         out, state = transform.update(
             _scaled(updates, scale, lambda x, s: x * s),
             state,
@@ -169,7 +171,15 @@ def rescaled_transform(transform, scale):
         )
         return _scaled(out, scale, lambda x, s: x * s), state
 
+    for name in ("needs_curvature", "stat_names", "stats"):
+        if hasattr(transform.update, name):
+            setattr(update, name, getattr(transform.update, name))
     return optax.GradientTransformationExtraArgs(init, update)
+
+
+def _in_scaled(fn, scale):
+    """``fn`` as a function of the scaled variable ``q`` (``params = q * scale``)."""
+    return lambda q: fn(_scaled(q, scale, lambda x, s: x * s))
 
 
 def _leaves_or_none(tree):
@@ -261,8 +271,14 @@ class MAPStage(eqx.Module):
             stage objective of that PyTree) for a line search. Its state starts fresh
             at the stage and ends with it; the groups the stage does not free stay
             untouched, whatever ``freeze`` says, and their transform states do not
-            advance. It excludes ``closed_form`` (an update outside the solver would
-            invalidate its curvature pairs) and ``transforms``.
+            advance. A solver whose ``update`` carries ``needs_curvature = True``
+            (:func:`~photomancy.infer.backends.newton.newton_cg`) also receives
+            ``root_fn`` and ``prior_fn``, the Fisher root of the terms and the log prior
+            of the stage objective, which need a ``Fit`` density; one whose ``update``
+            carries ``stat_names`` and ``stats`` has those per-step numbers recorded in
+            ``StageTrace.metrics``. The stage excludes ``closed_form`` (an update
+            outside the solver would invalidate its curvature pairs) and
+            ``transforms``.
         name: Label carried into the trace.
         prepare: ``params -> density`` called once on the host when the stage
             starts, even with zero steps. It receives independent JAX arrays of
@@ -802,6 +818,19 @@ def map_fit(
     if "loss" in metrics or "grad_norm" in metrics:
         raise ValueError("'loss' and 'grad_norm' are reserved for the stage traces")
     stages = tuple(stages)
+    solver_names = tuple(
+        dict.fromkeys(
+            name
+            for stage in stages
+            if stage.solver is not None
+            for name in getattr(stage.solver.update, "stat_names", ())
+        )
+    )
+    if set(solver_names) & set(metrics):
+        raise ValueError(
+            f"metric names {sorted(set(solver_names) & set(metrics))} are reserved "
+            "for the statistics of a solver stage"
+        )
     leaves, treedef = jax.tree.flatten(init)
     lab = jax.tree.leaves(labels)
     if len(lab) != len(leaves):
@@ -844,7 +873,7 @@ def map_fit(
         s.early_stopping is not None and s.early_stopping.grad_scale is not None
         for s in stages
     )
-    names = ("loss", *metrics, *(("grad_norm",) if gated else ()))
+    names = ("loss", *metrics, *(("grad_norm",) if gated else ()), *solver_names)
     bufs = {name: jnp.full((total,), jnp.nan, dtype) for name in names}
     want_aux = callback is not None
 
@@ -956,6 +985,8 @@ def map_fit(
         if key in steps:
             return steps[key]
         keep_alive.append(solver)
+        curvature = bool(getattr(solver.update, "needs_curvature", False))
+        solver_stats = getattr(solver.update, "stats", None)
 
         @eqx.filter_jit(donate="all-except-first")
         def step(static_args, arrays, state, bufs, count):
@@ -971,6 +1002,25 @@ def map_fit(
 
             fit = group_slices(arrays, free)
             (loss, aux), grads = jax.value_and_grad(objective, has_aux=True)(fit)
+            extra = {}
+            if curvature:
+                if not (hasattr(ld, "fisher_root") and hasattr(ld, "real_log_prior")):
+                    raise TypeError(
+                        "a solver that needs curvature takes a Fit density (MAP), "
+                        f"not {type(ld).__name__}"
+                    )
+
+                def rebuilt(f):
+                    full = list(arrays)
+                    for g in free:
+                        for k, v in zip(members[g], f[g], strict=True):
+                            full[k] = v
+                    return rebuild(full)
+
+                extra = dict(
+                    root_fn=lambda f: jnp.sqrt(scale) * ld.fisher_root(rebuilt(f)),
+                    prior_fn=lambda f: scale * ld.real_log_prior(rebuilt(f)),
+                )
             update, state = solver.update(
                 grads,
                 state,
@@ -978,6 +1028,7 @@ def map_fit(
                 value=loss,
                 grad=grads,
                 value_fn=lambda f: objective(f)[0],
+                **extra,
             )
             moved = optax.apply_updates(fit, update)
             new_arrays = list(arrays)
@@ -990,6 +1041,8 @@ def map_fit(
             if metrics:
                 pre = rebuild(arrays)
                 record.update({name: fn(pre, aux) for name, fn in metrics.items()})
+            if solver_stats is not None:
+                record.update(solver_stats(state))
             bufs = {
                 name: (
                     bufs[name]
@@ -1190,7 +1243,17 @@ def map_fit(
             max_steps=stage.n_steps,
             status=status,
             loss=host["loss"],
-            metrics={m: host[m] for m in metrics},
+            metrics={
+                m: host[m]
+                for m in (
+                    *metrics,
+                    *(
+                        getattr(stage.solver.update, "stat_names", ())
+                        if stage.solver is not None
+                        else ()
+                    ),
+                )
+            },
             final_loss=final,
             grad_norm=grad_norm,
             grad_scaled=stopping is not None and stopping.grad_scale is not None,
@@ -1279,6 +1342,35 @@ class _RealLogProb(eqx.Module):
 
     def __call__(self, u):
         return self.fit.real_log_prob(u)
+
+    def fisher_root(self, u):
+        """The concatenated Fisher roots of the terms at ``u`` (float64).
+
+        Its Jacobian ``J`` gives the expected information ``J^T J`` of the likelihood
+        in the unconstrained coordinates.
+
+        Args:
+            u: Unconstrained entry dict of one draw.
+
+        Returns:
+            The root vector of every term, concatenated.
+
+        Raises:
+            NotImplementedError: A term has no Fisher root.
+        """
+        return self.fit._root_vector(self.fit.from_real(u)[0], jnp.float64)
+
+    def real_log_prior(self, u):
+        """The log prior of ``from_real(u)`` plus the log volume of the map in ``u``.
+
+        Args:
+            u: Unconstrained entry dict of one draw.
+
+        Returns:
+            The log prior density in the unconstrained coordinates.
+        """
+        x, volume = self.fit.from_real(u)
+        return self.fit.log_prior(x) + volume
 
     def value_and_aux(self, u):
         """Return ``(real_log_prob(u), per-term predictions)``.
