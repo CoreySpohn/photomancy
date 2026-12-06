@@ -10,7 +10,7 @@ import pytest
 from priorities import Normal
 
 from photomancy.infer import MAP, EarlyStopping, Fit, ForwardTerm, MAPStage, run
-from photomancy.infer.backends.newton import STAT_NAMES, newton_cg
+from photomancy.infer.backends.newton import STAT_NAMES, _cg, newton_cg
 from photomancy.infer.backends.staged import map_fit, rescaled_transform
 from photomancy.infer.likelihoods import gaussian_loglike
 
@@ -195,3 +195,48 @@ def test_a_curvature_solver_refuses_a_plain_density():
             {},
             [stage],
         )
+
+
+@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
+@vv.case("scene-fits", "code-verification", basis="exact-algebra")
+def test_cg_flags_a_truncated_or_indefinite_solve():
+    """``_cg`` reports the iteration guard and non-positive curvature separately.
+
+    Truth source: ``diag(a)`` systems, solved by hand.
+    Tolerance basis: exact-algebra (flags and the zero iterate are exact).
+    Fails if: a solve cut off by ``max_iter`` is not flagged, a converged solve is
+    flagged, or curvature below zero on the first direction returns a nonzero iterate
+    or no flag.
+    """
+    diag = jnp.asarray([1.0, 4.0, 9.0])
+    rhs = jnp.asarray([1.0, 1.0, 1.0])
+    _, k, _, capped, bad = _cg(lambda v: diag * v, rhs, 1e-12, 1)
+    assert bool(capped) and not bool(bad) and int(k) == 1
+    d, _, rel, capped, bad = _cg(lambda v: diag * v, rhs, 1e-10, 10)
+    assert not bool(capped) and not bool(bad) and float(rel) <= 1e-10
+    np.testing.assert_allclose(np.asarray(d), 1.0 / np.asarray(diag), rtol=1e-9)
+    neg = jnp.asarray([-1.0, 1.0, 1.0])
+    d, _, _, _, bad = _cg(lambda v: neg * v, jnp.asarray([1.0, 0.0, 0.0]), 1e-6, 10)
+    assert bool(bad) and float(jnp.max(jnp.abs(d))) == 0.0
+
+
+@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
+@vv.case("scene-fits", "code-verification", basis="exact-algebra")
+def test_a_truncated_solve_never_reports_converged():
+    """With ``max_cg=1`` a huge ``tol`` does not make the solver declare convergence.
+
+    Truth source: the contract in the ``newton_cg`` docstring (a solve cut by the CG
+    guard underestimates the decrement, so the stage cannot end on the rule).
+    Tolerance basis: exact-algebra (flags are exact).
+    Fails if: the converged flag is set on a step whose CG hit its guard, or the guard
+    flag is not set.
+    """
+    fit, *_, start = _problem(_Linear_factory, n_param=5, seed=2, start_scale=2.0)
+    res = run(
+        fit,
+        _backend(fit, start, _newton_stage(6, tol=1e6, max_cg=1)),
+        jax.random.key(0),
+    )
+    met = res.info.stages[0].metrics
+    assert np.all(np.asarray(met["newton_converged"]) == 0.0)
+    assert np.all(np.asarray(met["newton_guard"]) == 1.0)

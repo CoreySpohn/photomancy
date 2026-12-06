@@ -17,7 +17,9 @@ the Gauss-Newton decrement
 damping left, the solver returns a zero update and reports ``converged``: the stage
 ends through its ordinary :class:`~photomancy.infer.backends.staged.EarlyStopping` stall
 rule, and no fixed step count is the stopping rule. ``max_cg`` and ``max_tries`` only
-guard against a runaway; a step that meets either says so in its statistics.
+guard against a runaway; a step that meets either says so in its statistics. A solve
+truncated by ``max_cg`` or by non-positive curvature underestimates the decrement, so it
+never reports ``converged``; the damping rises instead.
 
 The solver needs a density that exposes the root and the prior (the real-coordinate
 density of a ``Fit`` run through :class:`~photomancy.infer.backends.staged.MAP`); the
@@ -67,7 +69,8 @@ class NewtonState(NamedTuple):
         n_cg: Conjugate-gradient iterations of the last step, over all trials.
         n_trial: Objective evaluations of the last step (trials that were scored).
         cg_residual: Final relative CG residual of the last trial.
-        guard: One when the last step hit ``max_cg`` or exhausted ``max_tries``.
+        guard: One when the last step hit ``max_cg``, met non-positive curvature or
+            exhausted ``max_tries``.
     """
 
     damping: jax.Array
@@ -104,7 +107,10 @@ def _cg(matvec, rhs, rel_tol, max_iter):
     non-positive curvature (the iterate before it is kept).
 
     Returns:
-        ``(d, n_iterations, relative residual, hit_max_iter)``.
+        ``(d, n_iterations, relative residual, hit_max_iter, hit_curvature)``: the last
+        two flag a solve that ended on the iteration guard and on a direction of
+        non-positive curvature. Either one makes ``0.5 rhs^T d`` an underestimate of the
+        decrement (at curvature on the first iteration ``d`` is zero).
     """
     norm_rhs = jnp.sqrt(jnp.vdot(rhs, rhs))
     stop = rel_tol * norm_rhs
@@ -127,9 +133,9 @@ def _cg(matvec, rhs, rel_tol, max_iter):
 
     rs0 = jnp.vdot(rhs, rhs)
     start = (jnp.zeros((), jnp.int32), jnp.zeros_like(rhs), rhs, rhs, rs0, False)
-    k, d, _, _, rs, _ = jax.lax.while_loop(cond, body, start)
+    k, d, _, _, rs, bad = jax.lax.while_loop(cond, body, start)
     relative = jnp.sqrt(rs) / jnp.where(norm_rhs > 0.0, norm_rhs, 1.0)
-    return d, k, relative, k >= max_iter
+    return d, k, relative, (k >= max_iter) & (relative > rel_tol), bad
 
 
 def newton_cg(
@@ -217,9 +223,13 @@ def newton_cg(
 
         def trial_body(c):
             tries, lam, _, _, n_cg, n_trial, _, _, _, cap, _, _ = c
-            d, k, rel, capped = _cg(lambda v: curvature(v) + lam * v, -g, eta, max_cg)
+            d, k, rel, capped, bad = _cg(
+                lambda v: curvature(v) + lam * v, -g, eta, max_cg
+            )
             dec_new = -0.5 * jnp.vdot(g, d)
-            done = (lam == 0.0) & (dec_new < tol)
+            # a truncated solve (guard or non-positive curvature) underestimates the
+            # decrement, so it never declares convergence; the damping then rises
+            done = (lam == 0.0) & (dec_new < tol) & ~capped & ~bad
             f_new = jax.lax.cond(
                 done,
                 lambda: f0,
@@ -245,7 +255,7 @@ def newton_cg(
                 dec_new,
                 rho_new,
                 rel,
-                cap | capped,
+                cap | capped | bad,
                 done,
                 f_new,
             )
