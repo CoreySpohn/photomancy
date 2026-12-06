@@ -445,7 +445,8 @@ class StepRecord(eqx.Module):
         params: The parameter PyTree before the step (JAX arrays).
         loss: The scaled objective at ``params``.
         aux: The ``aux`` of the log-density at ``params`` (JAX arrays).
-        metrics: ``{name: float}`` at ``params``.
+        metrics: ``{name: float}``: the metrics at ``params`` and the solver's
+            per-step statistics (``stat_names``) of the step taken from ``params``.
     """
 
     step: int = eqx.field(static=True)
@@ -1140,7 +1141,10 @@ def map_fit(
                         params=pre,
                         loss=float(bufs["loss"][gi]),
                         aux=aux,
-                        metrics={name: float(bufs[name][gi]) for name in metrics},
+                        metrics={
+                            name: float(bufs[name][gi])
+                            for name in (*metrics, *solver_names)
+                        },
                     )
                 )
             # Only a stage with an early-stopping rule ends here: without one the

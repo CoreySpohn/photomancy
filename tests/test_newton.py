@@ -243,3 +243,33 @@ def test_a_truncated_solve_never_reports_converged():
     assert np.all(np.asarray(met["newton_capped"]) == 1.0)
     assert np.all(np.asarray(met["newton_bad_curvature"]) == 0.0)
     assert np.all(np.asarray(met["newton_n_expand"]) >= 0.0)
+
+
+@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
+@vv.case("scene-fits", "code-verification", basis="exact-algebra")
+def test_the_callback_receives_the_solver_statistics_of_every_step():
+    """A ``MAP`` callback sees every ``newton_cg`` statistic of the step it follows.
+
+    Truth source: the solver's ``StageTrace.metrics`` of the same run.
+    Tolerance basis: exact-algebra (the same recorded numbers).
+    Fails if: the record's metrics omit a solver statistic or differ from the trace.
+    """
+    fit, *_, start = _problem(_Exp_factory, start_scale=1.0, seed=4)
+    seen = []
+    backend = MAP(
+        labels={"mu": "all"},
+        transforms=None,
+        stages=(_newton_stage(6),),
+        init={"mu": start},
+        callback=lambda rec: seen.append(dict(rec.metrics)),
+        callback_every=1,
+    )
+    res = run(fit, backend, jax.random.key(0))
+    trace = res.info.stages[0]
+    assert len(seen) == trace.n_steps
+    for j, metrics in enumerate(seen):
+        assert set(STAT_NAMES) <= set(metrics)
+        for name in STAT_NAMES:
+            np.testing.assert_allclose(
+                metrics[name], float(trace.metrics[name][j]), equal_nan=True
+            )
