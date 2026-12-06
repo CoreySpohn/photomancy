@@ -11,7 +11,11 @@ from priorities import Normal
 
 from photomancy.infer import MAP, EarlyStopping, Fit, ForwardTerm, MAPStage, run
 from photomancy.infer.backends.newton import STAT_NAMES, _cg, newton_cg
-from photomancy.infer.backends.staged import map_fit, rescaled_transform
+from photomancy.infer.backends.staged import (
+    _RealLogProb,
+    map_fit,
+    rescaled_transform,
+)
 from photomancy.infer.likelihoods import gaussian_loglike
 
 
@@ -273,3 +277,48 @@ def test_the_callback_receives_the_solver_statistics_of_every_step():
             np.testing.assert_allclose(
                 metrics[name], float(trace.metrics[name][j]), equal_nan=True
             )
+
+
+class _CountedLinear(eqx.Module):
+    """``matrix @ mu`` that appends one entry per executed render (host callback)."""
+
+    matrix: jax.Array
+    renders: list = eqx.field(static=True)
+
+    def __call__(self, model):
+        jax.debug.callback(lambda: self.renders.append(1))
+        return self.matrix @ model.mu
+
+
+@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
+@vv.case("scene-fits", "code-verification", basis="exact-algebra")
+def test_the_map_objective_renders_each_term_once_and_matches_real_log_prob():
+    """``value_and_aux`` renders once per term and returns exactly ``real_log_prob``.
+
+    Truth source: ``Fit.real_log_prob(u)`` and ``term.predict(model)`` evaluated
+    separately, and a host-callback count of the forward renders.
+    Tolerance basis: exact-algebra (the same operations in the same order: bitwise).
+    Fails if: the prediction is rendered again for the value (two renders), the
+    value is summed in another order, or the prior and volume are dropped.
+    """
+    renders = []
+    rng = np.random.default_rng(1)
+    matrix = jnp.asarray(0.4 * rng.normal(size=(12, 3)))
+    data = np.asarray(matrix @ jnp.asarray([0.3, -0.2, 0.5])) + 0.1 * rng.normal(
+        size=12
+    )
+    term = ForwardTerm(_CountedLinear(matrix, renders), gaussian_loglike(data, 0.1))
+    fit = Fit(
+        _Model(jnp.zeros(3)), {"mu": Normal(jnp.zeros(3), 3.0 * jnp.ones(3))}, (term,)
+    )
+    u = fit.to_real({"mu": jnp.asarray([0.1, 0.2, -0.3])})
+    density = _RealLogProb(fit)
+    renders.clear()
+    value, preds = density.value_and_aux(u)
+    assert len(renders) == 1
+    renders.clear()
+    expected = fit.real_log_prob(u)
+    assert len(renders) == 1
+    np.testing.assert_array_equal(value, expected)
+    model = fit.model_at(fit.from_real(u)[0])
+    np.testing.assert_array_equal(preds[0], term.predict(model))

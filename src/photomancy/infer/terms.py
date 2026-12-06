@@ -171,6 +171,19 @@ class ForwardTerm(AbstractTerm):
         """
         return self.forward(model)
 
+    def predict_and_value(self, model):
+        """Return the forward's output at ``model`` and its log likelihood, one render.
+
+        Args:
+            model: The model at one draw, every leaf an array.
+
+        Returns:
+            ``(prediction, value)``, with ``value`` equal to ``self(model)``.
+        """
+        require_float64("ForwardTerm log likelihood")
+        predicted = self.forward(model)
+        return predicted, _score_prediction(self.likelihood, predicted)
+
     def split(self, model):
         """Return the forward's output at ``model`` and the likelihood that scores it.
 

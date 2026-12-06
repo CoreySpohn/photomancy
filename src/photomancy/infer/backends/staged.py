@@ -20,6 +20,7 @@ hold for it, and a stage that does not free a group can leave its state alone.
 """
 
 import dataclasses
+import functools
 import warnings
 from collections.abc import Callable
 from typing import Any
@@ -174,6 +175,8 @@ def rescaled_transform(transform, scale):
     for name in ("needs_curvature", "stat_names", "stats"):
         if hasattr(transform.update, name):
             setattr(update, name, getattr(transform.update, name))
+    # a gradient the solver stored in the scaled variable, back in the leaf units
+    update.unscale_grad = lambda grad: _scaled(grad, scale, lambda x, s: x / s)
     return optax.GradientTransformationExtraArgs(init, update)
 
 
@@ -614,12 +617,27 @@ def _scaled_norm(tree, scale, op):
 _POLICIES = ("hold", "zero_gradient", "drop_update")
 
 
-def _value_and_aux(logdensity, params):
-    """``(value, aux)`` from ``value_and_aux`` when present, else a plain callable."""
+def _value_and_aux(logdensity, params, aux=True):
+    """``(value, aux)`` from ``value_and_aux`` when present, else a plain callable.
+
+    With ``aux`` false a density that is also callable is called on its own (no
+    predictions) and the returned aux is ``None``; the value is the same either way.
+    """
     method = getattr(logdensity, "value_and_aux", None)
-    value, aux = method(params) if method is not None else (logdensity(params), None)
+    if method is not None and (aux or not callable(logdensity)):
+        value, extra = method(params)
+    else:
+        value, extra = logdensity(params), None
     require_float64("map_fit log density", jnp.asarray(value))
-    return value, aux
+    return value, extra if aux else None
+
+
+def _all_finite(tree):
+    """Whether every element of every leaf of ``tree`` is finite (traceable)."""
+    ok = jnp.ones((), bool)
+    for x in jax.tree.leaves(tree):
+        ok = ok & jnp.all(jnp.isfinite(x))
+    return ok
 
 
 def _strong_copy(x):
@@ -715,6 +733,8 @@ def map_fit(
     metrics=None,
     callback=None,
     callback_every=1,
+    callback_aux=True,
+    reuse_line_search=True,
 ):
     """Run a staged MAP fit of ``logdensity`` over the PyTree ``init``.
 
@@ -789,6 +809,18 @@ def map_fit(
             ``step -> bool`` on the global step index (for example a set's
             ``__contains__``), so a fit can report at stage boundaries without a
             copy of the parameters every step.
+        callback_aux: Whether the callback reads ``StepRecord.aux``. With false a
+            step that only feeds the callback does not evaluate the predictions
+            (``aux`` is ``None`` in the record), so the callback costs the copy of the
+            parameters and nothing else. ``closed_form`` and ``metrics`` still
+            receive ``aux`` whatever this says.
+        reuse_line_search: Whether a solver stage with a zoom line search (L-BFGS)
+            takes the objective and gradient at the start of a step from the search
+            that accepted the previous step instead of evaluating them again. The
+            values agree to rounding (the search evaluates at ``(q + dq)`` in the
+            scaled variable, the step applies ``u + scale * dq``). A step that needs
+            the predictions (a callback with ``callback_aux``, a metric) and the
+            first step of a stage evaluate afresh. Pass false to evaluate every step.
 
     Returns:
         A :class:`MAPResult`. The parameters are the last iterate, not the best one,
@@ -902,12 +934,14 @@ def map_fit(
             for g in free:
                 for k, v in zip(members[g], fit[g], strict=True):
                     full[k] = v
-            return -scale * _value_and_aux(ld, rebuild(full))[0]
+            return -scale * _value_and_aux(ld, rebuild(full), aux=False)[0]
 
         return jax.value_and_grad(objective)(group_slices(arrays, free))
 
-    def get_step(table, free, closed_form):
-        key = (id(table), free, id(closed_form))
+    def get_step(table, free, closed_form, with_aux):
+        # the predictions are evaluated only for a step that reads them
+        with_aux = with_aux or closed_form is not None or bool(metrics)
+        key = (id(table), free, id(closed_form), with_aux)
         if key in steps:
             return steps[key]
         keep_alive.append((table, closed_form))
@@ -923,7 +957,7 @@ def map_fit(
                 for g in active:
                     for k, v in zip(members[g], fit[g], strict=True):
                         full[k] = v
-                value, aux = _value_and_aux(ld, rebuild(full))
+                value, aux = _value_and_aux(ld, rebuild(full), aux=with_aux)
                 return -scale * value, aux
 
             (loss, aux), grads = jax.value_and_grad(objective, has_aux=True)(fit)
@@ -974,18 +1008,23 @@ def map_fit(
                 new_states,
                 bufs,
                 count + 1,
-                aux if want_aux else None,
+                aux if with_aux else None,
                 moved,
             )
 
         steps[key] = step
         return step
 
-    def get_solver_step(solver, free, keep_previous):
-        key = ("solver", id(solver), free, keep_previous)
+    def get_solver_step(solver, free, keep_previous, with_aux):
+        # a step reads the predictions only for a callback or a metric; any other
+        # step may take its objective and gradient from the previous line search
+        with_aux = with_aux or bool(metrics)
+        reuse = reuse_line_search and not with_aux
+        key = ("solver", id(solver), free, keep_previous, with_aux, reuse)
         if key in steps:
             return steps[key]
         keep_alive.append(solver)
+        unscale = getattr(solver.update, "unscale_grad", None)
         curvature = bool(getattr(solver.update, "needs_curvature", False))
         solver_stats = getattr(solver.update, "stats", None)
 
@@ -998,11 +1037,33 @@ def map_fit(
                 for g in free:
                     for k, v in zip(members[g], fit[g], strict=True):
                         full[k] = v
-                value, aux = _value_and_aux(ld, rebuild(full))
+                value, aux = _value_and_aux(ld, rebuild(full), aux=with_aux)
                 return -scale * value, aux
 
             fit = group_slices(arrays, free)
-            (loss, aux), grads = jax.value_and_grad(objective, has_aux=True)(fit)
+            held = _zoom_state(state) if reuse else None
+            if held is None:
+                (loss, aux), grads = jax.value_and_grad(objective, has_aux=True)(fit)
+            else:
+                # The search that accepted the last step evaluated the objective and
+                # gradient at the point it applied (in the solver's variable, which
+                # ``unscale_grad`` maps back); a stage's first step, a step that ran
+                # no trial and a non-finite value evaluate afresh.
+                aux = None
+                known = (
+                    (held.info.num_linesearch_steps > 0)
+                    & jnp.isfinite(held.value)
+                    & _all_finite(held.grad)
+                )
+
+                def carried():
+                    grad = held.grad if unscale is None else unscale(held.grad)
+                    return jnp.asarray(held.value, dtype), grad
+
+                def fresh():
+                    return jax.value_and_grad(lambda f: objective(f)[0])(fit)
+
+                loss, grads = jax.lax.cond(known, carried, fresh)
             extra = {}
             if curvature:
                 if not (hasattr(ld, "fisher_root") and hasattr(ld, "real_log_prior")):
@@ -1064,7 +1125,7 @@ def map_fit(
                 state,
                 bufs,
                 count + 1,
-                aux if want_aux else None,
+                aux if with_aux else None,
                 (
                     (moved, _step_rose(state, loss), tuple(fit[g] for g in free))
                     if keep_previous
@@ -1099,7 +1160,9 @@ def map_fit(
             free = tuple(stage.groups)
             # a stage with a rule keeps the pre-step point, so a step taken by a
             # line search that failed can be undone when the stage ends on it
-            step = get_solver_step(stage.solver, free, stage.early_stopping is not None)
+            solver_step = functools.partial(
+                get_solver_step, stage.solver, free, stage.early_stopping is not None
+            )
             # fresh buffers: a solver state may hold one array in two places, and
             # the step donates its inputs
             solver_state = jax.tree.map(
@@ -1107,7 +1170,9 @@ def map_fit(
                 stage.solver.init(group_slices(dyn, free)),
             )
         else:
-            step = get_step(table, tuple(stage.groups), stage.closed_form)
+            plain_step = functools.partial(
+                get_step, table, tuple(stage.groups), stage.closed_form
+            )
         stopping = stage.early_stopping
         static_args = (
             density,
@@ -1120,13 +1185,15 @@ def map_fit(
         n_run, moved = 0, None
         for j in range(stage.n_steps):
             gi = offset + j
-            pre = _device_copy(rebuild(dyn)) if want_aux and due(gi) else None
+            reported = want_aux and due(gi)
+            pre = _device_copy(rebuild(dyn)) if reported else None
+            with_aux = reported and callback_aux
             if solver_state is None:
-                dyn, states, bufs, count, aux, moved = step(
+                dyn, states, bufs, count, aux, moved = plain_step(with_aux)(
                     static_args, dyn, states, bufs, count
                 )
             else:
-                dyn, solver_state, bufs, count, aux, moved = step(
+                dyn, solver_state, bufs, count, aux, moved = solver_step(with_aux)(
                     static_args, dyn, solver_state, bufs, count
                 )
                 if stopping is not None:
@@ -1386,14 +1453,7 @@ class _RealLogProb(eqx.Module):
             ``(real_log_prob(u), predictions)``, the scalar objective and the tuple of
             per-term predictions.
         """
-        model = self.fit.model_at(self.fit.from_real(u)[0])
-        preds = []
-        for term in self.fit.terms:
-            try:
-                preds.append(term.predict(model))
-            except NotImplementedError:
-                preds.append(None)
-        return self.fit.real_log_prob(u), tuple(preds)
+        return self.fit.real_log_prob_and_predictions(u)
 
 
 def _real_view(view, fit):
@@ -1519,8 +1579,12 @@ class MAP(AbstractBackend):
     that has no prediction). A stage's ``closed_form``,
     the ``metrics`` and the ``callback`` receive that tuple as ``aux``. ``closed_form``
     and the metrics see the unconstrained entry dict ``u`` (identity under a ``Normal``
-    law); the prediction is a second call of the term on the same model, so a render is
-    traced twice per stage configuration. A stage's ``fit``, or what its
+    law). A step that reads the predictions renders each term once, the prediction and
+    the log likelihood coming from the same render
+    (:meth:`~photomancy.infer.fit.AbstractTerm.predict_and_value`); a step that does
+    not (``callback_aux=False``, no metric or closed form) skips them, and an L-BFGS
+    step takes its objective and gradient from the previous line search
+    (``reuse_line_search``). A stage's ``fit``, or what its
     ``prepare`` returns, may change terms and prior densities. It must have the
     same free keys, trailing shapes and coordinate maps as the run fit. A
     difference raises ``ValueError`` on the host. During tracing a leaf support
@@ -1540,6 +1604,9 @@ class MAP(AbstractBackend):
         metrics: ``{name: fn(params, aux) -> scalar}`` recorded every step.
         callback: ``callback(StepRecord)`` called every ``callback_every`` steps.
         callback_every: Steps between callbacks, or a predicate on the global step.
+        callback_aux: Whether the callback reads ``StepRecord.aux`` (the per-term
+            predictions). With false the steps that feed only the callback skip the
+            predictions and ``aux`` is ``None``; see :func:`map_fit`.
         init: ``None`` for a prior draw, one constrained draw (a dict of the fit's
             entries), or a ``Posterior`` whose highest-``log_target`` draw starts it.
         scale: Scale the default stage by the information at the start (see above).
@@ -1556,6 +1623,7 @@ class MAP(AbstractBackend):
     metrics: dict | None = None
     callback: Callable | None = None
     callback_every: int | Callable = eqx.field(static=True, default=1)
+    callback_aux: bool = eqx.field(static=True, default=True)
     init: Posterior | dict | None = eqx.field(default=None, converter=_init_leaves)
     scale: bool = eqx.field(static=True, default=True)
     require_converged: bool = eqx.field(static=True, default=True)
@@ -1671,6 +1739,7 @@ class MAP(AbstractBackend):
             metrics=self.metrics,
             callback=callback,
             callback_every=every,
+            callback_aux=self.callback_aux,
         )
 
     def _finish_default(self, fit, labels, stage, result):

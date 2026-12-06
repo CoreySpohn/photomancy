@@ -1122,6 +1122,9 @@ def test_an_unconverged_stage_is_refused_before_the_next_stage_runs():
         labels,
         {},
         [_scaled_stage(3, require_converged=False)],
+        # the run above evaluates afresh at every step (its callback reads aux); the
+        # reused line-search values differ from a fresh pass by rounding
+        reuse_line_search=False,
     )
     for got, want in zip(
         jax.tree.leaves(err.result.params), jax.tree.leaves(alone.params), strict=True
@@ -1506,7 +1509,9 @@ def test_subroundoff_wolfe_errors_do_not_stall_and_a_rising_step_ends_the_stage(
             80,
         )
         trace = result.stages[0]
-        assert trace.n_steps == 9 and len(calls) == 19
+        # 19 evaluations when every step evaluated afresh; the line search of a step
+        # now hands its value and gradient on, so each later step saves one
+        assert trace.n_steps == 9 and len(calls) == 19 - (9 - 1)
         assert trace.status == "stalled" and float(trace.step_norm) == 0.0
         assert trace.stopped_early and not trace.failed
         got = np.concatenate([result.params.a, result.params.b])
@@ -1563,7 +1568,8 @@ def test_stalled_line_search_far_from_the_optimum_reports_not_converged():
         ),
     )
     trace = result.stages[0]
-    assert trace.n_steps == 8 and len(calls) == 39
+    # 39 evaluations when every step evaluated afresh (one fewer per later step now)
+    assert trace.n_steps == 8 and len(calls) == 39 - (8 - 1)
     assert not trace.stopped_early and not trace.failed
     assert trace.status == "stalled" and float(trace.step_norm) > 0.0
     last = float(trace.loss[-1])
@@ -1798,3 +1804,125 @@ def test_map_fit_refuses_float32_coordinates_when_float64_is_unavailable():
     init = _toy_init()
     with pytest.raises(PrecisionError, match=r"map_fit.*float64"):
         map_fit(_toy_logdensity, init, group_labels(init, _TOY_GROUPS), {}, ())
+
+
+def _counted(logdensity, evaluations):
+    """``logdensity`` that appends one entry per executed evaluation (host callback)."""
+
+    def counted(p):
+        jax.debug.callback(lambda: evaluations.append(1))
+        return logdensity(p)
+
+    return counted
+
+
+def _lbfgs_run(logdensity, solver, n_steps, **kwargs):
+    init = _toy_init()
+    return map_fit(
+        logdensity,
+        init,
+        group_labels(init, _TOY_GROUPS),
+        _toy_transforms(),
+        [_fixed(n_steps, ("a", "b"), solver=solver)],
+        **kwargs,
+    )
+
+
+@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
+@vv.case("scene-fits", "code-verification", basis="floating-point")
+@pytest.mark.parametrize("scaled", [False, True])
+def test_reusing_the_line_search_gradient_keeps_the_fit_and_saves_a_pass_per_step(
+    scaled,
+):
+    """The reused value and gradient give the same L-BFGS fit, one pass fewer a step.
+
+    Truth source: the same stage with ``reuse_line_search=False`` (a fresh value and
+    gradient at the top of every step), and the number of objective evaluations
+    counted by a host callback inside the density.
+    Tolerance basis: floating-point. Unscaled, the carried values are the ones the
+    fresh pass would compute at the same point: bitwise. Scaled, the search evaluates
+    at ``u / s + dq`` and the step applies ``u + s dq``, and the gradient is divided by
+    ``s``: a few float64 ulps of the loss scale (2.2e-16) per step, compared at 1e-10
+    of the start loss over the 25 steps of this conditioning.
+    Fails if: the scaled gradient is used without ``unscale_grad`` (it is wrong by the
+    scale), the first step reuses an unset (infinite) value, or the carried loss is
+    recorded against a different point.
+    """
+    n = 25
+    solver = optax.lbfgs()
+    logdensity = _coupled_quadratic if scaled else _toy_logdensity
+    if scaled:
+        solver = rescaled_transform(solver, _scale_table())
+    fresh_count, reuse_count = [], []
+    fresh = _lbfgs_run(
+        _counted(logdensity, fresh_count), solver, n, reuse_line_search=False
+    )
+    reused = _lbfgs_run(_counted(logdensity, reuse_count), solver, n)
+    assert len(fresh_count) - len(reuse_count) == n - 1
+    a, b = fresh.stages[0].loss, reused.stages[0].loss
+    start = np.abs(a[0])
+    if scaled:
+        np.testing.assert_allclose(b, a, rtol=0, atol=1e-10 * start)
+        for name in "ab":
+            np.testing.assert_allclose(
+                getattr(reused.params, name),
+                getattr(fresh.params, name),
+                rtol=0,
+                atol=1e-9,
+            )
+    else:
+        np.testing.assert_array_equal(b, a)
+        np.testing.assert_array_equal(reused.params.a, fresh.params.a)
+        np.testing.assert_array_equal(reused.params.b, fresh.params.b)
+
+
+@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
+@vv.case("scene-fits", "code-verification", basis="exact-algebra")
+def test_steps_that_read_the_predictions_evaluate_afresh_and_scalar_callbacks_do_not():
+    """A callback that reads ``aux`` costs a fresh pass on its steps; a scalar one none.
+
+    Truth source: the evaluation counts of the same stage with no callback (reuse on)
+    and with ``reuse_line_search=False``.
+    Tolerance basis: exact-algebra (integer counts and bitwise equal losses).
+    Fails if: a step that needs ``aux`` reuses the line-search value (``aux`` would
+    be ``None`` or stale), ``callback_aux=False`` still evaluates the predictions, or
+    the callback changes the trajectory.
+    """
+    n = 12
+    plain = []
+    base = _lbfgs_run(_counted(_toy_logdensity, plain), optax.lbfgs(), n)
+
+    class _Aux:
+        def __init__(self, evaluations):
+            self.evaluations = evaluations
+
+        def value_and_aux(self, p):
+            jax.debug.callback(lambda: self.evaluations.append(1))
+            return _toy_logdensity(p), p.a
+
+    def run_with(callback_aux, every):
+        count, seen = [], []
+        result = _lbfgs_run(
+            _Aux(count),
+            optax.lbfgs(),
+            n,
+            callback=seen.append,
+            callback_every=every,
+            callback_aux=callback_aux,
+        )
+        return result, count, seen
+
+    scalar, scalar_count, scalar_seen = run_with(False, 1)
+    assert len(scalar_count) == len(plain)
+    assert all(r.aux is None for r in scalar_seen) and len(scalar_seen) == n
+    needy, needy_count, needy_seen = run_with(True, 4)
+    due = [0, 4, 8]
+    assert [r.step for r in needy_seen] == due
+    assert all(r.aux is not None for r in needy_seen)
+    # a due step evaluates at its start: it replaces the carried value and gradient
+    # (the first step evaluates anyway)
+    assert len(needy_count) == len(plain) + len(due) - 1
+    for result in (scalar, needy):
+        np.testing.assert_array_equal(result.stages[0].loss, base.stages[0].loss)
+    seen_aux = {r.step: np.asarray(r.aux) for r in needy_seen}
+    np.testing.assert_array_equal(seen_aux[0], _toy_init().a)
