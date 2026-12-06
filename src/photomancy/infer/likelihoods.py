@@ -310,72 +310,70 @@ class MaskedLogLikelihood(_FixedNoiseLikelihood):
         data, sigma = self._like(self.data), self._like(self.sigma)
         return jnp.where(self.mask, (data - predicted) / sigma, jnp.nan)
 
-    def fisher_root(self, predicted):
-        """Return the flat vector whose Jacobian gives the expected information.
+    def fisher_root(self, predicted, curvature="expected"):
+        """Return the flat vector whose Jacobian gives the curvature of the likelihood.
 
-        The scale ``sigma`` is fixed, so the information of the prediction is
-        ``c / sigma**2`` per used element, with ``c`` the expected squared score of
-        the kernel under its own density: 1 for the Gaussian and the Laplace
-        density, ``(nu + 1) / (nu + 3)`` for the Student-t, and the Huber constant of
-        the normalization (see ``_information_constant``). The root is
-        ``sqrt(c) * predicted / sigma``, zero at excluded elements, shape
-        ``(data.size,)``.
+        With ``curvature="expected"`` the scale ``sigma`` is fixed, so the information
+        of the prediction is ``c / sigma**2`` per used element, with ``c`` the
+        expected squared score of the kernel under its own density: 1 for the Gaussian
+        and the Laplace density, ``(nu + 1) / (nu + 3)`` for the Student-t, and the
+        Huber constant of the normalization (see ``_information_constant``). The root
+        is ``sqrt(c) * predicted / sigma``.
 
-        Args:
-            predicted: Model prediction, broadcastable to ``data``.
-
-        Returns:
-            Flat Fisher root, shape ``(data.size,)``, zero at excluded elements.
-        """
-        predicted = jnp.broadcast_to(self._like(predicted), self.data.shape)
-        scale = math.sqrt(_information_constant(self.kind, self.shape_param))
-        sigma = self._like(self.sigma)
-        return jnp.ravel(jnp.where(self.mask, scale * predicted / sigma, 0.0))
-
-    def irls_root(self, predicted):
-        """Return the flat root of the reweighted curvature at ``predicted``.
-
-        The Fisher root (:meth:`fisher_root`) weights every element by the constant
-        expected information of the kernel. This root weights element ``i`` by the
+        With ``curvature="irls"`` element ``i`` is weighted instead by the
         reweighting ``w_i = psi(z_i) / z_i`` of the kernel's score ``psi`` at the
         current residual ``z_i = (predicted_i - data_i) / sigma_i``: 1 for the
         Gaussian, ``min(1, delta / |z|)`` for the Huber, ``(nu + 1) / (nu + z**2)``
         for the Student-t. The weights are held fixed (``stop_gradient``), so the
-        Jacobian ``J`` of the root at a point gives ``J^T J = A^T diag(w / sigma**2) A``
-        with ``A`` the Jacobian of the prediction: the Gauss-Newton curvature of a
-        robust law with its outliers down-weighted, where the expected one keeps them
-        at full weight. The root is zero at excluded elements.
+        Jacobian ``J`` of the root gives ``J^T J = A^T diag(w / sigma**2) A`` with
+        ``A`` the Jacobian of the prediction: the Gauss-Newton curvature of a robust
+        law with its outliers down-weighted, where the expected one keeps them at full
+        weight.
+
+        Either way the root is zero at excluded elements, shape ``(data.size,)``.
 
         Args:
             predicted: Model prediction, broadcastable to ``data``.
+            curvature: ``"expected"`` or ``"irls"``.
 
         Returns:
             Flat root, shape ``(data.size,)``, zero at excluded elements.
 
         Raises:
-            NotImplementedError: For the Laplace density, whose reweighting
-                ``1 / |z|`` is unbounded.
+            ValueError: ``curvature`` is not one of its names.
+            NotImplementedError: ``curvature="irls"`` for the Laplace density, whose
+                reweighting ``1 / |z|`` is unbounded.
         """
-        if self.kind == "laplace":
-            raise NotImplementedError(
-                "the laplace likelihood has no bounded IRLS weight"
+        if curvature not in ("expected", "irls"):
+            raise ValueError(
+                f"curvature must be 'expected' or 'irls', got {curvature!r}"
             )
         predicted = jnp.broadcast_to(self._like(predicted), self.data.shape)
-        data, sigma = self._like(self.data), self._like(self.sigma)
+        sigma = self._like(self.sigma)
+        if curvature == "expected":
+            scale = math.sqrt(_information_constant(self.kind, self.shape_param))
+            return jnp.ravel(jnp.where(self.mask, scale * predicted / sigma, 0.0))
+        data = self._like(self.data)
         z = jnp.where(self.mask, (predicted - data) / sigma, 0.0)
-        magnitude = jnp.abs(z)
         if self.kind == "gaussian":
             weight = jnp.ones_like(z)
         elif self.kind == "huber":
             delta = self.shape_param
+            magnitude = jnp.abs(z)
             weight = jnp.where(
                 magnitude <= delta,
                 1.0,
                 delta / jnp.where(magnitude > 0.0, magnitude, 1.0),
             )
-        else:
+        elif self.kind == "student_t":
             nu = self.shape_param
             weight = (nu + 1.0) / (nu + z**2)
+        elif self.kind == "laplace":
+            raise NotImplementedError(
+                "the laplace likelihood has no bounded IRLS weight"
+            )
+        else:
+            raise ValueError(f"no IRLS weight for the {self.kind!r} likelihood")
         root = jnp.sqrt(jax.lax.stop_gradient(weight)) * predicted / sigma
         return jnp.ravel(jnp.where(self.mask, root, 0.0))
 

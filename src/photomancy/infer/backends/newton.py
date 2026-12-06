@@ -159,6 +159,8 @@ def _cg(matvec, rhs, rel_tol, max_iter):
     return d, k, relative, (k >= max_iter) & (relative > rel_tol), bad
 
 
+_FIXED_ETA_MAX = 0.01  # tol: algorithm, the fixed rule's far-from-solution tolerance
+_ADAPTIVE_ETA_MAX = 0.9  # Eisenstat and Walker (1996), the usual cap of choice 2
 _GOLDEN = 0.5 * (1.0 + 5.0**0.5)
 _WALKER_GAMMA = 0.9
 
@@ -186,7 +188,7 @@ def newton_cg(
     tol=0.05,
     max_cg=500,
     max_tries=8,
-    eta_max=0.01,
+    eta_max=None,
     eta_min=1e-8,
     damping_start=1.0,
     shrink=5.0,
@@ -213,6 +215,11 @@ def newton_cg(
         max_cg: Guard on the CG iterations of one solve.
         max_tries: Guard on the damping retries of one step.
         eta_max: Largest relative CG residual (the far-from-solution tolerance).
+            ``None`` is 0.01 for ``forcing="fixed"`` and 0.9 for ``forcing="adaptive"``,
+            the cap Eisenstat and Walker (1996) recommend for choice 2 (also used by
+            Kelley, 1995, and discussed in Nocedal and Wright, *Numerical
+            Optimization*, section 7.1); 0.01 would leave the adaptive rule no room
+            above the fixed tolerance.
         eta_min: Smallest relative CG residual.
         damping_start: Damping tried after the first rejected step.
         shrink: Factor by which a good step (ratio above 0.75) relaxes the damping;
@@ -227,20 +234,20 @@ def newton_cg(
             of a robust law at the current iterate, held fixed over the step
             (``min(1, delta / |z|)`` for the Huber law), so outliers stop inflating
             the curvature and the model predicts the decrease of the robust objective
-            better. The terms must offer an ``irls_root`` (a Gaussian, Huber or
-            Student-t ``ForwardTerm``).
+            better. The terms must offer an ``"irls"`` Fisher root (a Gaussian, Huber
+            or Student-t ``ForwardTerm``).
         forcing: ``"fixed"`` (default) is the relative CG tolerance
             ``clip(sqrt(|g| / |g_0|), eta_min, eta_max)``. ``"adaptive"`` is the
             Eisenstat-Walker choice 2, ``0.9 (|g| / |g_prev|)^phi`` with ``phi`` the
             golden ratio, kept at least ``0.9 eta_prev^phi`` while that exceeds 0.1
             (so one lucky step cannot loosen the next solves) and clipped to
-            ``[eta_min, eta_max]`` (set ``eta_max`` to 0.1 to 0.5 for it to loosen
-            anything). A step after a rejected one keeps the last tolerance. The
-            stop test is safeguarded in this mode: the tolerance is at most
-            ``eta_converge`` once the last decrement fell under ``near_stop * tol``,
-            and a solve looser than ``eta_converge`` never declares convergence
-            (``0.5 g^T d`` of a CG solve from zero underestimates the decrement, more
-            so the looser it is), so the stage stops only on a solve that was tight.
+            ``[eta_min, eta_max]``. A step after a rejected one keeps the last
+            tolerance. The stop test is safeguarded in this mode: the tolerance is at
+            most ``eta_converge`` once the last decrement fell under
+            ``near_stop * tol``, and a solve looser than ``eta_converge`` never declares
+            convergence (``0.5 g^T d`` of a CG solve from zero underestimates the
+            decrement, more so the looser it is), so the stage stops only on a
+            solve that was tight.
         eta_converge: Largest relative CG residual of a solve that may declare
             convergence in adaptive forcing.
         near_stop: Multiple of ``tol`` under which the last decrement tightens the
@@ -249,17 +256,26 @@ def newton_cg(
     Returns:
         An ``optax.GradientTransformationExtraArgs``. Its ``update`` takes ``value``,
         ``grad``, ``value_fn``, ``root_fn`` and ``prior_fn`` as extra arguments, and
-        carries the attributes ``needs_curvature``, ``curvature_weights``,
+        carries the attributes ``needs_curvature``, ``curvature``,
         ``stat_names`` and ``stats`` the staged engine reads.
 
     Raises:
-        ValueError: ``curvature`` or ``forcing`` is not one of its names.
+        ValueError: ``curvature`` or ``forcing`` is not one of its names, or
+            ``eta_min`` exceeds ``eta_converge`` or ``eta_max``.
     """
     if curvature not in ("expected", "irls"):
         raise ValueError(f"curvature must be 'expected' or 'irls', got {curvature!r}")
     if forcing not in ("fixed", "adaptive"):
         raise ValueError(f"forcing must be 'fixed' or 'adaptive', got {forcing!r}")
     adaptive = forcing == "adaptive"
+    if eta_max is None:
+        eta_max = _ADAPTIVE_ETA_MAX if adaptive else _FIXED_ETA_MAX
+    if not eta_min <= eta_converge:
+        raise ValueError(
+            f"eta_min ({eta_min}) must not exceed eta_converge ({eta_converge})"
+        )
+    if not eta_min <= eta_max:
+        raise ValueError(f"eta_min ({eta_min}) must not exceed eta_max ({eta_max})")
 
     def init(params):
         dtype = ravel_pytree(params)[0].dtype
@@ -451,7 +467,7 @@ def newton_cg(
         return unravel(step), new_state
 
     update.needs_curvature = True
-    update.curvature_weights = curvature
+    update.curvature = curvature
     update.stat_names = STAT_NAMES
     update.stats = _stats
     return optax.GradientTransformationExtraArgs(init, update)

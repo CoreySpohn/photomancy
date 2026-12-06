@@ -10,6 +10,7 @@ import pytest
 from priorities import Normal
 
 from photomancy.infer import MAP, EarlyStopping, Fit, ForwardTerm, MAPStage, run
+from photomancy.infer.backends import newton as newton_module
 from photomancy.infer.backends.newton import (
     STAT_NAMES,
     NewtonState,
@@ -22,7 +23,12 @@ from photomancy.infer.backends.staged import (
     map_fit,
     rescaled_transform,
 )
-from photomancy.infer.likelihoods import gaussian_loglike, huber_loglike
+from photomancy.infer.likelihoods import (
+    gaussian_loglike,
+    huber_loglike,
+    laplace_loglike,
+    student_t_loglike,
+)
 
 
 class _Model(eqx.Module):
@@ -356,7 +362,7 @@ def _solve(fit, start, **kwargs):
 
 @pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
-def test_irls_root_gives_the_reweighted_gauss_newton_curvature():
+def test_irls_curvature_root_gives_the_reweighted_gauss_newton_curvature():
     """``J^T J`` of the IRLS root is ``A^T diag(w / s^2) A``, ``w = min(1, d / |z|)``.
 
     Truth source: the weights written in the test from the residual at the point and
@@ -376,7 +382,7 @@ def test_irls_root_gives_the_reweighted_gauss_newton_curvature():
     likelihood = huber_loglike(data, sigma, mask, delta=delta)
 
     def root(v):
-        return likelihood.irls_root(jnp.asarray(matrix) @ v)
+        return likelihood.fisher_root(jnp.asarray(matrix) @ v, curvature="irls")
 
     jac = np.asarray(jax.jacfwd(root)(jnp.asarray(mu)))
     z = (matrix @ mu - data) / sigma
@@ -387,7 +393,9 @@ def test_irls_root_gives_the_reweighted_gauss_newton_curvature():
     assert np.any(weight < 1.0) and np.all(jac[4] == 0.0)
     gauss = gaussian_loglike(data, sigma, mask)
     point = jnp.asarray(matrix @ mu)
-    np.testing.assert_array_equal(gauss.irls_root(point), gauss.fisher_root(point))
+    np.testing.assert_array_equal(
+        gauss.fisher_root(point, curvature="irls"), gauss.fisher_root(point)
+    )
 
 
 @pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
@@ -480,9 +488,7 @@ def test_adaptive_forcing_cannot_declare_convergence_on_a_loose_solve(seed):
     """
     fit, start = _outlier_problem(seed)
     fixed, fixed_trace = _solve(fit, start, curvature="irls")
-    adaptive, trace = _solve(
-        fit, start, curvature="irls", forcing="adaptive", eta_max=0.3
-    )
+    adaptive, trace = _solve(fit, start, curvature="irls", forcing="adaptive")
     np.testing.assert_allclose(
         float(trace.final_loss), float(fixed_trace.final_loss), rtol=0, atol=1e-5
     )
@@ -495,7 +501,7 @@ def test_adaptive_forcing_cannot_declare_convergence_on_a_loose_solve(seed):
     flagged = trace.metrics["newton_converged"] == 1.0
     assert flagged.any()
     assert np.all(trace.metrics["newton_cg_residual"][flagged] <= 0.01)
-    assert np.nanmax(trace.metrics["newton_eta"]) > 0.01
+    assert np.nanmax(trace.metrics["newton_eta"]) > 0.01  # the default cap loosens
     assert np.nansum(trace.metrics["newton_n_cg"]) < np.nansum(
         fixed_trace.metrics["newton_n_cg"]
     )
@@ -507,3 +513,37 @@ def test_newton_cg_refuses_an_unknown_curvature_or_forcing():
         newton_cg(curvature="exact")
     with pytest.raises(ValueError, match="forcing"):
         newton_cg(forcing="eisenstat")
+
+
+def test_newton_cg_checks_its_forcing_bounds_and_gives_adaptive_a_working_cap():
+    """The adaptive default cap is above the fixed tolerance; bad bounds raise.
+
+    Fails if: ``eta_min`` above ``eta_converge`` (the stop test could never hold) or
+    above ``eta_max`` is accepted, or ``forcing="adaptive"`` without ``eta_max`` is
+    capped at the fixed tolerance, which would make it a no-op.
+    """
+    with pytest.raises(ValueError, match="eta_converge"):
+        newton_cg(eta_min=0.1, eta_converge=0.01)
+    with pytest.raises(ValueError, match="eta_max"):
+        newton_cg(eta_min=0.5, eta_converge=1.0, eta_max=0.1)
+    assert newton_module._ADAPTIVE_ETA_MAX == 0.9
+    assert newton_module._FIXED_ETA_MAX == 0.01
+
+
+@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
+def test_fisher_root_refuses_an_unknown_curvature_and_the_laplace_irls():
+    """Fails if a misspelled curvature is read as the Student-t or expected branch."""
+    likelihood = huber_loglike(np.zeros(3), 1.0, np.ones(3, bool), delta=1.0)
+    with pytest.raises(ValueError, match="curvature"):
+        likelihood.fisher_root(jnp.zeros(3), curvature="weights")
+    laplace = laplace_loglike(np.zeros(3), 1.0)
+    with pytest.raises(NotImplementedError, match="IRLS"):
+        laplace.fisher_root(jnp.zeros(3), curvature="irls")
+    data, nu = np.asarray([0.5, -2.0, 4.0]), 4.0
+    student = student_t_loglike(data, 2.0, nu=nu)
+    point = jnp.asarray([1.0, 0.0, -1.0])
+    z = (np.asarray(point) - data) / 2.0
+    expected = np.sqrt((nu + 1.0) / (nu + z**2)) * np.asarray(point) / 2.0
+    np.testing.assert_allclose(
+        student.fisher_root(point, curvature="irls"), expected, rtol=1e-12
+    )

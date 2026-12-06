@@ -438,6 +438,7 @@ PUBLIC_NAMES = (
     "kish_temperature",
     "mc_se",
     "midpoint_rule",
+    "newton_cg",
     "normalize_log_weights",
     "pareto_khat",
     "ratio_mc_se",

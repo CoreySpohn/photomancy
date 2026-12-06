@@ -364,7 +364,7 @@ class AbstractTerm(eqx.Module):
         """
         return _held_observers(self, model)
 
-    def fisher_root(self, model) -> jax.Array:
+    def fisher_root(self, model, curvature="expected") -> jax.Array:
         """Return a flat vector ``r(model)`` whose Jacobian gives the information.
 
         With ``J = d r / d theta`` for any parameters ``theta`` of the model, ``J^T J``
@@ -379,29 +379,18 @@ class AbstractTerm(eqx.Module):
         any term of the fit lacks a root, because a sum of expected and observed pieces
         is neither matrix.
 
+        ``curvature="irls"`` asks for the root of the curvature reweighted at the
+        current residual of a robust law (outliers count less than in the expected
+        information); a term that has no such root raises ``NotImplementedError``.
+
         Args:
             model: The model at one draw, every leaf an array.
+            curvature: ``"expected"`` or ``"irls"``.
 
         Returns:
             Flat vector ``r(model)`` of the term, with zero at masked entries.
         """
         raise NotImplementedError(f"{type(self).__name__} has no Fisher root")
-
-    def irls_root(self, model) -> jax.Array:
-        """Return a flat root whose Jacobian gives the reweighted curvature.
-
-        Like :meth:`fisher_root`, but ``J^T J`` weights each residual by the
-        reweighting of a robust law at the current residual (held fixed), so
-        outliers count less than in the expected information. Optional; the default
-        raises ``NotImplementedError``.
-
-        Args:
-            model: The model at one draw, every leaf an array.
-
-        Returns:
-            Flat root of the term, zero at masked entries.
-        """
-        raise NotImplementedError(f"{type(self).__name__} has no IRLS curvature root")
 
 
 class LinearGaussian(eqx.Module):
@@ -1616,19 +1605,21 @@ class Fit(eqx.Module):
 
     # ----- curvature -------------------------------------------------------------
 
-    def _root_vector(self, x, dtype=jnp.float64, weights="expected"):
+    def _root_vector(self, x, dtype=jnp.float64, curvature="expected"):
         """Concatenated Fisher roots of every term at the draw ``x``, in ``dtype``.
 
-        With ``weights="irls"`` each term gives its reweighted root
-        (:meth:`AbstractTerm.irls_root`) instead of the expected-information one.
+        With ``curvature="irls"`` each term gives its reweighted root
+        (:meth:`AbstractTerm.fisher_root`) instead of the expected-information one.
         """
         model = self.model_at(x)
-        if weights == "expected":
+        if curvature == "expected":
             roots = [term.fisher_root(model) for term in self.terms]
-        elif weights == "irls":
-            roots = [term.irls_root(model) for term in self.terms]
+        elif curvature == "irls":
+            roots = [term.fisher_root(model, curvature="irls") for term in self.terms]
         else:
-            raise ValueError(f"weights must be 'expected' or 'irls', got {weights!r}")
+            raise ValueError(
+                f"curvature must be 'expected' or 'irls', got {curvature!r}"
+            )
         parts = [jnp.ravel(root).astype(dtype) for root in roots]
         return jnp.concatenate(parts) if parts else jnp.zeros((0,), dtype)
 
