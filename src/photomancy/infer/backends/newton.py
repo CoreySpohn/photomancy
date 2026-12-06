@@ -9,8 +9,10 @@ negative log prior (and log volume) in the unconstrained coordinates. The produc
 from a single linearization per step, so the matrix itself is never formed.
 
 The step is accepted by the decrease of the objective (a Levenberg damping ``lambda``
-grows on a rejected step and relaxes on a good one), and the conjugate gradients stop
-at an Eisenstat-Walker relative residual. When the Gauss-Newton decrement
+grows on a rejected step and relaxes on a good one), a step that falls well below the
+model's prediction is doubled while the objective keeps falling, and the conjugate
+gradients stop at an Eisenstat-Walker relative residual capped at ``eta_max``. When
+the Gauss-Newton decrement
 ``0.5 g^T (J^T J + P)^-1 g`` (nats of the stage objective) falls below ``tol`` with no
 damping left, the solver returns a zero update and reports ``converged``: the stage
 ends through its ordinary :class:`~photomancy.infer.backends.staged.EarlyStopping` stall
@@ -135,11 +137,13 @@ def newton_cg(
     tol=0.05,
     max_cg=500,
     max_tries=8,
-    eta_max=0.5,
+    eta_max=0.01,
     eta_min=1e-8,
     damping_start=1.0,
     shrink=5.0,
     grow=10.0,
+    max_expand=8,
+    expand_above=1.25,
 ):
     """A Gauss-Newton (Fisher scoring) solver with CG, for ``MAPStage(solver=...)``.
 
@@ -161,6 +165,10 @@ def newton_cg(
         shrink: Factor by which a good step (ratio above 0.75) relaxes the damping;
             a damping under ``1e-6`` becomes zero.
         grow: Factor by which a poor step (ratio under 0.25) or a rejection raises it.
+        max_expand: Guard on the doublings of an accepted step (zero turns the
+            extension off).
+        expand_above: Actual over predicted decrease above which an accepted step is
+            doubled while the objective keeps falling.
 
     Returns:
         An ``optax.GradientTransformationExtraArgs``. Its ``update`` takes ``value``,
@@ -208,7 +216,7 @@ def newton_cg(
             return ~acc & (tries < max_tries)
 
         def trial_body(c):
-            tries, lam, _, _, n_cg, n_trial, _, _, _, cap, _ = c
+            tries, lam, _, _, n_cg, n_trial, _, _, _, cap, _, _ = c
             d, k, rel, capped = _cg(lambda v: curvature(v) + lam * v, -g, eta, max_cg)
             dec_new = -0.5 * jnp.vdot(g, d)
             done = (lam == 0.0) & (dec_new < tol)
@@ -239,6 +247,7 @@ def newton_cg(
                 rel,
                 cap | capped,
                 done,
+                f_new,
             )
 
         zero_i = jnp.zeros((), jnp.int32)
@@ -254,10 +263,39 @@ def newton_cg(
             jnp.zeros((), dtype),
             jnp.asarray(False),
             jnp.asarray(False),
+            f0,
         )
-        _, lam, d, acc, n_cg, n_trial, dec, rho, resid, cap, conv = jax.lax.while_loop(
-            trial_cond, trial_body, start
+        _, lam, d, acc, n_cg, n_trial, dec, rho, resid, cap, conv, f_acc = (
+            jax.lax.while_loop(trial_cond, trial_body, start)
         )
+
+        # a step whose decrease is well above the model's (the objective is flatter
+        # than the Gauss-Newton curvature says along it) is extended while the
+        # objective keeps falling: the step is doubled up to ``max_expand`` times
+        def expand_cond(c):
+            _, _, go, k, _ = c
+            return go & (k < max_expand)
+
+        def expand_body(c):
+            alpha, f_cur, _, k, n_eval = c
+            f_try = jnp.asarray(value_fn(unravel(x + 2.0 * alpha * d)), dtype)
+            better = jnp.isfinite(f_try) & (f_try < f_cur)
+            return (
+                jnp.where(better, 2.0 * alpha, alpha),
+                jnp.where(better, f_try, f_cur),
+                better,
+                k + 1,
+                n_eval + 1,
+            )
+
+        extend = acc & ~conv & (rho > expand_above)
+        alpha, _, _, _, n_extra = jax.lax.while_loop(
+            expand_cond,
+            expand_body,
+            (jnp.ones((), dtype), f_acc, extend, zero_i, zero_i),
+        )
+        d = alpha * d
+        n_trial = n_trial + n_extra
         # an accepted step relaxes or raises the damping by its model quality; a
         # converged or rejected step leaves what the trial loop set
         relaxed = jnp.where(
