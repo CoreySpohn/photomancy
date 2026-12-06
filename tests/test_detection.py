@@ -1492,14 +1492,16 @@ def test_measure_run_with_both_stages_uses_fewer_evaluations():
     """A complete measure run keeps the estimate with fewer likelihood calls.
 
     Truth source: a103c3f evaluated this pseudo-Huber likelihood 53 times with both
-    the L-BFGS and Newton budgets set to four. The L-BFGS stage is unchanged.
+    the L-BFGS and Newton budgets set to four; the L-BFGS stage now reuses the
+    line-search value and gradient, which removes three of the 28 calls the polish
+    left.
     Tolerance basis: exact counts and flags, rtol 1e-10 against the base values.
     Fails if: the Newton polish does redundant work or changes the final estimate.
     """
     calls, estimate, info = _counted_measure(
         _PseudoHuber(), Normal(0.0, 10.0), jnp.asarray(2.0), 4, n_steps=4
     )
-    assert calls == 28
+    assert calls == 25
     np.testing.assert_allclose(estimate.value["p"], 6.8579414972368136e-09, rtol=1e-10)
     np.testing.assert_allclose(info, [[1.0]], rtol=1e-10)
     np.testing.assert_allclose(estimate.cov, [[1.0]], rtol=1e-10)
