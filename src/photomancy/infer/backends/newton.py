@@ -49,6 +49,9 @@ STAT_NAMES = (
     "newton_n_trial",
     "newton_cg_residual",
     "newton_guard",
+    "newton_capped",
+    "newton_bad_curvature",
+    "newton_n_expand",
 )
 """The names ``newton_cg`` records per step in ``StageTrace.metrics``."""
 
@@ -71,6 +74,11 @@ class NewtonState(NamedTuple):
         cg_residual: Final relative CG residual of the last trial.
         guard: One when the last step hit ``max_cg``, met non-positive curvature or
             exhausted ``max_tries``.
+        capped: One when a CG solve of the last step ended on ``max_cg``.
+        bad_curvature: One when a CG solve of the last step met a direction of
+            non-positive curvature.
+        n_expand: Doublings of the accepted step (objective evaluations beyond the
+            trials; they are counted in ``n_trial`` too).
     """
 
     damping: jax.Array
@@ -83,6 +91,9 @@ class NewtonState(NamedTuple):
     n_trial: jax.Array
     cg_residual: jax.Array
     guard: jax.Array
+    capped: jax.Array
+    bad_curvature: jax.Array
+    n_expand: jax.Array
 
 
 def _stats(state):
@@ -97,6 +108,9 @@ def _stats(state):
         "newton_n_trial": state.n_trial,
         "newton_cg_residual": state.cg_residual,
         "newton_guard": state.guard,
+        "newton_capped": state.capped,
+        "newton_bad_curvature": state.bad_curvature,
+        "newton_n_expand": state.n_expand,
     }
 
 
@@ -187,7 +201,9 @@ def newton_cg(
         dtype = ravel_pytree(params)[0].dtype
         nan = jnp.full((), jnp.nan, dtype)
         zero = jnp.zeros((), dtype)
-        return NewtonState(zero, nan, nan, zero, zero, nan, zero, zero, nan, zero)
+        return NewtonState(
+            zero, nan, nan, zero, zero, nan, zero, zero, nan, zero, zero, zero, zero
+        )
 
     def update(
         updates, state, params=None, *, value, grad, value_fn, root_fn, prior_fn
@@ -222,7 +238,7 @@ def newton_cg(
             return ~acc & (tries < max_tries)
 
         def trial_body(c):
-            tries, lam, _, _, n_cg, n_trial, _, _, _, cap, _, _ = c
+            tries, lam, _, _, n_cg, n_trial, _, _, _, cap, _, _, bad_any = c
             d, k, rel, capped, bad = _cg(
                 lambda v: curvature(v) + lam * v, -g, eta, max_cg
             )
@@ -255,9 +271,10 @@ def newton_cg(
                 dec_new,
                 rho_new,
                 rel,
-                cap | capped | bad,
+                cap | capped,
                 done,
                 f_new,
+                bad_any | bad,
             )
 
         zero_i = jnp.zeros((), jnp.int32)
@@ -274,10 +291,23 @@ def newton_cg(
             jnp.asarray(False),
             jnp.asarray(False),
             f0,
+            jnp.asarray(False),
         )
-        _, lam, d, acc, n_cg, n_trial, dec, rho, resid, cap, conv, f_acc = (
-            jax.lax.while_loop(trial_cond, trial_body, start)
-        )
+        (
+            _,
+            lam,
+            d,
+            acc,
+            n_cg,
+            n_trial,
+            dec,
+            rho,
+            resid,
+            cap,
+            conv,
+            f_acc,
+            bad_any,
+        ) = jax.lax.while_loop(trial_cond, trial_body, start)
 
         # a step whose decrease is well above the model's (the objective is flatter
         # than the Gauss-Newton curvature says along it) is extended while the
@@ -313,7 +343,7 @@ def newton_cg(
         )
         relaxed = jnp.where(relaxed < _DAMPING_FLOOR, 0.0, relaxed)
         lam_out = jnp.where(acc & ~conv, relaxed, lam)
-        guard = cap | ~acc
+        guard = cap | bad_any | ~acc
         new_state = NewtonState(
             damping=lam_out.astype(dtype),
             grad0=g0,
@@ -325,6 +355,9 @@ def newton_cg(
             n_trial=n_trial.astype(dtype),
             cg_residual=resid,
             guard=jnp.asarray(guard, dtype),
+            capped=jnp.asarray(cap, dtype),
+            bad_curvature=jnp.asarray(bad_any, dtype),
+            n_expand=n_extra.astype(dtype),
         )
         step = jnp.where(acc, d, jnp.zeros_like(d))
         return unravel(step), new_state

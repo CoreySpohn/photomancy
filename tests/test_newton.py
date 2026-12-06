@@ -240,3 +240,6 @@ def test_a_truncated_solve_never_reports_converged():
     met = res.info.stages[0].metrics
     assert np.all(np.asarray(met["newton_converged"]) == 0.0)
     assert np.all(np.asarray(met["newton_guard"]) == 1.0)
+    assert np.all(np.asarray(met["newton_capped"]) == 1.0)
+    assert np.all(np.asarray(met["newton_bad_curvature"]) == 0.0)
+    assert np.all(np.asarray(met["newton_n_expand"]) >= 0.0)
