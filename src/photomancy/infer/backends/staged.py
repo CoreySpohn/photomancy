@@ -939,9 +939,12 @@ def map_fit(
         return jax.value_and_grad(objective)(group_slices(arrays, free))
 
     def get_step(table, free, closed_form, with_aux):
-        # the predictions are evaluated only for a step that reads them
+        # the predictions are evaluated only for a step that reads them, and
+        # returned only for a step that reports them: an unreported aux is dead
+        # code the compiler drops, as it was before the predictions became optional
+        reported_aux = with_aux
         with_aux = with_aux or closed_form is not None or bool(metrics)
-        key = (id(table), free, id(closed_form), with_aux)
+        key = (id(table), free, id(closed_form), with_aux, reported_aux)
         if key in steps:
             return steps[key]
         keep_alive.append((table, closed_form))
@@ -1008,7 +1011,7 @@ def map_fit(
                 new_states,
                 bufs,
                 count + 1,
-                aux if with_aux else None,
+                aux if reported_aux else None,
                 moved,
             )
 
@@ -1018,9 +1021,10 @@ def map_fit(
     def get_solver_step(solver, free, keep_previous, with_aux):
         # a step reads the predictions only for a callback or a metric; any other
         # step may take its objective and gradient from the previous line search
+        reported_aux = with_aux
         with_aux = with_aux or bool(metrics)
         reuse = reuse_line_search and not with_aux
-        key = ("solver", id(solver), free, keep_previous, with_aux, reuse)
+        key = ("solver", id(solver), free, keep_previous, with_aux, reuse, reported_aux)
         if key in steps:
             return steps[key]
         keep_alive.append(solver)
@@ -1136,7 +1140,7 @@ def map_fit(
                 state,
                 bufs,
                 count + 1,
-                aux if with_aux else None,
+                aux if reported_aux else None,
                 (
                     (moved, _step_rose(state, loss), tuple(fit[g] for g in free))
                     if keep_previous
