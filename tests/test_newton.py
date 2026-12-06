@@ -10,13 +10,19 @@ import pytest
 from priorities import Normal
 
 from photomancy.infer import MAP, EarlyStopping, Fit, ForwardTerm, MAPStage, run
-from photomancy.infer.backends.newton import STAT_NAMES, _cg, newton_cg
+from photomancy.infer.backends.newton import (
+    STAT_NAMES,
+    NewtonState,
+    _cg,
+    _walker_forcing,
+    newton_cg,
+)
 from photomancy.infer.backends.staged import (
     _RealLogProb,
     map_fit,
     rescaled_transform,
 )
-from photomancy.infer.likelihoods import gaussian_loglike
+from photomancy.infer.likelihoods import gaussian_loglike, huber_loglike
 
 
 class _Model(eqx.Module):
@@ -322,3 +328,182 @@ def test_the_map_objective_renders_each_term_once_and_matches_real_log_prob():
     np.testing.assert_array_equal(value, expected)
     model = fit.model_at(fit.from_real(u)[0])
     np.testing.assert_array_equal(preds[0], term.predict(model))
+
+
+def _outlier_problem(seed, n_data=80, n_param=5, fraction=0.2, start_scale=1.5):
+    """A mildly nonlinear Huber fit whose data carry 20 percent large outliers."""
+    rng = np.random.default_rng(seed)
+    matrix = 0.4 * rng.normal(size=(n_data, n_param))
+    truth = 0.5 * rng.normal(size=n_param)
+    data = np.asarray(_Exp(jnp.asarray(matrix))(_Model(jnp.asarray(truth))))
+    data = data + 0.1 * rng.normal(size=n_data)
+    bad = rng.random(n_data) < fraction
+    data[bad] += (
+        1.2 * rng.choice([-1.0, 1.0], size=bad.sum()) * (1 + rng.random(bad.sum()))
+    )
+    term = ForwardTerm(_Exp(jnp.asarray(matrix)), huber_loglike(data, 0.1, delta=1.345))
+    prior = Normal(jnp.zeros(n_param), 3.0 * jnp.ones(n_param))
+    fit = Fit(_Model(jnp.zeros(n_param)), {"mu": prior}, (term,))
+    return fit, jnp.asarray(start_scale * rng.normal(size=n_param))
+
+
+def _solve(fit, start, **kwargs):
+    stage = _newton_stage(80, tol=1e-6, **kwargs)
+    post = run(fit, _backend(fit, start, stage), jax.random.key(0))
+    trace = post.info.stages[0]
+    return post, trace
+
+
+@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
+@vv.case("scene-fits", "code-verification", basis="exact-algebra")
+def test_irls_root_gives_the_reweighted_gauss_newton_curvature():
+    """``J^T J`` of the IRLS root is ``A^T diag(w / s^2) A``, ``w = min(1, d / |z|)``.
+
+    Truth source: the weights written in the test from the residual at the point and
+    the linear forward ``A mu``; the Gaussian root equals the Fisher root.
+    Tolerance basis: exact-algebra (float64 matrix products, rtol 1e-12).
+    Fails if: the weights are differentiated (the Jacobian then carries a term in the
+    residual), an excluded element contributes, or the Huber threshold is applied to
+    the wrong scale.
+    """
+    rng = np.random.default_rng(5)
+    matrix = rng.normal(size=(20, 3))
+    mu = rng.normal(size=3)
+    data = matrix @ rng.normal(size=3) + rng.normal(size=20)
+    sigma = 0.7
+    mask = np.arange(20) != 4
+    delta = 1.0
+    likelihood = huber_loglike(data, sigma, mask, delta=delta)
+
+    def root(v):
+        return likelihood.irls_root(jnp.asarray(matrix) @ v)
+
+    jac = np.asarray(jax.jacfwd(root)(jnp.asarray(mu)))
+    z = (matrix @ mu - data) / sigma
+    weight = np.where(np.abs(z) <= delta, 1.0, delta / np.maximum(np.abs(z), 1e-300))
+    weight = np.where(mask, weight, 0.0)
+    expected = matrix.T @ (matrix * (weight / sigma**2)[:, None])
+    np.testing.assert_allclose(jac.T @ jac, expected, rtol=1e-12)
+    assert np.any(weight < 1.0) and np.all(jac[4] == 0.0)
+    gauss = gaussian_loglike(data, sigma, mask)
+    point = jnp.asarray(matrix @ mu)
+    np.testing.assert_array_equal(gauss.irls_root(point), gauss.fisher_root(point))
+
+
+@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
+@vv.case("scene-fits", "code-verification", basis="floating-point")
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_irls_curvature_reaches_the_same_optimum_in_fewer_steps_and_products(seed):
+    """On a Huber fit with outliers IRLS weights beat the expected-information ones.
+
+    Truth source: the same stage with the default expected-information curvature.
+    Tolerance basis: floating-point. Both stages stop at a 1e-6 nat decrement, which
+    leaves a flat direction up to about 1e-3 from the optimum: loss to 1e-5 nat,
+    coordinates to 1e-3.
+    Fails if: the IRLS stage takes as many outer steps or CG products as the default
+    (the outliers still inflate the curvature), reaches another optimum, or its model
+    ratio is no closer to one than the default's.
+    """
+    fit, start = _outlier_problem(seed)
+    base, base_trace = _solve(fit, start)
+    irls, irls_trace = _solve(fit, start, curvature="irls")
+    np.testing.assert_allclose(
+        float(irls_trace.final_loss), float(base_trace.final_loss), rtol=0, atol=1e-5
+    )
+    np.testing.assert_allclose(
+        np.asarray(irls.samples["mu"][0]),
+        np.asarray(base.samples["mu"][0]),
+        rtol=0,
+        atol=1e-3,
+    )
+    assert irls_trace.n_steps < base_trace.n_steps
+    products = lambda trace: float(np.nansum(trace.metrics["newton_n_cg"]))  # noqa: E731
+    assert products(irls_trace) < products(base_trace)
+    trials = lambda trace: float(np.nansum(trace.metrics["newton_n_trial"]))  # noqa: E731
+    assert trials(irls_trace) < trials(base_trace)
+    gap = lambda trace: abs(np.nanmedian(trace.metrics["newton_rho"]) - 1.0)  # noqa: E731
+    assert gap(irls_trace) < gap(base_trace)
+
+
+@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
+@vv.case("scene-fits", "code-verification", basis="exact-algebra")
+def test_adaptive_forcing_follows_the_eisenstat_walker_rule_with_its_safeguards():
+    """The adaptive tolerance is Eisenstat-Walker choice 2 with its floor and clip.
+
+    Truth source: ``eta = 0.9 (|g| / |g_prev|)^phi`` (phi the golden ratio), kept at
+    least ``0.9 eta_prev^phi`` when that exceeds 0.1, clipped to ``[eta_min, eta_max]``,
+    evaluated by hand for the states below.
+    Tolerance basis: exact-algebra (rtol 1e-12).
+    Fails if: the first step is not at ``eta_max``, a step after a rejected one
+    loosens, the floor is dropped, or the clip is missing.
+    """
+    phi = 0.5 * (1.0 + 5.0**0.5)
+    nan = jnp.asarray(jnp.nan)
+    one = jnp.asarray(1.0)
+
+    def state(prev_grad, eta, accepted):
+        return NewtonState(*([one] * len(NewtonState._fields)))._replace(
+            accepted=jnp.asarray(accepted),
+            prev_grad=jnp.asarray(prev_grad),
+            eta=jnp.asarray(eta),
+        )
+
+    first = _walker_forcing(state(nan, nan, 0.0), jnp.asarray(2.0), 1e-8, 0.3)
+    assert float(first) == 0.3
+    tight = _walker_forcing(state(1.0, 0.01, 1.0), jnp.asarray(0.1), 1e-8, 0.3)
+    np.testing.assert_allclose(float(tight), 0.9 * 0.1**phi, rtol=1e-12)
+    lucky = _walker_forcing(state(1.0, 0.4, 1.0), jnp.asarray(1e-3), 1e-8, 0.5)
+    np.testing.assert_allclose(float(lucky), 0.9 * 0.4**phi, rtol=1e-12)
+    # a floor of at most 0.1 is not applied
+    free = _walker_forcing(state(1.0, 0.2, 1.0), jnp.asarray(1e-3), 1e-8, 0.5)
+    np.testing.assert_allclose(float(free), 0.9 * 1e-3**phi, rtol=1e-12)
+    rejected = _walker_forcing(state(1.0, 0.02, 0.0), jnp.asarray(1.0), 1e-8, 0.3)
+    assert float(rejected) == 0.02
+    clipped = _walker_forcing(state(1.0, 0.02, 1.0), jnp.asarray(5.0), 1e-8, 0.3)
+    assert float(clipped) == 0.3
+
+
+@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
+@vv.case("scene-fits", "code-verification", basis="floating-point")
+@pytest.mark.parametrize("seed", [0, 1])
+def test_adaptive_forcing_cannot_declare_convergence_on_a_loose_solve(seed):
+    """Loose early solves save CG products and no stop is declared on one.
+
+    Truth source: the fixed-forcing stage on the same fit (its optimum) and the
+    solver's own statistics: every step flagged converged must have a CG residual at
+    most ``eta_converge``.
+    Tolerance basis: floating-point (stops at 1e-6 nat decrement: loss to 1e-5 nat,
+    coordinates to 1e-3).
+    Fails if: the adaptive stage ends on a loose solve (a false stop away from the
+    optimum), uses as many CG products as the fixed tolerance, or the converged
+    flag is set by a solve that ended above ``eta_converge``.
+    """
+    fit, start = _outlier_problem(seed)
+    fixed, fixed_trace = _solve(fit, start, curvature="irls")
+    adaptive, trace = _solve(
+        fit, start, curvature="irls", forcing="adaptive", eta_max=0.3
+    )
+    np.testing.assert_allclose(
+        float(trace.final_loss), float(fixed_trace.final_loss), rtol=0, atol=1e-5
+    )
+    np.testing.assert_allclose(
+        np.asarray(adaptive.samples["mu"][0]),
+        np.asarray(fixed.samples["mu"][0]),
+        rtol=0,
+        atol=1e-3,
+    )
+    flagged = trace.metrics["newton_converged"] == 1.0
+    assert flagged.any()
+    assert np.all(trace.metrics["newton_cg_residual"][flagged] <= 0.01)
+    assert np.nanmax(trace.metrics["newton_eta"]) > 0.01
+    assert np.nansum(trace.metrics["newton_n_cg"]) < np.nansum(
+        fixed_trace.metrics["newton_n_cg"]
+    )
+
+
+def test_newton_cg_refuses_an_unknown_curvature_or_forcing():
+    """Fails if a misspelled option is accepted silently."""
+    with pytest.raises(ValueError, match="curvature"):
+        newton_cg(curvature="exact")
+    with pytest.raises(ValueError, match="forcing"):
+        newton_cg(forcing="eisenstat")

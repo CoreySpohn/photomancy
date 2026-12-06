@@ -228,6 +228,25 @@ class ForwardTerm(AbstractTerm):
             )
         return self.likelihood.fisher_root(self.forward(model))
 
+    def irls_root(self, model):
+        """Return the likelihood's reweighted curvature root of the forward output.
+
+        Available when the likelihood has one (the Gaussian, Huber and Student-t
+        builders); see :meth:`MaskedLogLikelihood.irls_root`. Another likelihood
+        raises ``NotImplementedError``.
+
+        Args:
+            model: The model at one draw, every leaf an array.
+
+        Returns:
+            The likelihood's flat reweighted root of the forward output.
+        """
+        if not hasattr(self.likelihood, "irls_root"):
+            raise NotImplementedError(
+                f"{type(self.likelihood).__name__} has no IRLS curvature root"
+            )
+        return self.likelihood.irls_root(self.forward(model))
+
     def residual(self, model):
         """Return the likelihood's whitened residual of the forward model's output.
 

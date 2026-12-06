@@ -172,7 +172,7 @@ def rescaled_transform(transform, scale):
         )
         return _scaled(out, scale, lambda x, s: x * s), state
 
-    for name in ("needs_curvature", "stat_names", "stats"):
+    for name in ("needs_curvature", "stat_names", "stats", "curvature_weights"):
         if hasattr(transform.update, name):
             setattr(update, name, getattr(transform.update, name))
     # a gradient the solver stored in the scaled variable, back in the leaf units
@@ -1079,8 +1079,19 @@ def map_fit(
                             full[k] = v
                     return rebuild(full)
 
+                weights = getattr(solver.update, "curvature_weights", "expected")
+                if weights == "expected":
+
+                    def root(f):
+                        return ld.fisher_root(rebuilt(f))
+
+                else:
+
+                    def root(f):
+                        return ld.fisher_root(rebuilt(f), weights=weights)
+
                 extra = dict(
-                    root_fn=lambda f: jnp.sqrt(scale) * ld.fisher_root(rebuilt(f)),
+                    root_fn=lambda f: jnp.sqrt(scale) * root(f),
                     prior_fn=lambda f: scale * ld.real_log_prior(rebuilt(f)),
                 )
             update, state = solver.update(
@@ -1414,7 +1425,7 @@ class _RealLogProb(eqx.Module):
     def __call__(self, u):
         return self.fit.real_log_prob(u)
 
-    def fisher_root(self, u):
+    def fisher_root(self, u, weights="expected"):
         """The concatenated Fisher roots of the terms at ``u`` (float64).
 
         Its Jacobian ``J`` gives the expected information ``J^T J`` of the likelihood
@@ -1422,6 +1433,9 @@ class _RealLogProb(eqx.Module):
 
         Args:
             u: Unconstrained entry dict of one draw.
+            weights: ``"expected"`` for the expected information, ``"irls"`` for the
+                curvature reweighted at ``u`` by the residuals (see
+                :meth:`photomancy.infer.fit.AbstractTerm.irls_root`).
 
         Returns:
             The root vector of every term, concatenated.
@@ -1429,7 +1443,7 @@ class _RealLogProb(eqx.Module):
         Raises:
             NotImplementedError: A term has no Fisher root.
         """
-        return self.fit._root_vector(self.fit.from_real(u)[0], jnp.float64)
+        return self.fit._root_vector(self.fit.from_real(u)[0], jnp.float64, weights)
 
     def real_log_prior(self, u):
         """The log prior of ``from_real(u)`` plus the log volume of the map in ``u``.

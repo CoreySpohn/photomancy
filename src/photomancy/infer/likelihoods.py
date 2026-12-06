@@ -332,6 +332,53 @@ class MaskedLogLikelihood(_FixedNoiseLikelihood):
         sigma = self._like(self.sigma)
         return jnp.ravel(jnp.where(self.mask, scale * predicted / sigma, 0.0))
 
+    def irls_root(self, predicted):
+        """Return the flat root of the reweighted curvature at ``predicted``.
+
+        The Fisher root (:meth:`fisher_root`) weights every element by the constant
+        expected information of the kernel. This root weights element ``i`` by the
+        reweighting ``w_i = psi(z_i) / z_i`` of the kernel's score ``psi`` at the
+        current residual ``z_i = (predicted_i - data_i) / sigma_i``: 1 for the
+        Gaussian, ``min(1, delta / |z|)`` for the Huber, ``(nu + 1) / (nu + z**2)``
+        for the Student-t. The weights are held fixed (``stop_gradient``), so the
+        Jacobian ``J`` of the root at a point gives ``J^T J = A^T diag(w / sigma**2) A``
+        with ``A`` the Jacobian of the prediction: the Gauss-Newton curvature of a
+        robust law with its outliers down-weighted, where the expected one keeps them
+        at full weight. The root is zero at excluded elements.
+
+        Args:
+            predicted: Model prediction, broadcastable to ``data``.
+
+        Returns:
+            Flat root, shape ``(data.size,)``, zero at excluded elements.
+
+        Raises:
+            NotImplementedError: For the Laplace density, whose reweighting
+                ``1 / |z|`` is unbounded.
+        """
+        if self.kind == "laplace":
+            raise NotImplementedError(
+                "the laplace likelihood has no bounded IRLS weight"
+            )
+        predicted = jnp.broadcast_to(self._like(predicted), self.data.shape)
+        data, sigma = self._like(self.data), self._like(self.sigma)
+        z = jnp.where(self.mask, (predicted - data) / sigma, 0.0)
+        magnitude = jnp.abs(z)
+        if self.kind == "gaussian":
+            weight = jnp.ones_like(z)
+        elif self.kind == "huber":
+            delta = self.shape_param
+            weight = jnp.where(
+                magnitude <= delta,
+                1.0,
+                delta / jnp.where(magnitude > 0.0, magnitude, 1.0),
+            )
+        else:
+            nu = self.shape_param
+            weight = (nu + 1.0) / (nu + z**2)
+        root = jnp.sqrt(jax.lax.stop_gradient(weight)) * predicted / sigma
+        return jnp.ravel(jnp.where(self.mask, root, 0.0))
+
 
 class LowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
     """Masked Gaussian with covariance ``diag(sigma**2) + U @ U.T``.

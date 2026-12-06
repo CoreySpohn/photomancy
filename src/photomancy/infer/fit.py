@@ -387,6 +387,22 @@ class AbstractTerm(eqx.Module):
         """
         raise NotImplementedError(f"{type(self).__name__} has no Fisher root")
 
+    def irls_root(self, model) -> jax.Array:
+        """Return a flat root whose Jacobian gives the reweighted curvature.
+
+        Like :meth:`fisher_root`, but ``J^T J`` weights each residual by the
+        reweighting of a robust law at the current residual (held fixed), so
+        outliers count less than in the expected information. Optional; the default
+        raises ``NotImplementedError``.
+
+        Args:
+            model: The model at one draw, every leaf an array.
+
+        Returns:
+            Flat root of the term, zero at masked entries.
+        """
+        raise NotImplementedError(f"{type(self).__name__} has no IRLS curvature root")
+
 
 class LinearGaussian(eqx.Module):
     """A measurement as a Gaussian in the four sky constants of one orbit row.
@@ -1600,12 +1616,20 @@ class Fit(eqx.Module):
 
     # ----- curvature -------------------------------------------------------------
 
-    def _root_vector(self, x, dtype=jnp.float64):
-        """Concatenated Fisher roots of every term at the draw ``x``, in ``dtype``."""
+    def _root_vector(self, x, dtype=jnp.float64, weights="expected"):
+        """Concatenated Fisher roots of every term at the draw ``x``, in ``dtype``.
+
+        With ``weights="irls"`` each term gives its reweighted root
+        (:meth:`AbstractTerm.irls_root`) instead of the expected-information one.
+        """
         model = self.model_at(x)
-        parts = [
-            jnp.ravel(term.fisher_root(model)).astype(dtype) for term in self.terms
-        ]
+        if weights == "expected":
+            roots = [term.fisher_root(model) for term in self.terms]
+        elif weights == "irls":
+            roots = [term.irls_root(model) for term in self.terms]
+        else:
+            raise ValueError(f"weights must be 'expected' or 'irls', got {weights!r}")
+        parts = [jnp.ravel(root).astype(dtype) for root in roots]
         return jnp.concatenate(parts) if parts else jnp.zeros((0,), dtype)
 
     def _root_length(self, model):

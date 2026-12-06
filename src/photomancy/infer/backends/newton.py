@@ -52,6 +52,7 @@ STAT_NAMES = (
     "newton_capped",
     "newton_bad_curvature",
     "newton_n_expand",
+    "newton_eta",
 )
 """The names ``newton_cg`` records per step in ``StageTrace.metrics``."""
 
@@ -79,6 +80,9 @@ class NewtonState(NamedTuple):
             non-positive curvature.
         n_expand: Doublings of the accepted step (objective evaluations beyond the
             trials; they are counted in ``n_trial`` too).
+        eta: Relative CG tolerance of the last step (NaN before the first step).
+        prev_grad: Gradient norm of the last step, the reference of the adaptive
+            forcing (NaN before the first step).
     """
 
     damping: jax.Array
@@ -94,6 +98,8 @@ class NewtonState(NamedTuple):
     capped: jax.Array
     bad_curvature: jax.Array
     n_expand: jax.Array
+    eta: jax.Array
+    prev_grad: jax.Array
 
 
 def _stats(state):
@@ -111,6 +117,7 @@ def _stats(state):
         "newton_capped": state.capped,
         "newton_bad_curvature": state.bad_curvature,
         "newton_n_expand": state.n_expand,
+        "newton_eta": state.eta,
     }
 
 
@@ -152,6 +159,28 @@ def _cg(matvec, rhs, rel_tol, max_iter):
     return d, k, relative, (k >= max_iter) & (relative > rel_tol), bad
 
 
+_GOLDEN = 0.5 * (1.0 + 5.0**0.5)
+_WALKER_GAMMA = 0.9
+
+
+def _walker_forcing(state, gnorm, eta_min, eta_max):
+    """Eisenstat-Walker choice 2 for the step after ``state``.
+
+    ``gamma (|g| / |g_prev|)^phi``, kept at least ``gamma eta_prev^phi`` when that is
+    above 0.1, clipped to ``[eta_min, eta_max]``. The first step, and a step after a
+    rejected one (the point did not move), use the last tolerance (``eta_max`` at
+    first).
+    """
+    first = jnp.isnan(state.prev_grad)
+    previous = jnp.where(jnp.isnan(state.eta), eta_max, state.eta)
+    ratio = gnorm / jnp.where(state.prev_grad > 0.0, state.prev_grad, 1.0)
+    walker = _WALKER_GAMMA * ratio**_GOLDEN
+    floor = _WALKER_GAMMA * previous**_GOLDEN
+    walker = jnp.where(floor > 0.1, jnp.maximum(walker, floor), walker)
+    moved = (state.accepted > 0.0) & ~first
+    return jnp.clip(jnp.where(moved, walker, previous), eta_min, eta_max)
+
+
 def newton_cg(
     *,
     tol=0.05,
@@ -164,6 +193,10 @@ def newton_cg(
     grow=10.0,
     max_expand=8,
     expand_above=1.25,
+    curvature="expected",
+    forcing="fixed",
+    eta_converge=0.01,
+    near_stop=10.0,
 ):
     """A Gauss-Newton (Fisher scoring) solver with CG, for ``MAPStage(solver=...)``.
 
@@ -189,20 +222,65 @@ def newton_cg(
             extension off).
         expand_above: Actual over predicted decrease above which an accepted step is
             doubled while the objective keeps falling.
+        curvature: ``"expected"`` (default) weights every residual by the constant
+            expected information of its law; ``"irls"`` weights it by the reweighting
+            of a robust law at the current iterate, held fixed over the step
+            (``min(1, delta / |z|)`` for the Huber law), so outliers stop inflating
+            the curvature and the model predicts the decrease of the robust objective
+            better. The terms must offer an ``irls_root`` (a Gaussian, Huber or
+            Student-t ``ForwardTerm``).
+        forcing: ``"fixed"`` (default) is the relative CG tolerance
+            ``clip(sqrt(|g| / |g_0|), eta_min, eta_max)``. ``"adaptive"`` is the
+            Eisenstat-Walker choice 2, ``0.9 (|g| / |g_prev|)^phi`` with ``phi`` the
+            golden ratio, kept at least ``0.9 eta_prev^phi`` while that exceeds 0.1
+            (so one lucky step cannot loosen the next solves) and clipped to
+            ``[eta_min, eta_max]`` (set ``eta_max`` to 0.1 to 0.5 for it to loosen
+            anything). A step after a rejected one keeps the last tolerance. The
+            stop test is safeguarded in this mode: the tolerance is at most
+            ``eta_converge`` once the last decrement fell under ``near_stop * tol``,
+            and a solve looser than ``eta_converge`` never declares convergence
+            (``0.5 g^T d`` of a CG solve from zero underestimates the decrement, more
+            so the looser it is), so the stage stops only on a solve that was tight.
+        eta_converge: Largest relative CG residual of a solve that may declare
+            convergence in adaptive forcing.
+        near_stop: Multiple of ``tol`` under which the last decrement tightens the
+            adaptive tolerance to ``eta_converge``.
 
     Returns:
         An ``optax.GradientTransformationExtraArgs``. Its ``update`` takes ``value``,
         ``grad``, ``value_fn``, ``root_fn`` and ``prior_fn`` as extra arguments, and
-        carries the attributes ``needs_curvature``, ``stat_names`` and ``stats`` the
-        staged engine reads.
+        carries the attributes ``needs_curvature``, ``curvature_weights``,
+        ``stat_names`` and ``stats`` the staged engine reads.
+
+    Raises:
+        ValueError: ``curvature`` or ``forcing`` is not one of its names.
     """
+    if curvature not in ("expected", "irls"):
+        raise ValueError(f"curvature must be 'expected' or 'irls', got {curvature!r}")
+    if forcing not in ("fixed", "adaptive"):
+        raise ValueError(f"forcing must be 'fixed' or 'adaptive', got {forcing!r}")
+    adaptive = forcing == "adaptive"
 
     def init(params):
         dtype = ravel_pytree(params)[0].dtype
         nan = jnp.full((), jnp.nan, dtype)
         zero = jnp.zeros((), dtype)
         return NewtonState(
-            zero, nan, nan, zero, zero, nan, zero, zero, nan, zero, zero, zero, zero
+            zero,
+            nan,
+            nan,
+            zero,
+            zero,
+            nan,
+            zero,
+            zero,
+            nan,
+            zero,
+            zero,
+            zero,
+            zero,
+            nan,
+            nan,
         )
 
     def update(
@@ -217,6 +295,12 @@ def newton_cg(
         g0 = jnp.where(jnp.isnan(state.grad0), gnorm, state.grad0)
         ratio = gnorm / jnp.where(g0 > 0.0, g0, 1.0)
         eta = jnp.clip(jnp.sqrt(ratio), eta_min, eta_max)
+        if adaptive:
+            eta = _walker_forcing(state, gnorm, eta_min, eta_max)
+            # near the stop test a loose solve could report a decrement under tol
+            # that the exact solve would not: the tolerance tightens first
+            close = state.decrement < near_stop * tol
+            eta = jnp.where(close, jnp.minimum(eta, eta_converge), eta)
 
         def root_flat(v):
             return root_fn(unravel(v))
@@ -246,6 +330,8 @@ def newton_cg(
             # a truncated solve (guard or non-positive curvature) underestimates the
             # decrement, so it never declares convergence; the damping then rises
             done = (lam == 0.0) & (dec_new < tol) & ~capped & ~bad
+            if adaptive:
+                done = done & (rel <= eta_converge)
             f_new = jax.lax.cond(
                 done,
                 lambda: f0,
@@ -358,11 +444,14 @@ def newton_cg(
             capped=jnp.asarray(cap, dtype),
             bad_curvature=jnp.asarray(bad_any, dtype),
             n_expand=n_extra.astype(dtype),
+            eta=jnp.asarray(eta, dtype),
+            prev_grad=gnorm,
         )
         step = jnp.where(acc, d, jnp.zeros_like(d))
         return unravel(step), new_state
 
     update.needs_curvature = True
+    update.curvature_weights = curvature
     update.stat_names = STAT_NAMES
     update.stats = _stats
     return optax.GradientTransformationExtraArgs(init, update)
