@@ -836,7 +836,6 @@ def map_fit(
     metrics=None,
     callback=None,
     callback_every=1,
-    _guard_final_zoom=False,
 ):
     """Run a staged MAP fit of ``logdensity`` over the PyTree ``init``.
 
@@ -911,8 +910,6 @@ def map_fit(
             ``step -> bool`` on the global step index (for example a set's
             ``__contains__``), so a fit can report at stage boundaries without a
             copy of the parameters every step.
-        _guard_final_zoom: Retain the pre-step point if the final zoom line search
-            increases the objective. Used by the default unscaled MAP stage.
 
     A callback that reads ``StepRecord.aux`` (the per-term predictions) declares it by
     setting ``callback.needs_aux = True``, as a solver's ``update`` declares
@@ -1333,8 +1330,9 @@ def map_fit(
         solver_state = None
         if stage.solver is not None:
             free = tuple(stage.groups)
-            # Keep the previous point when a rising terminal step can be undone.
-            keep_previous = stage.early_stopping is not None or _guard_final_zoom
+            # a stage with a rule keeps the pre-step point, so a step taken by a
+            # line search that failed can be undone when the stage ends on it
+            keep_previous = stage.early_stopping is not None
             solver_step = functools.partial(
                 get_solver_step,
                 stage.solver,
@@ -1375,7 +1373,7 @@ def map_fit(
                 dyn, solver_state, bufs, count, aux, moved = solver_step(with_aux)(
                     static_args, dyn, solver_state, bufs, count
                 )
-                if keep_previous:
+                if stopping is not None:
                     moved, rose, previous = moved
             n_run = j + 1
             if pre is not None:
@@ -1399,11 +1397,11 @@ def map_fit(
             stalled = False
             if stopping is not None and solver_state is not None:
                 stalled = _line_search_stalled(solver_state)
-            final_zoom = _guard_final_zoom and n_run == stage.n_steps
-            if solver_state is not None and (stopping is not None or final_zoom):
                 if bool(rose):
-                    # A failed zoom can return an uphill trial. The unscaled
-                    # default keeps earlier trials so later steps can recover.
+                    # The step the search applied went uphill (a failed search, or
+                    # an accepted step under the approximate decrease condition): the
+                    # stage returns the point before it and ends, as for a failed
+                    # search, since the solver's memory now holds that step.
                     full = list(dyn)
                     for g, group in zip(free, previous, strict=True):
                         for k, v in zip(members[g], group, strict=True):
@@ -1746,8 +1744,7 @@ class MAP(AbstractBackend):
     with a term that lacks expected information runs unscaled, as does one with
     ``scale=False``. A float32 forward owner also runs unscaled, with a warning
     naming the leaf and the reason recorded in ``info.scale_fallback_reason``.
-    The unscaled stage runs all ``n_steps`` and retains the preceding iterate
-    if the final line search raises the loss. It cannot certify convergence, so it
+    The unscaled stage runs all ``n_steps`` and cannot certify convergence, so it
     raises at its cap unless ``require_converged=False``; the remedies are a Fisher
     root on every term, a float64 forward, or ``require_converged=False``.
     Explicit ``stages`` are never rescaled: their transforms are written in the
@@ -1920,7 +1917,6 @@ class MAP(AbstractBackend):
             metrics=self.metrics,
             callback=callback,
             callback_every=every,
-            _guard_final_zoom=self.stages is None and stages[0].early_stopping is None,
         )
 
     def _finish_default(self, fit, labels, stage, result):

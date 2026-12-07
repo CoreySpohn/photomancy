@@ -1355,8 +1355,7 @@ def test_static_light_beyond_the_speckle_field_is_scored_only_under_the_option()
 def test_map_fits_flux_scale_with_a_narrow_instrument(monkeypatch):
     """A noise-free image fixes the linear flux scale at one in both instruments.
 
-    The narrow instrument rounds the parameter at the forward boundary. A final
-    uphill line-search trial must leave the preceding estimate in place. The
+    The narrow instrument rounds the parameter at the forward boundary. The
     spike bound is two float32 spacings at the unit injected scale.
     """
     model, exposure = _setup("constant")
