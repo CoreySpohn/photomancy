@@ -425,7 +425,12 @@ With the default `MAPStage(unverified="reject", ...)`, a solver's line search
 sees infinite loss outside the range. The stage checks the proposed update and
 halves it up to eight times. If it still fails, the iterate stays in place.
 `trace.metrics["rejected_trials"]` counts stage halvings per step. At a host
-checkpoint a blocked stage calls `relinearize(model)` at its current iterate.
+checkpoint a blocked stage calls `relinearize(model)` at its current iterate,
+but only when the words of the refused trials carry `OUT_OF_LINEAR_RANGE` and
+no other bit (with `unverified="allow"`, where exact scores stand in for the
+range bit, no bit at all). A refused trial with any other bit, such as
+`NONFINITE` from a NaN field, is broken rather than far from the expansion: the
+stage ends `"failed"` without a rebuild.
 Return a new term containing both the rebuilt forward and its derived products.
 Implement `check_stamps()` to raise `hwoutils.provenance.StampMismatchError`
 if a product belongs to a different expansion. The stage restarts its optimizer

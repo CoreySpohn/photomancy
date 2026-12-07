@@ -115,7 +115,8 @@ class _Tangent(AbstractTerm):
     def __call__(self, model, *, unverified="reject"):
         score = self._score(self.predict(model))
         if unverified == "allow":
-            return score
+            # A NaN field gives a NaN score whatever the policy.
+            return jnp.where(self.trial_status(model) & NONFINITE, jnp.nan, score)
         return jnp.where(self.trial_status(model) == 0, score, -jnp.inf)
 
     def draw(self, key, model):
@@ -265,20 +266,60 @@ def test_boundary_without_rebuild(required):
     assert trace.relinearizations == 0 and trace.metrics["rejected_trials"][-1] > 0
 
 
+@pytest.mark.parametrize("solver", [None, "newton"])
 @pytest.mark.parametrize("unverified", ["reject", "allow"])
 @fit_precision
-def test_a_nonfinite_word_fails_without_a_rebuild(unverified):
+def test_a_nonfinite_word_fails_without_a_rebuild(unverified, solver):
     """A NaN field beyond the radius is broken, not out of range.
 
     Fails if the stage rebuilds on any nonzero word (a NaN field then spends the
-    rebuild budget) or, checking exact scores, admits a trial whose word is
-    NONFINITE.
+    rebuild budget), if, checking exact scores, it admits a trial whose word is
+    NONFINITE, or if a solver whose own search refuses the NaN trial and stalls
+    loses the word.
     """
+    if solver is not None:
+        solver = newton_cg(tol=1e-12, max_tries=1)
     with pytest.raises(UnconvergedStageError, match="failed") as error:
-        _run(_fit(word=NONFINITE), _stage(unverified=unverified))
+        _run(_fit(word=NONFINITE), _stage(unverified=unverified, solver=solver))
     trace = error.value.trace
     assert trace.exit == "failed" and trace.relinearizations == 0
-    assert trace.metrics["rejected_trials"][-1] > 0
+    if solver is None:
+        assert trace.metrics["rejected_trials"][-1] > 0
+
+
+class _SplitWord(_Tangent):
+    """NONFINITE left of zero, the tangent's own word elsewhere."""
+
+    def trial_status(self, model):
+        word = super().trial_status(model)
+        return jnp.where(model.x[0] < 0, jnp.int32(NONFINITE), word)
+
+
+@fit_precision
+def test_a_nonfinite_retained_point_is_not_rebuilt():
+    """A stage held at a NaN point is failed, even when its trials were in range.
+
+    Fails if the infinite loss at a retained point with a NONFINITE word is read
+    as the range sentinel, so the stage rebuilds there.
+    """
+    held = _fit(hook=True).terms[0]
+    term = _SplitWord(**{f.name: getattr(held, f.name) for f in fields(held)})
+    fit = Fit(_Model(jnp.zeros(3)), {"x": Normal(jnp.zeros(3), jnp.ones(3))}, (term,))
+    stage = MAPStage(
+        1,
+        ("x",),
+        closed_form=lambda params, aux: {"x": jnp.array([0.1, 0.0, 0.0])},
+        require_converged=False,
+    )
+    with pytest.raises(UnconvergedStageError, match="failed") as error:
+        map_fit(
+            fit,
+            {"x": jnp.array([-0.1, 0.0, 0.0])},
+            {"x": "x"},
+            {"x": optax.sgd(0.1)},
+            (stage,),
+        )
+    assert error.value.trace.relinearizations == 0
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
@@ -549,6 +590,29 @@ def test_an_overflowing_tangent_at_the_boundary_still_rebuilds():
     result = map_fit(fit, start, {"x": "x"}, {"x": optax.sgd(0.1)}, (stage,))
     trace = result.stages[0]
     assert trace.relinearizations == 1 and trace.converged
+
+
+@fit_precision
+def test_an_exact_term_ignores_the_range_policy():
+    """A term without a trial word takes ``unverified`` and ignores it.
+
+    Fails if ``predict_and_value`` forwards ``"allow"`` to a term that has no
+    such keyword, or if ``ForwardTerm`` refuses it.
+    """
+
+    class _Exact(AbstractTerm):
+        reads = ()
+
+        def __call__(self, model):
+            return -jnp.sum(model.x**2)
+
+        def draw(self, key, model):
+            raise NotImplementedError
+
+    model = _Model(jnp.ones(3))
+    for term in (_Exact(), _exact_fit().terms[0]):
+        allowed = term.predict_and_value(model, unverified="allow")
+        assert allowed[1] == term.predict_and_value(model)[1]
 
 
 def _exact_fit():

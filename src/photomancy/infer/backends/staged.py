@@ -1548,14 +1548,19 @@ def _run_stages(
                 else:
                     raise TypeError("a solver that needs curvature takes a Fit density")
             enforce_range = validity and ld.unverified == "reject"
-            if enforce_range:
+            if validity:
                 # Zoom may return an earlier safe point, and Newton may return a
-                # zero update. Keep the range failures seen inside their searches.
+                # zero update. Keep the words of the trials seen inside their
+                # searches: every bit when the stage enforces the range, the bits
+                # other than the range bit when exact scores replace it.
                 outside = jax.new_ref(jnp.int32(0))
 
             def value_fn(f):
-                if enforce_range:
-                    outside[...] |= ld._status(rebuild(with_free(f)))
+                if validity:
+                    word = ld._status(rebuild(with_free(f)))
+                    if not enforce_range:
+                        word = word & ~OUT_OF_LINEAR_RANGE
+                    outside[...] |= word
                 return objective(f)[0]
 
             update, state = solver.update(
@@ -1581,22 +1586,21 @@ def _run_stages(
                 boundary |= flag
                 refused |= word
                 update = jax.tree.map(lambda d: jnp.where(boundary, 0, d), update)
-                if enforce_range:
-                    zoom = _zoom_state(state)
-                    if zoom is not None:
-                        stalled = _zoom_stalled(zoom)
-                    else:
-                        # Other searches can signal a stall with a zero update.
-                        stalled = jnp.all(
-                            jnp.stack(
-                                [jnp.all(d == 0) for d in jax.tree.leaves(update)]
-                            )
-                        )
-                    searched = stalled & (
-                        (outside[...] != 0) | (stats["rejected_trials"] > 0)
+                zoom = _zoom_state(state)
+                if zoom is not None:
+                    stalled = _zoom_stalled(zoom)
+                else:
+                    # Other searches can signal a stall with a zero update.
+                    stalled = jnp.all(
+                        jnp.stack([jnp.all(d == 0) for d in jax.tree.leaves(update)])
                     )
-                    boundary |= searched
-                    refused |= jnp.where(searched, outside[...], 0)
+                # Checking exact scores, only a broken trial ends a stalled search.
+                blocked = outside[...] != 0
+                if enforce_range:
+                    blocked |= stats["rejected_trials"] > 0
+                searched = stalled & blocked
+                boundary |= searched
+                refused |= jnp.where(searched, outside[...], 0)
             new_arrays = with_free(optax.apply_updates(fit, update))
             if grad_scale is not None:
                 record["grad_norm"] = _scaled_norm(grads, grad_scale, jnp.multiply)
@@ -1877,12 +1881,19 @@ def _run_stages(
                         STOP_MIN_DELTA, STOP_REL_DELTA * abs(best_seen) / per_nat
                     )
                     regressed = excess > tolerance
+            broken_point = False
             if at_boundary and not allow and np.isposinf(final):
                 # An unavailable bound rejects even the expansion point. The
                 # infinite objective is the range sentinel at this return, not a
-                # numerical failure.
-                if int(stage_density._status(rebuild(dyn))) != 0:
-                    failed = failed_in_steps or bool(np.any(np.isnan(host["loss"])))
+                # numerical failure, unless the word there has another bit.
+                word = int(stage_density._status(rebuild(dyn)))
+                broken_point = bool(word & ~OUT_OF_LINEAR_RANGE)
+                if word != 0:
+                    failed = (
+                        failed_in_steps
+                        or broken_point
+                        or bool(np.any(np.isnan(host["loss"])))
+                    )
             if failed:
                 stage_exit = "failed"
             elif at_boundary:
@@ -1905,7 +1916,7 @@ def _run_stages(
                 if regressed and (stage_exit != "converged" or excess > MAX_DECREMENT):
                     stage_exit = "regressed"
             exact_value, exact_grad_norm = None, nan
-            relinearize = at_boundary and not failed_in_steps
+            relinearize = at_boundary and not failed_in_steps and not broken_point
             if validity and stage_exit == "converged":
                 # The stationary point of a linear model is not the exact one: the
                 # stage converges only where the exact objective passes the same

@@ -171,11 +171,12 @@ class ForwardTerm(AbstractTerm):
         """
         return self.forward(model)
 
-    def predict_and_value(self, model):
+    def predict_and_value(self, model, *, unverified="reject"):
         """Return the forward's output at ``model`` and its log likelihood, one render.
 
         Args:
             model: The model at one draw, every leaf an array.
+            unverified: Ignored: the forward is exact, with no linear range.
 
         Returns:
             ``(prediction, value)``, with ``value`` equal to ``self(model)``.

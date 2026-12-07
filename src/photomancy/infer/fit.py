@@ -262,7 +262,7 @@ class AbstractTerm(eqx.Module):
             prediction = self.predict(model)
         except NotImplementedError:
             prediction = None
-        if unverified == "allow":
+        if unverified == "allow" and self.has_trial_status:
             return prediction, self(model, unverified="allow")
         return prediction, self(model)
 
