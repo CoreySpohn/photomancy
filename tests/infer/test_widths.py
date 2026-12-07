@@ -488,7 +488,7 @@ class _ReferenceOnlyRoot(AbstractTerm):
     def draw(self, key, model):
         raise NotImplementedError
 
-    def fisher_root(self, model, curvature="expected"):
+    def fisher_root(self, model, curvature="fisher"):
         if model.a.label != "original":
             raise NotImplementedError("no Fisher root for the updated response")
         return jnp.atleast_1d(model.a.fields["value"])

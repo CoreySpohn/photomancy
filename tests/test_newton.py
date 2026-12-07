@@ -536,9 +536,10 @@ def test_adaptive_forcing_cannot_declare_convergence_on_a_loose_solve(seed):
 
 
 def test_newton_cg_refuses_an_unknown_curvature_or_forcing():
-    """Fails if a misspelled option is accepted silently."""
-    with pytest.raises(ValueError, match="curvature"):
-        newton_cg(curvature="exact")
+    """Fails if a misspelled option or the retired name "expected" is accepted."""
+    for curvature in ("exact", "expected"):
+        with pytest.raises(ValueError, match="curvature"):
+            newton_cg(curvature=curvature)
     with pytest.raises(ValueError, match="forcing"):
         newton_cg(forcing="eisenstat")
 

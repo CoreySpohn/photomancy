@@ -220,7 +220,7 @@ class ForwardTerm(AbstractTerm):
             self.likelihood, "twice_differentiable", True
         )
 
-    def fisher_root(self, model, curvature="expected"):
+    def fisher_root(self, model, curvature="fisher"):
         """Return the likelihood's Fisher root of the forward model's output.
 
         Available when the likelihood is a :class:`MaskedLogLikelihood` (the Gaussian
@@ -230,7 +230,7 @@ class ForwardTerm(AbstractTerm):
 
         Args:
             model: The model at one draw, every leaf an array.
-            curvature: ``"expected"`` or ``"irls"``.
+            curvature: ``"fisher"`` or ``"irls"``.
 
         Returns:
             The likelihood's flat Fisher root of the forward output.

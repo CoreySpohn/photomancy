@@ -1493,7 +1493,7 @@ class ImageTerm(_Sources, AbstractTerm):
                     return f"the exposure plan must be fixed ({path})"
         return None
 
-    def information_action(self, model_at, point, curvature="expected"):
+    def information_action(self, model_at, point, curvature="fisher"):
         """Pull the detector information at a fixed rate image back to fit coordinates.
 
         Args:
@@ -1508,7 +1508,7 @@ class ImageTerm(_Sources, AbstractTerm):
             NotImplementedError: If the requested curvature is unavailable.
         """
         check_curvature(curvature)
-        if curvature != "expected":
+        if curvature != "fisher":
             raise NotImplementedError(f"the detector has no {curvature!r} information")
 
         def render(coords):
@@ -1542,7 +1542,7 @@ class ImageTerm(_Sources, AbstractTerm):
 
         return action
 
-    def fisher_root(self, model, curvature="expected") -> jax.Array:
+    def fisher_root(self, model, curvature="fisher") -> jax.Array:
         """Apply the fixed-base detector factor to the current total rate image.
 
         Args:
@@ -1556,7 +1556,7 @@ class ImageTerm(_Sources, AbstractTerm):
             NotImplementedError: If the requested factor is unavailable.
         """
         check_curvature(curvature)
-        if curvature != "expected":
+        if curvature != "fisher":
             raise NotImplementedError(
                 f"the detector has no {curvature!r} curvature root"
             )

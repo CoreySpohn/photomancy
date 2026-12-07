@@ -142,7 +142,7 @@ class _Tangent(AbstractTerm):
             self.factor_stamp, self.remainder.center, labels=("center",), what="factor"
         )
 
-    def fisher_root(self, model, curvature="expected"):
+    def fisher_root(self, model, curvature="fisher"):
         return self.predict(model)
 
 

@@ -193,7 +193,7 @@ def newton_cg(
     grow=10.0,
     max_expand=8,
     expand_above=1.25,
-    curvature="expected",
+    curvature="fisher",
     forcing="fixed",
     eta_converge=0.01,
     near_stop=10.0,
@@ -227,7 +227,7 @@ def newton_cg(
             extension off).
         expand_above: Actual over predicted decrease above which an accepted step is
             doubled while the objective keeps falling.
-        curvature: ``"expected"`` (default) weights every residual by the constant
+        curvature: ``"fisher"`` (default) weights every residual by the constant
             expected information of its law; ``"irls"`` weights it by the reweighting
             of a robust law at the current iterate, held fixed over the step
             (``min(1, delta / |z|)`` for the Huber law), so outliers stop inflating

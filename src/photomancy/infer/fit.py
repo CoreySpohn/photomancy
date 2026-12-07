@@ -463,7 +463,7 @@ class AbstractTerm(eqx.Module):
             return str(err)
         return None
 
-    def information_action(self, model_at, point, curvature="expected"):
+    def information_action(self, model_at, point, curvature="fisher"):
         """Build the likelihood information product at a fixed point.
 
         Args:
@@ -474,14 +474,14 @@ class AbstractTerm(eqx.Module):
         Returns:
             A linear function from parameter tangents to cotangents.
         """
-        kwargs = {} if curvature == "expected" else {"curvature": curvature}
+        kwargs = {} if curvature == "fisher" else {"curvature": curvature}
         _, push = jax.linearize(
             lambda p: self.fisher_root(model_at(p), **kwargs), point
         )
         pull = jax.linear_transpose(push, point)
         return lambda v: pull(push(v))[0]
 
-    def fisher_root(self, model, curvature="expected") -> jax.Array:
+    def fisher_root(self, model, curvature="fisher") -> jax.Array:
         """Return a flat vector ``r(model)`` whose Jacobian gives the information.
 
         With ``J = d r / d theta`` for any parameters ``theta`` of the model, ``J^T J``
@@ -499,7 +499,7 @@ class AbstractTerm(eqx.Module):
 
         Args:
             model: The model at one draw, every leaf an array.
-            curvature: ``"expected"`` or ``"irls"``.
+            curvature: ``"fisher"`` or ``"irls"``.
 
         Returns:
             Flat vector ``r(model)`` of the term, with zero at masked entries.
@@ -1853,7 +1853,7 @@ class Fit(eqx.Module):
 
         try:
             if needs_root:
-                kwargs = {} if curvature == "expected" else {"curvature": curvature}
+                kwargs = {} if curvature == "fisher" else {"curvature": curvature}
                 eqx.filter_eval_shape(term.fisher_root, self.model, **kwargs)
             else:
                 jax.eval_shape(apply, self._schema)
@@ -1868,7 +1868,7 @@ class Fit(eqx.Module):
         return capability, None
 
     def check_stage(
-        self, kind, name="", *, needs_root=False, curvature="expected"
+        self, kind, name="", *, needs_root=False, curvature="fisher"
     ) -> None:
         """Check a bound stage before tracing the objective.
 
@@ -1897,7 +1897,7 @@ class Fit(eqx.Module):
             if kind == "fisher":
                 reason = term.information_unavailable(self.model, paths)
                 capability = "expected information"
-                if reason is None and (needs_root or curvature != "expected"):
+                if reason is None and (needs_root or curvature != "fisher"):
                     capability, reason = self._solver_capability(
                         term, curvature, needs_root
                     )
@@ -1910,7 +1910,7 @@ class Fit(eqx.Module):
                     f"for {kind!r} stage {name!r}: {reason}"
                 )
 
-    def _information_action(self, model_at, point, curvature="expected"):
+    def _information_action(self, model_at, point, curvature="fisher"):
         actions = tuple(
             term.information_action(model_at, point, curvature) for term in self.terms
         )
@@ -1923,7 +1923,7 @@ class Fit(eqx.Module):
 
         return product
 
-    def _root_vector(self, x, dtype=jnp.float64, curvature="expected"):
+    def _root_vector(self, x, dtype=jnp.float64, curvature="fisher"):
         """Concatenated Fisher roots of every term at the draw ``x``, in ``dtype``.
 
         With ``curvature="irls"`` each term gives its reweighted root
@@ -1931,7 +1931,7 @@ class Fit(eqx.Module):
         """
         check_curvature(curvature)
         model = self.model_at(x)
-        kwargs = {} if curvature == "expected" else {"curvature": curvature}
+        kwargs = {} if curvature == "fisher" else {"curvature": curvature}
         roots = [term.fisher_root(model, **kwargs) for term in self.terms]
         parts = [jnp.ravel(root).astype(dtype) for root in roots]
         return jnp.concatenate(parts) if parts else jnp.zeros((0,), dtype)

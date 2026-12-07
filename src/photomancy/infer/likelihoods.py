@@ -311,10 +311,10 @@ class MaskedLogLikelihood(_FixedNoiseLikelihood):
         data, sigma = self._like(self.data), self._like(self.sigma)
         return jnp.where(self.mask, (data - predicted) / sigma, jnp.nan)
 
-    def fisher_root(self, predicted, curvature="expected"):
+    def fisher_root(self, predicted, curvature="fisher"):
         """Return the flat vector whose Jacobian gives the curvature of the likelihood.
 
-        With ``curvature="expected"`` the scale ``sigma`` is fixed, so the information
+        With ``curvature="fisher"`` the scale ``sigma`` is fixed, so the information
         of the prediction is ``c / sigma**2`` per used element, with ``c`` the
         expected squared score of the kernel under its own density: 1 for the Gaussian
         and the Laplace density, ``(nu + 1) / (nu + 3)`` for the Student-t, and the
@@ -335,7 +335,7 @@ class MaskedLogLikelihood(_FixedNoiseLikelihood):
 
         Args:
             predicted: Model prediction, broadcastable to ``data``.
-            curvature: ``"expected"`` or ``"irls"``.
+            curvature: ``"fisher"`` or ``"irls"``.
 
         Returns:
             Flat root, shape ``(data.size,)``, zero at excluded elements.
@@ -348,7 +348,7 @@ class MaskedLogLikelihood(_FixedNoiseLikelihood):
         check_curvature(curvature)
         predicted = jnp.broadcast_to(self._like(predicted), self.data.shape)
         sigma = self._like(self.sigma)
-        if curvature == "expected":
+        if curvature == "fisher":
             scale = math.sqrt(_information_constant(self.kind, self.shape_param))
             return jnp.ravel(jnp.where(self.mask, scale * predicted / sigma, 0.0))
         data = self._like(self.data)

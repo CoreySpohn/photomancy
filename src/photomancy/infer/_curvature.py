@@ -1,10 +1,10 @@
 """The curvature names shared by the solver, the likelihoods and the terms."""
 
-CURVATURES = ("expected", "irls")
+CURVATURES = ("fisher", "irls")
 
 
 def check_curvature(curvature):
-    """Raise for a curvature name that is not ``"expected"`` or ``"irls"``.
+    """Raise for a curvature name that is not ``"fisher"`` or ``"irls"``.
 
     Args:
         curvature: The name to check.
@@ -13,4 +13,4 @@ def check_curvature(curvature):
         ValueError: ``curvature`` is not one of the names.
     """
     if curvature not in CURVATURES:
-        raise ValueError(f"curvature must be 'expected' or 'irls', got {curvature!r}")
+        raise ValueError(f"curvature must be 'fisher' or 'irls', got {curvature!r}")

@@ -130,7 +130,7 @@ class _Joint(AbstractTerm):
     def draw(self, key, model):
         raise NotImplementedError
 
-    def information_action(self, model_at, point, curvature="expected"):
+    def information_action(self, model_at, point, curvature="fisher"):
         # The link is nonlinear in the rate used below. Curvatures differ off mode.
         rate, push = jax.linearize(lambda p: 1.0 + jnp.exp(model_at(p).x), point)
         pull = jax.linear_transpose(push, point)
@@ -141,7 +141,7 @@ class _Unavailable(_Joint):
     def information_unavailable(self, model, free_paths):
         return "this score only supplies observed curvature"
 
-    def information_action(self, model_at, point, curvature="expected"):
+    def information_action(self, model_at, point, curvature="fisher"):
         raise AssertionError("observed stage requested expected curvature")
 
 
@@ -266,8 +266,8 @@ def test_irls_weighting_cannot_replace_expected_stage_curvature():
 
 
 class _ExpectedOnly(_Joint):
-    def information_action(self, model_at, point, curvature="expected"):
-        if curvature != "expected":
+    def information_action(self, model_at, point, curvature="fisher"):
+        if curvature != "fisher":
             raise NotImplementedError("no IRLS product")
         return super().information_action(model_at, point, curvature)
 
@@ -277,7 +277,7 @@ def test_stage_checks_solver_capability_before_running(needs_root):
     """Reject unsupported solver inputs wherever the stage first receives a fit."""
     term = _ExpectedOnly()
     fit = Fit(_Model(jnp.array(0.0)), {"x": Normal(0.0, 2.0)}, (term,))
-    solver = newton_cg(curvature="expected" if needs_root else "irls")
+    solver = newton_cg(curvature="fisher" if needs_root else "irls")
     solver.update.takes_product = not needs_root
     missing = "root" if needs_root else "IRLS"
     with pytest.raises(NotImplementedError, match=rf"_ExpectedOnly.*{missing}.*camera"):
@@ -405,7 +405,7 @@ class _BetaResponse(AbstractTerm):
 
     reads = ()
 
-    def fisher_root(self, model, curvature="expected"):
+    def fisher_root(self, model, curvature="fisher"):
         return jnp.atleast_1d(jax.scipy.special.betainc(model.a, 2.0, model.x))
 
     def __call__(self, model):

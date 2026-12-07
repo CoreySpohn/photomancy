@@ -385,7 +385,7 @@ class MAPStage(eqx.Module):
             self.name,
             needs_root=getattr(update, "needs_curvature", False)
             and not getattr(update, "takes_product", False),
-            curvature=getattr(update, "curvature", "expected"),
+            curvature=getattr(update, "curvature", "fisher"),
         )
 
     def __check_init__(self):
@@ -1477,7 +1477,7 @@ def _run_stages(
                             x, _ = ld._coordinates(rebuilt(f))
                             return ld.fit.model_at(x)
 
-                        weighting = getattr(solver.update, "curvature", "expected")
+                        weighting = getattr(solver.update, "curvature", "fisher")
                         likelihood = ld.fit._information_action(
                             model_at, fit, weighting
                         )
@@ -1496,7 +1496,7 @@ def _run_stages(
                     and hasattr(ld, "fisher_root")
                     and hasattr(ld, "real_log_prior")
                 ):
-                    weighting = getattr(solver.update, "curvature", "expected")
+                    weighting = getattr(solver.update, "curvature", "fisher")
                     extra = dict(
                         root_fn=lambda f: (
                             jnp.sqrt(scale)
@@ -2051,7 +2051,7 @@ class _RealLogProb(eqx.Module):
             return self.fit.log_density(u)
         return self.fit.real_log_prob(u)
 
-    def fisher_root(self, u, curvature="expected"):
+    def fisher_root(self, u, curvature="fisher"):
         """The concatenated Fisher roots of the terms at ``u`` (float64).
 
         Its Jacobian ``J`` gives the expected information ``J^T J`` of the likelihood
@@ -2059,7 +2059,7 @@ class _RealLogProb(eqx.Module):
 
         Args:
             u: Unconstrained entry dict of one draw.
-            curvature: ``"expected"`` for the expected information, ``"irls"`` for the
+            curvature: ``"fisher"`` for the expected information, ``"irls"`` for the
                 curvature reweighted at ``u`` by the residuals (see
                 :meth:`photomancy.infer.fit.AbstractTerm.fisher_root`).
 
