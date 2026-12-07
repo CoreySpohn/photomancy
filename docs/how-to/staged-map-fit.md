@@ -428,9 +428,11 @@ halves it up to eight times. If it still fails, the iterate stays in place.
 checkpoint a blocked stage calls `relinearize(model)` at its current iterate,
 but only when the words of the refused trials carry `OUT_OF_LINEAR_RANGE` and
 no other bit (with `unverified="allow"`, where exact scores stand in for the
-range bit, no bit at all). A refused trial with any other bit, such as
-`NONFINITE` from a NaN field, is broken rather than far from the expansion: the
-stage ends `"failed"` without a rebuild.
+linear bits `OUT_OF_LINEAR_RANGE` and `NO_LINEAR_BOUND`, no other bit at all). A
+refused trial with any other bit, such as `NONFINITE` from a NaN field, is broken
+rather than far from the expansion, and `NO_LINEAR_BOUND` (a linear model with no
+remainder bound) is cured by no step and no rebuild: the stage ends `"failed"`
+without a rebuild. `OUT_OF_CALIBRATION_DOMAIN` is never waived in a fit.
 Return a new term containing both the rebuilt forward and its derived products.
 Implement `check_stamps()` to raise `hwoutils.provenance.StampMismatchError`
 if a product belongs to a different expansion. The stage restarts its optimizer

@@ -37,7 +37,7 @@ from hwoutils.precision import require_float64
 from photomancy.infer._scale import _map_scale
 from photomancy.infer.backends.base import AbstractBackend, BackendDraws
 from photomancy.infer.backends.newton import _FIRST_ORDER, _capability_of, newton_cg
-from photomancy.infer.fit import OUT_OF_LINEAR_RANGE, STAGE_KINDS, Fit
+from photomancy.infer.fit import LINEAR_BITS, OUT_OF_LINEAR_RANGE, STAGE_KINDS, Fit
 from photomancy.infer.posterior import Posterior
 from photomancy.infer.widths import MAX_DECREMENT
 
@@ -973,9 +973,11 @@ def _check_update(density, params, update, propose, loss, scale, trust):
     ratio of actual to predicted reduction above ``_GROW_RATIO`` when exact scores
     are checked) doubles it, up to one.
 
-    A trial whose word carries any bit but ``OUT_OF_LINEAR_RANGE`` is refused in
-    either mode, and its word is kept: a stage that meets the boundary rebuilds
-    only when the words that blocked it are pure range words.
+    In "allow" mode the exact score stands in for the two linear bits
+    (``OUT_OF_LINEAR_RANGE`` and ``NO_LINEAR_BOUND``); any other bit refuses the
+    trial in either mode, and its word is kept: a stage that meets the boundary
+    rebuilds only when the words that blocked it are pure range words, so
+    ``NO_LINEAR_BOUND`` fails a reject stage without a rebuild.
 
     Returns:
         ``(delta, boundary, record, trust, word)``: the admitted update, whether none
@@ -997,8 +999,8 @@ def _check_update(density, params, update, propose, loss, scale, trust):
         trial = propose(delta)
         word = density._status(trial)
         if allow:
-            # The exact score replaces the range bits, not the other bits.
-            word = word & ~OUT_OF_LINEAR_RANGE
+            # The exact score replaces the linear bits, not the other bits.
+            word = word & ~LINEAR_BITS
             predicted = loss / scale + density(trial)
             actual = exact(trial) - exact_base
             # A predicted gain at the roundoff of the objective has no ratio: the
@@ -1552,14 +1554,14 @@ def _run_stages(
                 # Zoom may return an earlier safe point, and Newton may return a
                 # zero update. Keep the words of the trials seen inside their
                 # searches: every bit when the stage enforces the range, the bits
-                # other than the range bit when exact scores replace it.
+                # other than the linear bits when exact scores replace them.
                 outside = jax.new_ref(jnp.int32(0))
 
             def value_fn(f):
                 if validity:
                     word = ld._status(rebuild(with_free(f)))
                     if not enforce_range:
-                        word = word & ~OUT_OF_LINEAR_RANGE
+                        word = word & ~LINEAR_BITS
                     outside[...] |= word
                 return objective(f)[0]
 

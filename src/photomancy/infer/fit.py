@@ -80,6 +80,11 @@ from photomancy.infer._precision import _as_wide
 # here because the inference package imports no optics library. A staged fit
 # rebuilds a term only on a word carrying this bit alone.
 OUT_OF_LINEAR_RANGE = 1 << 3
+# A linear model with no remainder bound: no step and no rebuild cures it.
+NO_LINEAR_BOUND = 1 << 5
+# The bits an exact-checking stage waives, because its exact check replaces the
+# linear model they describe.
+LINEAR_BITS = OUT_OF_LINEAR_RANGE | NO_LINEAR_BOUND
 
 STAGE_KINDS = ("first_order", "fisher", "irls", "observed")
 """The curvature sources of a fit stage (``MAPStage.kind``)."""

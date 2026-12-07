@@ -33,6 +33,7 @@ from photomancy.infer import (
     MAPStage,
     run,
 )
+from photomancy.infer import fit as fit_module
 from photomancy.infer.backends.newton import newton_cg
 from photomancy.infer.backends.staged import (
     UnconvergedStageError,
@@ -590,6 +591,78 @@ def test_an_overflowing_tangent_at_the_boundary_still_rebuilds():
     result = map_fit(fit, start, {"x": "x"}, {"x": optax.sgd(0.1)}, (stage,))
     trace = result.stages[0]
     assert trace.relinearizations == 1 and trace.converged
+
+
+def test_status_constants_match_optixstuff():
+    """The inference package mirrors the linear bits of the shared status word.
+
+    Fails if a mirrored bit drifts from optixstuff.status. ``NO_LINEAR_BOUND`` is
+    compared with its value in the status convention until optixstuff exports it.
+    """
+    import optixstuff.status as status
+
+    assert fit_module.OUT_OF_LINEAR_RANGE == status.OUT_OF_LINEAR_RANGE
+    assert fit_module.NO_LINEAR_BOUND == getattr(status, "NO_LINEAR_BOUND", 1 << 5)
+    assert fit_module.LINEAR_BITS == (
+        status.OUT_OF_LINEAR_RANGE | fit_module.NO_LINEAR_BOUND
+    )
+    assert not fit_module.LINEAR_BITS & (NONFINITE | OUT_OF_CALIBRATION_DOMAIN)
+
+
+class _Worded(_Tangent):
+    """The tangent with one fixed word at every trial."""
+
+    always: int = eqx.field(static=True, default=0)
+
+    def trial_status(self, model):
+        return jnp.int32(self.always)
+
+
+def _worded_fit(always, *, hook=True):
+    held = _fit(hook=hook).terms[0]
+    term = _Worded(
+        **{f.name: getattr(held, f.name) for f in fields(held)}, always=always
+    )
+    return Fit(
+        _Model(jnp.zeros(3)),
+        {"x": Normal(jnp.array([3 * RADIUS, 0.0, 0.0]), jnp.ones(3))},
+        (term,),
+    )
+
+
+@fit_precision
+def test_no_linear_bound_fails_without_rebuild():
+    """No step and no rebuild cures a linear model without a remainder bound.
+
+    Fails if a reject stage treats ``NO_LINEAR_BOUND`` as a range exit and spends
+    its rebuild budget on it.
+    """
+    no_bound = fit_module.NO_LINEAR_BOUND
+    with pytest.raises(UnconvergedStageError, match="failed") as error:
+        _run(_worded_fit(no_bound), _stage())
+    trace = error.value.trace
+    assert trace.exit == "failed" and trace.relinearizations == 0
+
+
+@fit_precision
+def test_allow_waives_only_linear_bits():
+    """An exact-checking stage waives the two linear bits and nothing else.
+
+    Fails if an allow stage refuses a ``NO_LINEAR_BOUND`` trial its exact check
+    covers (it must reach the same point as on a word-0 term), or waives
+    ``OUT_OF_CALIBRATION_DOMAIN``.
+    """
+    stage = _stage(unverified="allow", require_converged=False)
+    clean = _run(_worded_fit(0, hook=False), stage)
+    waived = _run(_worded_fit(fit_module.NO_LINEAR_BOUND, hook=False), stage)
+    np.testing.assert_array_equal(waived.params["x"], clean.params["x"])
+    assert waived.stages[0].exit == clean.stages[0].exit
+    word = fit_module.NO_LINEAR_BOUND | OUT_OF_CALIBRATION_DOMAIN
+    with pytest.raises(UnconvergedStageError, match="failed") as error:
+        _run(_worded_fit(word, hook=False), stage)
+    trace = error.value.trace
+    assert trace.relinearizations == 0
+    assert np.all(trace.metrics["rejected_trials"] > 0)
 
 
 @fit_precision
