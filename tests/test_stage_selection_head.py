@@ -292,7 +292,10 @@ class _ScoreOnlyGaussian(GaussianDetector):
     has_factor: ClassVar[bool] = False
 
 
-@pytest.mark.medium(reason="compiles two image optimizers and their curvature checks")
+@pytest.mark.slow(
+    reason="two image Newton optimizers end to end, compile-bound at 11 s locally "
+    "and 26 to 43 s on the runner; the quick tier guards the parts separately"
+)
 @vv.case("scene-fits", "code-verification", basis="equivalence")
 def test_image_stages_agree_in_information_widths(request):
     """Compare two MAP stages on the same noisy crop of a Gaussian image.
@@ -300,6 +303,16 @@ def test_image_stages_agree_in_information_widths(request):
     The decrement limit gives a radius of sqrt(2 * tol) posterior widths.
     Measure separation in the full observed information at the fitted mode.
     Each stage must also satisfy its own undamped decrement and move over a width.
+
+    Fails if the image head's expected-information route (a detector with a Fisher
+    root) and its observed route (a score-only detector, Hessian products) drive
+    the fit to different modes, or either stage stops short of its own decrement.
+    The quick tier holds the parts: the stage agreement of the two curvature kinds
+    (``test_product_only_stage_and_observed_stage_reach_the_stationary_point``),
+    the image Fisher information against its closed form
+    (``test_fisher_of_an_image_fit_equals_the_closed_form_on_a_linear_mean``), and
+    the observed information against the JAX Hessian
+    (``test_observed_equals_jax_hessian_of_the_negative_log_density``).
     """
     psf = GaussianCoronagraph(n=10)
     pixel_scale = float(psf.grid.frame.lod_to_arcsec(550.0)) * psf.grid.step
