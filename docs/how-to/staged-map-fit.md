@@ -88,11 +88,11 @@ labels = group_labels(
 A stage names the groups it frees, and every group has an `optax` transform. A group that a
 stage does not free keeps its values and its optimizer state exactly (`freeze="hold"`).
 
-Every stage ends with a status, `"converged"`, `"stalled"`, `"step_cap"`, `"regressed"` or
-`"failed"` (see "When a stage has converged" below), and by default a stage that does not
+Every stage ends with an exit (`trace.exit`): `"converged"`, `"stalled"`, `"step_cap"`,
+`"regressed"` or `"failed"` (see "When a stage has converged" below), and by default a stage that does not
 end `"converged"` raises {class}`~photomancy.infer.UnconvergedStageError` before the next
 stage starts. The two stages below are fixed-length Adam runs with no stopping rule, so
-they cannot certify convergence and say so with `require_converged=False`; their status is
+they cannot certify convergence and say so with `require_converged=False`; their exit is
 still recorded.
 
 The first stage below frees `shape` alone and scores only the first term. Its `fit`
@@ -127,7 +127,7 @@ backend = MAP(
 posterior = run(fit, backend, jax.random.key(0))
 assert abs(float(posterior.samples["offset"][0]) - 2.0) < 1e-3
 assert jnp.allclose(posterior.samples["shape"][0], jnp.array([4.0, 6.0]), atol=1e-3)
-assert [trace.status for trace in posterior.info.stages] == ["step_cap", "step_cap"]
+assert [trace.exit for trace in posterior.info.stages] == ["step_cap", "step_cap"]
 ```
 
 `run` returns the optimum as the single draw of `posterior.samples`, under the keys of the
@@ -138,7 +138,7 @@ constrained draw or an earlier `Posterior`, whose highest-density draw is used. 
 free entry. The default stage, which runs in scaled coordinates (see below), stops
 earlier only once it has converged: five consecutive steps (checked every five) fail to
 lower the best objective by more than 1e-7 and the gradient norm in the scaled
-coordinates is below 1e-3, and the stage trace then reports `status == "converged"`. A
+coordinates is below 1e-3, and the stage trace then reports `exit == "converged"`. A
 loss stall alone does not stop it. A scaled default stage that stalls (its line search
 fails while the scaled gradient is still above 1e-3) is run once more from where it
 stopped, with the scale taken there and the steps that remain; `posterior.info.stages`
@@ -154,10 +154,10 @@ stage that sets `early_stopping`.
 ## When a stage has converged
 
 At its end a stage is evaluated once more at the point it returns, and its trace records
-four numbers beside the status: `n_steps` against `max_steps`, `grad_norm` (the gradient
+four numbers beside the exit: `n_steps` against `max_steps`, `grad_norm` (the gradient
 norm over the stage's free groups at the returned point, in the scaled coordinates of its
 rule when `grad_scaled` is true), `step_norm` (the last update, in the same coordinates)
-and `objective_change` (the gain over the last `patience` steps of the rule). The status is
+and `objective_change` (the gain over the last `patience` steps of the rule). The exit is
 decided at the returned point:
 
 - `"converged"`: the loss half of the rule was met and the scaled gradient norm at the

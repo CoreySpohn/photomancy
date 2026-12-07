@@ -745,7 +745,7 @@ def test_map_refuses_a_capped_default_stage_and_measure_does_not():
         run(fit, MAP(n_steps=2, init=start), key)
     assert caught.value.trace.grad_scaled
     loose = run(fit, MAP(n_steps=2, init=start, require_converged=False), key)
-    assert loose.info.stages[0].status == "step_cap" and not loose.info.converged
+    assert loose.info.stages[0].exit == "step_cap" and not loose.info.converged
     rootless, start_r, _ = _badly_scaled_fit(rootless=True)
     with pytest.raises(UnconvergedStageError, match="Fisher root"):
         run(rootless, MAP(n_steps=2, init=start_r), key)
@@ -800,8 +800,8 @@ def test_a_stalled_default_stage_restarts_once_with_a_new_scale(monkeypatch):
     stall_on({3})
     post = run(fit, MAP(init=start), key)
     first, second = post.info.stages
-    assert (first.status, first.n_steps) == ("stalled", 3)
-    assert second.status == "converged" and second.start == 3
+    assert (first.exit, first.n_steps) == ("stalled", 3)
+    assert second.exit == "converged" and second.start == 3
     assert second.max_steps == 200 - 3
     assert post.info.restarted and post.info.converged
     # the restart starts where the first stage ended, with the scale taken there
@@ -822,7 +822,7 @@ def test_a_stalled_default_stage_restarts_once_with_a_new_scale(monkeypatch):
     with pytest.raises(UnconvergedStageError, match="'stalled'") as caught:
         run(fit, MAP(init=start), key)
     err = caught.value
-    assert [t.status for t in err.result.stages] == ["stalled", "stalled"]
+    assert [t.exit for t in err.result.stages] == ["stalled", "stalled"]
     assert err.trace is err.result.stages[1] and err.trace.start == 3
 
 

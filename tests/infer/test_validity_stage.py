@@ -260,7 +260,7 @@ def test_boundary_without_rebuild(required):
         trace = error.value.trace
     else:
         trace = _run(fit, stage).stages[0]
-    assert trace.status == "stalled_at_boundary"
+    assert trace.exit == "stalled_at_boundary"
     # The radius shrinks at every rejection until it leaves no useful step.
     assert trace.relinearizations == 0 and trace.metrics["rejected_trials"][-1] > 0
 
@@ -277,7 +277,7 @@ def test_a_nonfinite_word_fails_without_a_rebuild(unverified):
     with pytest.raises(UnconvergedStageError, match="failed") as error:
         _run(_fit(word=NONFINITE), _stage(unverified=unverified))
     trace = error.value.trace
-    assert trace.status == "failed" and trace.relinearizations == 0
+    assert trace.exit == "failed" and trace.relinearizations == 0
     assert trace.metrics["rejected_trials"][-1] > 0
 
 
@@ -369,7 +369,7 @@ def test_unbounded_record_at_the_start_is_a_boundary_exit():
         0, replace(term, remainder=replace(term.remainder, bounded=False))
     )
     result = _run(fit, _stage(require_converged=False))
-    assert result.stages[0].status == "stalled_at_boundary"
+    assert result.stages[0].exit == "stalled_at_boundary"
     np.testing.assert_array_equal(result.params["x"], fit.model.x)
 
 
@@ -386,7 +386,7 @@ def test_capped_rebuild_persists_to_next_stage():
         (stage, _stage()),
     )
     first, second = result.stages
-    assert first.status == "stalled_at_boundary" and first.relinearizations == 1
+    assert first.exit == "stalled_at_boundary" and first.relinearizations == 1
     assert second.converged
     np.testing.assert_array_max_ulp(second.loss[0], first.final_loss)
 
@@ -449,7 +449,7 @@ def test_a_stationary_tangent_is_not_converged(unverified):
     with pytest.raises(UnconvergedStageError, match="linear_only") as error:
         _square_run(unverified, hook=False)
     trace = error.value.trace
-    assert trace.status == "linear_only" and not trace.converged
+    assert trace.exit == "linear_only" and not trace.converged
     np.testing.assert_array_max_ulp(error.value.result.params["x"], [1.0])
     np.testing.assert_array_max_ulp(trace.exact_grad_norm, 4.0)
     checks = trace.metrics["exact_gradient_evaluations"]
@@ -491,7 +491,7 @@ def test_a_non_finite_exact_gradient_fails_the_stage():
     with pytest.raises(UnconvergedStageError, match="failed") as error:
         _square_run("reject", hook=True, term_type=_KinkedAtOne)
     trace = error.value.trace
-    assert trace.status == "failed" and trace.relinearizations == 0
+    assert trace.exit == "failed" and trace.relinearizations == 0
     assert np.isfinite(trace.exact_gap) and np.isnan(trace.exact_grad_norm)
 
 
@@ -789,7 +789,7 @@ def test_a_rebuild_from_an_out_of_range_start_is_not_a_failure():
     stage = MAPStage(10, ("x",), require_converged=False)
     result = map_fit(fit, start, {"x": "x"}, {"x": optax.sgd(0.1)}, (stage,))
     trace = result.stages[0]
-    assert trace.relinearizations == 1 and trace.status != "failed"
+    assert trace.relinearizations == 1 and trace.exit != "failed"
     assert np.isfinite(trace.final_loss)
 
 
@@ -811,15 +811,15 @@ class _QuadraticTerm(AbstractTerm):
 @fit_precision
 def test_a_zero_score_optimum_converges_like_any_other():
     """The exact-checked ratio gate admits a zero update at a zero objective."""
-    statuses = []
+    exits = []
     for offset in (0.0, -1.0):
         fit = Fit(
             _Model(jnp.zeros(3)), {"x": Uniform(-0.5, 0.5)}, (_QuadraticTerm(offset),)
         )
         stage = _stage(5, unverified="allow", require_converged=False)
         result = _run(fit, stage, transform=optax.sgd(0.1))
-        statuses.append(result.stages[0].status)
-    assert statuses == ["converged", "converged"]
+        exits.append(result.stages[0].exit)
+    assert exits == ["converged", "converged"]
 
 
 @fit_precision

@@ -1066,7 +1066,7 @@ def test_a_capped_stage_is_refused_and_its_numbers_are_those_of_the_returned_poi
     with pytest.raises(UnconvergedStageError, match="'step_cap'") as caught:
         map_fit(_coupled_quadratic, init, labels, {}, [_scaled_stage(3)])
     capped = caught.value.trace
-    assert capped.status == "step_cap" and capped.n_steps == capped.max_steps == 3
+    assert capped.exit == "step_cap" and capped.n_steps == capped.max_steps == 3
     assert capped.grad_scaled and float(capped.grad_norm) > _GATE
 
     seen = []
@@ -1080,7 +1080,7 @@ def test_a_capped_stage_is_refused_and_its_numbers_are_those_of_the_returned_poi
         callback_every=lambda step: step == 2,
     )
     trace = result.stages[0]
-    assert trace.status == "step_cap" and not trace.converged
+    assert trace.exit == "step_cap" and not trace.converged
     grad = jax.grad(lambda p: -_coupled_quadratic(p))(result.params)
     np.testing.assert_allclose(trace.grad_norm, _scaled_norm(grad), rtol=1e-10)
     moved = jax.tree.map(lambda a, b: a - b, result.params, seen[0])
@@ -1098,12 +1098,12 @@ def test_a_capped_stage_is_refused_and_its_numbers_are_those_of_the_returned_poi
 
     solved = map_fit(_coupled_quadratic, init, labels, {}, [_scaled_stage(60)])
     done = solved.stages[0]
-    assert done.status == "converged" and done.n_steps < done.max_steps
+    assert done.exit == "converged" and done.n_steps < done.max_steps
     assert float(done.grad_norm) < _GATE and float(done.objective_change) <= 1e-10
     at_cap = map_fit(
         _coupled_quadratic, init, labels, {}, [_scaled_stage(done.n_steps)]
     ).stages[0]
-    assert at_cap.status == "converged" and at_cap.n_steps == at_cap.max_steps
+    assert at_cap.exit == "converged" and at_cap.n_steps == at_cap.max_steps
 
 
 @pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
@@ -1177,7 +1177,7 @@ def test_a_loss_stall_alone_is_refused_and_an_opted_out_warm_up_is_not():
     with pytest.raises(UnconvergedStageError, match="'stalled'") as caught:
         map_fit(_coupled_quadratic, init, labels, {}, [stall])
     trace = caught.value.trace
-    assert trace.status == "stalled" and trace.n_steps < 50
+    assert trace.exit == "stalled" and trace.n_steps < 50
     assert trace.stopped_early and not trace.grad_scaled
     warmed = map_fit(
         _coupled_quadratic,
@@ -1186,7 +1186,7 @@ def test_a_loss_stall_alone_is_refused_and_an_opted_out_warm_up_is_not():
         _toy_transforms(),
         [_fixed(10, ("a", "b")), _scaled_stage(60)],
     )
-    assert [t.status for t in warmed.stages] == ["step_cap", "converged"]
+    assert [t.exit for t in warmed.stages] == ["step_cap", "converged"]
 
 
 @pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
@@ -1208,7 +1208,7 @@ def test_a_rule_met_only_at_the_cap_did_not_stop_early():
         {"x": optax.sgd(0.0)},
         [_fixed(5, ("x",), early_stopping=EarlyStopping(3, check_every=10))],
     ).stages[0]
-    assert trace.status == "stalled" and trace.n_steps == trace.max_steps == 5
+    assert trace.exit == "stalled" and trace.n_steps == trace.max_steps == 5
     assert not trace.stopped_early
 
 
@@ -1226,14 +1226,14 @@ def test_a_zero_step_stage_is_not_refused_and_the_error_pickles():
     labels = group_labels(init, _TOY_GROUPS)
     empty = map_fit(_coupled_quadratic, init, labels, {}, [_scaled_stage(0)])
     (trace,) = empty.stages
-    assert trace.status == "step_cap" and trace.n_steps == 0
+    assert trace.exit == "step_cap" and trace.n_steps == 0
     np.testing.assert_array_equal(empty.params.a, init.a)
     with pytest.raises(UnconvergedStageError) as caught:
         map_fit(_coupled_quadratic, init, labels, {}, [_scaled_stage(3, name="s")])
     err = caught.value
     back = pickle.loads(pickle.dumps(err))
     assert type(back) is UnconvergedStageError and str(back) == str(err)
-    assert back.stage == "s" and back.trace.status == err.trace.status
+    assert back.stage == "s" and back.trace.exit == err.trace.exit
     assert len(back.result.stages) == 1
     for got, want in zip(
         jax.tree.leaves(back.result.params),
@@ -1307,7 +1307,7 @@ def test_a_certified_point_above_an_earlier_iterate_is_regressed_beyond_the_boun
     excess = (float(trace.final_loss) - float(np.min(trace.loss))) / objective_scale
     assert float(trace.grad_norm) < 1e-6 * objective_scale and excess > 1e-7
     assert (excess > 1e-3) == (status == "regressed")
-    assert trace.status == status
+    assert trace.exit == status
 
 
 @pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
@@ -1527,7 +1527,7 @@ def test_subroundoff_wolfe_errors_do_not_stall_and_a_rising_step_ends_the_stage(
         # the line search of a step hands its value and gradient on, so each step
         # after the first saves one of the 19 evaluations a fresh evaluation costs
         assert trace.n_steps == 9 and len(calls) == 19 - (9 - 1)
-        assert trace.status == "stalled" and float(trace.step_norm) == 0.0
+        assert trace.exit == "stalled" and float(trace.step_norm) == 0.0
         assert trace.stopped_early and not trace.failed
         got = np.concatenate([result.params.a, result.params.b])
         np.testing.assert_allclose(
@@ -1586,7 +1586,7 @@ def test_stalled_line_search_far_from_the_optimum_reports_not_converged():
     # each step after the first saves one of the 39 evaluations a fresh one costs
     assert trace.n_steps == 8 and len(calls) == 39 - (8 - 1)
     assert not trace.stopped_early and not trace.failed
-    assert trace.status == "stalled" and float(trace.step_norm) > 0.0
+    assert trace.exit == "stalled" and float(trace.step_norm) > 0.0
     last = float(trace.loss[-1])
     assert float(trace.final_loss) <= last + float(ulps(4, last))
     distance = np.max(
@@ -1697,7 +1697,7 @@ def test_zoom_at_a_tiny_step_still_reports_a_curvature_failure(precision):
             ],
         )
         undone = uphill.stages[0]
-        assert undone.status == "stalled" and float(undone.step_norm) == 0.0
+        assert undone.exit == "stalled" and float(undone.step_norm) == 0.0
         assert float(uphill.params["x"][0]) == 0.0
 
 
@@ -1746,7 +1746,7 @@ def test_the_undo_follows_the_step_the_search_applied():
         wall, optax.lbfgs(linesearch=optax.scale_by_zoom_linesearch(3))
     )
     kept = safe.stages[0]
-    assert kept.status == "stalled" and kept.n_steps == 1
+    assert kept.exit == "stalled" and kept.n_steps == 1
     assert float(safe.params["x"][0]) == 2.0 and float(kept.final_loss) == -2.0
 
     @jax.custom_jvp
@@ -1760,7 +1760,7 @@ def test_the_undo_follows_the_step_the_search_applied():
 
     accepted = _one_step_stage(rising, optax.lbfgs())
     undone = accepted.stages[0]
-    assert undone.status == "stalled" and undone.n_steps == 1
+    assert undone.exit == "stalled" and undone.n_steps == 1
     assert float(accepted.params["x"][0]) == 0.0 and float(undone.step_norm) == 0.0
 
 

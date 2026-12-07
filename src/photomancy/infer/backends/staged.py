@@ -3,7 +3,7 @@
 A fit is a sequence of stages. Each stage frees some named parameter groups and
 runs optimizer steps on a log-density, up to its cap; the next stage continues
 from the current values, and, unless it brings its own transforms, from the current
-optimizer state. Every stage ends with a status (:attr:`StageTrace.status`), and a
+optimizer state. Every stage ends with an exit (:attr:`StageTrace.exit`), and a
 stage that requires convergence and ends without it raises
 :class:`UnconvergedStageError` before the next stage starts. This module holds the
 pieces a staged fit is described with:
@@ -232,7 +232,7 @@ class EarlyStopping(eqx.Module):
     The gate works in solver stages and in transform stages alike.
 
     Only a rule with ``grad_tol`` and ``grad_scale`` can certify a stage as
-    ``"converged"`` (:attr:`StageTrace.status`): a raw gradient norm depends on the
+    ``"converged"`` (:attr:`StageTrace.exit`): a raw gradient norm depends on the
     units of the parameters and certifies nothing, so a stage whose rule has no scale
     ends ``"stalled"`` or ``"step_cap"``.
 
@@ -265,10 +265,10 @@ class MAPStage(eqx.Module):
     """One stage of a staged fit: run ``n_steps`` optimizer steps with some groups free.
 
     A stage requires convergence by default: unless it ends with
-    :attr:`StageTrace.status` ``"converged"``, which needs an :class:`EarlyStopping`
+    :attr:`StageTrace.exit` ``"converged"``, which needs an :class:`EarlyStopping`
     with ``grad_tol`` and ``grad_scale``, :func:`map_fit` raises
     :class:`UnconvergedStageError` before the next stage starts. A warm-up or a
-    fixed-length cycle is written ``MAPStage(..., require_converged=False)``; its status
+    fixed-length cycle is written ``MAPStage(..., require_converged=False)``; its exit
     is still recorded.
 
     Attributes:
@@ -314,7 +314,7 @@ class MAPStage(eqx.Module):
             density is used for this and later stages until another stage supplies
             ``prepare`` or ``fit``. Excludes ``fit`` on the same stage.
         require_converged: Raise :class:`UnconvergedStageError` at the end of the
-            stage unless its status is ``"converged"``. A ``"failed"`` stage is
+            stage unless its exit is ``"converged"``. A ``"failed"`` stage is
             refused whatever this says. A stage of zero steps runs nothing, ends
             ``"step_cap"`` with NaN numbers, and is never refused.
         kind: Curvature source, one of "fisher", "observed", or "first_order".
@@ -414,7 +414,7 @@ class MAPStage(eqx.Module):
             raise ValueError("a stage takes either prepare or fit, not both")
 
 
-STATUSES = (
+EXITS = (
     "converged",
     "stalled",
     "stalled_at_boundary",
@@ -423,13 +423,13 @@ STATUSES = (
     "regressed",
     "failed",
 )
-"""The values of :attr:`StageTrace.status`."""
+"""The values of :attr:`StageTrace.exit`."""
 
 
 class StageTrace(eqx.Module):
     """What one stage recorded, and how it ended.
 
-    ``status`` is evaluated at the point the stage returns, however the stage ended,
+    ``exit`` is evaluated at the point the stage returns, however the stage ended,
     so a stage that meets its rule on its last allowed step is ``"converged"``:
 
     - ``"converged"``: the loss half of the stage's rule was met (its stall rule
@@ -461,7 +461,7 @@ class StageTrace(eqx.Module):
     - ``"failed"``: the stage met a non-finite loss. A stage with early stopping ends
       at the check that reads it (at most ``check_every`` steps after it); a stage
       without reads its trace once at the end. The parameters returned are the last
-      iterate, which can be non-finite then. It is also the status when the loss at
+      iterate, which can be non-finite then. It is also the exit when the loss at
       the returned point (``final_loss``) is non-finite, which the trace alone cannot
       show because it holds the loss before each step, when the exact log
       density or its gradient is non-finite at the convergence check, and when
@@ -474,7 +474,7 @@ class StageTrace(eqx.Module):
         start: Global index of the stage's first step.
         n_steps: Steps actually run (fewer than ``max_steps`` after an early stop).
         max_steps: The stage's cap, ``MAPStage.n_steps``.
-        status: One of :data:`STATUSES`.
+        exit: How the stage ended, one of :data:`EXITS`.
         loss: Per-step objective (``-objective_scale * log_density`` before the step),
             a host array of length ``n_steps``.
         metrics: ``{name: host array of length n_steps}`` for each metric. A stage
@@ -513,7 +513,7 @@ class StageTrace(eqx.Module):
     start: int = eqx.field(static=True)
     n_steps: int = eqx.field(static=True)
     max_steps: int = eqx.field(static=True)
-    status: str = eqx.field(static=True)
+    exit: str = eqx.field(static=True)
     loss: jax.Array = eqx.field(converter=as_float_leaf)
     metrics: dict = eqx.field(converter=_leaves_or_none)
     final_loss: jax.Array = eqx.field(default=float("nan"), converter=as_float_leaf)
@@ -531,14 +531,14 @@ class StageTrace(eqx.Module):
     )
 
     def __check_init__(self):
-        """Validate the status."""
-        if self.status not in STATUSES:
-            raise ValueError(f"status must be one of {STATUSES}, got {self.status!r}")
+        """Validate the exit."""
+        if self.exit not in EXITS:
+            raise ValueError(f"exit must be one of {EXITS}, got {self.exit!r}")
 
     @property
     def converged(self) -> bool:
         """Whether the stage ended ``"converged"``."""
-        return self.status == "converged"
+        return self.exit == "converged"
 
     @property
     def stopped_early(self) -> bool:
@@ -549,18 +549,18 @@ class StageTrace(eqx.Module):
         such a rule asks). Never true when ``failed`` or ``regressed``, or for a stage
         that ran all its steps.
         """
-        met = self.converged or (self.status == "stalled" and not self.grad_scaled)
+        met = self.converged or (self.exit == "stalled" and not self.grad_scaled)
         return met and self.n_steps < self.max_steps
 
     @property
     def failed(self) -> bool:
-        """Whether the stage met a non-finite loss (status ``"failed"``)."""
-        return self.status == "failed"
+        """Whether the stage met a non-finite loss (exit ``"failed"``)."""
+        return self.exit == "failed"
 
     @property
     def regressed(self) -> bool:
         """Whether the returned point is worse than the trace's best."""
-        return self.status == "regressed"
+        return self.exit == "regressed"
 
 
 class _NoAux:
@@ -631,7 +631,7 @@ class UnconvergedStageError(RuntimeError):
 
     Raised by :func:`map_fit` at the end of the stage, before the next stage starts,
     when the stage requires convergence (``MAPStage.require_converged``) and its
-    status is not ``"converged"``, and for a ``"failed"`` stage (a non-finite loss)
+    exit is not ``"converged"``, and for a ``"failed"`` stage (a non-finite loss)
     whatever the flag says. The message states the four numbers of the trace and the
     remedies.
 
@@ -698,15 +698,15 @@ def _refusal(index, stage, trace):
     stopping = stage.early_stopping
     numbers = _trace_numbers(stage, trace)
     label = f"stage {index} ({stage.name!r})" if stage.name else f"stage {index}"
-    if trace.status == "failed":
+    if trace.exit == "failed":
         return (
             f"{label} met a non-finite loss or exact gradient, or a trial word with "
-            f"a bit other than the linear range (status 'failed'; "
+            f"a bit other than the linear range (exit 'failed'; "
             f"{numbers}). The point is not usable and is refused whatever "
             "require_converged says: lower the step size or the learning rate, or "
             "rescale the coordinates."
         )
-    if trace.status == "linear_only":
+    if trace.exit == "linear_only":
         tol = stopping.grad_tol
         return (
             f"{label} ended 'linear_only', not 'converged' ({numbers}): the linear "
@@ -715,7 +715,7 @@ def _refusal(index, stage, trace):
             "term a relinearize hook, raise max_relinearizations or n_steps, or mark "
             "the stage with require_converged=False."
         )
-    if trace.status == "regressed":
+    if trace.exit == "regressed":
         remedy = (
             "The point returned is worse than the best the stage reached: lower the "
             "step size or the learning rate, add a stopping rule, or mark a warm-up "
@@ -733,11 +733,11 @@ def _refusal(index, stage, trace):
             "(grad_scale, rescaled_transform), or mark the stage with "
             "require_converged=False."
         )
-    return f"{label} ended {trace.status!r}, not 'converged' ({numbers}). {remedy}"
+    return f"{label} ended {trace.exit!r}, not 'converged' ({numbers}). {remedy}"
 
 
-def _stage_status(stopping, n_run, cap, fired, search_stalled, grad_norm, change):
-    """The status of a stage that neither failed nor regressed, at its returned point.
+def _stage_exit(stopping, n_run, cap, fired, search_stalled, grad_norm, change):
+    """The exit of a stage that neither failed nor regressed, at its returned point.
 
     Args:
         stopping: The stage's :class:`EarlyStopping`, or ``None``.
@@ -1023,8 +1023,8 @@ def map_fit(
     Each stage optimizes the groups it frees (``MAPStage.groups``) with the group's
     transform for at most ``n_steps`` steps, minimizing ``-objective_scale *
     logdensity``. At its end the stage is evaluated once more at the point it returns
-    (the objective and its gradient over the free groups) and given a status
-    (:attr:`StageTrace.status`). A stage that requires convergence and does not end
+    (the objective and its gradient over the free groups) and given an exit
+    (:attr:`StageTrace.exit`). A stage that requires convergence and does not end
     ``"converged"``, or that ends ``"failed"`` (whatever ``require_converged``
     says), raises :class:`UnconvergedStageError` before the next stage starts; the
     error carries the result so far.
@@ -1847,16 +1847,16 @@ def _run_stages(
                 if int(stage_density._status(rebuild(dyn))) != 0:
                     failed = failed_in_steps or bool(np.any(np.isnan(host["loss"])))
             if failed:
-                status = "failed"
+                stage_exit = "failed"
             elif at_boundary:
-                status = "stalled_at_boundary"
+                stage_exit = "stalled_at_boundary"
             else:
                 # A point the rule certifies stays converged when an earlier iterate was
                 # higher in log density by more than the stall tolerance but by at most
                 # MAX_DECREMENT nats:
                 # such an excess is summation order, while a larger one at a small
                 # gradient marks a saddle or a worse stationary point.
-                status = _stage_status(
+                stage_exit = _stage_exit(
                     stopping,
                     n_run - segment_start,
                     stage.n_steps - segment_start,
@@ -1865,11 +1865,11 @@ def _run_stages(
                     grad_norm,
                     change,
                 )
-                if regressed and (status != "converged" or excess > MAX_DECREMENT):
-                    status = "regressed"
+                if regressed and (stage_exit != "converged" or excess > MAX_DECREMENT):
+                    stage_exit = "regressed"
             exact_value, exact_grad_norm = None, nan
             relinearize = at_boundary and not failed_in_steps
-            if validity and status == "converged":
+            if validity and stage_exit == "converged":
                 # The stationary point of a linear model is not the exact one: the
                 # stage converges only where the exact objective passes the same
                 # gradient gate, and otherwise rebuilds there while it can.
@@ -1885,9 +1885,9 @@ def _run_stages(
                 )
                 gradient_checks[n_run - 1] += 1
                 if not (np.isfinite(exact_value) and np.isfinite(exact_grad_norm)):
-                    status = "failed"
+                    stage_exit = "failed"
                 elif not exact_grad_norm < stopping.grad_tol:
-                    status = "linear_only"
+                    stage_exit = "linear_only"
                     relinearize = n_run < stage.n_steps
             if relinearize and relinearizations < stage.max_relinearizations:
                 point, _ = stage_density._coordinates(_device_copy(rebuild(dyn)))
@@ -1925,7 +1925,7 @@ def _run_stages(
             # A stage that checks exact scores evaluates its result exactly.
             exact_value = float(stage_density._exact(rebuild(dyn)))
             if n_run and not np.isfinite(exact_value):
-                status = "failed"
+                stage_exit = "failed"
         exact_gap = nan
         if exact_value is not None:
             linear = (
@@ -1944,7 +1944,7 @@ def _run_stages(
             start=offset,
             n_steps=n_run,
             max_steps=stage.n_steps,
-            status=status,
+            exit=stage_exit,
             loss=host["loss"],
             metrics=stage_metrics,
             exact_gap=exact_gap,
@@ -1962,7 +1962,7 @@ def _run_stages(
                 del bufs[name]
         offset += n_run
         required = stage.require_converged and stage.n_steps > 0
-        if status == "failed" or (required and status != "converged"):
+        if stage_exit == "failed" or (required and stage_exit != "converged"):
             raise UnconvergedStageError(
                 _refusal(len(traces) - 1, stage, trace),
                 stage=stage.name,
@@ -2351,7 +2351,7 @@ class MAP(AbstractBackend):
         try:
             result, active = self._map_fit(fit, start, labels, transforms, stages, 0)
         except UnconvergedStageError as err:
-            if unscaled is None or err.trace.status != "step_cap":
+            if unscaled is None or err.trace.exit != "step_cap":
                 raise
             numbers = _trace_numbers(stages[0], err.trace)
             raise UnconvergedStageError(
@@ -2433,7 +2433,7 @@ class MAP(AbstractBackend):
         trace = result.stages[0]
         remaining = self.n_steps - trace.n_steps
         scale = reason = None
-        if trace.status == "stalled" and remaining > 0:
+        if trace.exit == "stalled" and remaining > 0:
             scale, reason = _map_scale(fit, result.params)
         if scale is None:
             if self.require_converged and self.n_steps > 0 and not trace.converged:
