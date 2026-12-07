@@ -506,3 +506,49 @@ def test_bound_plan_agrees_under_jit(monkeypatch):
         score(valid * 2)
     with pytest.raises(eqx.EquinoxRuntimeError, match="plan"):
         compiled(valid * 2).block_until_ready()
+
+
+def _plan_term(monkeypatch, plan):
+    hardware = _hardware(PoissonDetector(pixel_scale_arcsec=1, shape=(1, 2)), plan)
+    exposure = hardware.pop("exposure")
+    plane = jnp.ones((1, 1, 2))
+    term = ImageTerm(
+        make_data(hardware["observatory"], exposure, plane),
+        exposure_path="event",
+        **hardware,
+    )
+    _render_rates(monkeypatch, Rates(BANDS, "electron", planet=plane))
+
+    def score(trial):
+        event = eqx.tree_at(lambda item: item.plan, exposure, trial)
+        return term(SimpleNamespace(event=event, sampling=None))
+
+    return term, exposure, score
+
+
+@pytest.mark.float64_only(reason="plan values are compared at double precision")
+def test_a_bound_plan_is_checked_without_leaking_or_tracing_a_constant(monkeypatch):
+    """A closed-over plan, a traced plan and a plan of another dtype all pass."""
+    _, exposure, score = _plan_term(monkeypatch, FramePlan(1, 1))
+    plan = exposure.plan
+    expected = score(plan)
+    # The bound plan is a constant of the traced function.
+    np.testing.assert_allclose(eqx.filter_jit(score)(plan), expected, rtol=1e-12)
+    np.testing.assert_allclose(
+        eqx.filter_jit(lambda: score(plan))(), expected, rtol=1e-12
+    )
+    # A traced plan reaches eqx.error_if, which leaks a trace under checking_leaks
+    # with equinox 0.13.8 on any traced predicate; the closed-over plan does not.
+    with jax.checking_leaks():
+        closed = jax.jit(lambda shift: score(plan) + shift)(jnp.float64(0))
+    np.testing.assert_allclose(closed, expected, rtol=1e-12)
+    traced = FramePlan(jnp.float64(1), jnp.int32(1))
+    np.testing.assert_allclose(jax.jit(score)(traced), expected, rtol=1e-12)
+    # Equal values at another dtype are the same plan.
+    other = FramePlan(jnp.float32(1), jnp.float32(1))
+    np.testing.assert_allclose(eqx.filter_jit(score)(other), expected, rtol=1e-12)
+    different = FramePlan(2, 1)
+    with pytest.raises(ValueError, match="plan differs"):
+        score(different)
+    with pytest.raises(Exception, match="plan differs"):
+        eqx.filter_jit(score)(different)
