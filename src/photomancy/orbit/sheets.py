@@ -128,6 +128,22 @@ class SheetSum(AbstractProposingTerm):
             dict.fromkeys(p for t in self.terms for p in t.resolved_footprint(model))
         )
 
+    def observed_unavailable(self, model, free_paths=()):
+        """The first reason a held term has no observed Hessian, or ``None``.
+
+        Args:
+            model: Reference model of the fit.
+            free_paths: Canonical paths written by the fit.
+
+        Returns:
+            A reason for refusal, or None when every held term is eligible.
+        """
+        for term in self.terms:
+            reason = term.observed_unavailable(model, free_paths)
+            if reason is not None:
+                return reason
+        return None
+
     def check(self, model) -> None:
         """Run every held term's check on ``model``.
 

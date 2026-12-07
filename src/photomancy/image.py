@@ -1410,20 +1410,32 @@ class ImageTerm(_Sources, AbstractTerm):
         )
         return wide.residual(model)
 
-    def observed_unavailable(self, model):
+    def observed_unavailable(self, model, free_paths=()):
         """Include the selected detector in the observed-stage capability check.
 
         Args:
             model: Reference model containing any hardware held by path.
+            free_paths: Model paths varied by the fit. A path that replaces the
+                selected detector leaves its smoothness to the run.
 
         Returns:
             A reason for refusal, or None for a twice-differentiable score.
         """
         observatory, exposure, _ = self._hardware(model)
-        detector = observatory.select(exposure.instrument).detector
-        if not getattr(detector, "twice_differentiable", True):
-            return f"{type(detector).__name__} has no second derivative"
-        return super().observed_unavailable(model)
+        selected = observatory.select(exposure.instrument)
+        replaced = False
+        if self.observatory_path is not None:
+            owner = canonical_path(
+                model, join(self.observatory_path, selected.owner_path("detector"))
+            )
+            replaced = any(
+                paths_overlap(owner, canonical_path(model, path)) for path in free_paths
+            )
+        if not replaced and not getattr(
+            selected.detector, "twice_differentiable", True
+        ):
+            return f"{type(selected.detector).__name__} has no second derivative"
+        return super().observed_unavailable(model, free_paths)
 
     def information_unavailable(self, model, free_paths):
         """Explain why expected information is unavailable for the free paths.

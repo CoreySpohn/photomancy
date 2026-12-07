@@ -9,7 +9,8 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from hwoutils.model_paths import join
+from hwoutils.blocks import AbstractBlock
+from hwoutils.model_paths import join, resolve
 from image_scene import (
     GaussianCoronagraph,
     make_data,
@@ -424,3 +425,95 @@ def test_irls_stage_checks_the_product_only_for_the_fitted_parameters():
     )
     post = run(fit, backend, jax.random.key(0))
     assert float(post.samples["a"][0]) == 2.0
+
+
+class _SmoothDetector(PoissonDetector):
+    twice_differentiable: ClassVar[bool] = True
+    has_information: ClassVar[bool] = False
+    has_factor: ClassVar[bool] = False
+
+    def log_prob(self, observation, rates, *, offset=None):
+        return -0.5 * jnp.sum((rates.total() - observation.observed) ** 2)
+
+
+class _InstallDetector(AbstractBlock):
+    """Replace the detector at ``owns`` by one with a fitted dark current."""
+
+    owns: str
+    detector: PoissonDetector
+    reads = ()
+    coordinate_names = ("bias",)
+    unit_size = 1
+
+    @property
+    def writes(self):
+        return (self.owns,)
+
+    def forward(self, x, model):
+        where = lambda item: item.dark_current_e_per_pixel_s  # noqa: E731
+        return {self.owns: eqx.tree_at(where, self.detector, x["bias"])}
+
+    def inverse(self, model):
+        return {"bias": resolve(model, self.owns).dark_current_e_per_pixel_s}
+
+    def log_prob(self, x, model):
+        return -0.5 * x["bias"] ** 2
+
+    def sample(self, key, model):
+        return {"bias": jax.random.normal(key)}
+
+    def from_unit(self, c, model):
+        return {"bias": c[0] - 0.5}
+
+    def same_layout(self, other):
+        return type(self) is type(other) and self.owns == other.owns
+
+    def same_map(self, other):
+        return self.same_layout(other)
+
+
+def _detector_swap_fit(stored, installed):
+    geometry = {"pixel_scale_arcsec": 0.01, "shape": (3, 3)}
+    obs = make_observatory(stored(**geometry))
+    scene, exposure = make_scene(), make_exposure()
+    sampling = make_sampling(obs, exposure, scene)
+    model = ImageModel((scene,), obs, (exposure,), (sampling,))
+    path = join("observatory", obs.select("imager").owner_path("detector"))
+    plane = jnp.ones((1, 3, 3))
+    term = ImageTerm(
+        plane,
+        plane > 0,
+        exposure=exposure,
+        scene_path="scenes[0]",
+        sampling=sampling,
+        observatory_path="observatory",
+    )
+    return Fit(model, {path: _InstallDetector(path, installed(**geometry))}, (term,))
+
+
+def test_observed_stage_judges_the_detector_a_block_installs():
+    """A block that replaces the detector decides smoothness, not the reference."""
+    swapped = _detector_swap_fit(_NonsmoothDetector, _SmoothDetector)
+    MAPStage(1, ("all",), kind="observed", fit=swapped)
+
+
+def test_sheet_sum_inherits_the_observed_refusal_of_its_held_terms():
+    """The same image refuses an observed stage inside a SheetSum as outside it."""
+    from photomancy.orbit.sheets import SheetSum
+
+    obs = make_observatory(_NonsmoothDetector(pixel_scale_arcsec=0.01, shape=(3, 3)))
+    scene, exposure = make_scene(), make_exposure()
+    sampling = make_sampling(obs, exposure, scene)
+    model = ImageModel((scene,), obs, (exposure,), (sampling,))
+    plane = jnp.ones((1, 3, 3))
+    term = ImageTerm(
+        plane,
+        plane > 0,
+        exposure=exposure,
+        scene_path="scenes[0]",
+        sampling=sampling,
+        observatory=obs,
+    )
+    wrapped = SheetSum((term,), orbit_path="scenes[0].dynamics.orbits")
+    assert wrapped.observed_unavailable(model) == term.observed_unavailable(model)
+    assert "second derivative" in wrapped.observed_unavailable(model)

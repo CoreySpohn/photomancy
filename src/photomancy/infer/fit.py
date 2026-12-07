@@ -372,11 +372,13 @@ class AbstractTerm(eqx.Module):
         """
         return _held_observers(self, model)
 
-    def observed_unavailable(self, model):
+    def observed_unavailable(self, model, free_paths=()):
         """Explain a missing observed Hessian at the selected model.
 
         Args:
             model: Reference model of the fit.
+            free_paths: Canonical paths written by the fit; a term that reads
+                hardware from the model ignores a reference leaf one of them replaces.
 
         Returns:
             A reason for refusal, or None for a twice-differentiable score.
@@ -1737,7 +1739,7 @@ class Fit(eqx.Module):
                         term, curvature, needs_root
                     )
             else:
-                reason = term.observed_unavailable(self.model)
+                reason = term.observed_unavailable(self.model, paths)
                 capability = "twice-differentiable log_prob"
             if reason is not None:
                 raise NotImplementedError(
