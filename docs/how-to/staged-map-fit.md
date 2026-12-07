@@ -428,7 +428,11 @@ the rebuilds. With no stopping rule the stage checks at its end. An
 
 Use `unverified="allow"` with an `exact_call(model)` that returns the exact
 log likelihood. The stage accepts a positive predicted reduction when the exact
-reduction exceeds one tenth of it. Each retry halves the proposed update.
+reduction exceeds one tenth of it. Each retry halves the proposed update. The
+stage keeps a trust factor between steps: a step that needed `n` halvings leaves
+the next proposal at `2**-n` of the solver's size, and a step admitted whole
+(with an actual to predicted reduction above 0.75) doubles the factor, up to one.
+A factor below `2**-8` ends the stage at the boundary, and a rebuild resets it.
 `trace.metrics["exact_evaluations"]` counts the exact score at the iterate and
 each trial. At the result, `trace.exact_gap` is the linear loss minus the exact
 loss in nats, with `objective_scale` removed.
