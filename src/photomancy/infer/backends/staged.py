@@ -36,8 +36,8 @@ from hwoutils.precision import require_float64
 
 from photomancy.infer._scale import _map_scale
 from photomancy.infer.backends.base import AbstractBackend, BackendDraws
-from photomancy.infer.backends.newton import newton_cg
-from photomancy.infer.fit import OUT_OF_LINEAR_RANGE, Fit
+from photomancy.infer.backends.newton import _FIRST_ORDER, _capability_of, newton_cg
+from photomancy.infer.fit import OUT_OF_LINEAR_RANGE, STAGE_KINDS, Fit
 from photomancy.infer.posterior import Posterior
 from photomancy.infer.widths import MAX_DECREMENT
 
@@ -151,8 +151,8 @@ def rescaled_transform(transform, scale):
         ``rescaled_transform(optax.lbfgs(), scale)`` runs L-BFGS in ``q``. The
         curvature callables ``root_fn`` and ``prior_fn`` of a solver like
         :func:`~photomancy.infer.backends.newton.newton_cg` take the scaled variable
-        too, and the solver's ``needs_curvature``, ``stat_names`` and ``stats``
-        attributes are kept.
+        too, and the solver's declared ``capability``
+        (:class:`~photomancy.infer.backends.newton.SolverCapability`) is kept.
     """
 
     def init(params):
@@ -184,15 +184,7 @@ def rescaled_transform(transform, scale):
         )
         return _scaled(out, scale, lambda x, s: x * s), state
 
-    for name in (
-        "needs_curvature",
-        "takes_product",
-        "stat_names",
-        "stats",
-        "curvature",
-    ):
-        if hasattr(transform.update, name):
-            setattr(update, name, getattr(transform.update, name))
+    update.capability = _capability_of(transform)
     # a gradient the solver stored in the scaled variable, back in the leaf units
     inner_unscale = getattr(transform.update, "unscale_grad", None)
 
@@ -299,14 +291,15 @@ class MAPStage(eqx.Module):
             stage objective of that PyTree) for a line search. Its state starts fresh
             at the stage and ends with it; the groups the stage does not free stay
             untouched, whatever ``freeze`` says, and their transform states do not
-            advance. A solver whose ``update`` carries ``needs_curvature = True``
+            advance. A solver declares what it needs in a
+            :class:`~photomancy.infer.backends.newton.SolverCapability` on its
+            ``update``: one with a curvature
             (:func:`~photomancy.infer.backends.newton.newton_cg`) also receives
             ``curvature_product``, the fixed-base curvature of the stage objective
-            in the active coordinates. It needs a ``Fit`` density. A solver whose
-            ``update`` carries ``stat_names`` and ``stats`` records per-step numbers in
-            ``StageTrace.metrics``. The stage excludes ``closed_form`` (an update
-            outside the solver would invalidate its curvature pairs) and
-            ``transforms``.
+            in the active coordinates, and needs a ``Fit`` density; one with
+            ``stat_names`` records per-step numbers in ``StageTrace.metrics``. The
+            stage excludes ``closed_form`` (an update outside the solver would
+            invalidate its curvature pairs) and ``transforms``.
         name: Label carried into the trace.
         prepare: ``params -> density`` called once on the host when the stage
             starts, even with zero steps. It receives independent JAX arrays of
@@ -317,8 +310,11 @@ class MAPStage(eqx.Module):
             stage unless its exit is ``"converged"``. A ``"failed"`` stage is
             refused whatever this says. A stage of zero steps runs nothing, ends
             ``"step_cap"`` with NaN numbers, and is never refused.
-        kind: Curvature source, one of "fisher", "observed", or "first_order".
-            Omit for a solver using robust IRLS weighting.
+        kind: Curvature source, one of ``"first_order"``, ``"fisher"``,
+            ``"irls"`` (Fisher scoring with the reweighting of a robust law) or
+            ``"observed"``. Omitted, it is the curvature the solver declares
+            (``"first_order"`` for a solver that declares none). A curvature
+            kind with no solver builds ``newton_cg`` with that weighting.
         unverified: Use "reject" to enforce each linear range or "allow" to
             check each proposed step with the exact forward. In either mode a
             stage with a linear range converges only on the exact gradient (see
@@ -333,63 +329,109 @@ class MAPStage(eqx.Module):
 
     n_steps: int = eqx.field(static=True)
     groups: tuple[str, ...]
-    fit: Any = None
-    objective_scale: jax.Array = eqx.field(default=1.0, converter=as_float_leaf)
-    closed_form: Callable | None = None
-    transforms: dict | None = None
-    early_stopping: EarlyStopping | None = None
-    solver: Any = None
-    name: str = ""
-    prepare: Callable | None = None
-    require_converged: bool = eqx.field(static=True, default=True)
+    fit: Any
+    objective_scale: jax.Array = eqx.field(converter=as_float_leaf)
+    closed_form: Callable | None
+    transforms: dict | None
+    early_stopping: EarlyStopping | None
+    solver: Any
+    name: str
+    prepare: Callable | None
+    require_converged: bool = eqx.field(static=True)
 
-    kind: str | None = eqx.field(static=True, default=None)
+    kind: str = eqx.field(static=True)
 
-    unverified: str = eqx.field(static=True, default="reject")
-    max_relinearizations: int = eqx.field(static=True, default=10)
+    unverified: str = eqx.field(static=True)
+    max_relinearizations: int = eqx.field(static=True)
 
-    def __post_init__(self):
-        """Select a compatible solver and check any bound fit on the host."""
-        curved = self.solver is not None and getattr(
-            self.solver.update, "needs_curvature", False
-        )
-        kind = self.kind
-        irls = curved and getattr(self.solver.update, "curvature", None) == "irls"
-        if irls and kind is not None:
-            raise ValueError(f"IRLS weighting is incompatible with stage kind {kind!r}")
+    def __init__(
+        self,
+        n_steps,
+        groups,
+        fit=None,
+        objective_scale=1.0,
+        closed_form=None,
+        transforms=None,
+        early_stopping=None,
+        solver=None,
+        name="",
+        prepare=None,
+        require_converged=True,
+        kind=None,
+        unverified="reject",
+        max_relinearizations=10,
+    ):
+        """Resolve the stage kind from the solver, or a solver from the kind.
+
+        Each argument sets the attribute of the same name (see the class
+        attributes); only ``kind`` and ``solver`` are resolved here.
+
+        Args:
+            n_steps: The step cap.
+            groups: The names of the free groups.
+            fit: The stage density, or ``None``.
+            objective_scale: The scale of the stage objective.
+            closed_form: A closed-form update after each step, or ``None``.
+            transforms: A replacement transform table, or ``None``.
+            early_stopping: The stopping rule, or ``None``.
+            solver: A joint solver, or ``None``; a curvature kind with none builds
+                ``newton_cg`` with its weighting.
+            name: The label carried into the trace.
+            prepare: A host builder of the stage density, or ``None``.
+            require_converged: Whether to refuse a stage that does not converge.
+            kind: The curvature source, or ``None`` for the curvature the solver
+                declares.
+            unverified: The linear-range policy, ``"reject"`` or ``"allow"``.
+            max_relinearizations: The rebuild cap.
+        """
         if kind is None:
-            kind = "fisher" if curved else "first_order"
-            if not irls:
-                object.__setattr__(self, "kind", kind)
-        if kind not in ("fisher", "observed", "first_order"):
-            raise ValueError(f"unknown stage kind {kind!r}")
-        if kind != "first_order" and self.solver is None:
-            object.__setattr__(self, "solver", newton_cg())
-        elif curved != (kind != "first_order"):
-            raise ValueError(
-                f"solver curvature is incompatible with stage kind {kind!r}"
-            )
-        if kind == "observed" and not getattr(
-            self.solver.update, "takes_product", False
-        ):
-            raise ValueError(
-                "an observed stage needs a solver accepting curvature products"
-            )
-        if isinstance(self.fit, Fit):
-            self._check_fit(self.fit)
+            capability = _FIRST_ORDER if solver is None else _capability_of(solver)
+            kind = capability.curvature or "first_order"
+        if solver is None and kind in ("fisher", "irls", "observed"):
+            solver = newton_cg(curvature="irls" if kind == "irls" else "fisher")
+        self.n_steps = n_steps
+        self.groups = groups
+        self.fit = fit
+        self.objective_scale = objective_scale
+        self.closed_form = closed_form
+        self.transforms = transforms
+        self.early_stopping = early_stopping
+        self.solver = solver
+        self.name = name
+        self.prepare = prepare
+        self.require_converged = require_converged
+        self.kind = kind
+        self.unverified = unverified
+        self.max_relinearizations = max_relinearizations
+
+    @property
+    def _capability(self):
+        return _FIRST_ORDER if self.solver is None else _capability_of(self.solver)
 
     def _check_fit(self, fit):
-        update = None if self.solver is None else self.solver.update
+        capability = self._capability
         fit.check_stage(
-            self.kind or "fisher",
+            self.kind,
             self.name,
-            needs_root=getattr(update, "needs_curvature", False)
-            and not getattr(update, "takes_product", False),
-            curvature=getattr(update, "curvature", "fisher"),
+            needs_root=capability.needs_curvature and not capability.takes_product,
         )
 
     def __check_init__(self):
-        """Validate the step count and the group names."""
+        """Validate the counts, the group names, the kind and any bound fit."""
+        if self.kind not in STAGE_KINDS:
+            raise ValueError(f"unknown stage kind {self.kind!r}")
+        capability = self._capability
+        if (self.kind == "first_order") == capability.needs_curvature or (
+            self.kind == "irls"
+        ) != (capability.curvature == "irls"):
+            raise ValueError(
+                f"solver curvature {capability.curvature!r} is incompatible with "
+                f"stage kind {self.kind!r}"
+            )
+        if self.kind == "observed" and not capability.takes_product:
+            raise ValueError(
+                "an observed stage needs a solver accepting curvature products"
+            )
         if self.unverified not in ("reject", "allow"):
             raise ValueError("unverified must be 'reject' or 'allow'")
         if type(self.max_relinearizations) is not int or self.max_relinearizations < 0:
@@ -412,6 +454,8 @@ class MAPStage(eqx.Module):
             raise ValueError("a solver stage must free at least one group")
         if self.prepare is not None and self.fit is not None:
             raise ValueError("a stage takes either prepare or fit, not both")
+        if isinstance(self.fit, Fit):
+            self._check_fit(self.fit)
 
 
 EXITS = (
@@ -1091,9 +1135,8 @@ def map_fit(
             copy of the parameters every step.
 
     A callback that reads ``StepRecord.aux`` (the per-term predictions) declares it by
-    setting ``callback.needs_aux = True``, as a solver's ``update`` declares
-    ``needs_curvature``. Only the steps that
-    feed such a callback evaluate the predictions; for any other callback
+    setting ``callback.needs_aux = True``. Only the steps that feed such a callback
+    evaluate the predictions; for any other callback
     ``StepRecord.aux`` raises ``RuntimeError`` when read. ``closed_form`` and
     ``metrics`` always receive ``aux``.
 
@@ -1182,7 +1225,7 @@ def _run_stages(
             name
             for stage in stages
             if stage.solver is not None
-            for name in getattr(stage.solver.update, "stat_names", ())
+            for name in stage._capability.stat_names
         )
     )
     if set(solver_names) & set(metrics):
@@ -1414,8 +1457,10 @@ def _run_stages(
         if key in steps:
             return steps[key]
         keep_alive.append(solver)
-        curvature = bool(getattr(solver.update, "needs_curvature", False))
-        solver_stats = getattr(solver.update, "stats", None)
+        capability = _capability_of(solver)
+        curvature = capability.needs_curvature
+        solver_stats = capability.stats
+        weighting = "irls" if stage_kind == "irls" else "fisher"
 
         @eqx.filter_jit(donate="all-except-first")
         def step(static_args, arrays, state, bufs, count, pending=None):
@@ -1464,9 +1509,7 @@ def _run_stages(
                 def rebuilt(f):
                     return rebuild(with_free(f))
 
-                if isinstance(ld, _RealLogProb) and getattr(
-                    solver.update, "takes_product", False
-                ):
+                if isinstance(ld, _RealLogProb) and capability.takes_product:
                     if stage_kind == "observed":
                         _, product = jax.linearize(
                             jax.grad(lambda f: objective(f)[0]), fit
@@ -1477,7 +1520,6 @@ def _run_stages(
                             x, _ = ld._coordinates(rebuilt(f))
                             return ld.fit.model_at(x)
 
-                        weighting = getattr(solver.update, "curvature", "fisher")
                         likelihood = ld.fit._information_action(
                             model_at, fit, weighting
                         )
@@ -1492,11 +1534,10 @@ def _run_stages(
 
                     extra = dict(curvature_product=product)
                 elif (
-                    stage_kind == "fisher"
+                    stage_kind in ("fisher", "irls")
                     and hasattr(ld, "fisher_root")
                     and hasattr(ld, "real_log_prior")
                 ):
-                    weighting = getattr(solver.update, "curvature", "fisher")
                     extra = dict(
                         root_fn=lambda f: (
                             jnp.sqrt(scale)
@@ -1614,11 +1655,7 @@ def _run_stages(
     # ends with its stage.
     run_density = density = logdensity
     for stage in stages:
-        stage_solver_names = (
-            tuple(getattr(stage.solver.update, "stat_names", ()))
-            if stage.solver is not None
-            else ()
-        )
+        stage_solver_names = stage._capability.stat_names
         if stage.prepare is not None:
             density = stage.prepare(_device_copy(rebuild(dyn)))
             prepared = True
@@ -1666,7 +1703,7 @@ def _run_stages(
             solver_step = functools.partial(
                 get_solver_step,
                 stage.solver,
-                stage.kind or "fisher",
+                stage.kind,
                 free,
                 keep_previous,
             )

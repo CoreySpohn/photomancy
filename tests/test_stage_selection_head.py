@@ -1,5 +1,6 @@
 """Eligibility and curvature selection for fit stages and information forecasts."""
 
+import dataclasses
 from typing import ClassVar
 
 import equinox as eqx
@@ -24,7 +25,7 @@ from priorities import Normal, Uniform
 
 from photomancy.image import ImageModel, ImageTerm
 from photomancy.infer import MAP, AbstractTerm, Fit, MAPStage, run
-from photomancy.infer.backends.newton import newton_cg
+from photomancy.infer.backends.newton import SolverCapability, newton_cg
 from photomancy.infer.backends.staged import EarlyStopping
 
 pytestmark = pytest.mark.float64_only(reason="fit coordinates require double precision")
@@ -257,12 +258,39 @@ def test_first_order_accepts_a_score_without_second_derivatives():
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
-def test_irls_weighting_cannot_replace_expected_stage_curvature():
-    """The legacy robust solver can still be used with its own weighting."""
-    solver = newton_cg(curvature="irls")
-    MAPStage(1, ("all",), solver=solver)
-    with pytest.raises(ValueError, match=r"IRLS.*fisher"):
-        MAPStage(1, ("all",), solver=solver, kind="fisher")
+def test_irls_is_an_explicit_stage_kind():
+    """A robust solver makes an ``"irls"`` stage, and only an IRLS solver may.
+
+    Fails if an IRLS stage hides behind an unset kind, if a Fisher stage accepts
+    IRLS weighting or an IRLS stage Fisher weighting, or if ``kind="irls"`` does
+    not build its own IRLS solver.
+    """
+    irls = newton_cg(curvature="irls")
+    assert MAPStage(1, ("all",), solver=irls).kind == "irls"
+    assert MAPStage(1, ("all",), solver=newton_cg()).kind == "fisher"
+    built = MAPStage(1, ("all",), kind="irls").solver
+    assert built.update.capability.curvature == "irls"
+    with pytest.raises(ValueError, match=r"'irls'.*'fisher'"):
+        MAPStage(1, ("all",), solver=irls, kind="fisher")
+    with pytest.raises(ValueError, match=r"'fisher'.*'irls'"):
+        MAPStage(1, ("all",), solver=newton_cg(), kind="irls")
+
+
+def test_a_stage_reads_only_the_declared_solver_capability():
+    """A solver states its needs in one ``SolverCapability`` record.
+
+    Fails if a stage reads a loose attribute a solver did not declare in the record
+    (an optax transform marked ``needs_curvature`` stays first order), or if a
+    declared curvature is not honored.
+    """
+    loose = optax.sgd(0.1)
+    loose.update.needs_curvature = True
+    assert MAPStage(1, ("all",), solver=loose).kind == "first_order"
+    declared = optax.sgd(0.1)
+    declared.update.capability = SolverCapability(curvature="fisher")
+    with pytest.raises(ValueError, match="observed stage"):
+        MAPStage(1, ("all",), solver=declared, kind="observed")
+    assert MAPStage(1, ("all",), solver=declared).kind == "fisher"
 
 
 class _ExpectedOnly(_Joint):
@@ -278,7 +306,9 @@ def test_stage_checks_solver_capability_before_running(needs_root):
     term = _ExpectedOnly()
     fit = Fit(_Model(jnp.array(0.0)), {"x": Normal(0.0, 2.0)}, (term,))
     solver = newton_cg(curvature="fisher" if needs_root else "irls")
-    solver.update.takes_product = not needs_root
+    solver.update.capability = dataclasses.replace(
+        solver.update.capability, takes_product=not needs_root
+    )
     missing = "root" if needs_root else "IRLS"
     with pytest.raises(NotImplementedError, match=rf"_ExpectedOnly.*{missing}.*camera"):
         MAPStage(1, ("all",), solver=solver, fit=fit, name="camera")

@@ -81,6 +81,9 @@ from photomancy.infer._precision import _as_wide
 # rebuilds a term only on a word carrying this bit alone.
 OUT_OF_LINEAR_RANGE = 1 << 3
 
+STAGE_KINDS = ("first_order", "fisher", "irls", "observed")
+"""The curvature sources of a fit stage (``MAPStage.kind``)."""
+
 __all__ = [
     "AbstractLinearGaussianTerm",
     "AbstractProposingTerm",
@@ -1867,22 +1870,21 @@ class Fit(eqx.Module):
             return capability, None
         return capability, None
 
-    def check_stage(
-        self, kind, name="", *, needs_root=False, curvature="fisher"
-    ) -> None:
+    def check_stage(self, kind, name="", *, needs_root=False) -> None:
         """Check a bound stage before tracing the objective.
 
         Args:
-            kind: Fisher, observed, or first-order stage kind.
+            kind: Stage kind, one of ``"first_order"``, ``"fisher"``, ``"irls"``
+                (Fisher scoring with the reweighting of a robust law) or
+                ``"observed"``.
             name: Optional stage name for diagnostics.
             needs_root: Whether the solver requires a differentiable factor.
-            curvature: Weighting requested by a Fisher or legacy IRLS solver.
 
         Raises:
             ValueError: Unknown stage kind.
             NotImplementedError: A term lacks a required capability.
         """
-        if kind not in ("first_order", "fisher", "observed"):
+        if kind not in STAGE_KINDS:
             raise ValueError(f"unknown stage kind {kind!r}")
         if kind == "first_order":
             return
@@ -1894,7 +1896,8 @@ class Fit(eqx.Module):
         )
         for index, term in enumerate(self.terms):
             reason = None
-            if kind == "fisher":
+            if kind in ("fisher", "irls"):
+                curvature = kind
                 reason = term.information_unavailable(self.model, paths)
                 capability = "expected information"
                 if reason is None and (needs_root or curvature != "fisher"):

@@ -422,6 +422,7 @@ PUBLIC_NAMES = (
     "Posterior",
     "PriorProposal",
     "ReweightInfo",
+    "SolverCapability",
     "UnconvergedSolveError",
     "UnconvergedStageError",
     "UpdateInfo",

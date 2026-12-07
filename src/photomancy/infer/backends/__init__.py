@@ -26,7 +26,7 @@ from photomancy.infer.backends.nested import (
     NestedInfo,
     NestedSampling,
 )
-from photomancy.infer.backends.newton import newton_cg
+from photomancy.infer.backends.newton import SolverCapability, newton_cg
 from photomancy.infer.backends.nuts import NUTS, NUTSInfo
 from photomancy.infer.backends.pathfinder import (
     Pathfinder,
@@ -63,6 +63,7 @@ __all__ = [
     "NestedSampling",
     "Pathfinder",
     "PathfinderInfo",
+    "SolverCapability",
     "UnconvergedStageError",
     "gauss_legendre_rule",
     "group_labels",

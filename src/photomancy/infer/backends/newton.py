@@ -24,8 +24,10 @@ and prior instead, through ``root_fn`` and ``prior_fn``.
 The per-step statistics land in ``StageTrace.metrics``.
 """
 
+from collections.abc import Callable
 from typing import NamedTuple
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import optax
@@ -33,7 +35,61 @@ from jax.flatten_util import ravel_pytree
 
 from photomancy.infer._curvature import check_curvature
 
-__all__ = ["NewtonState", "newton_cg"]
+__all__ = ["NewtonState", "SolverCapability", "newton_cg"]
+
+
+class SolverCapability(eqx.Module):
+    """What a staged-fit solver needs from its stage, declared on its ``update``.
+
+    A solver declares one record as ``solver.update.capability``; a solver without
+    one (any optax transformation) is first order and records no statistics. A
+    stage reads only this record, so an undeclared attribute changes nothing.
+
+    Attributes:
+        curvature: The curvature the solver steps with: ``"fisher"`` (expected
+            information) or ``"irls"`` (the reweighting of a robust law), or
+            ``None`` for a first-order solver. It sets the default
+            ``MAPStage.kind``.
+        takes_product: Whether the solver takes ``curvature_product``, a
+            curvature-vector product, rather than a Fisher root through
+            ``root_fn`` and ``prior_fn``. An observed stage needs it.
+        stat_names: Names of the per-step statistics the solver records in
+            ``StageTrace.metrics``.
+        stats: ``state -> {name: scalar}`` for ``stat_names``, or ``None``.
+    """
+
+    curvature: str | None = eqx.field(static=True, default=None)
+    takes_product: bool = eqx.field(static=True, default=False)
+    stat_names: tuple[str, ...] = eqx.field(static=True, default=())
+    stats: Callable | None = eqx.field(static=True, default=None)
+
+    def __check_init__(self):
+        """Check the curvature name and the statistics."""
+        if self.curvature is not None:
+            check_curvature(self.curvature)
+        if self.stat_names and self.stats is None:
+            raise ValueError("a solver with stat_names declares stats")
+
+    @property
+    def needs_curvature(self) -> bool:
+        """Whether the stage must supply curvature."""
+        return self.curvature is not None
+
+
+_FIRST_ORDER = SolverCapability()
+
+
+def _capability_of(solver) -> SolverCapability:
+    """The capability ``solver`` declares, first order when it declares none.
+
+    Raises:
+        TypeError: The declared ``capability`` is not a ``SolverCapability``.
+    """
+    capability = getattr(solver.update, "capability", _FIRST_ORDER)
+    if not isinstance(capability, SolverCapability):
+        raise TypeError("solver.update.capability must be a SolverCapability")
+    return capability
+
 
 _DAMPING_FLOOR = 1e-6  # tol: algorithm, damping under 1e-6 of the Hessian scale is zero
 
@@ -254,8 +310,7 @@ def newton_cg(
     Returns:
         An ``optax.GradientTransformationExtraArgs``. Its ``update`` takes ``value``,
         ``grad``, ``value_fn`` and ``curvature_product`` as extra arguments, and
-        carries the attributes ``needs_curvature``, ``curvature``,
-        ``stat_names`` and ``stats`` the staged engine reads.
+        declares its :class:`SolverCapability` as ``update.capability``.
 
     Raises:
         ValueError: ``curvature`` or ``forcing`` is not one of its names, or
@@ -481,9 +536,7 @@ def newton_cg(
         step = jnp.where(acc, d, jnp.zeros_like(d))
         return unravel(step), new_state
 
-    update.takes_product = True
-    update.needs_curvature = True
-    update.curvature = curvature
-    update.stat_names = STAT_NAMES
-    update.stats = _stats
+    update.capability = SolverCapability(
+        curvature=curvature, takes_product=True, stat_names=STAT_NAMES, stats=_stats
+    )
     return optax.GradientTransformationExtraArgs(init, update)
