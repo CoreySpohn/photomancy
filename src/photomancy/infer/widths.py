@@ -475,6 +475,14 @@ def _transport(fit, u_interest):
 # ----- the request -----------------------------------------------------------------
 
 
+def _root_bytes(term, model):
+    """Bytes of the term's Fisher root at ``model``; zero when it has none there."""
+    try:
+        return eqx.filter_eval_shape(term.fisher_root, model).size * 8
+    except NotImplementedError:
+        return 0
+
+
 class _Problem:
     """The checked request: labels, the solved layout and the unconstrained point."""
 
@@ -518,7 +526,7 @@ class _Problem:
         # A root-backed product pushes a root-sized tangent before pulling it
         # back. A term with its own product need never construct a root.
         self.root_bytes = sum(
-            eqx.filter_eval_shape(term.fisher_root, model).size * 8
+            _root_bytes(term, model)
             for term in fit.terms
             if self.has_information
             and type(term).information_action is AbstractTerm.information_action
