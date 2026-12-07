@@ -40,6 +40,7 @@ from optixstuff.coronagraph import MultiBandCoronagraph
 from optixstuff.exposure import FramePlan
 from optixstuff.grids import Image, Measure, PixelGrid, SkyOrientation
 from optixstuff.sampling import SpectralSampling
+from optixstuff.speckle import SpeckleRealization
 from optixstuff.spectral import Band, Quadrature
 from priorities import LogUniform, Normal
 from scipy import stats
@@ -1170,9 +1171,10 @@ class _Patch(AbstractSpeckleField):
 
     def realize(self, *, wavelength_nm, elapsed_s=0.0):
         """The same cell integrals at every node and time."""
-        return Image(
+        image = Image(
             self.data, self.grid, (), Measure.integral(), "stellar_flux_fraction"
         )
+        return SpeckleRealization(image, 0)
 
 
 def _speckle_setup(table_n, detector_n, field=True):
