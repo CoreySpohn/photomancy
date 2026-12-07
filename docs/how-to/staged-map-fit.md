@@ -165,13 +165,17 @@ decided at the returned point:
   `grad_scale` can certify: a raw gradient norm depends on the units of the parameters.
 - `"stalled"`: the loss stalled, but the rule has no gradient gate, or a line search
   stalled with the gradient still above its tolerance.
+- `"linear_only"`: a stage with a linearized term met its rule on the linear model, but
+  the exact gradient at that point fails the gate and the stage could not rebuild there.
+  It is not converged (see the last section).
 - `"step_cap"`: the stage ran all its steps without meeting its rule, or has no rule.
 - `"regressed"`: the returned point is worse than the best point of the stage. A point
   that meets the rule stays `"converged"` when the excess is at most `MAX_DECREMENT`
   (1e-3 nat of log density, that is the objective excess divided by `objective_scale`);
   a larger excess at a small gradient marks a worse stationary point.
-- `"failed"`: the stage met a non-finite loss; the parameters returned are the last
-  iterate, which can be non-finite.
+- `"failed"`: the stage met a non-finite loss, or a non-finite exact log density or
+  gradient at its convergence check; the parameters returned are the last iterate,
+  which can be non-finite.
 
 A stage with `require_converged=True` (the default) that ends any way other than
 `"converged"` raises `UnconvergedStageError` at its end, before the next stage starts. A
@@ -426,9 +430,13 @@ and keeps the rebuilt Fit for subsequent stages. `trace.relinearizations` counts
 the rebuilds. With no stopping rule the stage checks at its end. An
 `EarlyStopping` rule supplies intermediate checkpoints through `check_every`.
 
-Use `unverified="allow"` with an `exact_call(model)` that returns the exact
-log likelihood. The stage accepts a positive predicted reduction when the exact
-reduction exceeds one tenth of it. Each retry halves the proposed update. The
+Every term with `has_validity` also implements `exact_call(model)`, which returns
+the exact log likelihood and must be differentiable in the model. A stage checks
+this when it starts, in either verification mode, by tracing the gradient.
+
+Use `unverified="allow"` to check each proposed step with `exact_call`. The
+stage accepts a positive predicted reduction when the exact reduction exceeds
+one tenth of it. Each retry halves the proposed update. The
 stage keeps a trust factor between steps: a step that needed `n` halvings leaves
 the next proposal at `2**-n` of the solver's size, and a step admitted whole
 (with an actual to predicted reduction above 0.75) doubles the factor, up to one.
@@ -437,8 +445,31 @@ A factor below `2**-8` ends the stage at the boundary, and a rebuild resets it.
 each trial. At the result, `trace.exact_gap` is the linear loss minus the exact
 loss in nats, with `objective_scale` removed.
 
+`"converged"` is a statement about the exact log density, in both modes. A linear
+model is stationary where its own gradient vanishes, which is in general not where
+the exact gradient does. So when the stopping rule is met with the linear scaled
+gradient below `grad_tol`, the stage evaluates the exact log density and its
+gradient once at that point, with the same `grad_scale`, `grad_tol` and
+`objective_scale`:
+
+- if the exact scaled gradient norm is below `grad_tol`, the stage ends
+  `"converged"`;
+- if it is not, and the term has a `relinearize` hook with rebuild and step budget
+  left, the stage rebuilds the linearization there and continues (an outer
+  Gauss-Newton loop);
+- otherwise the stage ends `"linear_only"`, which is not converged: `MAPInfo.converged`
+  is false and a required stage raises `UnconvergedStageError`;
+- a non-finite exact value or gradient ends the stage `"failed"`.
+
+`trace.exact_grad_norm` is that exact norm at the returned point (NaN when the stage
+did not evaluate it there), `trace.exact_gap` uses the same exact value, and
+`trace.metrics["exact_gradient_evaluations"]` counts the checks at the steps that
+made them. A stage that rebuilds only at stationary points makes one check more than
+it has rebuilds. A fit with no linearized term converges exactly as before.
+
 A stage that runs out of verified progress and cannot rebuild or continue ends
-with `stalled_at_boundary`. The default rebuild cap is ten. Set
+with `stalled_at_boundary`. The default rebuild cap is ten, and rebuilds at the
+boundary and at stationary points share it. Set
 `max_relinearizations=0` to disable rebuilds. A required stage raises
 `UnconvergedStageError` with the trace. Existing exact terms inherit zero
 validity, no rebuild, and an `exact_call` of `None` that selects their ordinary

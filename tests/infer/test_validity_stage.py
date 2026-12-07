@@ -64,6 +64,19 @@ class _Forward(eqx.Module):
     def __call__(self, model):
         return jnp.expm1(self.matrix @ model.x)
 
+    def jacobian(self, x):
+        return jnp.exp(self.matrix @ x)[:, None] * self.matrix
+
+
+class _Square(eqx.Module):
+    """``f(x) = (x, x**2)``: its tangent at zero drops the square."""
+
+    def __call__(self, model):
+        return jnp.concatenate([model.x, model.x**2])
+
+    def jacobian(self, x):
+        return jnp.stack([jnp.ones_like(x), 2 * x])
+
 
 class _Tangent(AbstractTerm):
     reads = ()
@@ -77,11 +90,13 @@ class _Tangent(AbstractTerm):
     factor_stamp: jax.Array
     hook: bool = eqx.field(static=True)
     stale: bool = eqx.field(static=True)
+    # With unit gains the bound at R is R**2 exp(R) / 2.
+    tolerance: float = eqx.field(
+        static=True, default=float(RADIUS**2 * np.exp(RADIUS) / 2)
+    )
 
     def validity(self, model):
-        # With unit gains the bound at R is R**2 exp(R) / 2.
-        tolerance = RADIUS**2 * np.exp(RADIUS) / 2
-        return self.remainder.status(model.x - self.x0, tolerance)
+        return self.remainder.status(model.x - self.x0, self.tolerance)
 
     def predict(self, model):
         return self.y0 + self.jacobian @ (model.x - self.x0)
@@ -109,11 +124,7 @@ class _Tangent(AbstractTerm):
             self,
             x0=model.x,
             y0=self.forward(model),
-            jacobian=self.jacobian
-            if self.stale
-            else (
-                jnp.exp(self.forward.matrix @ model.x)[:, None] * self.forward.matrix
-            ),
+            jacobian=self.jacobian if self.stale else self.forward.jacobian(model.x),
             remainder=eqx.tree_at(lambda r: r.center, self.remainder, center),
             factor_stamp=self.factor_stamp if self.stale else center,
         )
@@ -355,6 +366,110 @@ def test_capped_rebuild_persists_to_next_stage():
     np.testing.assert_array_max_ulp(second.loss[0], first.final_loss)
 
 
+# The real root of 2 x**3 - 5 x - 1, where the exact gradient of the square fixture
+# vanishes (the other two roots are negative).
+SQUARE_ROOT = float(np.roots([2.0, 0.0, -5.0, -1.0]).real.max())
+
+
+def _square_fit(*, hook, term_type=_Tangent):
+    """Data (1, 3) of ``f(x) = (x, x**2)``, unit noise, a flat prior, expanded at 0."""
+    model = _Model(jnp.zeros(1))
+    forward = _Square()
+    center = jnp.asarray(stamp_words(build_stamps(center=model.x)))
+    jacobian = forward.jacobian(model.x)
+    record = LinearRemainder.from_basis(
+        command_law="exponential",
+        bounded=True,
+        pure_phase=False,
+        path_gain=1.0,
+        field=jnp.ones(2),
+        basis=jacobian.T,
+        scale=jnp.ones(1),
+        wavelength_domain_nm=(500.0, 500.0),
+        center=center,
+    )
+    # With unit gains the bound at a displacement of 2 is 2 exp(2): every step
+    # of the fit stays in range, so a rejecting stage has the same exits.
+    term = term_type(
+        forward,
+        jnp.array([1.0, 3.0]),
+        model.x,
+        forward(model),
+        jacobian,
+        record,
+        center,
+        hook,
+        False,
+        tolerance=float(2 * np.exp(2.0)),
+    )
+    return Fit(model, {"x": Uniform(-4.0, 4.0)}, (term,))
+
+
+def _square_run(unverified, *, hook, term_type=_Tangent):
+    """Fit the square fixture with Newton steps, which solve each tangent exactly."""
+    fit = _square_fit(hook=hook, term_type=term_type)
+    stage = _stage(40, solver=newton_cg(tol=1e-12), unverified=unverified)
+    return map_fit(fit, {"x": fit.model.x}, {"x": "x"}, {}, (stage,))
+
+
+@vv.case("scene-fits", "code-verification", basis="exact-algebra")
+@pytest.mark.parametrize("unverified", ["allow", "reject"])
+@fit_precision
+def test_a_stationary_tangent_is_not_converged(unverified):
+    """The tangent at 0 is stationary at x = 1, where the exact gradient is -4.
+
+    Fails if a stage certifies convergence on the gradient of its linear model, or
+    skips the exact gradient check in either verification mode.
+    """
+    with pytest.raises(UnconvergedStageError, match="linear_only") as error:
+        _square_run(unverified, hook=False)
+    trace = error.value.trace
+    assert trace.status == "linear_only" and not trace.converged
+    np.testing.assert_array_max_ulp(error.value.result.params["x"], [1.0])
+    np.testing.assert_array_max_ulp(trace.exact_grad_norm, 4.0)
+    checks = trace.metrics["exact_gradient_evaluations"]
+    assert np.sum(checks) == 1 + trace.relinearizations == 1
+
+
+@vv.case("scene-fits", "code-verification", basis="exact-algebra")
+@pytest.mark.parametrize("unverified", ["allow", "reject"])
+@fit_precision
+def test_rebuilding_at_a_stationary_tangent_reaches_the_exact_root(unverified):
+    """Rebuilds at each stationary tangent end at the root of 2 x**3 - 5 x - 1.
+
+    Fails if a failed exact check does not rebuild, if the stage stops before the
+    exact gradient passes the gate, or if a check is skipped or repeated.
+    """
+    result = _square_run(unverified, hook=True)
+    trace = result.stages[0]
+    tolerance = _stage().early_stopping.grad_tol
+    assert trace.converged and trace.relinearizations > 0
+    assert trace.exact_grad_norm < tolerance
+    assert abs(float(result.params["x"][0]) - SQUARE_ROOT) < tolerance
+    checks = trace.metrics["exact_gradient_evaluations"]
+    assert np.sum(checks) == 1 + trace.relinearizations
+
+
+class _KinkedAtOne(_Tangent):
+    def exact_call(self, model):
+        # Zero in value, an undefined derivative at the tangent's stationary point.
+        return super().exact_call(model) + 0 * jnp.sqrt(jnp.abs(model.x[0] - 1))
+
+
+@fit_precision
+def test_a_non_finite_exact_gradient_fails_the_stage():
+    """A finite exact value with a NaN gradient at the check is a failure.
+
+    Fails if the convergence check reads only the exact value, or lets a NaN norm
+    through the gate as a linear-only or converged exit.
+    """
+    with pytest.raises(UnconvergedStageError, match="failed") as error:
+        _square_run("reject", hook=True, term_type=_KinkedAtOne)
+    trace = error.value.trace
+    assert trace.status == "failed" and trace.relinearizations == 0
+    assert np.isfinite(trace.exact_gap) and np.isnan(trace.exact_grad_norm)
+
+
 def _exact_fit():
     model = _Model(jnp.zeros(3))
     matrix = jnp.tile(jnp.eye(3), (2, 1))
@@ -431,20 +546,35 @@ def test_replacing_a_rebuilt_tangent_by_its_exact_forward_keeps_the_weights():
     np.testing.assert_allclose(again.log_target, posterior.log_target, rtol=1e-12)
 
 
+class _BoundedOnly(_Tangent):
+    exact_call = AbstractTerm.exact_call
+
+
+class _Opaque(_Tangent):
+    def exact_call(self, model):
+        shape = jax.ShapeDtypeStruct(model.x.shape, model.x.dtype)
+        x = jax.pure_callback(np.asarray, shape, model.x)
+        return self._score(self.forward(_Model(x)))
+
+
+@pytest.mark.parametrize("unverified", ["allow", "reject"])
+@pytest.mark.parametrize("term_type", [_BoundedOnly, _Opaque])
 @fit_precision
-def test_an_exact_checked_stage_needs_an_exact_evaluator():
-    """A tangent without exact_call cannot be verified against itself."""
+def test_a_linearized_stage_needs_a_differentiable_exact_evaluator(
+    term_type, unverified
+):
+    """A tangent without a differentiable exact_call cannot certify convergence.
 
-    class _BoundedOnly(type(_fit().terms[0])):
-        exact_call = AbstractTerm.exact_call
-
+    Fails if a stage in either mode starts on a term whose exact log likelihood is
+    missing or has no gradient, so that it could never check the exact gradient.
+    """
     reference = _fit(hook=False)
     term = reference.terms[0]
     fit = reference.replace_term(
-        0, _BoundedOnly(**{f.name: getattr(term, f.name) for f in fields(term)})
+        0, term_type(**{f.name: getattr(term, f.name) for f in fields(term)})
     )
     with pytest.raises(ValueError, match="exact_call"):
-        _run(fit, _stage(2, unverified="allow", require_converged=False))
+        _run(fit, _stage(2, unverified=unverified, require_converged=False))
 
 
 def _map_backend(fit, stages, transform=None, **kwargs):

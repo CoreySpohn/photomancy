@@ -320,8 +320,13 @@ class MAPStage(eqx.Module):
         kind: Curvature source, one of "fisher", "observed", or "first_order".
             Omit for a solver using robust IRLS weighting.
         unverified: Use "reject" to enforce each linear range or "allow" to
-            check each proposed step with the exact forward.
-        max_relinearizations: Maximum number of host rebuilds during the stage.
+            check each proposed step with the exact forward. In either mode a
+            stage with a linear range converges only on the exact gradient (see
+            :class:`StageTrace`), so every such term needs a differentiable
+            ``exact_call``.
+        max_relinearizations: Maximum number of host rebuilds during the stage,
+            at the range boundary and at a stationary point of the linear model
+            that fails the exact gradient gate.
     """
 
     n_steps: int = eqx.field(static=True)
@@ -411,6 +416,7 @@ STATUSES = (
     "converged",
     "stalled",
     "stalled_at_boundary",
+    "linear_only",
     "step_cap",
     "regressed",
     "failed",
@@ -428,12 +434,20 @@ class StageTrace(eqx.Module):
       fired, its line search stalled, or the objective changed by at most
       ``min_delta`` over the last ``patience`` steps) and the scaled gradient norm at
       the returned point is below ``grad_tol``. Only a rule with ``grad_tol`` and
-      ``grad_scale`` can certify.
+      ``grad_scale`` can certify. A stage whose density has a linear range (a term
+      with ``has_validity``) also evaluates the exact log density and its gradient
+      once at that point, and converges only if the exact scaled gradient norm,
+      ``exact_grad_norm``, passes the same gate.
     - ``"stalled"``: the loss half was met but the rule has no gradient gate, or the
       gradient at the returned point is above ``grad_tol`` after the stage ended
       before its cap (a stalled line search far from the optimum).
     - ``"stalled_at_boundary"``: the linear model could make no further verified
       progress before the rebuild or step budget ran out, or lacked a rebuild hook.
+    - ``"linear_only"``: the linear model met the rule, but the exact scaled
+      gradient at its stationary point is at or above ``grad_tol``, and the stage
+      could not rebuild there (no ``relinearize`` hook, no rebuild or step budget
+      left). It is not converged: the point is stationary only for the linear
+      model.
     - ``"step_cap"``: the stage ran all its steps without meeting its rule, or has no
       rule.
     - ``"regressed"``: the loss at the returned point is worse than the best loss in
@@ -447,7 +461,8 @@ class StageTrace(eqx.Module):
       without reads its trace once at the end. The parameters returned are the last
       iterate, which can be non-finite then. It is also the status when the loss at
       the returned point (``final_loss``) is non-finite, which the trace alone cannot
-      show because it holds the loss before each step.
+      show because it holds the loss before each step, and when the exact log
+      density or its gradient is non-finite at the convergence check.
 
     Attributes:
         name: The stage name.
@@ -457,7 +472,11 @@ class StageTrace(eqx.Module):
         status: One of :data:`STATUSES`.
         loss: Per-step objective (``-objective_scale * log_density`` before the step),
             a host array of length ``n_steps``.
-        metrics: ``{name: host array of length n_steps}`` for each metric.
+        metrics: ``{name: host array of length n_steps}`` for each metric. A stage
+            with a linear range adds ``"exact_gradient_evaluations"``: the number of
+            exact gradient evaluations made after each step (one at each step where
+            the linear model met the rule, zero elsewhere), so its sum is the number
+            of convergence checks.
         final_loss: The objective evaluated once at the returned point (NaN for a stage
             that ran no step). ``loss`` holds the value before each step, so this is
             the one number that says where the last step landed.
@@ -475,7 +494,13 @@ class StageTrace(eqx.Module):
             ran) minus ``final_loss``, in the stage's objective units: the gain over
             that window. After a rebuild the window starts at the new expansion.
         exact_gap: Final linear loss minus exact loss in nats, with the objective
-            scale removed. NaN unless the stage checked exact scores.
+            scale removed. NaN unless the stage checked exact scores or evaluated
+            the exact density at a convergence check.
+        exact_grad_norm: The gradient norm of the exact stage objective
+            (``-objective_scale * exact log density``) over the free groups at the
+            returned point, in the coordinates of ``grad_norm``. NaN unless the
+            stage evaluated it there, which a stage with a linear range does
+            whenever the linear model meets its rule.
         relinearizations: Number of completed host rebuilds.
     """
 
@@ -495,6 +520,9 @@ class StageTrace(eqx.Module):
     )
 
     exact_gap: jax.Array = eqx.field(default=float("nan"), converter=as_float_leaf)
+    exact_grad_norm: jax.Array = eqx.field(
+        default=float("nan"), converter=as_float_leaf
+    )
     relinearizations: int = eqx.field(static=True, default=0)
 
     def __check_init__(self):
@@ -667,9 +695,19 @@ def _refusal(index, stage, trace):
     label = f"stage {index} ({stage.name!r})" if stage.name else f"stage {index}"
     if trace.status == "failed":
         return (
-            f"{label} met a non-finite loss (status 'failed'; {numbers}). The point "
-            "is not usable and is refused whatever require_converged says: lower the "
-            "step size or the learning rate, or rescale the coordinates."
+            f"{label} met a non-finite loss or exact gradient (status 'failed'; "
+            f"{numbers}). The point is not usable and is refused whatever "
+            "require_converged says: lower the step size or the learning rate, or "
+            "rescale the coordinates."
+        )
+    if trace.status == "linear_only":
+        tol = stopping.grad_tol
+        return (
+            f"{label} ended 'linear_only', not 'converged' ({numbers}): the linear "
+            "model is stationary, but the exact scaled gradient norm there is "
+            f"{float(trace.exact_grad_norm):.3g} (tolerance {tol:.3g}). Give the "
+            "term a relinearize hook, raise max_relinearizations or n_steps, or mark "
+            "the stage with require_converged=False."
         )
     if trace.status == "regressed":
         remedy = (
@@ -1207,6 +1245,26 @@ def _run_stages(
 
         return jax.value_and_grad(objective)(group_slices(arrays, free))
 
+    @eqx.filter_jit
+    def final_exact(static_args, free, arrays):
+        # The exact log density at the returned point and the gradient of the stage
+        # objective built on it, over the free groups: the convergence gate of a
+        # stage with a linear range.
+        ld, scale, _ = static_args
+
+        def objective(fit):
+            full = list(arrays)
+            for g in free:
+                for k, v in zip(members[g], fit[g], strict=True):
+                    full[k] = v
+            value = ld._exact(rebuild(full))
+            return -scale * value, value
+
+        (_, value), grads = jax.value_and_grad(objective, has_aux=True)(
+            group_slices(arrays, free)
+        )
+        return value, grads
+
     def get_step(table, free, closed_form, with_aux):
         # the predictions are evaluated only for a step that reads them, and
         # returned only for a step that reports them: an unreported aux is dead
@@ -1551,8 +1609,7 @@ def _run_stages(
         if validity:
             allow = stage.unverified == "allow"
             stage_fit.check_stamps()
-            if allow:
-                stage_fit.check_exact()
+            stage_fit.check_exact()
             stage_density = _ValidityDensity(
                 stage_fit, stored=density.stored, allow_unverified=allow
             )
@@ -1561,7 +1618,9 @@ def _run_stages(
                 if allow
                 else ("rejected_trials",)
             )
-            if set(validity_names) & (set(metrics) | set(stage_solver_names)):
+            if {*validity_names, "exact_gradient_evaluations"} & (
+                set(metrics) | set(stage_solver_names)
+            ):
                 raise ValueError("validity metric name already in use")
             for name in validity_names:
                 if name not in bufs:
@@ -1607,192 +1666,241 @@ def _run_stages(
         boundary = reset()
         search_stalled = False
         n_run, moved = 0, None
-        for j in range(stage.n_steps):
-            gi = offset + j
-            reported = want_aux and due(gi)
-            pre = _device_copy(rebuild(dyn)) if reported else None
-            with_aux = reported and needs_aux
-            if solver_state is None:
-                dyn, states, bufs, count, aux, moved = plain_step(with_aux)(
-                    static_args, dyn, states, bufs, count, boundary
-                )
-            else:
-                dyn, solver_state, bufs, count, aux, moved = solver_step(with_aux)(
-                    static_args, dyn, solver_state, bufs, count, boundary
-                )
-            if validity:
-                moved, boundary = moved
-            if solver_state is not None and stopping is not None:
-                moved, rose, previous = moved
-            n_run = j + 1
-            if pre is not None:
-                callback(
-                    StepRecord(
-                        step=gi,
-                        stage=stage,
-                        stage_step=j,
-                        params=pre,
-                        loss=float(bufs["loss"][gi]),
-                        reported_aux=aux if with_aux else _NO_AUX,
-                        metrics={
-                            name: float(bufs[name][gi])
-                            for name in (*metrics, *stage_solver_names, *validity_names)
-                        },
-                    )
-                )
-            # Only a stage with an early-stopping rule ends here: without one the
-            # stage runs its n_steps (a failed search in badly scaled coordinates
-            # can be followed by steps that make progress).
-            stalled = False
-            if stopping is not None and solver_state is not None:
-                stalled = _line_search_stalled(solver_state)
-                if bool(rose):
-                    # The step the search applied went uphill (a failed search, or
-                    # an accepted step under the approximate decrease condition): the
-                    # stage returns the point before it and ends, as for a failed
-                    # search, since the solver's memory now holds that step.
-                    full = list(dyn)
-                    for g, group in zip(free, previous, strict=True):
-                        for k, v in zip(members[g], group, strict=True):
-                            full[k] = v
-                    dyn, moved, stalled = tuple(full), jnp.zeros(()), True
-            search_stalled = search_stalled or stalled
-            checkpoint = (
-                n_run == stage.n_steps
-                or stalled
-                or (stopping is not None and n_run % stopping.check_every == 0)
-                or (validity and stopping is None and n_run % STOP_CHECK_EVERY == 0)
-                or (validity and bool(boundary[0]))
-            )
-            if validity and checkpoint and bool(boundary[0]):
-                at_boundary = True
-                window = np.asarray(bufs["loss"])[offset + checked : offset + n_run]
-                if np.any(np.isnan(window)):
-                    # A range exit is an infinite loss; a NaN is a failure.
-                    failed = True
-                    break
-                if relinearizations >= stage.max_relinearizations:
-                    break
-                point, _ = stage_density._coordinates(_device_copy(rebuild(dyn)))
-                if rebuilt_at is not None and eqx.tree_equal(point, rebuilt_at):
-                    break
-                replacement = stage_density.fit.relinearize(point)
-                if replacement is None:
-                    break
-                relinearizations += 1
-                rebuilt_at = point
-                stage._check_fit(replacement)
-                density = dataclasses.replace(density, fit=replacement)
-                # A view bound to this stage ends with it; the run objective persists.
-                prepared = prepared or stage.fit is None
-                stage_density = dataclasses.replace(stage_density, fit=replacement)
-                static_args = (stage_density, *static_args[1:])
+        # Host evaluations of the exact gradient, at the step each followed.
+        gradient_checks = np.zeros(stage.n_steps)
+        while True:
+            for j in range(n_run, stage.n_steps):
+                gi = offset + j
+                reported = want_aux and due(gi)
+                pre = _device_copy(rebuild(dyn)) if reported else None
+                with_aux = reported and needs_aux
                 if solver_state is None:
-                    active = stage.groups if freeze == "hold" else tuple(table)
-                    states.update(init_states({g: table[g] for g in active}, dyn))
+                    dyn, states, bufs, count, aux, moved = plain_step(with_aux)(
+                        static_args, dyn, states, bufs, count, boundary
+                    )
                 else:
-                    solver_state = init_solver(stage, dyn)
-                segment_start, search_stalled = n_run, False
-                if n_run == stage.n_steps:
-                    break
-                at_boundary = False
-                boundary = reset()
-                best, bad, checked = np.inf, 0, n_run
-                continue
-            if stopping is not None and checkpoint:
-                window = slice(offset + checked, offset + n_run)
-                fresh = np.asarray(bufs["loss"])[window]
-                if stopping.grad_scale is None:
-                    gradient = np.zeros_like(fresh)
-                else:
-                    gradient = np.asarray(bufs["grad_norm"])[window]
-                checked = n_run
-                for value, norm in zip(fresh, gradient, strict=True):
-                    if not np.isfinite(value):
-                        failed = True
-                        break
-                    if value < best - stopping.min_delta:
-                        best, bad = value, 0
-                    else:
-                        bad += 1
-                    if bad >= stopping.patience and (
-                        stopping.grad_tol is None or norm < stopping.grad_tol
-                    ):
-                        stopped = True
-                        break
-                if stopped or failed:
-                    break
-            if stalled:
-                # The line search ended without meeting its conditions: direct
-                # evidence that the loss has stalled, so the loss half of the
-                # rule is taken as met and only the gradient half is evaluated, at
-                # the returned point (below): a small scaled gradient means
-                # converged; otherwise the stage ends stalled.
-                break
-        host = {name: np.asarray(bufs[name])[offset : offset + n_run] for name in bufs}
-        if not failed and stopping is None and n_run:
-            failed = not np.all(np.isfinite(host["loss"][segment_start:n_run]))
-        nan = float("nan")
-        final, grad_norm, step_norm, change, regressed = nan, nan, nan, nan, False
-        excess = nan
-        if n_run:
-            final, grads = final_objective(static_args, tuple(stage.groups), dyn)
-            grad_norm = _scaled_norm(grads, static_args[2], jnp.multiply)
-            final, grad_norm, step_norm = float(final), float(grad_norm), float(moved)
-            window = min(
-                1 if stopping is None else stopping.patience, n_run - segment_start
-            )
-            if window:
-                change = float(host["loss"][n_run - window]) - final
-            segment = host["loss"][segment_start:]
-            seen = segment[np.isfinite(segment)]
-            if not np.isfinite(final):
-                failed = True
-            elif seen.size:
-                # The objective is -objective_scale * log density; the excess and
-                # its tolerances are compared in nats of log density.
-                per_nat = abs(float(stage.objective_scale))
-                best_seen = float(seen.min())
-                excess = (final - best_seen) / per_nat
-                tolerance = max(
-                    STOP_MIN_DELTA, STOP_REL_DELTA * abs(best_seen) / per_nat
+                    dyn, solver_state, bufs, count, aux, moved = solver_step(with_aux)(
+                        static_args, dyn, solver_state, bufs, count, boundary
+                    )
+                if validity:
+                    moved, boundary = moved
+                if solver_state is not None and stopping is not None:
+                    moved, rose, previous = moved
+                n_run = j + 1
+                if pre is not None:
+                    callback(
+                        StepRecord(
+                            step=gi,
+                            stage=stage,
+                            stage_step=j,
+                            params=pre,
+                            loss=float(bufs["loss"][gi]),
+                            reported_aux=aux if with_aux else _NO_AUX,
+                            metrics={
+                                name: float(bufs[name][gi])
+                                for name in (
+                                    *metrics,
+                                    *stage_solver_names,
+                                    *validity_names,
+                                )
+                            },
+                        )
+                    )
+                # Only a stage with an early-stopping rule ends here: without one the
+                # stage runs its n_steps (a failed search in badly scaled coordinates
+                # can be followed by steps that make progress).
+                stalled = False
+                if stopping is not None and solver_state is not None:
+                    stalled = _line_search_stalled(solver_state)
+                    if bool(rose):
+                        # The step the search applied went uphill (a failed search,
+                        # or an accepted step under the approximate decrease
+                        # condition): the stage returns the point before it and ends,
+                        # as for a failed search, since the solver's memory now holds
+                        # that step.
+                        full = list(dyn)
+                        for g, group in zip(free, previous, strict=True):
+                            for k, v in zip(members[g], group, strict=True):
+                                full[k] = v
+                        dyn, moved, stalled = tuple(full), jnp.zeros(()), True
+                search_stalled = search_stalled or stalled
+                checkpoint = (
+                    n_run == stage.n_steps
+                    or stalled
+                    or (stopping is not None and n_run % stopping.check_every == 0)
+                    or (validity and stopping is None and n_run % STOP_CHECK_EVERY == 0)
+                    or (validity and bool(boundary[0]))
                 )
-                regressed = excess > tolerance
+                if validity and checkpoint and bool(boundary[0]):
+                    # The stage leaves the compiled loop and rebuilds below. A range
+                    # exit is an infinite loss; a NaN is a failure.
+                    at_boundary = True
+                    window = np.asarray(bufs["loss"])[offset + checked : offset + n_run]
+                    if np.any(np.isnan(window)):
+                        failed = True
+                    break
+                if stopping is not None and checkpoint:
+                    window = slice(offset + checked, offset + n_run)
+                    fresh = np.asarray(bufs["loss"])[window]
+                    if stopping.grad_scale is None:
+                        gradient = np.zeros_like(fresh)
+                    else:
+                        gradient = np.asarray(bufs["grad_norm"])[window]
+                    checked = n_run
+                    for value, norm in zip(fresh, gradient, strict=True):
+                        if not np.isfinite(value):
+                            failed = True
+                            break
+                        if value < best - stopping.min_delta:
+                            best, bad = value, 0
+                        else:
+                            bad += 1
+                        if bad >= stopping.patience and (
+                            stopping.grad_tol is None or norm < stopping.grad_tol
+                        ):
+                            stopped = True
+                            break
+                    if stopped or failed:
+                        break
+                if stalled:
+                    # The line search ended without meeting its conditions: direct
+                    # evidence that the loss has stalled, so the loss half of the
+                    # rule is taken as met and only the gradient half is evaluated, at
+                    # the returned point (below): a small scaled gradient means
+                    # converged; otherwise the stage ends stalled.
+                    break
+            host = {
+                name: np.asarray(bufs[name])[offset : offset + n_run] for name in bufs
+            }
+            if not failed and stopping is None and n_run:
+                failed = not np.all(np.isfinite(host["loss"][segment_start:n_run]))
+            nan = float("nan")
+            final, grad_norm, step_norm, change, regressed = nan, nan, nan, nan, False
+            excess = nan
+            if n_run:
+                final, grads = final_objective(static_args, tuple(stage.groups), dyn)
+                grad_norm = _scaled_norm(grads, static_args[2], jnp.multiply)
+                final, grad_norm, step_norm = (
+                    float(final),
+                    float(grad_norm),
+                    float(moved),
+                )
+                window = min(
+                    1 if stopping is None else stopping.patience, n_run - segment_start
+                )
+                if window:
+                    change = float(host["loss"][n_run - window]) - final
+                segment = host["loss"][segment_start:]
+                seen = segment[np.isfinite(segment)]
+                if not np.isfinite(final):
+                    failed = True
+                elif seen.size:
+                    # The objective is -objective_scale * log density; the excess and
+                    # its tolerances are compared in nats of log density.
+                    per_nat = abs(float(stage.objective_scale))
+                    best_seen = float(seen.min())
+                    excess = (final - best_seen) / per_nat
+                    tolerance = max(
+                        STOP_MIN_DELTA, STOP_REL_DELTA * abs(best_seen) / per_nat
+                    )
+                    regressed = excess > tolerance
+            if at_boundary and not allow and np.isposinf(final):
+                # An unavailable bound rejects even the expansion point. The
+                # infinite objective is the range sentinel at this return, not a
+                # numerical failure.
+                if int(stage_density._status(rebuild(dyn))) != 0:
+                    failed = np.any(np.isnan(host["loss"]))
+            if failed:
+                status = "failed"
+            elif at_boundary:
+                status = "stalled_at_boundary"
+            else:
+                # A point the rule certifies stays converged when an earlier iterate was
+                # higher in log density by more than the stall tolerance but by at most
+                # MAX_DECREMENT nats:
+                # such an excess is summation order, while a larger one at a small
+                # gradient marks a saddle or a worse stationary point.
+                status = _stage_status(
+                    stopping,
+                    n_run - segment_start,
+                    stage.n_steps - segment_start,
+                    stopped,
+                    search_stalled,
+                    grad_norm,
+                    change,
+                )
+                if regressed and (status != "converged" or excess > MAX_DECREMENT):
+                    status = "regressed"
+            exact_value, exact_grad_norm = None, nan
+            relinearize = at_boundary and status != "failed"
+            if validity and status == "converged":
+                # The stationary point of a linear model is not the exact one: the
+                # stage converges only where the exact objective passes the same
+                # gradient gate, and otherwise rebuilds there while it can.
+                exact_value, exact_grads = final_exact(
+                    static_args, tuple(stage.groups), dyn
+                )
+                exact_grad_norm = _scaled_norm(
+                    exact_grads, static_args[2], jnp.multiply
+                )
+                exact_value, exact_grad_norm = (
+                    float(exact_value),
+                    float(exact_grad_norm),
+                )
+                gradient_checks[n_run - 1] += 1
+                if not (np.isfinite(exact_value) and np.isfinite(exact_grad_norm)):
+                    status = "failed"
+                elif not exact_grad_norm < stopping.grad_tol:
+                    status = "linear_only"
+                    relinearize = n_run < stage.n_steps
+            if relinearize and relinearizations < stage.max_relinearizations:
+                point, _ = stage_density._coordinates(_device_copy(rebuild(dyn)))
+                replacement = None
+                if rebuilt_at is None or not eqx.tree_equal(point, rebuilt_at):
+                    replacement = stage_density.fit.relinearize(point)
+                if replacement is not None:
+                    relinearizations += 1
+                    rebuilt_at = point
+                    stage._check_fit(replacement)
+                    replacement.check_exact()
+                    density = dataclasses.replace(density, fit=replacement)
+                    # A view bound to this stage ends with it; the run objective
+                    # persists.
+                    prepared = prepared or stage.fit is None
+                    stage_density = dataclasses.replace(stage_density, fit=replacement)
+                    static_args = (stage_density, *static_args[1:])
+                    if solver_state is None:
+                        active = stage.groups if freeze == "hold" else tuple(table)
+                        states.update(init_states({g: table[g] for g in active}, dyn))
+                    else:
+                        solver_state = init_solver(stage, dyn)
+                    segment_start, search_stalled, stopped = n_run, False, False
+                    if n_run < stage.n_steps:
+                        at_boundary = False
+                        boundary = reset()
+                        best, bad, checked = np.inf, 0, n_run
+                    # With no step left the trace is evaluated on the rebuilt
+                    # expansion, which the next stage inherits.
+                    continue
+            break
+        if validity and allow and exact_value is None:
+            # A stage that checks exact scores evaluates its result exactly.
+            exact_value = float(stage_density._exact(rebuild(dyn)))
+            if n_run and not np.isfinite(exact_value):
+                status = "failed"
         exact_gap = nan
-        if validity and allow:
-            point = rebuild(dyn)
+        if exact_value is not None:
             linear = (
-                -final / float(stage.objective_scale) if n_run else stage_density(point)
+                -final / float(stage.objective_scale)
+                if n_run
+                else stage_density(rebuild(dyn))
             )
-            exact = float(stage_density._exact(point))
-            exact_gap = exact - linear
-            failed |= bool(n_run) and not np.isfinite(exact)
-        if at_boundary and not allow and np.isposinf(final):
-            # An unavailable bound rejects even the expansion point. The infinite
-            # objective is the range sentinel at this return, not a numerical failure.
-            if int(stage_density._status(rebuild(dyn))) != 0:
-                failed = np.any(np.isnan(host["loss"]))
-        if failed:
-            status = "failed"
-        elif at_boundary:
-            status = "stalled_at_boundary"
-        else:
-            # A point the rule certifies stays converged when an earlier iterate was
-            # higher in log density by more than the stall tolerance but by at most
-            # MAX_DECREMENT nats:
-            # such an excess is summation order, while a larger one at a small
-            # gradient marks a saddle or a worse stationary point.
-            status = _stage_status(
-                stopping,
-                n_run - segment_start,
-                stage.n_steps - segment_start,
-                stopped,
-                search_stalled,
-                grad_norm,
-                change,
-            )
-            if regressed and (status != "converged" or excess > MAX_DECREMENT):
-                status = "regressed"
+            exact_gap = exact_value - linear
+        stage_metrics = {
+            m: host[m] for m in (*metrics, *stage_solver_names, *validity_names)
+        }
+        if validity:
+            stage_metrics["exact_gradient_evaluations"] = gradient_checks[:n_run]
         trace = StageTrace(
             name=stage.name,
             start=offset,
@@ -1800,10 +1908,9 @@ def _run_stages(
             max_steps=stage.n_steps,
             status=status,
             loss=host["loss"],
-            metrics={
-                m: host[m] for m in (*metrics, *stage_solver_names, *validity_names)
-            },
+            metrics=stage_metrics,
             exact_gap=exact_gap,
+            exact_grad_norm=exact_grad_norm,
             relinearizations=relinearizations,
             final_loss=final,
             grad_norm=grad_norm,

@@ -172,6 +172,10 @@ class AbstractTerm(eqx.Module):
     def exact_call(self, model) -> jax.Array | None:
         """Evaluate the exact forward model for the data held by this term.
 
+        A term with ``has_validity`` must override this with a log likelihood that
+        is differentiable in the model: a staged fit certifies convergence on its
+        gradient.
+
         Args:
             model: Model at one trial point.
 
@@ -1753,20 +1757,39 @@ class Fit(eqx.Module):
             term.check_stamps()
 
     def check_exact(self) -> None:
-        """Require an exact evaluator from every term that carries a linear range.
+        """Require a differentiable exact evaluator from every term with a linear range.
+
+        A staged fit converges only where the gradient of the exact log density
+        passes its gate, so each term that sets ``has_validity`` must return its
+        exact log likelihood from ``exact_call``, with a gradient in the free
+        entries. Both are checked by tracing, without compiling or evaluating.
 
         Raises:
             ValueError: A validity-checked term returns ``None`` from ``exact_call``,
-                so a stage could not verify its linear score against anything.
+                or its exact log likelihood cannot be differentiated.
         """
+        point = jax.eval_shape(self.entries_at, self.model)
         for index, term in enumerate(self.terms):
-            if term.has_validity and (
-                jax.eval_shape(term.exact_call, self.model) is None
-            ):
+            if not term.has_validity:
+                continue
+            label = f"terms[{index}] ({type(term).__name__})"
+            if jax.eval_shape(term.exact_call, self.model) is None:
                 raise ValueError(
-                    f"terms[{index}] ({type(term).__name__}) has no exact_call, "
-                    "which unverified='allow' needs to check its linear score"
+                    f"{label} has no exact_call, which a staged fit needs to "
+                    "verify its linear score and its convergence"
                 )
+
+            def exact(x, term=term):
+                return term.exact_call(self.model_at(x))
+
+            try:
+                jax.eval_shape(eqx.filter_grad(exact), point)
+            except Exception as error:
+                raise ValueError(
+                    f"{label} has an exact_call that cannot be differentiated in "
+                    f"the free entries, which a staged fit needs to verify its "
+                    f"convergence: {error}"
+                ) from error
 
     def relinearize(self, x: dict) -> Self | None:
         """Replace terms that can rebuild their expansion at one host iterate.
