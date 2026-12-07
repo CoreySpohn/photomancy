@@ -35,6 +35,8 @@ import jax.numpy as jnp
 import optax
 from jax.flatten_util import ravel_pytree
 
+from photomancy.infer._curvature import check_curvature
+
 __all__ = ["NewtonState", "newton_cg"]
 
 _DAMPING_FLOOR = 1e-6  # tol: algorithm, damping under 1e-6 of the Hessian scale is zero
@@ -263,8 +265,7 @@ def newton_cg(
         ValueError: ``curvature`` or ``forcing`` is not one of its names, or
             ``eta_min`` exceeds ``eta_converge`` or ``eta_max``.
     """
-    if curvature not in ("expected", "irls"):
-        raise ValueError(f"curvature must be 'expected' or 'irls', got {curvature!r}")
+    check_curvature(curvature)
     if forcing not in ("fixed", "adaptive"):
         raise ValueError(f"forcing must be 'fixed' or 'adaptive', got {forcing!r}")
     adaptive = forcing == "adaptive"
@@ -328,7 +329,7 @@ def newton_cg(
         vjp_lin = jax.linear_transpose(jvp_lin, x)
         prior_grad = jax.grad(prior_flat)
 
-        def curvature(v):
+        def hessian_product(v):
             gauss = vjp_lin(jvp_lin(v))[0]
             prior = -jax.jvp(prior_grad, (x,), (v,))[1]
             return gauss + prior
@@ -340,7 +341,7 @@ def newton_cg(
         def trial_body(c):
             tries, lam, _, _, n_cg, n_trial, _, _, _, cap, _, _, bad_any = c
             d, k, rel, capped, bad = _cg(
-                lambda v: curvature(v) + lam * v, -g, eta, max_cg
+                lambda v: hessian_product(v) + lam * v, -g, eta, max_cg
             )
             dec_new = -0.5 * jnp.vdot(g, d)
             # a truncated solve (guard or non-positive curvature) underestimates the
@@ -441,7 +442,11 @@ def newton_cg(
         # an accepted step relaxes or raises the damping by its model quality; a
         # converged or rejected step leaves what the trial loop set
         relaxed = jnp.where(
-            rho > 0.75, lam / shrink, jnp.where(rho < 0.25, lam * grow, lam)
+            rho > 0.75,
+            lam / shrink,
+            jnp.where(
+                rho < 0.25, jnp.where(lam == 0.0, damping_start, lam * grow), lam
+            ),
         )
         relaxed = jnp.where(relaxed < _DAMPING_FLOOR, 0.0, relaxed)
         lam_out = jnp.where(acc & ~conv, relaxed, lam)

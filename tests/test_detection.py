@@ -1491,11 +1491,11 @@ def test_measure_builds_stored_curvature_for_a_bounded_fit():
 def test_measure_run_with_both_stages_uses_fewer_evaluations():
     """A complete measure run keeps the estimate with fewer likelihood calls.
 
-    Truth source: a103c3f evaluated this pseudo-Huber likelihood 53 times with both
-    the L-BFGS and Newton budgets set to four; the L-BFGS stage now reuses the
-    line-search value and gradient, which removes three of the 28 calls the polish
-    left.
-    Tolerance basis: exact counts and flags, rtol 1e-10 against the base values.
+    Truth source: the pseudo-Huber likelihood with both the L-BFGS and Newton budgets
+    set to four. The L-BFGS stage reuses the line-search value and gradient, so the
+    count is 25: the 28 calls of a run that evaluates afresh at every step less the
+    three the reuse saves.
+    Tolerance basis: exact counts and flags, rtol 1e-10 against the stored estimate.
     Fails if: the Newton polish does redundant work or changes the final estimate.
     """
     calls, estimate, info = _counted_measure(

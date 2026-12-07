@@ -44,6 +44,7 @@ import numpy as np
 from hwoutils.leaves import as_bulk_leaf, as_float_leaf, as_leaf, is_traced
 from hwoutils.precision import float_dtype, like, require_float64
 
+from photomancy.infer._curvature import check_curvature
 from photomancy.infer._precision import _as_wide
 
 __all__ = [
@@ -344,10 +345,7 @@ class MaskedLogLikelihood(_FixedNoiseLikelihood):
             NotImplementedError: ``curvature="irls"`` for the Laplace density, whose
                 reweighting ``1 / |z|`` is unbounded.
         """
-        if curvature not in ("expected", "irls"):
-            raise ValueError(
-                f"curvature must be 'expected' or 'irls', got {curvature!r}"
-            )
+        check_curvature(curvature)
         predicted = jnp.broadcast_to(self._like(predicted), self.data.shape)
         sigma = self._like(self.sigma)
         if curvature == "expected":

@@ -138,6 +138,25 @@ def test_image_log_density_refuses_float32():
         score(rates)
 
 
+def test_fisher_root_names_its_curvatures(poisson_image):
+    """An unknown curvature raises ``ValueError`` and a known unsupported one does not.
+
+    Fails if: a misspelled curvature is reported as unsupported, which is the error of
+    the valid ``"irls"`` name, so a typo reads as a missing feature.
+    """
+    model, exposure, mean = poisson_image
+    term = ImageTerm(
+        np.zeros(np.shape(mean)),
+        np.ones(np.shape(mean), bool),
+        exposure=exposure,
+        **_PATHS,
+    )
+    with pytest.raises(ValueError, match="curvature"):
+        term.fisher_root(model, curvature="weights")
+    with pytest.raises(NotImplementedError, match="irls"):
+        term.fisher_root(model, curvature="irls")
+
+
 @pytest.mark.float64_only(reason="float64 image log-density reduction")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_poisson_value_is_the_summed_pmf_of_the_expected_counts(poisson_image):

@@ -97,6 +97,7 @@ from optixstuff.rates import floor_rate
 from optixstuff.spectral import Band
 from skyscapes.scene import Scene
 
+from photomancy.infer._curvature import check_curvature
 from photomancy.infer._precision import _as_wide
 from photomancy.infer.fit import AbstractTerm, _resolve_or_explain
 
@@ -1225,8 +1226,10 @@ class ImageTerm(_Sources, AbstractTerm):
             ``observed_e``, zero where ``mask`` is false.
 
         Raises:
+            ValueError: ``curvature`` is not one of its names.
             NotImplementedError: ``curvature="irls"``.
         """
+        check_curvature(curvature)
         if curvature != "expected":
             raise NotImplementedError(
                 f"the detector likelihood has no {curvature!r} curvature root"

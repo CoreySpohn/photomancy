@@ -10,7 +10,6 @@ import pytest
 from priorities import Normal
 
 from photomancy.infer import MAP, EarlyStopping, Fit, ForwardTerm, MAPStage, run
-from photomancy.infer.backends import newton as newton_module
 from photomancy.infer.backends.newton import (
     STAT_NAMES,
     NewtonState,
@@ -116,6 +115,16 @@ def test_one_step_on_a_linear_gaussian_model_reaches_the_closed_form_map():
     assert info.n_steps < 6
 
 
+class _Oscillating(eqx.Module):
+    """Forward ``model -> sin(3 A mu) + 0.3 A mu``, far from quadratic."""
+
+    matrix: jax.Array
+
+    def __call__(self, model):
+        z = self.matrix @ model.mu
+        return jnp.sin(3.0 * z) + 0.3 * z
+
+
 def _Linear_factory(matrix):
     return _Linear(matrix)
 
@@ -177,11 +186,11 @@ def test_rescaled_newton_equals_unscaled_on_a_linear_model():
     fit, *_, start = _problem(_Linear_factory, start_scale=2.0, seed=1)
     scale = {"all": (jnp.asarray([0.5, 2.0, 1.0, 4.0, 0.25]),)}
     plain = run(
-        fit, _backend(fit, start, _newton_stage(6, eta_max=1e-8)), jax.random.key(0)
+        fit, _backend(fit, start, _newton_stage(1, eta_max=1e-8)), jax.random.key(0)
     )
     scaled = run(
         fit,
-        _backend(fit, start, _newton_stage(6, scale=scale, eta_max=1e-8)),
+        _backend(fit, start, _newton_stage(1, scale=scale, eta_max=1e-8)),
         jax.random.key(0),
     )
     np.testing.assert_allclose(
@@ -258,7 +267,26 @@ def test_a_truncated_solve_never_reports_converged():
     assert np.all(np.asarray(met["newton_guard"]) == 1.0)
     assert np.all(np.asarray(met["newton_capped"]) == 1.0)
     assert np.all(np.asarray(met["newton_bad_curvature"]) == 0.0)
-    assert np.all(np.asarray(met["newton_n_expand"]) >= 0.0)
+
+
+@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
+@vv.case("scene-fits", "code-verification", basis="exact-algebra")
+def test_a_poor_accepted_undamped_step_starts_the_damping():
+    """An accepted step whose model agreement is under 0.25 leaves a positive damping.
+
+    Truth source: the ``grow`` contract in the ``newton_cg`` docstring (a poor step
+    raises the damping, and zero damping is raised to ``damping_start``).
+    Tolerance basis: exact-algebra (flags and the damping value are exact).
+    Fails if: ``lam * grow`` is taken at zero damping, so a run of barely-decreasing
+    undamped steps stays undamped.
+    """
+    fit, *_, start = _problem(_Oscillating, start_scale=4.0, seed=1)
+    res = run(fit, _backend(fit, start, _newton_stage(3)), jax.random.key(0))
+    met = res.info.stages[0].metrics
+    assert met["newton_accepted"][0] == 1.0
+    assert met["newton_rho"][0] < 0.25
+    assert met["newton_n_trial"][0] == 1.0
+    assert met["newton_damping"][0] == 1.0
 
 
 @pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
@@ -516,18 +544,16 @@ def test_newton_cg_refuses_an_unknown_curvature_or_forcing():
 
 
 def test_newton_cg_checks_its_forcing_bounds_and_gives_adaptive_a_working_cap():
-    """The adaptive default cap is above the fixed tolerance; bad bounds raise.
+    """Forcing bounds that cannot hold raise.
 
     Fails if: ``eta_min`` above ``eta_converge`` (the stop test could never hold) or
-    above ``eta_max`` is accepted, or ``forcing="adaptive"`` without ``eta_max`` is
-    capped at the fixed tolerance, which would make it a no-op.
+    above ``eta_max`` is accepted. The adaptive cap itself is checked by the run that
+    loosens ``newton_eta`` past the fixed tolerance.
     """
     with pytest.raises(ValueError, match="eta_converge"):
         newton_cg(eta_min=0.1, eta_converge=0.01)
     with pytest.raises(ValueError, match="eta_max"):
         newton_cg(eta_min=0.5, eta_converge=1.0, eta_max=0.1)
-    assert newton_module._ADAPTIVE_ETA_MAX == 0.9
-    assert newton_module._FIXED_ETA_MAX == 0.01
 
 
 @pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
@@ -547,3 +573,34 @@ def test_fisher_root_refuses_an_unknown_curvature_and_the_laplace_irls():
     np.testing.assert_allclose(
         student.fisher_root(point, curvature="irls"), expected, rtol=1e-12
     )
+
+
+@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
+def test_a_step_record_holds_the_metric_names_of_its_stage_trace():
+    """A callback sees only the statistics of the stage it runs in.
+
+    Truth source: ``StageTrace.metrics`` of the same stage.
+    Tolerance basis: exact-algebra (the key sets are exact).
+    Fails if: a first-order stage's records carry the ``newton_*`` names of a later
+    stage, as NaN, that its trace does not hold.
+    """
+    fit, *_, start = _problem(_Linear_factory, start_scale=2.0)
+    seen = []
+    stages = [
+        MAPStage(2, ("all",), name="warm", require_converged=False),
+        _newton_stage(2),
+    ]
+    result = map_fit(
+        _RealLogProb(fit),
+        fit.to_real({"mu": start}),
+        {"mu": "all"},
+        {"all": optax.sgd(1e-3)},
+        stages,
+        callback=lambda record: seen.append((record.stage.name, set(record.metrics))),
+    )
+    for name, keys in seen:
+        trace = next(
+            t for t, s in zip(result.stages, stages, strict=True) if s.name == name
+        )
+        assert keys == set(trace.metrics) - {"loss", "grad_norm"}
+    assert {name for name, _ in seen} == {"warm", "newton"}

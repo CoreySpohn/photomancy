@@ -73,6 +73,7 @@ from jax.scipy.special import log_ndtr, logsumexp
 from priorities import AbstractDistribution, from_real, to_real
 
 from photomancy.infer._batch import map_batch
+from photomancy.infer._curvature import check_curvature
 from photomancy.infer._precision import _as_wide
 
 __all__ = [
@@ -1620,15 +1621,10 @@ class Fit(eqx.Module):
         With ``curvature="irls"`` each term gives its reweighted root
         (:meth:`AbstractTerm.fisher_root`) instead of the expected-information one.
         """
+        check_curvature(curvature)
         model = self.model_at(x)
-        if curvature == "expected":
-            roots = [term.fisher_root(model) for term in self.terms]
-        elif curvature == "irls":
-            roots = [term.fisher_root(model, curvature="irls") for term in self.terms]
-        else:
-            raise ValueError(
-                f"curvature must be 'expected' or 'irls', got {curvature!r}"
-            )
+        kwargs = {} if curvature == "expected" else {"curvature": curvature}
+        roots = [term.fisher_root(model, **kwargs) for term in self.terms]
         parts = [jnp.ravel(root).astype(dtype) for root in roots]
         return jnp.concatenate(parts) if parts else jnp.zeros((0,), dtype)
 

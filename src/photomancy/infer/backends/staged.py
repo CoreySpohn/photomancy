@@ -176,7 +176,14 @@ def rescaled_transform(transform, scale):
         if hasattr(transform.update, name):
             setattr(update, name, getattr(transform.update, name))
     # a gradient the solver stored in the scaled variable, back in the leaf units
-    update.unscale_grad = lambda grad: _scaled(grad, scale, lambda x, s: x / s)
+    inner_unscale = getattr(transform.update, "unscale_grad", None)
+
+    def unscale_grad(grad):
+        if inner_unscale is not None:
+            grad = inner_unscale(grad)
+        return _scaled(grad, scale, lambda x, s: x / s)
+
+    update.unscale_grad = unscale_grad
     return optax.GradientTransformationExtraArgs(init, update)
 
 
@@ -462,7 +469,8 @@ class StepRecord(eqx.Module):
             ``aux`` property, which raises ``RuntimeError`` for a callback that did
             not declare ``needs_aux``.
         metrics: ``{name: float}``: the metrics at ``params`` and the solver's
-            per-step statistics (``stat_names``) of the step taken from ``params``.
+            per-step statistics (``stat_names``) of the step taken from ``params``,
+            the same names as ``StageTrace.metrics`` of the stage.
     """
 
     step: int = eqx.field(static=True)
@@ -989,7 +997,7 @@ def map_fit(
     def get_step(table, free, closed_form, with_aux):
         # the predictions are evaluated only for a step that reads them, and
         # returned only for a step that reports them: an unreported aux is dead
-        # code the compiler drops, as it was before the predictions became optional
+        # code the compiler drops
         reported_aux = with_aux
         with_aux = with_aux or closed_form is not None or bool(metrics)
         key = (id(table), free, id(closed_form), with_aux, reported_aux)
@@ -1202,6 +1210,11 @@ def map_fit(
     prepared = False
     density = logdensity
     for stage in stages:
+        stage_solver_names = (
+            tuple(getattr(stage.solver.update, "stat_names", ()))
+            if stage.solver is not None
+            else ()
+        )
         if stage.prepare is not None:
             density = stage.prepare(_device_copy(rebuild(dyn)))
             prepared = True
@@ -1267,7 +1280,7 @@ def map_fit(
                         reported_aux=aux if with_aux else _NO_AUX,
                         metrics={
                             name: float(bufs[name][gi])
-                            for name in (*metrics, *solver_names)
+                            for name in (*metrics, *stage_solver_names)
                         },
                     )
                 )

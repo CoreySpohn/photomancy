@@ -129,6 +129,24 @@ def test_rescaled_transform_is_adam_on_the_scaled_variable():
     assert jnp.all(jnp.abs(p - expected) <= ulps(2 * len(grads) + 2, expected))
 
 
+@vv.case("scene-fits", "code-verification", basis="exact-algebra")
+def test_nested_rescaling_unscales_a_stored_gradient_by_both_scales():
+    """A gradient stored in the doubly scaled variable returns by both factors.
+
+    Truth source: the gradient in the scaled variable is ``s * dL/dp``, so a wrapper
+    around a wrapper holds ``s_outer * s_inner * dL/dp`` and divides by each scale.
+    Tolerance basis: exact-algebra (powers of two, so every operation is exact).
+    Fails if: the outer wrapper replaces the inner ``unscale_grad`` instead of
+    composing with it, so the reused gradient is off by the inner scale.
+    """
+    inner = rescaled_transform(optax.sgd(1.0), jnp.asarray([2.0, 4.0]))
+    outer = rescaled_transform(inner, jnp.asarray([8.0, 0.5]))
+    grad = jnp.asarray([64.0, 16.0])
+    np.testing.assert_array_equal(
+        outer.update.unscale_grad(grad), grad / jnp.asarray([16.0, 2.0])
+    )
+
+
 class _Toy(eqx.Module):
     a: jax.Array
     b: jax.Array
@@ -1506,8 +1524,8 @@ def test_subroundoff_wolfe_errors_do_not_stall_and_a_rising_step_ends_the_stage(
             80,
         )
         trace = result.stages[0]
-        # 19 evaluations when every step evaluated afresh; the line search of a step
-        # now hands its value and gradient on, so each later step saves one
+        # the line search of a step hands its value and gradient on, so each step
+        # after the first saves one of the 19 evaluations a fresh evaluation costs
         assert trace.n_steps == 9 and len(calls) == 19 - (9 - 1)
         assert trace.status == "stalled" and float(trace.step_norm) == 0.0
         assert trace.stopped_early and not trace.failed
@@ -1565,7 +1583,7 @@ def test_stalled_line_search_far_from_the_optimum_reports_not_converged():
         ),
     )
     trace = result.stages[0]
-    # 39 evaluations when every step evaluated afresh (one fewer per later step now)
+    # each step after the first saves one of the 39 evaluations a fresh one costs
     assert trace.n_steps == 8 and len(calls) == 39 - (8 - 1)
     assert not trace.stopped_early and not trace.failed
     assert trace.status == "stalled" and float(trace.step_norm) > 0.0
