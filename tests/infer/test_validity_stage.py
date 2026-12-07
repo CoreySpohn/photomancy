@@ -386,3 +386,23 @@ def test_exact_term_defaults():
     assert fit.trial_status(point) == 0
     assert fit.exact_log_density(point) == fit.log_density(point)
     assert "while[" not in str(jax.make_jaxpr(_RealLogProb(fit).__call__)(point))
+
+
+@fit_precision
+def test_posterior_target_follows_the_rebuilt_expansion():
+    """A mode beyond the original range reports its exact density, not -inf."""
+    fit = _fit()
+    transform = optax.chain(optax.clip_by_global_norm(2.4 * RADIUS), optax.scale(-0.25))
+    backend = MAP(
+        labels={"x": "x"},
+        init={"x": fit.model.x},
+        transforms={"x": transform},
+        stages=(_stage(),),
+    )
+    posterior = run(fit, backend, jax.random.key(0))
+    assert posterior.info.stages[0].relinearizations > 0
+    point = {"x": posterior.samples["x"][0]}
+    assert np.isneginf(fit.log_density(point))
+    np.testing.assert_allclose(
+        posterior.log_target, fit.exact_log_density(point), rtol=1e-12
+    )

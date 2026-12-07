@@ -2180,8 +2180,13 @@ class MAP(AbstractBackend):
                 active.fit, labels, stages[0], result
             )
         x, _ = fit.from_real(result.params)
+        draws = jax.tree.map(lambda a: jnp.asarray(a)[None], x)
+        # A result beyond the original linear range is scored by the exact forward
+        # of the rebuilt fit: the original expansion rejects it.
+        rebuilt = active.fit is not fit and active.fit.has_validity
         return BackendDraws(
-            samples=jax.tree.map(lambda a: jnp.asarray(a)[None], x),
+            samples=draws,
+            log_target=active.fit.exact_log_density(draws) if rebuilt else None,
             log_weights=jnp.zeros(1),
             log_evidence=jnp.asarray(jnp.nan),
             log_evidence_se=jnp.asarray(jnp.nan),
