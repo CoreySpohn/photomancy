@@ -1694,6 +1694,12 @@ class Fit(eqx.Module):
                 jax.eval_shape(apply, self._schema)
         except (NotImplementedError, TypeError) as err:
             return capability, str(err)
+        except ValueError:
+            # The product traces every entry, held ones included. A derivative
+            # the fitted entries never need is decided by the run, not here.
+            if needs_root:
+                raise
+            return capability, None
         return capability, None
 
     def check_stage(

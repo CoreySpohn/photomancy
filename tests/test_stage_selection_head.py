@@ -7,6 +7,7 @@ import ineedvalidation as vv
 import jax
 import jax.numpy as jnp
 import numpy as np
+import optax
 import pytest
 from hwoutils.model_paths import join
 from image_scene import (
@@ -157,7 +158,9 @@ def _assert_modes_agree(observed, fisher, information, tol):
     # Locally the posterior loss rises by half the squared information distance.
     delta = np.asarray(observed) - np.asarray(fisher)
     distance = np.linalg.norm(np.linalg.cholesky(information).T @ delta)
-    assert distance <= (2 * tol) ** 0.5
+    # Each stage stops within sqrt(2 tol) of the optimum, so two modes
+    # sit twice that apart.
+    assert distance <= 2 * (2 * tol) ** 0.5
     return distance
 
 
@@ -165,6 +168,7 @@ def test_mode_comparison_rejects_a_displacement_outside_the_stage_tolerance():
     """A unit-width mode displaced by more than sqrt(2 * tol) must fail."""
     with pytest.raises(AssertionError):
         _assert_modes_agree([1.0], [1.0 + 1e-6], np.eye(1), 1e-13)
+    _assert_modes_agree([1.0], [1.0 + 1e-7], np.eye(1), 1e-13)
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
@@ -375,3 +379,48 @@ def test_image_stages_agree_in_information_widths(request):
         movement = float(np.sqrt(shift @ information @ shift))
         request.node.user_properties.append((kind + "_movement", movement))
         assert movement > 1.0
+
+
+class _BetaModel(eqx.Module):
+    a: jax.Array
+    x: jax.Array
+
+
+class _BetaResponse(AbstractTerm):
+    """A response whose reverse derivative in ``a`` is not implemented."""
+
+    reads = ()
+
+    def fisher_root(self, model, curvature="expected"):
+        return jnp.atleast_1d(jax.scipy.special.betainc(model.a, 2.0, model.x))
+
+    def __call__(self, model):
+        return -0.5 * ((self.fisher_root(model) - 0.7) ** 2).sum()
+
+    def draw(self, key, model):
+        raise NotImplementedError
+
+
+def test_irls_stage_checks_the_product_only_for_the_fitted_parameters():
+    """A held parameter with no gradient does not refuse the stage that holds it."""
+    point = {"a": jnp.array(2.0), "x": jnp.array(0.4)}
+    fit = Fit(
+        _BetaModel(point["a"], point["x"]),
+        {"a": Uniform(1.0, 4.0), "x": Uniform(0.1, 0.9)},
+        (_BetaResponse(),),
+    )
+    stage = MAPStage(
+        1,
+        ("x",),
+        solver=newton_cg(curvature="irls"),
+        require_converged=False,
+        fit=fit,
+    )
+    backend = MAP(
+        stages=(stage,),
+        labels={"a": "a", "x": "x"},
+        transforms={"a": optax.identity(), "x": optax.identity()},
+        init=point,
+    )
+    post = run(fit, backend, jax.random.key(0))
+    assert float(post.samples["a"][0]) == 2.0
