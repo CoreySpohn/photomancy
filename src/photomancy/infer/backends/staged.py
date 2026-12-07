@@ -59,6 +59,9 @@ __all__ = [
 UNLABELED = ""
 """Label of a leaf that belongs to no group (never optimized)."""
 
+_MAX_HALVINGS = 8
+_MIN_REDUCTION_RATIO = 0.1  # tol: algorithm, minimum actual to predicted reduction
+
 _GRAD_TOL = 1e-3  # tol: algorithm, 1e-3 scaled gradient norm (dimensionless)
 """Scaled gradient norm below which a stalled default :class:`MAP` stage has converged.
 
@@ -316,6 +319,9 @@ class MAPStage(eqx.Module):
             ``"step_cap"`` with NaN numbers, and is never refused.
         kind: Curvature source, one of "fisher", "observed", or "first_order".
             Omit for a solver using robust IRLS weighting.
+        unverified: Use "reject" to enforce each linear range or "allow" to
+            check each proposed step with the exact forward.
+        max_relinearizations: Maximum number of host rebuilds during the stage.
     """
 
     n_steps: int = eqx.field(static=True)
@@ -331,6 +337,9 @@ class MAPStage(eqx.Module):
     require_converged: bool = eqx.field(static=True, default=True)
 
     kind: str | None = eqx.field(static=True, default=None)
+
+    unverified: str = eqx.field(static=True, default="reject")
+    max_relinearizations: int = eqx.field(static=True, default=10)
 
     def __post_init__(self):
         """Select a compatible solver and check any bound fit on the host."""
@@ -374,6 +383,10 @@ class MAPStage(eqx.Module):
 
     def __check_init__(self):
         """Validate the step count and the group names."""
+        if self.unverified not in ("reject", "allow"):
+            raise ValueError("unverified must be 'reject' or 'allow'")
+        if type(self.max_relinearizations) is not int or self.max_relinearizations < 0:
+            raise ValueError("max_relinearizations must be a non-negative int")
         if not isinstance(self.n_steps, int) or self.n_steps < 0:
             raise ValueError(
                 f"n_steps must be a non-negative int, got {self.n_steps!r}"
@@ -394,7 +407,14 @@ class MAPStage(eqx.Module):
             raise ValueError("a stage takes either prepare or fit, not both")
 
 
-STATUSES = ("converged", "stalled", "step_cap", "regressed", "failed")
+STATUSES = (
+    "converged",
+    "stalled",
+    "stalled_at_boundary",
+    "step_cap",
+    "regressed",
+    "failed",
+)
 """The values of :attr:`StageTrace.status`."""
 
 
@@ -412,6 +432,8 @@ class StageTrace(eqx.Module):
     - ``"stalled"``: the loss half was met but the rule has no gradient gate, or the
       gradient at the returned point is above ``grad_tol`` after the stage ended
       before its cap (a stalled line search far from the optimum).
+    - ``"stalled_at_boundary"``: the linear model could make no further verified
+      progress before the rebuild or step budget ran out, or lacked a rebuild hook.
     - ``"step_cap"``: the stage ran all its steps without meeting its rule, or has no
       rule.
     - ``"regressed"``: the loss at the returned point is worse than the best loss in
@@ -451,7 +473,10 @@ class StageTrace(eqx.Module):
         objective_change: The objective at the start of the last ``patience`` steps of
             the rule (the last step for a stage without one, or every step when fewer
             ran) minus ``final_loss``, in the stage's objective units: the gain over
-            that window.
+            that window. After a rebuild the window starts at the new expansion.
+        exact_gap: Final linear loss minus exact loss in nats, with the objective
+            scale removed. NaN unless the stage checked exact scores.
+        relinearizations: Number of completed host rebuilds.
     """
 
     name: str = eqx.field(static=True)
@@ -468,6 +493,9 @@ class StageTrace(eqx.Module):
     objective_change: jax.Array = eqx.field(
         default=float("nan"), converter=as_float_leaf
     )
+
+    exact_gap: jax.Array = eqx.field(default=float("nan"), converter=as_float_leaf)
+    relinearizations: int = eqx.field(static=True, default=0)
 
     def __check_init__(self):
         """Validate the status."""
@@ -810,6 +838,17 @@ def _line_search_stalled(state):
     )
 
 
+def _zoom_stalled(part):
+    """Traceable stall check when a zoom search encountered a range error."""
+    info = part.info
+    decrease, curvature = info.decrease_error, info.curvature_error
+    return (info.num_linesearch_steps > 0) & (
+        ~jnp.isfinite(decrease)
+        | ~jnp.isfinite(curvature)
+        | (jnp.maximum(decrease, curvature) > roundoff(jnp.abs(part.value)))
+    )
+
+
 def _step_rose(state, loss):
     """Whether the step a zoom line search applied ended above ``loss``.
 
@@ -833,6 +872,51 @@ def _step_rose(state, loss):
     value = part.value
     rose = ~jnp.isfinite(value) | (value > loss + roundoff(jnp.abs(loss), n_ops=2))
     return rose & (part.info.num_linesearch_steps > 0)
+
+
+def _check_update(density, params, update, propose, loss, scale):
+    """Halve a proposed update until its range or its exact reduction admits it."""
+    allow = density.allow_unverified
+    if allow:
+        evaluations = jax.new_ref(jnp.int32(0))
+
+        def exact(point):
+            evaluations[...] += 1
+            return density._exact(point)
+
+        exact_base = exact(params)
+
+    def check(delta):
+        trial = propose(delta)
+        if allow:
+            predicted = loss / scale + density(trial)
+            actual = exact(trial) - exact_base
+            # A predicted gain at the roundoff of the objective has no ratio: the
+            # proposal is admitted unless the exact score gets worse.
+            floor = roundoff(jnp.abs(loss / scale), n_ops=2)
+            return jnp.isfinite(actual) & jnp.where(
+                predicted > floor,
+                actual > _MIN_REDUCTION_RATIO * predicted,
+                actual > -floor,
+            )
+        return density._status(trial) == 0
+
+    def retry(state):
+        delta, count, _ = state
+        delta = jax.tree.map(lambda d: d * 0.5, delta)
+        return delta, count + 1, check(delta)
+
+    accepted = check(update)
+    delta, count, accepted = jax.lax.while_loop(
+        lambda state: ~state[2] & (state[1] < _MAX_HALVINGS),
+        retry,
+        (update, jnp.int32(0), accepted),
+    )
+    record = {"rejected_trials": count}
+    if allow:
+        # One exact score at the iterate and one for each candidate evaluated.
+        record["exact_evaluations"] = evaluations[...]
+    return delta, ~accepted, record
 
 
 def map_fit(
@@ -884,7 +968,8 @@ def map_fit(
     density and set of free groups.
 
     Args:
-        logdensity: A callable ``params -> scalar``, or an object with
+        logdensity: A Fit over stored coordinates, a callable ``params -> scalar``,
+            or an object with
             ``value_and_aux(params) -> (scalar, aux)``. ``aux`` is what a stage's
             ``closed_form``, the metrics and the callback receive; the duck-typed
             ``value_and_aux`` is the protocol.
@@ -948,6 +1033,33 @@ def map_fit(
             or of a stage that ends ``"failed"`` (a non-finite loss, in the trace or
             at the returned point), with or without ``require_converged``.
     """
+    result, _ = _run_stages(
+        logdensity,
+        init,
+        labels,
+        transforms,
+        stages,
+        freeze=freeze,
+        metrics=metrics,
+        callback=callback,
+        callback_every=callback_every,
+    )
+    return result
+
+
+def _run_stages(
+    logdensity,
+    init,
+    labels,
+    transforms,
+    stages,
+    *,
+    freeze,
+    metrics,
+    callback,
+    callback_every,
+):
+    """Return the fit result and the active density for a possible solver restart."""
     require_float64("map_fit")
     if freeze not in _POLICIES:
         raise ValueError(f"freeze must be one of {_POLICIES}, got {freeze!r}")
@@ -979,6 +1091,8 @@ def map_fit(
             known_density = logdensity
         if isinstance(known_density, _RealLogProb):
             stage._check_fit(known_density.fit)
+        elif isinstance(known_density, Fit):
+            stage._check_fit(known_density)
     solver_names = tuple(
         dict.fromkeys(
             name
@@ -1080,7 +1194,7 @@ def map_fit(
         active = free if freeze == "hold" else tuple(table)
 
         @eqx.filter_jit(donate="all-except-first")
-        def step(static_args, arrays, states, bufs, count):
+        def step(static_args, arrays, states, bufs, count, pending=None):
             ld, scale, grad_scale = static_args
             fit = group_slices(arrays, active)
 
@@ -1093,26 +1207,50 @@ def map_fit(
                 return -scale * value, aux
 
             (loss, aux), grads = jax.value_and_grad(objective, has_aux=True)(fit)
-            new_arrays, new_states = list(arrays), dict(states)
-            for g in active:
-                grad = grads[g]
-                if freeze == "zero_gradient" and g not in free:
-                    grad = jax.tree.map(jnp.zeros_like, grad)
-                update, new_states[g] = table[g].update(grad, states[g], fit[g])
-                if g not in free and freeze == "drop_update":
-                    continue
-                for k, v in zip(
-                    members[g], optax.apply_updates(fit[g], update), strict=True
-                ):
-                    new_arrays[k] = v
-            if closed_form is not None:
-                updated = closed_form(rebuild(new_arrays), aux)
-                flat = jax.tree.leaves(updated)
-                new_arrays = [
-                    jnp.asarray(flat[k], old.dtype) if arr else None
-                    for k, (arr, old) in enumerate(zip(is_arr, new_arrays, strict=True))
-                ]
+            new_states = dict(states)
+
+            def group_updates():
+                for g in active:
+                    grad = grads[g]
+                    if freeze == "zero_gradient" and g not in free:
+                        grad = jax.tree.map(jnp.zeros_like, grad)
+                    update, new_states[g] = table[g].update(grad, states[g], fit[g])
+                    if g in free or freeze != "drop_update":
+                        yield g, update
+
+            def apply(items):
+                new_arrays = list(arrays)
+                for g, update in items:
+                    for k, v in zip(
+                        members[g], optax.apply_updates(fit[g], update), strict=True
+                    ):
+                        new_arrays[k] = v
+                if closed_form is not None:
+                    updated = closed_form(rebuild(new_arrays), aux)
+                    flat = jax.tree.leaves(updated)
+                    new_arrays = [
+                        jnp.asarray(flat[k], old.dtype) if arr else None
+                        for k, (arr, old) in enumerate(zip(is_arr, arrays, strict=True))
+                    ]
+                return tuple(new_arrays)
+
             record = {"loss": loss}
+            if isinstance(ld, _ValidityDensity):
+                updates, boundary, stats = _check_update(
+                    ld,
+                    rebuild(arrays),
+                    dict(group_updates()),
+                    lambda d: rebuild(apply(d.items())),
+                    loss,
+                    scale,
+                )
+                record.update(stats)
+                boundary |= pending
+                new_arrays = jax.lax.cond(
+                    boundary, lambda: arrays, lambda: apply(updates.items())
+                )
+            else:
+                new_arrays = apply(group_updates())
             if grad_scale is not None:
                 record["grad_norm"] = _scaled_norm(
                     {g: grads[g] for g in free}, grad_scale, jnp.multiply
@@ -1141,7 +1279,7 @@ def map_fit(
                 bufs,
                 count + 1,
                 aux if reported_aux else None,
-                moved,
+                (moved, boundary) if isinstance(ld, _ValidityDensity) else moved,
             )
 
         steps[key] = step
@@ -1171,19 +1309,24 @@ def map_fit(
         solver_stats = getattr(solver.update, "stats", None)
 
         @eqx.filter_jit(donate="all-except-first")
-        def step(static_args, arrays, state, bufs, count):
+        def step(static_args, arrays, state, bufs, count, pending=None):
             ld, scale, grad_scale = static_args
 
-            def objective(fit):
+            def with_free(fit):
                 full = list(arrays)
                 for g in free:
                     for k, v in zip(members[g], fit[g], strict=True):
                         full[k] = v
+                return tuple(full)
+
+            def objective(fit):
+                full = with_free(fit)
                 value, aux = _value_and_aux(ld, rebuild(full), aux=with_aux)
                 return -scale * value, aux
 
             fit = group_slices(arrays, free)
-            held = _zoom_state(state) if reuse else None
+            validity = isinstance(ld, _ValidityDensity)
+            held = _zoom_state(state) if reuse and not validity else None
             if held is None:
                 (loss, aux), grads = jax.value_and_grad(objective, has_aux=True)(fit)
             else:
@@ -1210,11 +1353,7 @@ def map_fit(
             if curvature:
 
                 def rebuilt(f):
-                    full = list(arrays)
-                    for g in free:
-                        for k, v in zip(members[g], f[g], strict=True):
-                            full[k] = v
-                    return rebuild(full)
+                    return rebuild(with_free(f))
 
                 if isinstance(ld, _RealLogProb) and getattr(
                     solver.update, "takes_product", False
@@ -1226,7 +1365,7 @@ def map_fit(
                     else:
 
                         def model_at(f):
-                            x, _ = ld.fit.from_real(rebuilt(f))
+                            x, _ = ld._coordinates(rebuilt(f))
                             return ld.fit.model_at(x)
 
                         weighting = getattr(solver.update, "curvature", "expected")
@@ -1258,21 +1397,53 @@ def map_fit(
                     )
                 else:
                     raise TypeError("a solver that needs curvature takes a Fit density")
+            enforce_range = validity and not ld.allow_unverified
+            if enforce_range:
+                # Zoom may return an earlier safe point, and Newton may return a
+                # zero update. Keep the range failures seen inside their searches.
+                outside = jax.new_ref(jnp.asarray(False))
+
+            def value_fn(f):
+                if enforce_range:
+                    outside[...] |= ld._status(rebuild(with_free(f))) != 0
+                return objective(f)[0]
+
             update, state = solver.update(
                 grads,
                 state,
                 fit,
                 value=loss,
                 grad=grads,
-                value_fn=lambda f: objective(f)[0],
+                value_fn=value_fn,
                 **extra,
             )
-            moved = optax.apply_updates(fit, update)
-            new_arrays = list(arrays)
-            for g in free:
-                for k, v in zip(members[g], moved[g], strict=True):
-                    new_arrays[k] = v
             record = {"loss": loss}
+            if validity:
+
+                def proposal(delta):
+                    return rebuild(with_free(optax.apply_updates(fit, delta)))
+
+                update, boundary, stats = _check_update(
+                    ld, rebuild(arrays), update, proposal, loss, scale
+                )
+                record.update(stats)
+                boundary |= pending
+                update = jax.tree.map(lambda d: jnp.where(boundary, 0, d), update)
+                if enforce_range:
+                    zoom = _zoom_state(state)
+                    if zoom is not None:
+                        stalled = _zoom_stalled(zoom)
+                    else:
+                        # Other searches can signal a stall with a zero update.
+                        stalled = jnp.all(
+                            jnp.stack(
+                                [jnp.all(d == 0) for d in jax.tree.leaves(update)]
+                            )
+                        )
+                    boundary |= stalled & (
+                        outside[...] | (stats["rejected_trials"] > 0)
+                    )
+            new_arrays = with_free(optax.apply_updates(fit, update))
             if grad_scale is not None:
                 record["grad_norm"] = _scaled_norm(grads, grad_scale, jnp.multiply)
             if metrics:
@@ -1295,17 +1466,19 @@ def map_fit(
                 grad_scale,
                 jnp.divide,
             )
+            next_count = count + 1
+            if keep_previous:
+                rose = _step_rose(state, loss)
+                if validity:
+                    rose = rose & (record["rejected_trials"] == 0)
+                moved = (moved, rose, tuple(fit[g] for g in free))
             return (
                 tuple(new_arrays),
                 state,
                 bufs,
-                count + 1,
+                next_count,
                 aux if reported_aux else None,
-                (
-                    (moved, _step_rose(state, loss), tuple(fit[g] for g in free))
-                    if keep_previous
-                    else moved
-                ),
+                (moved, boundary) if validity else moved,
             )
 
         steps[key] = step
@@ -1313,6 +1486,13 @@ def map_fit(
 
     def init_states(table, arrays):
         return {g: table[g].init(group_slices(arrays, [g])[g]) for g in table}
+
+    def init_solver(stage, arrays):
+        # Donation needs distinct buffers even if init aliases a parameter.
+        return jax.tree.map(
+            lambda x: jnp.array(x, copy=True),
+            stage.solver.init(group_slices(arrays, stage.groups)),
+        )
 
     table = transforms
     states = init_states(table, dyn)
@@ -1332,6 +1512,27 @@ def map_fit(
             density = stage.fit
         elif not prepared:
             density = logdensity
+        if isinstance(density, Fit):
+            density = _RealLogProb(density, stored=True)
+        stage_fit = density.fit if isinstance(density, _RealLogProb) else None
+        validity = isinstance(stage_fit, Fit) and stage_fit.has_validity
+        stage_density = density
+        validity_names = ()
+        if validity:
+            allow = stage.unverified == "allow"
+            stage_density = _ValidityDensity(
+                stage_fit, stored=density.stored, allow_unverified=allow
+            )
+            validity_names = (
+                ("rejected_trials", "exact_evaluations")
+                if allow
+                else ("rejected_trials",)
+            )
+            if set(validity_names) & (set(metrics) | set(stage_solver_names)):
+                raise ValueError("validity metric name already in use")
+            for name in validity_names:
+                if name not in bufs:
+                    bufs[name] = jnp.full((total,), jnp.nan, dtype)
         if prepared and isinstance(density, _RealLogProb):
             stage._check_fit(density.fit)
         if stage.transforms is not None:
@@ -1350,24 +1551,23 @@ def map_fit(
                 free,
                 keep_previous,
             )
-            # fresh buffers: a solver state may hold one array in two places, and
-            # the step donates its inputs
-            solver_state = jax.tree.map(
-                lambda x: jnp.array(x, copy=True),
-                stage.solver.init(group_slices(dyn, free)),
-            )
+            solver_state = init_solver(stage, dyn)
         else:
             plain_step = functools.partial(
                 get_step, table, tuple(stage.groups), stage.closed_form
             )
         stopping = stage.early_stopping
         static_args = (
-            density,
+            stage_density,
             jnp.asarray(stage.objective_scale, dtype),
             None if stopping is None else stopping.grad_scale,
         )
         count = jnp.asarray(offset, jnp.int32)
         best, bad, checked, stopped, failed = np.inf, 0, 0, False, False
+        relinearizations, segment_start = 0, 0
+        rebuilt_at = None
+        at_boundary = False
+        boundary = jnp.asarray(False) if validity else None
         search_stalled = False
         n_run, moved = 0, None
         for j in range(stage.n_steps):
@@ -1377,14 +1577,16 @@ def map_fit(
             with_aux = reported and needs_aux
             if solver_state is None:
                 dyn, states, bufs, count, aux, moved = plain_step(with_aux)(
-                    static_args, dyn, states, bufs, count
+                    static_args, dyn, states, bufs, count, boundary
                 )
             else:
                 dyn, solver_state, bufs, count, aux, moved = solver_step(with_aux)(
-                    static_args, dyn, solver_state, bufs, count
+                    static_args, dyn, solver_state, bufs, count, boundary
                 )
-                if stopping is not None:
-                    moved, rose, previous = moved
+            if validity:
+                moved, boundary = moved
+            if solver_state is not None and stopping is not None:
+                moved, rose, previous = moved
             n_run = j + 1
             if pre is not None:
                 callback(
@@ -1397,7 +1599,7 @@ def map_fit(
                         reported_aux=aux if with_aux else _NO_AUX,
                         metrics={
                             name: float(bufs[name][gi])
-                            for name in (*metrics, *stage_solver_names)
+                            for name in (*metrics, *stage_solver_names, *validity_names)
                         },
                     )
                 )
@@ -1418,9 +1620,42 @@ def map_fit(
                             full[k] = v
                     dyn, moved, stalled = tuple(full), jnp.zeros(()), True
             search_stalled = search_stalled or stalled
-            if stopping is not None and (
-                n_run % stopping.check_every == 0 or n_run == stage.n_steps or stalled
-            ):
+            checkpoint = (
+                n_run == stage.n_steps
+                or stalled
+                or (stopping is not None and n_run % stopping.check_every == 0)
+                or (validity and stopping is None and n_run % STOP_CHECK_EVERY == 0)
+            )
+            if validity and checkpoint and bool(boundary):
+                at_boundary = True
+                if relinearizations >= stage.max_relinearizations:
+                    break
+                point, _ = stage_density._coordinates(_device_copy(rebuild(dyn)))
+                if rebuilt_at is not None and eqx.tree_equal(point, rebuilt_at):
+                    break
+                replacement = stage_density.fit.relinearize(point)
+                if replacement is None:
+                    break
+                relinearizations += 1
+                rebuilt_at = point
+                stage._check_fit(replacement)
+                density = dataclasses.replace(density, fit=replacement)
+                prepared = True
+                stage_density = dataclasses.replace(stage_density, fit=replacement)
+                static_args = (stage_density, *static_args[1:])
+                if solver_state is None:
+                    active = stage.groups if freeze == "hold" else tuple(table)
+                    states.update(init_states({g: table[g] for g in active}, dyn))
+                else:
+                    solver_state = init_solver(stage, dyn)
+                segment_start, search_stalled = n_run, False
+                if n_run == stage.n_steps:
+                    break
+                at_boundary = False
+                boundary = jnp.asarray(False)
+                best, bad, checked = np.inf, 0, n_run
+                continue
+            if stopping is not None and checkpoint:
                 window = slice(offset + checked, offset + n_run)
                 fresh = np.asarray(bufs["loss"])[window]
                 if stopping.grad_scale is None:
@@ -1460,9 +1695,13 @@ def map_fit(
             final, grads = final_objective(static_args, tuple(stage.groups), dyn)
             grad_norm = _scaled_norm(grads, static_args[2], jnp.multiply)
             final, grad_norm, step_norm = float(final), float(grad_norm), float(moved)
-            window = min(1 if stopping is None else stopping.patience, n_run)
-            change = float(host["loss"][n_run - window]) - final
-            seen = host["loss"][np.isfinite(host["loss"])]
+            window = min(
+                1 if stopping is None else stopping.patience, n_run - segment_start
+            )
+            if window:
+                change = float(host["loss"][n_run - window]) - final
+            segment = host["loss"][segment_start:]
+            seen = segment[np.isfinite(segment)]
             if not np.isfinite(final):
                 failed = True
             elif seen.size:
@@ -1475,8 +1714,24 @@ def map_fit(
                     STOP_MIN_DELTA, STOP_REL_DELTA * abs(best_seen) / per_nat
                 )
                 regressed = excess > tolerance
+        exact_gap = nan
+        if validity and allow:
+            point = rebuild(dyn)
+            linear = (
+                -final / float(stage.objective_scale) if n_run else stage_density(point)
+            )
+            exact = float(stage_density._exact(point))
+            exact_gap = exact - linear
+            failed |= bool(n_run) and not np.isfinite(exact)
+        if at_boundary and not allow and np.isposinf(final):
+            # An unavailable bound rejects even the expansion point. The infinite
+            # objective is the range sentinel at this return, not a numerical failure.
+            if int(stage_density._status(rebuild(dyn))) != 0:
+                failed = np.any(np.isnan(host["loss"]))
         if failed:
             status = "failed"
+        elif at_boundary:
+            status = "stalled_at_boundary"
         else:
             # A point the rule certifies stays converged when an earlier iterate was
             # higher in log density by more than the stall tolerance but by at most
@@ -1485,8 +1740,8 @@ def map_fit(
             # gradient marks a saddle or a worse stationary point.
             status = _stage_status(
                 stopping,
-                n_run,
-                stage.n_steps,
+                n_run - segment_start,
+                stage.n_steps - segment_start,
                 stopped,
                 search_stalled,
                 grad_norm,
@@ -1502,16 +1757,10 @@ def map_fit(
             status=status,
             loss=host["loss"],
             metrics={
-                m: host[m]
-                for m in (
-                    *metrics,
-                    *(
-                        getattr(stage.solver.update, "stat_names", ())
-                        if stage.solver is not None
-                        else ()
-                    ),
-                )
+                m: host[m] for m in (*metrics, *stage_solver_names, *validity_names)
             },
+            exact_gap=exact_gap,
+            relinearizations=relinearizations,
             final_loss=final,
             grad_norm=grad_norm,
             grad_scaled=stopping is not None and stopping.grad_scale is not None,
@@ -1519,6 +1768,9 @@ def map_fit(
             objective_change=change,
         )
         traces.append(trace)
+        for name in validity_names:
+            if name not in names:
+                del bufs[name]
         offset += n_run
         required = stage.require_converged and stage.n_steps > 0
         if status == "failed" or (required and status != "converged"):
@@ -1531,7 +1783,9 @@ def map_fit(
                 ),
             )
 
-    return MAPResult(params=rebuild(dyn), stages=tuple(traces), opt_states=states)
+    return MAPResult(
+        params=rebuild(dyn), stages=tuple(traces), opt_states=states
+    ), density
 
 
 STOP_PATIENCE = 5
@@ -1593,12 +1847,19 @@ class _RealLogProb(eqx.Module):
     a term without one), the pre-step images a ``closed_form`` reads.
 
     Attributes:
-        fit: The fit whose ``real_log_prob`` is the objective.
+        fit: The fit supplying the density.
+        stored: Use stored coordinates when map_fit receives a Fit directly.
     """
 
     fit: Fit
+    stored: bool = eqx.field(static=True, default=False)
+
+    def _coordinates(self, u):
+        return (u, 0) if self.stored else self.fit.from_real(u)
 
     def __call__(self, u):
+        if self.stored:
+            return self.fit.log_density(u)
         return self.fit.real_log_prob(u)
 
     def fisher_root(self, u, curvature="expected"):
@@ -1619,7 +1880,7 @@ class _RealLogProb(eqx.Module):
         Raises:
             NotImplementedError: A term has no Fisher root.
         """
-        return self.fit._root_vector(self.fit.from_real(u)[0], jnp.float64, curvature)
+        return self.fit._root_vector(self._coordinates(u)[0], jnp.float64, curvature)
 
     def real_log_prior(self, u):
         """The log prior of ``from_real(u)`` plus the log volume of the map in ``u``.
@@ -1630,7 +1891,7 @@ class _RealLogProb(eqx.Module):
         Returns:
             The log prior density in the unconstrained coordinates.
         """
-        x, volume = self.fit.from_real(u)
+        x, volume = self._coordinates(u)
         return self.fit.log_prior(x) + volume
 
     def value_and_aux(self, u):
@@ -1643,7 +1904,42 @@ class _RealLogProb(eqx.Module):
             ``(real_log_prob(u), predictions)``, the scalar objective and the tuple of
             per-term predictions.
         """
+        if self.stored:
+            return self.fit._score_one(u, predictions=True)
         return self.fit.real_log_prob_and_predictions(u)
+
+
+class _ValidityDensity(_RealLogProb):
+    """A stage view of a Fit with a finite linear range.
+
+    Attributes:
+        allow_unverified: Whether the stage verifies reductions with exact scores.
+    """
+
+    allow_unverified: bool = eqx.field(static=True, default=False)
+
+    def _status(self, point):
+        return self.fit.trial_status(self._coordinates(point)[0])
+
+    def _exact(self, point):
+        x, volume = self._coordinates(point)
+        return self.fit.exact_log_density(x) + volume
+
+    def _linear(self, point, predictions):
+        x, volume = self._coordinates(point)
+        value, aux = self.fit._score_one(
+            x, predictions=predictions, allow_unverified=self.allow_unverified
+        )
+        value = value + volume
+        if not self.allow_unverified:
+            value = jnp.where(self._status(point) == 0, value, -jnp.inf)
+        return value, aux
+
+    def __call__(self, point):
+        return self._linear(point, False)[0]
+
+    def value_and_aux(self, point):
+        return self._linear(point, True)
 
 
 def _real_view(view, fit):
@@ -1864,7 +2160,7 @@ class MAP(AbstractBackend):
             # the refusal is decided below, after a stalled stage has had its restart
             stages = (dataclasses.replace(stages[0], require_converged=False),)
         try:
-            result = self._map_fit(fit, start, labels, transforms, stages, 0)
+            result, active = self._map_fit(fit, start, labels, transforms, stages, 0)
         except UnconvergedStageError as err:
             if unscaled is None or err.trace.status != "step_cap":
                 raise
@@ -1880,7 +2176,9 @@ class MAP(AbstractBackend):
             ) from err
         restarted = False
         if restartable:
-            result, restarted = self._finish_default(fit, labels, stages[0], result)
+            result, restarted = self._finish_default(
+                active.fit, labels, stages[0], result
+            )
         x, _ = fit.from_real(result.params)
         return BackendDraws(
             samples=jax.tree.map(lambda a: jnp.asarray(a)[None], x),
@@ -1917,7 +2215,7 @@ class MAP(AbstractBackend):
                 def every(step):
                     return (step + first_step) % int(user_every) == 0
 
-        return map_fit(
+        return _run_stages(
             _RealLogProb(fit),
             init,
             labels,
@@ -1965,7 +2263,7 @@ class MAP(AbstractBackend):
             )
 
         try:
-            second = self._map_fit(
+            second, _ = self._map_fit(
                 fit, result.params, labels, None, (again,), trace.n_steps
             )
         except UnconvergedStageError as err:

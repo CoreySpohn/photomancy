@@ -130,6 +130,7 @@ class AbstractTerm(eqx.Module):
             only with the terms where it is False.
         twice_differentiable: Whether observed stages can take Hessian products of
             the joint score.
+        has_validity: Whether this term can return a nonzero linear-range word.
     """
 
     reads: eqx.AbstractVar[tuple[str, ...]]
@@ -139,6 +140,45 @@ class AbstractTerm(eqx.Module):
     own_vantage: ClassVar[bool] = False
 
     twice_differentiable: ClassVar[bool] = True
+
+    has_validity: ClassVar[bool] = False
+
+    def validity(self, model) -> jax.Array:
+        """Combine the status words of all exposures with bitwise OR.
+
+        Args:
+            model: Model at the trial point. Each record checks the total physical
+                coefficient displacement from its own expansion state.
+
+        Returns:
+            Scalar int32 status word. Zero admits the trial.
+        """
+        return jnp.int32(0)
+
+    def relinearize(self, model) -> Self | None:
+        """Rebuild the linear forward map and its derived products on the host.
+
+        Args:
+            model: Model at the current iterate.
+
+        Returns:
+            Replacement term, or None when the term has no rebuild hook.
+        """
+        return None
+
+    def check_stamps(self) -> None:
+        """Raise StampMismatchError on the host for a mismatched derived product."""
+
+    def exact_call(self, model) -> jax.Array | None:
+        """Evaluate the exact forward model for the data held by this term.
+
+        Args:
+            model: Model at one trial point.
+
+        Returns:
+            Scalar exact log likelihood, or None if the ordinary call is exact.
+        """
+        return None
 
     def _check_forward_precision(self, operation, path):
         declared = self.forward_fields
@@ -186,7 +226,7 @@ class AbstractTerm(eqx.Module):
         """
         raise NotImplementedError(f"{type(self).__name__} has no prediction")
 
-    def predict_and_value(self, model) -> tuple:
+    def predict_and_value(self, model, *, allow_unverified: bool = False) -> tuple:
         """Return the prediction at ``model`` (or ``None``) and ``self(model)``.
 
         The default renders twice (:meth:`predict`, then the term itself); a term
@@ -195,6 +235,8 @@ class AbstractTerm(eqx.Module):
 
         Args:
             model: The model at one draw, every leaf an array.
+            allow_unverified: Pass the unchecked scoring keyword to a linearized
+                term when a stage will check its exact score.
 
         Returns:
             ``(prediction, value)``; the prediction is ``None`` for a term without one.
@@ -203,6 +245,8 @@ class AbstractTerm(eqx.Module):
             prediction = self.predict(model)
         except NotImplementedError:
             prediction = None
+        if allow_unverified:
+            return prediction, self(model, allow_unverified=True)
         return prediction, self(model)
 
     def merged(self, other) -> Self:
@@ -1601,10 +1645,11 @@ class Fit(eqx.Module):
         return self._over_batch(self._log_prior_one, x, batch_size)
 
     @staticmethod
-    def _terms_at(terms, model):
+    def _terms_at(terms, model, *, exact=False):
         total = jnp.zeros(())
         for term in terms:
-            total = total + term(model)
+            value = term.exact_call(model) if exact else None
+            total = total + (term(model) if value is None else value)
         return total
 
     def _log_likelihood_one(self, x):
@@ -1654,9 +1699,9 @@ class Fit(eqx.Module):
                 raise NotImplementedError(f"terms[{i}]: {err}") from err
         return tuple(out)
 
-    def _log_density_one(self, x):
+    def _log_density_one(self, x, *, exact=False):
         model, prior = self._walk(x)
-        total = prior + self._terms_at(self.terms, model)
+        total = prior + self._terms_at(self.terms, model, exact=exact)
         return jnp.where(jnp.isneginf(prior), -jnp.inf, total)
 
     def log_density(self, x: dict, *, batch_size: int | None = None) -> jax.Array:
@@ -1674,6 +1719,62 @@ class Fit(eqx.Module):
             Log density with the batch shape of ``x``.
         """
         return self._over_batch(self._log_density_one, x, batch_size)
+
+    @property
+    def has_validity(self) -> bool:
+        """Whether any term evaluates a linear model with a validity check."""
+        return any(term.has_validity for term in self.terms)
+
+    def trial_status(self, x: dict) -> jax.Array:
+        """Combine the validity words at each draw.
+
+        Args:
+            x: Stored coordinates with optional leading batch axes.
+
+        Returns:
+            Int32 status words with the batch shape of x.
+        """
+
+        def status(point):
+            model = self.model_at(point)
+            word = jnp.int32(0)
+            for term in self.terms:
+                if term.has_validity:
+                    word = word | term.validity(model)
+            return word
+
+        return self._over_batch(status, x)
+
+    def relinearize(self, x: dict) -> Self | None:
+        """Replace terms that can rebuild their expansion at one host iterate.
+
+        Args:
+            x: One draw in stored coordinates.
+
+        Returns:
+            Fit containing the stamp-checked replacements, or None if no hook ran.
+        """
+        model = self.model_at(x)
+        fit = self
+        for index, term in enumerate(self.terms):
+            replacement = term.relinearize(model)
+            if replacement is not None:
+                replacement.check_stamps()
+                fit = fit.replace_term(index, replacement)
+        return None if fit is self else fit
+
+    def exact_log_density(self, x: dict) -> jax.Array:
+        """Evaluate the prior and every term using the exact forward.
+
+        Args:
+            x: Stored coordinates with optional leading batch axes.
+
+        Returns:
+            Exact log density with the batch shape of x.
+        """
+        return self._over_batch(
+            lambda point: self._log_density_one(point, exact=True), x
+        )
 
     # ----- curvature -------------------------------------------------------------
 
@@ -2067,15 +2168,26 @@ class Fit(eqx.Module):
             per-term predictions (``None`` for a term without one).
         """
         x, volume = self.from_real(u)
+        score, predictions = self._score_one(x, predictions=True)
+        return score + volume, predictions
+
+    def _score_one(self, x, *, predictions=False, allow_unverified=False):
         model, prior = self._walk(x)
         total = jnp.zeros(())
-        predictions = []
+        aux = []
         for term in self.terms:
-            prediction, value = term.predict_and_value(model)
-            predictions.append(prediction)
+            kwargs = (
+                {"allow_unverified": True}
+                if allow_unverified and term.has_validity
+                else {}
+            )
+            if predictions:
+                prediction, value = term.predict_and_value(model, **kwargs)
+                aux.append(prediction)
+            else:
+                value = term(model, **kwargs)
             total = total + value
-        total = jnp.where(jnp.isneginf(prior), -jnp.inf, prior + total)
-        return total + volume, tuple(predictions)
+        return jnp.where(jnp.isneginf(prior), -jnp.inf, prior + total), tuple(aux)
 
     def real_log_prob(self, u: dict) -> jax.Array:
         """Return the density in ``u``: the density of ``from_real(u)`` plus volume.

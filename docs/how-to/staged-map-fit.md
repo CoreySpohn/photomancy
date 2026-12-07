@@ -397,3 +397,45 @@ update (`"drop_update"`, the group stays put while its moments keep accumulating
 The compiled step donates its working copies of the parameters and optimizer states, so the
 `init` PyTree you pass in stays valid. There is no randomness, and a repeated run on CPU is
 bitwise identical.
+
+## Fitting with a linearized forward model
+
+An `AbstractTerm` that scores a tangent approximation can implement
+{class}`~photomancy.infer.LinearizedTerm`. Set the static
+`has_validity = True` and implement `validity(model)` with JAX operations.
+For each exposure, subtract its stored expansion coefficients from the trial
+coefficients in physical units. Call `remainder.status(displacement, tolerance)`
+and combine the exposure words with bitwise OR. The fit combines the terms in
+the same way. Each exposure keeps its centre until its term rebuilds.
+
+Give the term's `__call__` a keyword `allow_unverified=False`. Its normal score
+is negative infinity for a nonzero status. With `allow_unverified=True`, return
+the linear log likelihood even outside the accepted range. A term that overrides
+`predict_and_value` accepts the same keyword and returns the prediction used by
+that score. The inherited implementation forwards the keyword to `__call__`.
+
+With the default `MAPStage(unverified="reject", ...)`, a solver's line search
+sees infinite loss outside the range. The stage checks the proposed update and
+halves it up to eight times. If it still fails, the iterate stays in place.
+`trace.metrics["rejected_trials"]` counts stage halvings per step. At a host
+checkpoint a blocked stage calls `relinearize(model)` at its current iterate.
+Return a new term containing both the rebuilt forward and its derived products.
+Implement `check_stamps()` to raise `hwoutils.provenance.StampMismatchError`
+if a product belongs to a different expansion. The stage restarts its optimizer
+and keeps the rebuilt Fit for subsequent stages. `trace.relinearizations` counts
+the rebuilds. With no stopping rule the stage checks at its end. An
+`EarlyStopping` rule supplies intermediate checkpoints through `check_every`.
+
+Use `unverified="allow"` with an `exact_call(model)` that returns the exact
+log likelihood. The stage accepts a positive predicted reduction when the exact
+reduction exceeds one tenth of it. Each retry halves the proposed update.
+`trace.metrics["exact_evaluations"]` counts the exact score at the iterate and
+each trial. At the result, `trace.exact_gap` is the linear loss minus the exact
+loss in nats, with `objective_scale` removed.
+
+A stage that runs out of verified progress and cannot rebuild or continue ends
+with `stalled_at_boundary`. The default rebuild cap is ten. Set
+`max_relinearizations=0` to disable rebuilds. A required stage raises
+`UnconvergedStageError` with the trace. Existing exact terms inherit zero
+validity, no rebuild, and an `exact_call` of `None` that selects their ordinary
+score.
