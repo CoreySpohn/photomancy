@@ -464,8 +464,10 @@ gradient once at that point, with the same `grad_scale`, `grad_tol` and
 `trace.exact_grad_norm` is that exact norm at the returned point (NaN when the stage
 did not evaluate it there), `trace.exact_gap` uses the same exact value, and
 `trace.metrics["exact_gradient_evaluations"]` counts the checks at the steps that
-made them. A stage that rebuilds only at stationary points makes one check more than
-it has rebuilds. A fit with no linearized term converges exactly as before.
+made them. A stage that converges after rebuilding only at stationary points makes one
+check more than it has rebuilds. A `relinearize` hook must keep `exact_call` the same
+exact likelihood: the check trusts the rebuilt term's exact score. A fit with no
+linearized term converges exactly as before.
 
 A stage that runs out of verified progress and cannot rebuild or continue ends
 with `stalled_at_boundary`. The default rebuild cap is ten, and rebuilds at the

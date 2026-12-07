@@ -470,6 +470,62 @@ def test_a_non_finite_exact_gradient_fails_the_stage():
     assert np.isfinite(trace.exact_gap) and np.isnan(trace.exact_grad_norm)
 
 
+@fit_precision
+def test_a_rebuilt_run_objective_outlives_a_later_stage_view():
+    """A stage without a view after a one-stage view fits the rebuilt run objective.
+
+    Fails if the view replaces the run objective for later stages, which then
+    certify convergence on a density with no linear range and no exact check.
+    """
+    fit = _square_fit(hook=True)
+    view = Fit(fit.model, {"x": Normal(0.0, 1.0)}, ())
+    newton = newton_cg(tol=1e-12)
+    stages = (_stage(40, solver=newton), _stage(8, fit=view), _stage(40, solver=newton))
+    result = map_fit(fit, {"x": fit.model.x}, {"x": "x"}, {"x": optax.sgd(1.0)}, stages)
+    first, _, last = result.stages
+    assert first.relinearizations > 0 and last.converged
+    assert np.sum(last.metrics["exact_gradient_evaluations"]) >= 1
+    tolerance = _stage().early_stopping.grad_tol
+    assert abs(float(result.params["x"][0]) - SQUARE_ROOT) < tolerance
+
+
+class _SaturatedLogRate(eqx.Module):
+    def __call__(self, model):
+        return jnp.tanh(model.x)
+
+    def jacobian(self, x):
+        return (1 - jnp.tanh(x) ** 2)[:, None]
+
+
+class _ZeroCounts(_Tangent):
+    def _score(self, prediction):
+        return -jnp.exp(prediction[0])
+
+
+@fit_precision
+def test_an_overflowing_tangent_at_the_boundary_still_rebuilds():
+    """Zero counts at log rate tanh(x): the tangent at 0 overflows at x = 1000.
+
+    Fails if the old tangent's infinite final loss marks the stage failed before
+    the boundary rebuild that replaces it.
+    """
+    forward = _SaturatedLogRate()
+    base = _square_fit(hook=True, term_type=_ZeroCounts)
+    model = base.model
+    term = replace(
+        base.terms[0],
+        forward=forward,
+        y0=forward(model),
+        jacobian=forward.jacobian(model.x),
+    )
+    fit = Fit(model, {"x": Uniform(-2048.0, 2048.0)}, (term,))
+    start = {"x": model.x + 1000}
+    stage = _stage(8, unverified="allow")
+    result = map_fit(fit, start, {"x": "x"}, {"x": optax.sgd(0.1)}, (stage,))
+    trace = result.stages[0]
+    assert trace.relinearizations == 1 and trace.converged
+
+
 def _exact_fit():
     model = _Model(jnp.zeros(3))
     matrix = jnp.tile(jnp.eye(3), (2, 1))
@@ -575,6 +631,37 @@ def test_a_linearized_stage_needs_a_differentiable_exact_evaluator(
     )
     with pytest.raises(ValueError, match="exact_call"):
         _run(fit, _stage(2, unverified=unverified, require_converged=False))
+    if term_type is _BoundedOnly:
+        # The exact density never falls back to the tangent it should check.
+        with pytest.raises(ValueError, match="exact_call"):
+            fit.exact_log_density({"x": fit.model.x})
+
+
+class _FlaggedModel(_Model):
+    exact: bool
+
+
+class _FlaggedTangent(_Tangent):
+    def exact_call(self, model):
+        if model.exact:
+            return super().exact_call(model)
+        return self(model, allow_unverified=True)
+
+
+@fit_precision
+def test_the_exact_check_keeps_python_model_leaves_static():
+    """A Python flag of the model is a static branch in the entry check too.
+
+    Fails if the check traces Python leaves of the model that the fit itself keeps
+    static, and so refuses a rejecting stage that runs.
+    """
+    base = _square_fit(hook=False, term_type=_FlaggedTangent)
+    fit = Fit(_FlaggedModel(base.model.x, True), base.free, base.terms)
+    stage = _stage(1, require_converged=False)
+    result = map_fit(
+        fit, {"x": fit.model.x}, {"x": "x"}, {"x": optax.sgd(0.5)}, (stage,)
+    )
+    assert result.stages[0].n_steps == 1
 
 
 def _map_backend(fit, stages, transform=None, **kwargs):

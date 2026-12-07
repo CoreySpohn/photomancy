@@ -158,6 +158,9 @@ class AbstractTerm(eqx.Module):
     def relinearize(self, model) -> Self | None:
         """Rebuild the linear forward map and its derived products on the host.
 
+        The replacement keeps ``exact_call`` the same exact likelihood: a staged fit
+        certifies convergence on the rebuilt term's exact score.
+
         Args:
             model: Model at the current iterate.
 
@@ -1655,6 +1658,11 @@ class Fit(eqx.Module):
         total = jnp.zeros(())
         for term in terms:
             value = term.exact_call(model) if exact else None
+            if value is None and exact and term.has_validity:
+                raise ValueError(
+                    f"{type(term).__name__} has a linear range and no exact_call, so "
+                    "its exact log likelihood is unavailable"
+                )
             total = total + (term(model) if value is None else value)
         return total
 
@@ -1768,12 +1776,15 @@ class Fit(eqx.Module):
             ValueError: A validity-checked term returns ``None`` from ``exact_call``,
                 or its exact log likelihood cannot be differentiated.
         """
-        point = jax.eval_shape(self.entries_at, self.model)
+        if not self.has_validity:
+            return
+        # Python leaves of the model stay static, as they do when the fit runs.
+        point = eqx.filter_eval_shape(self.entries_at, self.model)
         for index, term in enumerate(self.terms):
             if not term.has_validity:
                 continue
             label = f"terms[{index}] ({type(term).__name__})"
-            if jax.eval_shape(term.exact_call, self.model) is None:
+            if eqx.filter_eval_shape(term.exact_call, self.model) is None:
                 raise ValueError(
                     f"{label} has no exact_call, which a staged fit needs to "
                     "verify its linear score and its convergence"
@@ -1783,7 +1794,7 @@ class Fit(eqx.Module):
                 return term.exact_call(self.model_at(x))
 
             try:
-                jax.eval_shape(eqx.filter_grad(exact), point)
+                eqx.filter_eval_shape(eqx.filter_grad(exact), point)
             except Exception as error:
                 raise ValueError(
                     f"{label} has an exact_call that cannot be differentiated in "

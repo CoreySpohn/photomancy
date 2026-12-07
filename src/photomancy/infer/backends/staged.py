@@ -496,12 +496,12 @@ class StageTrace(eqx.Module):
         exact_gap: Final linear loss minus exact loss in nats, with the objective
             scale removed. NaN unless the stage checked exact scores or evaluated
             the exact density at a convergence check.
+        relinearizations: Number of completed host rebuilds.
         exact_grad_norm: The gradient norm of the exact stage objective
             (``-objective_scale * exact log density``) over the free groups at the
             returned point, in the coordinates of ``grad_norm``. NaN unless the
             stage evaluated it there, which a stage with a linear range does
             whenever the linear model meets its rule.
-        relinearizations: Number of completed host rebuilds.
     """
 
     name: str = eqx.field(static=True)
@@ -520,10 +520,10 @@ class StageTrace(eqx.Module):
     )
 
     exact_gap: jax.Array = eqx.field(default=float("nan"), converter=as_float_leaf)
+    relinearizations: int = eqx.field(static=True, default=0)
     exact_grad_norm: jax.Array = eqx.field(
         default=float("nan"), converter=as_float_leaf
     )
-    relinearizations: int = eqx.field(static=True, default=0)
 
     def __check_init__(self):
         """Validate the status."""
@@ -1586,7 +1586,9 @@ def _run_stages(
     states = init_states(table, dyn)
     offset, traces = 0, []
     prepared = False
-    density = logdensity
+    # The run objective, replaced by a rebuild in a stage without a view; a view
+    # ends with its stage.
+    run_density = density = logdensity
     for stage in stages:
         stage_solver_names = (
             tuple(getattr(stage.solver.update, "stat_names", ()))
@@ -1599,7 +1601,7 @@ def _run_stages(
         elif stage.fit is not None:
             density = stage.fit
         elif not prepared:
-            density = logdensity
+            density = run_density
         if isinstance(density, Fit):
             density = _RealLogProb(density, stored=True)
         stage_fit = density.fit if isinstance(density, _RealLogProb) else None
@@ -1625,7 +1627,8 @@ def _run_stages(
             for name in validity_names:
                 if name not in bufs:
                     bufs[name] = jnp.full((total,), jnp.nan, dtype)
-        if prepared and isinstance(density, _RealLogProb):
+        rebuilt_run = density is run_density and run_density is not logdensity
+        if (prepared or rebuilt_run) and isinstance(density, _RealLogProb):
             stage._check_fit(density.fit)
         if stage.transforms is not None:
             table = stage.transforms
@@ -1769,6 +1772,9 @@ def _run_stages(
                     # the returned point (below): a small scaled gradient means
                     # converged; otherwise the stage ends stalled.
                     break
+            # A boundary exit rebuilds unless its steps failed: the final objective
+            # below is the old tangent's, which the rebuild replaces.
+            failed_in_steps = failed
             host = {
                 name: np.asarray(bufs[name])[offset : offset + n_run] for name in bufs
             }
@@ -1832,7 +1838,7 @@ def _run_stages(
                 if regressed and (status != "converged" or excess > MAX_DECREMENT):
                     status = "regressed"
             exact_value, exact_grad_norm = None, nan
-            relinearize = at_boundary and status != "failed"
+            relinearize = at_boundary and not failed_in_steps
             if validity and status == "converged":
                 # The stationary point of a linear model is not the exact one: the
                 # stage converges only where the exact objective passes the same
@@ -1866,7 +1872,8 @@ def _run_stages(
                     density = dataclasses.replace(density, fit=replacement)
                     # A view bound to this stage ends with it; the run objective
                     # persists.
-                    prepared = prepared or stage.fit is None
+                    if stage.fit is None and not prepared:
+                        run_density = density
                     stage_density = dataclasses.replace(stage_density, fit=replacement)
                     static_args = (stage_density, *static_args[1:])
                     if solver_state is None:
@@ -1875,6 +1882,7 @@ def _run_stages(
                     else:
                         solver_state = init_solver(stage, dyn)
                     segment_start, search_stalled, stopped = n_run, False, False
+                    failed = False
                     if n_run < stage.n_steps:
                         at_boundary = False
                         boundary = reset()
