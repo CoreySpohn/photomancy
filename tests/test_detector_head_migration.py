@@ -39,7 +39,9 @@ def _attr(node, name):
 def test_source_uses_declared_detector_contract():
     """Scan all production modules, including helpers outside the image likelihood."""
     hits = []
+    scanned = 0
     for path in (Path(__file__).resolve().parents[1] / "src").rglob("*.py"):
+        scanned += 1
         source = path.read_text()
         if "ReparameterizedDetector" in source:
             hits.append(str(path))
@@ -59,6 +61,7 @@ def test_source_uses_declared_detector_contract():
             )
             if old_flag or identity or old_root:
                 hits.append(f"{path}:{node.lineno}")
+    assert scanned > 0
     assert not hits, hits
 
 
