@@ -291,6 +291,9 @@ def test_surface_brightness_binding_keeps_the_zero_point():
             zero_point=zero_point,
             variance_source="delivered",
         )
+        # The binding gain, not the installed one, converts the data and variance.
+        np.testing.assert_array_equal(measured.observed_e, [[[3.0, 6.0]]])
+        np.testing.assert_array_equal(measured.variance, [[[4.0, 4.0]]])
         predictions.append(measured.predict(scene))
     assert np.all(np.isfinite(predictions[0])) and np.any(predictions[0] > 0)
     np.testing.assert_array_equal(*predictions)
