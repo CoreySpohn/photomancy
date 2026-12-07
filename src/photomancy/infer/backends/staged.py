@@ -509,9 +509,12 @@ class StageTrace(eqx.Module):
       the returned point (``final_loss``) is non-finite, which the trace alone cannot
       show because it holds the loss before each step, when the exact log
       density or its gradient is non-finite at the convergence check, and when
-      a trial refused at the range boundary carried a status bit other than
-      ``OUT_OF_LINEAR_RANGE`` (a NaN field sets ``NONFINITE``), which a rebuild
-      cannot recover.
+      a trial word has a bit the stage does not retry, which a rebuild cannot
+      recover: in ``"reject"`` mode any bit but ``OUT_OF_LINEAR_RANGE`` (a NaN
+      field sets ``NONFINITE``, a model with no remainder bound
+      ``NO_LINEAR_BOUND``) fails the stage at once; in ``"allow"`` mode a bit
+      other than the two linear ones refuses the trial and fails the stage at
+      the boundary or at a held point that carries it.
 
     Attributes:
         name: The stage name.
@@ -975,9 +978,9 @@ def _check_update(density, params, update, propose, loss, scale, trust):
 
     In "allow" mode the exact score stands in for the two linear bits
     (``OUT_OF_LINEAR_RANGE`` and ``NO_LINEAR_BOUND``); any other bit refuses the
-    trial in either mode, and its word is kept: a stage that meets the boundary
-    rebuilds only when the words that blocked it are pure range words, so
-    ``NO_LINEAR_BOUND`` fails a reject stage without a rebuild.
+    trial in either mode, and its word is kept. A reject stage retries only a
+    pure range word and fails on any other at once; a stage that meets the
+    boundary rebuilds only when the words that blocked it are pure range words.
 
     Returns:
         ``(delta, boundary, record, trust, word)``: the admitted update, whether none
@@ -1398,6 +1401,9 @@ def _run_stages(
                 record.update(stats)
                 boundary |= flag
                 refused |= word
+                if ld.unverified == "reject":
+                    # Only a pure range word is retried; any other bit fails at once.
+                    boundary |= (refused & ~OUT_OF_LINEAR_RANGE) != 0
                 new_arrays = jax.lax.cond(
                     boundary, lambda: arrays, lambda: apply(updates.items())
                 )
@@ -1558,12 +1564,15 @@ def _run_stages(
                 outside = jax.new_ref(jnp.int32(0))
 
             def value_fn(f):
+                value = objective(f)[0]
                 if validity:
                     word = ld._status(rebuild(with_free(f)))
                     if not enforce_range:
                         word = word & ~LINEAR_BITS
+                        # The search sees a refused trial as the stage does.
+                        value = jnp.where(word == 0, value, jnp.inf)
                     outside[...] |= word
-                return objective(f)[0]
+                return value
 
             update, state = solver.update(
                 grads,
@@ -1587,6 +1596,11 @@ def _run_stages(
                 record.update(stats)
                 boundary |= flag
                 refused |= word
+                if enforce_range:
+                    # Only a pure range word is retried, in the stage's check and in
+                    # the solver's search; any other bit fails at once.
+                    refused |= outside[...]
+                    boundary |= (refused & ~OUT_OF_LINEAR_RANGE) != 0
                 update = jax.tree.map(lambda d: jnp.where(boundary, 0, d), update)
                 zoom = _zoom_state(state)
                 if zoom is not None:
@@ -1884,18 +1898,18 @@ def _run_stages(
                     )
                     regressed = excess > tolerance
             broken_point = False
-            if at_boundary and not allow and np.isposinf(final):
-                # An unavailable bound rejects even the expansion point. The
-                # infinite objective is the range sentinel at this return, not a
-                # numerical failure, unless the word there has another bit.
+            if at_boundary:
+                # A held point whose word has a bit the stage does not waive is
+                # broken: no rebuild there. In reject mode an unavailable bound
+                # rejects even the expansion point, and the infinite objective of a
+                # pure range word is the range sentinel, not a numerical failure.
                 word = int(stage_density._status(rebuild(dyn)))
-                broken_point = bool(word & ~OUT_OF_LINEAR_RANGE)
-                if word != 0:
-                    failed = (
-                        failed_in_steps
-                        or broken_point
-                        or bool(np.any(np.isnan(host["loss"])))
-                    )
+                waived = LINEAR_BITS if allow else OUT_OF_LINEAR_RANGE
+                broken_point = bool(word & ~waived)
+                if broken_point:
+                    failed = True
+                elif not allow and np.isposinf(final) and word != 0:
+                    failed = failed_in_steps or bool(np.any(np.isnan(host["loss"])))
             if failed:
                 stage_exit = "failed"
             elif at_boundary:

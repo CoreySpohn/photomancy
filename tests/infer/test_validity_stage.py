@@ -289,28 +289,43 @@ def test_a_nonfinite_word_fails_without_a_rebuild(unverified, solver):
 
 
 class _SplitWord(_Tangent):
-    """NONFINITE left of zero, the tangent's own word elsewhere."""
+    """A fixed word left of zero, the tangent's own word elsewhere."""
+
+    left: int = eqx.field(static=True, default=NONFINITE)
 
     def trial_status(self, model):
         word = super().trial_status(model)
-        return jnp.where(model.x[0] < 0, jnp.int32(NONFINITE), word)
+        return jnp.where(model.x[0] < 0, jnp.int32(self.left), word)
 
 
+@pytest.mark.parametrize(
+    ("unverified", "left", "target"),
+    [
+        ("reject", NONFINITE, 0.1),
+        ("reject", fit_module.NO_LINEAR_BOUND, 0.1),
+        ("allow", fit_module.NO_LINEAR_BOUND | OUT_OF_CALIBRATION_DOMAIN, 5.0),
+    ],
+    ids=["nonfinite", "no-bound", "allow-calibration"],
+)
 @fit_precision
-def test_a_nonfinite_retained_point_is_not_rebuilt():
-    """A stage held at a NaN point is failed, even when its trials were in range.
+def test_a_broken_held_point_is_not_rebuilt(unverified, left, target):
+    """A stage held at a broken point fails, even when its trials were refused cleanly.
 
-    Fails if the infinite loss at a retained point with a NONFINITE word is read
-    as the range sentinel, so the stage rebuilds there.
+    The held point carries ``left``; every trial is the fixed ``target``, refused
+    for its range word (reject) or for its exact score (allow, target far beyond
+    the data). Fails if the held word is read as a range sentinel, or not read in
+    allow mode, so the stage rebuilds there.
     """
     held = _fit(hook=True).terms[0]
-    term = _SplitWord(**{f.name: getattr(held, f.name) for f in fields(held)})
+    values = {f.name: getattr(held, f.name) for f in fields(held)}
+    term = _SplitWord(**values, left=left)
     fit = Fit(_Model(jnp.zeros(3)), {"x": Normal(jnp.zeros(3), jnp.ones(3))}, (term,))
     stage = MAPStage(
         1,
         ("x",),
-        closed_form=lambda params, aux: {"x": jnp.array([0.1, 0.0, 0.0])},
+        closed_form=lambda params, aux: {"x": jnp.array([target, 0.0, 0.0])},
         require_converged=False,
+        unverified=unverified,
     )
     with pytest.raises(UnconvergedStageError, match="failed") as error:
         map_fit(
@@ -630,29 +645,36 @@ def _worded_fit(always, *, hook=True):
     )
 
 
+@pytest.mark.parametrize(
+    "word", [fit_module.NO_LINEAR_BOUND, OUT_OF_CALIBRATION_DOMAIN]
+)
 @fit_precision
-def test_no_linear_bound_fails_without_rebuild():
+def test_no_linear_bound_fails_without_rebuild(word):
     """No step and no rebuild cures a linear model without a remainder bound.
 
-    Fails if a reject stage treats ``NO_LINEAR_BOUND`` as a range exit and spends
-    its rebuild budget on it.
+    The start is clean and the word appears only beyond the radius, on the second
+    proposal of a two-step stage, which a halving would admit. Fails if a reject
+    stage shrinks past a word with a bit other than the range bit instead of
+    failing at once, or spends its rebuild budget on it.
     """
-    no_bound = fit_module.NO_LINEAR_BOUND
     with pytest.raises(UnconvergedStageError, match="failed") as error:
-        _run(_worded_fit(no_bound), _stage())
+        _run(_fit(word=word), _stage(2))
     trace = error.value.trace
     assert trace.exit == "failed" and trace.relinearizations == 0
 
 
+@pytest.mark.parametrize("solver", [None, "newton"])
 @fit_precision
-def test_allow_waives_only_linear_bits():
+def test_allow_waives_only_linear_bits(solver):
     """An exact-checking stage waives the two linear bits and nothing else.
 
-    Fails if an allow stage refuses a ``NO_LINEAR_BOUND`` trial its exact check
-    covers (it must reach the same point as on a word-0 term), or waives
-    ``OUT_OF_CALIBRATION_DOMAIN``.
+    Fails if an allow stage, in its own check or in a solver's search, refuses a
+    ``NO_LINEAR_BOUND`` trial its exact check covers (it must reach the same point
+    as on a word-0 term), or waives ``OUT_OF_CALIBRATION_DOMAIN``.
     """
-    stage = _stage(unverified="allow", require_converged=False)
+    if solver is not None:
+        solver = newton_cg(tol=1e-12)
+    stage = _stage(unverified="allow", require_converged=False, solver=solver)
     clean = _run(_worded_fit(0, hook=False), stage)
     waived = _run(_worded_fit(fit_module.NO_LINEAR_BOUND, hook=False), stage)
     np.testing.assert_array_equal(waived.params["x"], clean.params["x"])
