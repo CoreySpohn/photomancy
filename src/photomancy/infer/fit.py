@@ -1747,6 +1747,27 @@ class Fit(eqx.Module):
 
         return self._over_batch(status, x)
 
+    def check_stamps(self) -> None:
+        """Raise StampMismatchError on the host for any term with a stale product."""
+        for term in self.terms:
+            term.check_stamps()
+
+    def check_exact(self) -> None:
+        """Require an exact evaluator from every term that carries a linear range.
+
+        Raises:
+            ValueError: A validity-checked term returns ``None`` from ``exact_call``,
+                so a stage could not verify its linear score against anything.
+        """
+        for index, term in enumerate(self.terms):
+            if term.has_validity and (
+                jax.eval_shape(term.exact_call, self.model) is None
+            ):
+                raise ValueError(
+                    f"terms[{index}] ({type(term).__name__}) has no exact_call, "
+                    "which unverified='allow' needs to check its linear score"
+                )
+
     def relinearize(self, x: dict) -> Self | None:
         """Replace terms that can rebuild their expansion at one host iterate.
 

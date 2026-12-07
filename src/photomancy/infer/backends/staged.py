@@ -913,7 +913,7 @@ def _check_update(density, params, update, propose, loss, scale, trust):
             admitted = jnp.isfinite(actual) & jnp.where(
                 positive,
                 actual > _MIN_REDUCTION_RATIO * predicted,
-                actual > -floor,
+                (predicted >= -floor) & (actual >= -floor),
             )
             good = admitted & jnp.where(
                 positive, actual > _GROW_RATIO * predicted, True
@@ -1499,9 +1499,8 @@ def _run_stages(
             )
             next_count = count + 1
             if keep_previous:
-                rose = _step_rose(state, loss)
-                if validity:
-                    rose = rose & (record["rejected_trials"] == 0)
+                # The search judged a step the stage may have scaled or halved.
+                rose = jnp.asarray(False) if validity else _step_rose(state, loss)
                 moved = (moved, rose, tuple(fit[g] for g in free))
             return (
                 tuple(new_arrays),
@@ -1551,6 +1550,9 @@ def _run_stages(
         validity_names = ()
         if validity:
             allow = stage.unverified == "allow"
+            stage_fit.check_stamps()
+            if allow:
+                stage_fit.check_exact()
             stage_density = _ValidityDensity(
                 stage_fit, stored=density.stored, allow_unverified=allow
             )
@@ -1660,9 +1662,15 @@ def _run_stages(
                 or stalled
                 or (stopping is not None and n_run % stopping.check_every == 0)
                 or (validity and stopping is None and n_run % STOP_CHECK_EVERY == 0)
+                or (validity and bool(boundary[0]))
             )
             if validity and checkpoint and bool(boundary[0]):
                 at_boundary = True
+                window = np.asarray(bufs["loss"])[offset + checked : offset + n_run]
+                if np.any(np.isnan(window)):
+                    # A range exit is an infinite loss; a NaN is a failure.
+                    failed = True
+                    break
                 if relinearizations >= stage.max_relinearizations:
                     break
                 point, _ = stage_density._coordinates(_device_copy(rebuild(dyn)))
@@ -1675,7 +1683,8 @@ def _run_stages(
                 rebuilt_at = point
                 stage._check_fit(replacement)
                 density = dataclasses.replace(density, fit=replacement)
-                prepared = True
+                # A view bound to this stage ends with it; the run objective persists.
+                prepared = prepared or stage.fit is None
                 stage_density = dataclasses.replace(stage_density, fit=replacement)
                 static_args = (stage_density, *static_args[1:])
                 if solver_state is None:
@@ -1722,7 +1731,7 @@ def _run_stages(
                 break
         host = {name: np.asarray(bufs[name])[offset : offset + n_run] for name in bufs}
         if not failed and stopping is None and n_run:
-            failed = not np.all(np.isfinite(host["loss"]))
+            failed = not np.all(np.isfinite(host["loss"][segment_start:n_run]))
         nan = float("nan")
         final, grad_norm, step_norm, change, regressed = nan, nan, nan, nan, False
         excess = nan
@@ -2216,12 +2225,11 @@ class MAP(AbstractBackend):
             )
         x, _ = fit.from_real(result.params)
         draws = jax.tree.map(lambda a: jnp.asarray(a)[None], x)
-        # A result beyond the original linear range is scored by the exact forward
-        # of the rebuilt fit: the original expansion rejects it.
-        rebuilt = active.fit is not fit and active.fit.has_validity
+        # A result beyond a linear range (after a rebuild, or checked exactly) is
+        # scored by the exact forward, which no expansion state changes.
         return BackendDraws(
             samples=draws,
-            log_target=active.fit.exact_log_density(draws) if rebuilt else None,
+            log_target=fit.exact_log_density(draws) if fit.has_validity else None,
             log_weights=jnp.zeros(1),
             log_evidence=jnp.asarray(jnp.nan),
             log_evidence_se=jnp.asarray(jnp.nan),

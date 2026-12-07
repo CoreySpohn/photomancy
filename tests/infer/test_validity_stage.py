@@ -1,6 +1,6 @@
 """Validity of finite displacements in a staged fit."""
 
-from dataclasses import replace
+from dataclasses import fields, replace
 from typing import ClassVar
 
 import equinox as eqx
@@ -16,7 +16,7 @@ from hwoutils.provenance import (
     check_stamp_words,
     stamp_words,
 )
-from optixstuff import OUT_OF_LINEAR_RANGE, LinearRemainder
+from optixstuff import OUT_OF_CALIBRATION_DOMAIN, OUT_OF_LINEAR_RANGE, LinearRemainder
 from priorities import Normal, Uniform
 
 from photomancy.infer import (
@@ -410,3 +410,268 @@ def test_posterior_target_follows_the_rebuilt_expansion():
     np.testing.assert_allclose(
         posterior.log_target, fit.exact_log_density(point), rtol=1e-12
     )
+
+
+@fit_precision
+def test_replacing_a_rebuilt_tangent_by_its_exact_forward_keeps_the_weights():
+    """The old term of a replacement is scored exactly where its range has ended."""
+    fit = _fit()
+    transform = optax.chain(optax.clip_by_global_norm(2.4 * RADIUS), optax.scale(-0.25))
+    backend = MAP(
+        labels={"x": "x"},
+        init={"x": fit.model.x},
+        transforms={"x": transform},
+        stages=(_stage(),),
+    )
+    posterior = run(fit, backend, jax.random.key(0))
+    term = fit.terms[0]
+    equivalent = ForwardTerm(term.forward, gaussian_loglike(term.data, 1.0))
+    again = posterior.replace_term(0, equivalent, min_n_eff=1, max_khat=np.inf)
+    assert not again.info.refused
+    np.testing.assert_allclose(again.log_target, posterior.log_target, rtol=1e-12)
+
+
+@fit_precision
+def test_an_exact_checked_stage_needs_an_exact_evaluator():
+    """A tangent without exact_call cannot be verified against itself."""
+
+    class _BoundedOnly(type(_fit().terms[0])):
+        exact_call = AbstractTerm.exact_call
+
+    reference = _fit(hook=False)
+    term = reference.terms[0]
+    fit = reference.replace_term(
+        0, _BoundedOnly(**{f.name: getattr(term, f.name) for f in fields(term)})
+    )
+    with pytest.raises(ValueError, match="exact_call"):
+        _run(fit, _stage(2, unverified="allow", require_converged=False))
+
+
+def _map_backend(fit, stages, transform=None, **kwargs):
+    if transform is None:
+        transform = optax.chain(
+            optax.clip_by_global_norm(2.4 * RADIUS), optax.scale(-0.25)
+        )
+    return MAP(
+        labels={"x": "x"},
+        init={"x": fit.model.x},
+        transforms={"x": transform},
+        stages=stages,
+        **kwargs,
+    )
+
+
+@fit_precision
+def test_an_exact_checked_result_keeps_its_exact_target():
+    """A point accepted beyond the tangent range is scored by the exact forward."""
+    fit = _fit(1.5, hook=False)
+    stage = MAPStage(1, ("x",), unverified="allow", require_converged=False)
+    backend = _map_backend(fit, (stage,), optax.sgd(0.2))
+    posterior = run(fit, backend, jax.random.key(0))
+    assert np.isfinite(posterior.log_target).all()
+    np.testing.assert_allclose(
+        posterior.log_target, fit.exact_log_density(posterior.samples), rtol=1e-12
+    )
+
+
+@fit_precision
+def test_a_stage_view_neither_sets_the_target_nor_outlives_its_stage():
+    """The run fit gives the target and the objective of a stage with no view."""
+    fit = _exact_fit()
+    view = _fit()
+    warmup = _stage(fit=view, max_relinearizations=1, require_converged=False)
+    main = MAPStage(1, ("x",), require_converged=False)
+    backend = _map_backend(fit, (warmup, main), metrics={"x": lambda p, _: p["x"][0]})
+    posterior = run(fit, backend, jax.random.key(0))
+    first, second = posterior.info.stages
+    assert first.relinearizations == 1
+    point = {"x": fit.model.x.at[0].set(second.metrics["x"][0])}
+    np.testing.assert_allclose(second.loss[0], -fit.log_density(point), rtol=1e-12)
+    np.testing.assert_allclose(
+        posterior.log_target, fit.log_density(posterior.samples), rtol=1e-12
+    )
+
+
+@fit_precision
+def test_a_prepared_expansion_is_stamp_checked_at_stage_entry():
+    """A host-prepared fit with a stale product is refused before it is used."""
+    fit = _fit(0.51)
+    start = {"x": fit.model.x.at[0].set(0.5)}
+    stale = replace(fit.terms[0], stale=True).relinearize(fit.model_at(start))
+    stage = MAPStage(
+        1,
+        ("x",),
+        prepare=lambda p: fit.replace_term(0, stale),
+        require_converged=False,
+    )
+    with pytest.raises(StampMismatchError, match="factor"):
+        map_fit(fit, start, {"x": "x"}, {"x": optax.sgd(0.1)}, (stage,))
+
+
+@fit_precision
+def test_a_late_checkpoint_neither_hides_a_nan_nor_spends_the_budget():
+    """The boundary is acted on at the step that finds it, and a NaN stays a failure."""
+
+    class _Singular(AbstractTerm):
+        reads = ()
+
+        def __call__(self, model):
+            return jnp.where(model.x[0] == 0.0, jnp.nan, 0.0)
+
+        def draw(self, key, model):
+            raise NotImplementedError
+
+    singular = _fit(hook=False).append_term(_Singular())
+    for cadence in (1, 10):
+        stopping = EarlyStopping(20, check_every=cadence)
+        stage = MAPStage(10, ("x",), require_converged=False, early_stopping=stopping)
+        with pytest.raises(UnconvergedStageError, match="failed"):
+            _run(singular, stage)
+    fit = _fit()
+    start = {"x": fit.model.x.at[0].set(RADIUS)}
+    positions = []
+    for cadence in (1, 2):
+        stopping = EarlyStopping(5, check_every=cadence)
+        stage = MAPStage(2, ("x",), require_converged=False, early_stopping=stopping)
+        result = map_fit(fit, start, {"x": "x"}, {"x": optax.sgd(0.10)}, (stage,))
+        positions.append(float(result.params["x"][0]))
+    assert positions[0] > RADIUS
+    np.testing.assert_allclose(positions[1], positions[0], rtol=1e-12)
+
+
+@fit_precision
+def test_a_rebuild_from_an_out_of_range_start_is_not_a_failure():
+    """Range sentinels before a rebuild do not fail the stage that recovers."""
+    fit = _fit()
+    start = {"x": fit.model.x.at[0].set(3 * RADIUS)}
+    stage = MAPStage(10, ("x",), require_converged=False)
+    result = map_fit(fit, start, {"x": "x"}, {"x": optax.sgd(0.1)}, (stage,))
+    trace = result.stages[0]
+    assert trace.relinearizations == 1 and trace.status != "failed"
+    assert np.isfinite(trace.final_loss)
+
+
+class _QuadraticTerm(AbstractTerm):
+    reads = ()
+    has_validity: ClassVar[bool] = True
+    offset: float = eqx.field(static=True)
+
+    def __call__(self, model, *, allow_unverified=False):
+        return self.offset - jnp.sum(model.x**2)
+
+    def exact_call(self, model):
+        return self(model)
+
+    def draw(self, key, model):
+        raise NotImplementedError
+
+
+@fit_precision
+def test_a_zero_score_optimum_converges_like_any_other():
+    """The exact-checked ratio gate admits a zero update at a zero objective."""
+    statuses = []
+    for offset in (0.0, -1.0):
+        fit = Fit(
+            _Model(jnp.zeros(3)), {"x": Uniform(-0.5, 0.5)}, (_QuadraticTerm(offset),)
+        )
+        stage = _stage(5, unverified="allow", require_converged=False)
+        result = _run(fit, stage, transform=optax.sgd(0.1))
+        statuses.append(result.stages[0].status)
+    assert statuses == ["converged", "converged"]
+
+
+@fit_precision
+def test_a_step_with_a_negative_predicted_reduction_is_halved():
+    """A proposal the linear model says gets worse does not pass the roundoff floor."""
+    fit = _fit(-1.5, hook=False)
+    slope = -1.5 + 2 * np.expm1(-1.5)
+    stage = MAPStage(1, ("x",), unverified="allow", require_converged=False)
+    result = _run(fit, stage, transform=optax.sgd(-2.1 / slope))
+    assert float(result.params["x"][0]) == -1.05
+    assert result.stages[0].metrics["rejected_trials"][0] == 1
+
+
+@fit_precision
+def test_status_words_of_several_terms_combine_by_bitwise_or():
+    """A domain error and a range error at one point both stay in the word."""
+
+    class _DomainError(AbstractTerm):
+        reads = ()
+        has_validity: ClassVar[bool] = True
+
+        def __call__(self, model, *, allow_unverified=False):
+            return jnp.asarray(0.0)
+
+        def validity(self, model):
+            return jnp.int32(OUT_OF_CALIBRATION_DOMAIN)
+
+        def draw(self, key, model):
+            raise NotImplementedError
+
+    fit = _fit().append_term(_DomainError())
+    point = {"x": jnp.array([2 * RADIUS, 0.0, 0.0])}
+    assert int(fit.trial_status(point)) == (
+        OUT_OF_CALIBRATION_DOMAIN | OUT_OF_LINEAR_RANGE
+    )
+
+
+@fit_precision
+def test_a_weak_exact_ratio_is_halved_and_every_candidate_is_scored_exactly():
+    """A candidate at a ratio of 0.06 is halved; each trial costs one exact call."""
+    target = np.expm1(1.5)
+    step = 2.08
+
+    def loss(x, prediction):
+        return 0.5 * (x - 1.5) ** 2 + (prediction - target) ** 2
+
+    ratio = (loss(0, 0) - loss(step, np.expm1(step))) / (loss(0, 0) - loss(step, step))
+    assert 0 < ratio < 0.1
+    stage = _stage(1, unverified="allow", require_converged=False)
+    result = _run(
+        _fit(1.5, hook=False),
+        stage,
+        transform=optax.sgd(step / (1.5 + 2 * target)),
+    )
+    trace = result.stages[0]
+    assert float(result.params["x"][0]) == step / 2
+    # One exact score at the iterate and one per candidate, rejected or not.
+    rejected = np.asarray(trace.metrics["rejected_trials"])
+    np.testing.assert_array_equal(trace.metrics["exact_evaluations"], 2 + rejected)
+
+
+@fit_precision
+def test_an_accepted_zoom_step_survives_the_stopping_rule():
+    """The rollback never judges a step the stage scaled after the search."""
+
+    def linear_loss(x):
+        t = jnp.clip(4 * (x - 1), 0.0, 1.0)
+        return 1e6 + x**3 / 3 - x + 0.3 * t**2 * (3 - 2 * t)
+
+    class _Cusp(AbstractTerm):
+        reads = ()
+        has_validity: ClassVar[bool] = True
+
+        def __call__(self, model, *, allow_unverified=False):
+            return -linear_loss(model.x[0])
+
+        def exact_call(self, model):
+            return -(1e6 - model.x[0] + model.x[0] ** 16)
+
+        def draw(self, key, model):
+            raise NotImplementedError
+
+    fit = Fit(_Model(jnp.zeros(1)), {"x": Uniform(-2.0, 2.0)}, (_Cusp(),))
+    solver = optax.chain(optax.scale(-1.0), optax.scale_by_zoom_linesearch(10))
+    returned = []
+    for stopping in (None, _stage().early_stopping):
+        stage = MAPStage(
+            2,
+            ("x",),
+            early_stopping=stopping,
+            solver=solver,
+            unverified="allow",
+            require_converged=False,
+        )
+        result = map_fit(fit, {"x": fit.model.x}, {"x": "x"}, {}, (stage,))
+        returned.append(float(result.params["x"][0]))
+    assert returned == [0.875, 0.875]
