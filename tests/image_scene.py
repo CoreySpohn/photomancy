@@ -20,6 +20,7 @@ from optixstuff import (
     Detector,
     Instrument,
     Observatory,
+    PoissonDetector,
     SimplePupil,
     Telescope,
 )
@@ -131,9 +132,13 @@ class ConstantVarianceDetector(Detector):
         )
         return super().electrons(rates)
 
-    def mean_and_variance(self, rates, plan, *, sum_bands=False):
+    def mean_and_variance(
+        self, rates, plan, *, variance=None, offset=None, sum_bands=False
+    ):
         """Mean from the parent, a fixed variance everywhere."""
-        mean, _ = super().mean_and_variance(rates, plan, sum_bands=sum_bands)
+        mean, _ = super().mean_and_variance(
+            rates, plan, offset=offset, variance=variance, sum_bands=sum_bands
+        )
         return mean, jnp.full_like(mean, self.variance_e2)
 
 
@@ -143,7 +148,7 @@ def make_detector(kind="poisson", **kwargs):
     scale = float(grid.frame.lod_to_arcsec(550.0)) * STEP_LOD
     common = dict(pixel_scale_arcsec=scale, shape=(N_PIX, N_PIX), qe=0.8)
     if kind == "poisson":
-        return Detector(photon_counting=True, **common)
+        return PoissonDetector(**common)
     if kind == "read":
         return Detector(read_noise_e_rms=3.0, **common)
     return ConstantVarianceDetector(kwargs.get("variance_e2", 1.0), **common)

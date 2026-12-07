@@ -128,6 +128,8 @@ class AbstractTerm(eqx.Module):
             observer, not a render through the model's observatory. False by
             default; :func:`photomancy.bound_vs_background` compares its observer
             only with the terms where it is False.
+        twice_differentiable: Whether observed stages can take Hessian products of
+            the joint score.
     """
 
     reads: eqx.AbstractVar[tuple[str, ...]]
@@ -135,6 +137,8 @@ class AbstractTerm(eqx.Module):
 
     forward_fields: ClassVar[tuple[str, ...] | None] = None
     own_vantage: ClassVar[bool] = False
+
+    twice_differentiable: ClassVar[bool] = True
 
     def _check_forward_precision(self, operation, path):
         declared = self.forward_fields
@@ -368,6 +372,42 @@ class AbstractTerm(eqx.Module):
         """
         return _held_observers(self, model)
 
+    def information_unavailable(self, model, free_paths):
+        """Check whether this likelihood has expected information.
+
+        Args:
+            model: The bound model.
+            free_paths: Canonical paths written by the fit.
+
+        Returns:
+            A reason for refusal, or None for an eligible term.
+        """
+        if type(self).information_action is not AbstractTerm.information_action:
+            return None
+        try:
+            eqx.filter_eval_shape(self.fisher_root, model)
+        except NotImplementedError as err:
+            return str(err)
+        return None
+
+    def information_action(self, model_at, point, curvature="expected"):
+        """Build the likelihood information product at a fixed point.
+
+        Args:
+            model_at: Map from parameters to a model.
+            point: Floating parameter tree.
+            curvature: Expected information or the robust IRLS weighting.
+
+        Returns:
+            A linear function from parameter tangents to cotangents.
+        """
+        kwargs = {} if curvature == "expected" else {"curvature": curvature}
+        _, push = jax.linearize(
+            lambda p: self.fisher_root(model_at(p), **kwargs), point
+        )
+        pull = jax.linear_transpose(push, point)
+        return lambda v: pull(push(v))[0]
+
     def fisher_root(self, model, curvature="expected") -> jax.Array:
         """Return a flat vector ``r(model)`` whose Jacobian gives the information.
 
@@ -376,12 +416,9 @@ class AbstractTerm(eqx.Module):
         summed over its independent data. The vector is flat, masked entries
         contribute zero, and it does not depend on the observed data.
 
-        Optional. The default raises ``NotImplementedError``: a term whose likelihood is
-        an arbitrary callable, one that marginalizes a latent, or a correlated Gaussian
-        has no closed-form root here. The rule is per fit, never per term:
-        :meth:`Fit.information` with ``kind="fisher"`` raises and names the term when
-        any term of the fit lacks a root, because a sum of expected and observed pieces
-        is neither matrix.
+        Optional. A term with a fixed-base information operator can implement
+        :meth:`information_action` directly. Fisher stages require information
+        from every term, including joint laws that expose only products.
 
         ``curvature="irls"`` asks for the root of the curvature reweighted at the
         current residual of a robust law (outliers count less than in the expected
@@ -697,6 +734,18 @@ def _gauss_newton(root, flat, n_root, forward, batch_size):
         lambda c: pullback(c)[0], jnp.eye(n_root, dtype=flat.dtype), batch_size
     )
     return rows.T @ rows
+
+
+@eqx.filter_jit
+def _product_information(fit, x, include_prior, batch_size):
+    flat, unravel = ravel_pytree(x)
+    action = fit._information_action(lambda p: fit.model_at(unravel(p)), flat)
+    info = _mapped(action, jnp.eye(flat.size, dtype=flat.dtype), batch_size)
+    if include_prior:
+        info += observed_hessian(
+            lambda p: -fit.log_prior(unravel(p)), flat, batch_size=batch_size
+        )
+    return 0.5 * (info + info.T)
 
 
 @eqx.filter_jit
@@ -1615,6 +1664,54 @@ class Fit(eqx.Module):
 
     # ----- curvature -------------------------------------------------------------
 
+    def check_stage(self, kind, name="") -> None:
+        """Check a bound stage before tracing the objective.
+
+        Args:
+            kind: Fisher, observed, or first-order stage kind.
+            name: Optional stage name for diagnostics.
+
+        Raises:
+            ValueError: Unknown stage kind.
+            NotImplementedError: A term lacks a required capability.
+        """
+        if kind not in ("first_order", "fisher", "observed"):
+            raise ValueError(f"unknown stage kind {kind!r}")
+        if kind == "first_order":
+            return
+        paths = tuple(path for _, path in self._canonical) + tuple(
+            self._require_path(path, key)
+            for key, entry in self.free.items()
+            if isinstance(entry, AbstractBlock)
+            for path in entry.writes
+        )
+        for index, term in enumerate(self.terms):
+            reason = None
+            if kind == "fisher":
+                reason = term.information_unavailable(self.model, paths)
+                capability = "expected information"
+            elif not term.twice_differentiable:
+                reason = "the score has no second derivative"
+                capability = "twice-differentiable log_prob"
+            if reason is not None:
+                raise NotImplementedError(
+                    f"terms[{index}] ({type(term).__name__}) lacks {capability} "
+                    f"for {kind!r} stage {name!r}: {reason}"
+                )
+
+    def _information_action(self, model_at, point, curvature="expected"):
+        actions = tuple(
+            term.information_action(model_at, point, curvature) for term in self.terms
+        )
+
+        def product(tangent):
+            total = jax.tree.map(jnp.zeros_like, tangent)
+            for action in actions:
+                total = jax.tree.map(jnp.add, total, action(tangent))
+            return total
+
+        return product
+
     def _root_vector(self, x, dtype=jnp.float64, curvature="expected"):
         """Concatenated Fisher roots of every term at the draw ``x``, in ``dtype``.
 
@@ -1677,14 +1774,12 @@ class Fit(eqx.Module):
           column by column. It is the reported width at a converged maximum, the matrix
           of the Laplace evidence, and the check that a point is a regular maximum: it
           is not positive definite away from one, and that is information.
-        * ``kind="fisher"``: ``J^T J`` of the terms' :meth:`AbstractTerm.fisher_root`,
-          the expected curvature of the likelihood at ``x`` (not a function of the
-          data). It is positive semidefinite, so it cannot flag a bad point; use it to
-          scale an optimizer, for a forecast, or for a width before data exist. Every
-          term must have a root, else ``NotImplementedError`` names the first that has
-          none. The Jacobian is built in forward mode when the root is longer than the
-          parameter vector (an image) and in reverse mode when it is shorter (a few
-          astrometric points).
+        * ``kind="fisher"``: expected likelihood information at ``x``. Each term
+          supplies its fixed-base product or a differentiable Fisher root. This
+          matrix is positive semidefinite and can scale an optimizer or forecast
+          widths before data exist. A missing capability names the first
+          ineligible term. Fits with only roots use forward or reverse mode
+          according to the relative sizes of the root and parameter vector.
 
         ``include_prior=True`` adds the Hessian of the negative log prior in the same
         coordinates. The sum is then not positive semidefinite in general (a chart
@@ -1718,7 +1813,7 @@ class Fit(eqx.Module):
         Raises:
             PrecisionError: When float64 is unavailable or a forward owner is narrow.
             ValueError: For an unknown ``kind``.
-            NotImplementedError: For ``kind="fisher"`` when a term has no root.
+            NotImplementedError: A Fisher forecast needs information from every term.
             MemoryLimit: When the estimate is above ``max_bytes``.
         """
         if kind not in ("observed", "fisher"):
@@ -1731,6 +1826,15 @@ class Fit(eqx.Module):
                 n_param, n_param * 8, 2 * n_param * n_param * 8, batch_size, max_bytes
             )
             return _observed_information(self, x, include_prior, batch_size)
+        self.check_stage("fisher", name="forecast")
+        if any(
+            type(term).information_action is not AbstractTerm.information_action
+            for term in self.terms
+        ):
+            _admit_information(
+                n_param, n_param * 8, 2 * n_param * n_param * 8, batch_size, max_bytes
+            )
+            return _product_information(self, x, include_prior, batch_size)
         n_root = self._root_length(model)
         forward = n_root > n_param
         _admit_information(

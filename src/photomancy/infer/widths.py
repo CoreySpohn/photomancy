@@ -67,7 +67,6 @@ from photomancy.infer._scale import _diagonal, _scale_of
 from photomancy.infer.fit import (
     Fit,
     _admit_information,
-    _gauss_newton,
     _mapped,
     observed_hessian,
 )
@@ -338,14 +337,14 @@ def _parts(fit, x, u, prior_on, left_out):
         full, volume = entries(z)
         return prior_of(full, volume, left_out)
 
-    def root(z):
-        return fit._root_vector(entries(z)[0], flat.dtype)
+    def model_at(z):
+        return fit.model_at(entries(z)[0])
 
     def prior_term(z):
         full, volume = entries(z)
         return prior_of(full, volume, prior_on)
 
-    return flat, negative, left_out_prior, root, prior_term
+    return flat, negative, left_out_prior, model_at, prior_term
 
 
 @eqx.filter_jit
@@ -363,12 +362,13 @@ def _gradients(fit, x, u, prior_on, left_out):
 
 
 @eqx.filter_jit
-def _dense(fit, x, u, prior_on, curvature, batch_size, n_root, forward):
+def _dense(fit, x, u, prior_on, curvature, batch_size):
     """The curvature ``A`` of the negative objective at ``u``, dense."""
-    flat, negative, _, root, prior_term = _parts(fit, x, u, prior_on, ())
+    flat, negative, _, model_at, prior_term = _parts(fit, x, u, prior_on, ())
     if curvature == "observed":
         return observed_hessian(negative, flat, batch_size=batch_size)
-    info = _gauss_newton(root, flat, n_root, forward, batch_size)
+    product = fit._information_action(model_at, flat)
+    info = _mapped(product, jnp.eye(flat.size, dtype=flat.dtype), batch_size)
     if prior_on:
         info = info + observed_hessian(
             lambda z: -prior_term(z), flat, batch_size=batch_size
@@ -420,15 +420,19 @@ def _cg_loop(product, scale, b, rtol, max_iterations):
 
 
 @eqx.filter_jit
-def _cg(fit, x, u, prior_on, curvature, rhs, has_root, rtol, max_iterations, batch):
+def _cg(
+    fit, x, u, prior_on, curvature, rhs, has_information, rtol, max_iterations, batch
+):
     """Solve ``A z = b`` for every row ``b`` of ``rhs`` by conjugate gradients.
 
     Returns:
         ``(z, iterations, relative residual, negative curvature met, scale)``, the
         first four per row; ``scale`` is the preconditioner (the conditional Fisher
-        width of each solved scalar, or ones when the terms have no Fisher root).
+        width of each solved scalar, or ones when a term lacks expected information).
     """
-    flat, negative, _, root, prior_term = _parts(fit, x, u, prior_on, ())
+    flat, negative, _, model_at, prior_term = _parts(fit, x, u, prior_on, ())
+    if has_information:
+        expected_product = fit._information_action(model_at, flat)
     if curvature == "observed":
         slope = jax.grad(negative)
 
@@ -436,18 +440,18 @@ def _cg(fit, x, u, prior_on, curvature, rhs, has_root, rtol, max_iterations, bat
             return jax.jvp(slope, (flat,), (v,))[1]
 
     else:
-        _, tangent = jax.linearize(root, flat)
-        transpose = jax.linear_transpose(tangent, flat)
         prior_slope = jax.grad(lambda z: -prior_term(z))
 
         def product(v):
-            out = transpose(tangent(v))[0]
+            out = expected_product(v)
             if prior_on:
                 out = out + jax.jvp(prior_slope, (flat,), (v,))[1]
             return out
 
-    if has_root:
-        scale = _scale_of(_diagonal(root, prior_term if prior_on else None, flat))
+    if has_information:
+        scale = _scale_of(
+            _diagonal(expected_product, prior_term if prior_on else None, flat)
+        )
     else:
         scale = jnp.ones_like(flat)
     z, k, relative, negative_curvature = _mapped(
@@ -493,7 +497,7 @@ class _Problem:
             fit, x, of, conditional_on, prior
         )
         x = jax.tree.map(_as_wide, x)
-        self.model = fit._require_float64_forward("widths", x)
+        fit._require_float64_forward("widths", x)
         self.fit, self.x, self.prior, self.curvature = fit, x, prior, curvature
         self.interest, self.nuisance, self.condition = interest, nuisance, condition
         self.prior_on = prior_on
@@ -502,9 +506,14 @@ class _Problem:
         real = fit.to_real(x)
         self.u = {key: real[key] for key in self.solved}
         self.index, self.mask, self.n = _layout(self.u, self.solved, interest)
-        self.roots = _root_layout(fit, self.model, self.n)
-        if curvature == "fisher" and self.roots is None:
-            fit._root_length(self.model)  # raises, naming the term without a root
+        try:
+            fit.check_stage("fisher", name="widths")
+        except NotImplementedError:
+            if curvature == "fisher":
+                raise
+            self.has_information = False
+        else:
+            self.has_information = True
 
     def with_prior(self, prior):
         """The same request under another prior policy.
@@ -608,40 +617,15 @@ def _layout(u, solved, interest):
     return tuple(index), tuple(mask), offset
 
 
-def _root_layout(fit, model, n_param):
-    """``(n_root, forward)`` of the Fisher root, or ``None`` without one."""
-    try:
-        n_root = fit._root_length(model)
-    except NotImplementedError:
-        return None
-    return n_root, n_root > n_param
-
-
 def _choose(method, problem, n_rhs, batch_size, max_bytes):
     """Admit the solve under ``max_bytes`` and pick it for ``method="auto"``."""
-    n, roots = problem.n, problem.roots
+    n = problem.n
 
     def dense():
-        if problem.curvature == "observed":
-            _admit_information(n, n * 8, 2 * n * n * 8, batch_size, max_bytes)
-            return
-        n_root, forward = roots
-        _admit_information(
-            n if forward else n_root,
-            (n_root if forward else n) * 8,
-            (n * n + n * n_root) * 8,
-            batch_size,
-            max_bytes,
-        )
+        _admit_information(n, n * 8, 2 * n * n * 8, batch_size, max_bytes)
 
     def cg():
-        # the solutions, and for "fisher" the residuals jax.linearize keeps (at least
-        # the root and its tangent) beside the vectors of each solve in flight
-        n_root = roots[0] if roots is not None else 0
-        linearized = 2 * n_root * 8 if problem.curvature == "fisher" else 0
-        _admit_information(
-            n_rhs, 6 * n * 8, n_rhs * n * 8 + linearized, batch_size, max_bytes
-        )
+        _admit_information(n_rhs, 6 * n * 8, n_rhs * n * 8, batch_size, max_bytes)
 
     if method == "dense":
         dense()
@@ -681,10 +665,7 @@ def _solve(problem, method, rtol, max_iterations, batch_size, extra_rhs=True):
     ix = jnp.asarray(p.index)
     grad, pull_grad = _gradients(p.fit, p.x, p.u, p.prior_on, p.left_out)
     if method == "dense":
-        n_root, forward = p.roots if p.roots is not None else (0, False)
-        info = _dense(
-            p.fit, p.x, p.u, p.prior_on, p.curvature, batch_size, n_root, forward
-        )
+        info = _dense(p.fit, p.x, p.u, p.prior_on, p.curvature, batch_size)
         finite = bool(jnp.all(jnp.isfinite(info)) & jnp.all(jnp.isfinite(grad)))
         cov_full, _, positive, min_eig = _correlation_inverse(info)
         _, decrement, _ = _stationarity(info, grad)
@@ -719,7 +700,7 @@ def _solve(problem, method, rtol, max_iterations, batch_size, extra_rhs=True):
         p.prior_on,
         p.curvature,
         rhs,
-        p.roots is not None,
+        p.has_information,
         rtol,
         iterations,
         batch_size,
@@ -1015,8 +996,8 @@ def widths(
         of: The reported free entries (a key or a sequence of keys).
         conditional_on: Free entries held at their values in ``x``, and the fit's
             held paths, which must all be named here.
-        curvature: ``"observed"`` (the exact Hessian) or ``"fisher"`` (``J' J`` of the
-            terms' Fisher roots plus the Hessian of the prior inside the objective).
+        curvature: ``"observed"`` (the exact Hessian) or ``"fisher"`` (the expected
+            likelihood information plus the prior Hessian).
         prior: ``"nuisance"`` (likelihood plus the nuisance prior: the integrated
             likelihood of ``I``), ``"all"`` (posterior widths) or ``"none"``
             (likelihood alone).
@@ -1043,7 +1024,7 @@ def widths(
         NotStationaryError: If the Newton decrement is above ``max_decrement``.
         UnconvergedSolveError: If a conjugate-gradient width solve ends above
             ``rtol`` and ``accept_bound`` is false, or the Newton-step solve does.
-        NotImplementedError: For ``curvature="fisher"`` when a term has no root.
+        NotImplementedError: For ``curvature="fisher"`` when a term lacks information.
         MemoryLimit: If neither solve fits ``max_bytes``.
     """
     return _widths(

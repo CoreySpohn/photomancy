@@ -1,6 +1,5 @@
 """The pixel likelihood ``ImageTerm`` over ``coronagraphoto.expected``."""
 
-import copy
 import warnings
 from dataclasses import replace
 
@@ -254,7 +253,7 @@ def test_excluded_nonfinite_rates_do_not_enter_the_score_gradient(kind):
     """Only the first of two pixels contributes to the score and its gradient.
 
     Truth source: the gradient with finite rates at the excluded pixel and the
-    same scored rates. With unit mean and shot variance rates and zero counts,
+    same scored rates. With unit source rate and zero counts,
     the Poisson derivative with respect to live time is -1. The unit-variance
     Gaussian derivative is minus the live time. For read noise of 3 electrons,
     the score is ``-(time**2 / (time + 9) + log(2*pi*(time + 9))) / 2``, whose
@@ -266,13 +265,11 @@ def test_excluded_nonfinite_rates_do_not_enter_the_score_gradient(kind):
     mask = jnp.array([[[True, False]]])
     detector = make_detector(kind)
 
-    def score(time, mean_rate, variance_rate):
-        variance = Rates(BANDS, "electron", thermal=variance_rate.reshape(mask.shape))
+    def score(time, mean_rate):
         rates = Rates(
             BANDS,
             "electron",
             star_leakage=mean_rate.reshape(mask.shape),
-            variance=variance,
             supported=mask,
         )
         return _ImageScore(
@@ -281,32 +278,31 @@ def test_excluded_nonfinite_rates_do_not_enter_the_score_gradient(kind):
 
     evaluate = jax.jit(jax.vmap(jax.value_and_grad(score)))
     values, gradients = evaluate(
-        jnp.ones(6),
-        jnp.array([[1, 2], [1, jnp.nan], [1, jnp.inf], [1, 2], [jnp.nan, 2], [1, 2]]),
-        jnp.array([[1, 2], [1, 2], [1, 2], [1, jnp.nan], [1, 2], [jnp.nan, 2]]),
+        jnp.ones(4), jnp.array([[1, 2], [1, jnp.nan], [1, jnp.inf], [jnp.nan, 2]])
     )
-    assert np.isfinite(values[:4]).all()
-    np.testing.assert_array_equal(values[1:4], np.broadcast_to(values[0], (3,)))
-    assert np.isfinite(gradients[:4]).all()
-    np.testing.assert_allclose(gradients[1:4], gradients[0], rtol=1e-12, atol=0)
+    assert np.isfinite(values[:3]).all()
+    np.testing.assert_array_equal(values[:3], np.broadcast_to(values[0], (3,)))
+    np.testing.assert_allclose(gradients[:3], gradients[0], rtol=1e-12, atol=0)
     np.testing.assert_allclose(
         gradients[0], -0.145 if kind == "read" else -1.0, rtol=1e-12
     )
-    assert np.isnan(values[4:]).all()
+    assert np.isneginf(values[3])
+    rates = Rates(BANDS, "electron", planet=jnp.ones(mask.shape))
+    score_frame = _ImageScore(
+        jnp.zeros(mask.shape), mask, detector, FramePlan(1, 1), False
+    )
+    with pytest.raises(ValueError, match="per-pixel rates"):
+        score_frame(Rates(BANDS, "electron", planet=rates.planet, variance=rates))
 
 
 @pytest.mark.float64_only(reason="float64 image log-density reduction")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
-def test_exclusion_preserves_the_finite_detector_floor():
-    """The detector uses the finite frame peak to classify negative totals.
+def test_exclusion_removes_the_invalid_pixel_from_the_detector_floor():
+    """Only valid components set the roundoff floor for a negative total.
 
-    Truth source: the excluded sources cancel in the total and contribute 1000
-    to the peak of the sum of absolute component rates. The tolerance is 1e-4
-    times that peak. At zero observed counts the Poisson score for a rate
-    clipped to zero is zero, and a rate below the tolerance gives minus infinity.
-    Tolerance basis: exact-algebra (exact zero and negative infinity).
-    Fails if: masking reduces the floor tolerance and rejects a scored rate
-    that the original finite frame would clip to zero.
+    Truth source: opposite components of size 500 cancel in the second pixel.
+    Its absolute component peak sets the tolerance to 0.1 if it is scored.
+    Tolerance basis: exact zero and negative infinity for the Poisson mass.
     """
     mask = jnp.array([[[True, False]]])
     score = _ImageScore(
@@ -321,7 +317,9 @@ def test_exclusion_preserves_the_finite_detector_floor():
             star_leakage=jnp.array([[[0.0, -500.0]]]),
         )
 
-    assert score(rates(-0.05)) == 0.0
+    assert np.isneginf(score(rates(-0.05)))
+    both = eqx.tree_at(lambda frame: frame.mask, score, jnp.ones_like(mask))
+    assert both(rates(-0.05)) == 0.0
     assert np.isneginf(score(rates(-0.2)))
 
 
@@ -343,7 +341,8 @@ def test_residual_is_the_offset_in_detector_standard_deviations(kind):
     gain excess, dark or clock-induced charge), plus the read noise squared once
     for the single frame (3 electrons for ``read``, none for the photon counter,
     whose residual is then the Pearson residual). ``Fit.residuals`` must give the
-    same array at ``x``.
+    same array at ``x``. Poisson observations are rounded to nonnegative integers,
+    and their reference residual uses those rounded counts.
     Tolerance basis: floating-point (rtol 1e-12, and an absolute floor of 8 ulp of
     the largest ``mean / sigma``, the rounding of ``mean + k sigma`` before it is
     subtracted again).
@@ -363,6 +362,9 @@ def test_residual_is_the_offset_in_detector_standard_deviations(kind):
     variance = mean + read**2
     k = np.random.default_rng(6).normal(size=(2, *mean.shape))
     observed = mean + k * np.sqrt(variance)
+    if kind == "poisson":
+        observed = np.maximum(0, np.rint(observed))
+        k = (observed - mean) / np.sqrt(np.where(variance > 0, variance, 1))
     term = _scored(model, exposure, observed)
     mask = np.broadcast_to(np.asarray(term.mask), observed.shape)
     out = np.asarray(term.residual(model))
@@ -430,7 +432,9 @@ def test_residual_reads_the_floored_rates_and_is_safe_to_differentiate():
     )
 
     counter, counter_exposure = _setup("poisson")
-    counted = _scored(counter, counter_exposure, _mean(counter, counter_exposure))
+    counted = _scored(
+        counter, counter_exposure, jnp.rint(_mean(counter, counter_exposure))
+    )
     below = -dark[peak] * 1.1 / planet[peak]
 
     def chi_square(s):
@@ -446,34 +450,42 @@ def test_residual_reads_the_floored_rates_and_is_safe_to_differentiate():
 def test_residual_domain_agrees_with_detector_density(kind, monkeypatch, precision):
     """Positive variance and finite detector log density define a residual.
 
-    A separate shot-variance rate tests both rate floors, even for a counter
-    with a zero mean and positive variance. A custom two-point readout assigns
-    equal probability to the two values one standard deviation from its mean.
-    Membership of the density domain is exact. The default detectors exercise
-    adjacent values at the float32 floor with a peak of 13, where the product
-    rounds. Fails if the residual or score uses a working-dtype threshold.
+    Truth source: a positive Poisson intensity admits nonnegative integer counts;
+    the Gaussian admits real values at positive variance. A custom readout admits
+    exactly the two values one standard deviation on either side of its mean.
+    Tolerance basis: exact membership, including the two adjacent representable rates at
+    the floor of a frame with a peak of 13.
     """
 
     class TwoPoint(Detector):
-        def log_prob(self, observed, rates, plan):
-            mean, variance = self.mean_and_variance(rates, plan)
+        has_information = False
+        has_factor = False
+
+        def log_prob(self, observation, rates, *, offset=None):
+            return self.pixel_log_prob(observation, rates, offset=offset).sum()
+
+        def pixel_log_prob(self, observation, rates, *, offset=None):
+            floored, below = rates.floor()
+            mean, variance = self.mean_and_variance(floored, observation.plan)
+            mean = mean if offset is None else mean + offset
+            allowed = (observation.observed - mean) ** 2 == variance
             return jnp.where(
-                (observed - mean) ** 2 == variance, -jnp.log(2.0), -jnp.inf
+                observation.valid,
+                jnp.where(allowed & ~below, -jnp.log(2.0), -jnp.inf),
+                0.0,
             )
 
     detector = (
-        TwoPoint(pixel_scale_arcsec=1.0, shape=(1, 8))
+        TwoPoint(pixel_scale_arcsec=1.0, shape=(1, 8), read_noise_e_rms=1)
         if kind == "custom"
         else make_detector(kind)
     )
-    observed = jnp.asarray([[[0, 1, 2, 2, 13, 2, -1, -0.5]]])
+    observed = jnp.asarray([[[0, 1, 2, 2, 13, 0, -1, -0.5]]])
     mean = jnp.asarray([[[0, 0, 1, 1, 13, -1, 1, 1]]], dtype=precision)
-    variance = jnp.asarray([[[1, 1, 1, 1, 1, 1, 1, 1]]], dtype=precision)
     if kind == "custom":
-        mean = mean.at[0, 0, 4].set(12)
-        variance = variance.at[0, 0, 3].set(-1)
-    if kind == "poisson":
-        observed = observed.at[0, 0, 5].set(0)
+        # At mean three the variance is four, so one and five are admitted.
+        observed = observed.at[0, 0, :4].set(jnp.asarray([1, 0, 5, 2]))
+        mean = mean.at[0, 0, 2:4].set(3)
     plan = FramePlan(1.0, 1)
     term = ImageTerm(
         observed,
@@ -489,29 +501,27 @@ def test_residual_domain_agrees_with_detector_density(kind, monkeypatch, precisi
     def residual_valid(rates):
         return jnp.isfinite(term.residual(rates))
 
-    floor = np.float32(-0.0013)
+    floor = precision.type(-1e-4) * precision.type(13)
     for rate, admitted in (
         (floor, True),
-        (np.nextafter(floor, np.float32(-np.inf)), False),
+        (np.nextafter(floor, precision.type(-np.inf)), False),
     ):
-        rates = Rates(
-            BANDS,
-            "electron",
-            planet=mean.at[0, 0, 5].set(rate if kind != "custom" else -1),
-            variance=Rates(BANDS, "electron", planet=variance),
-        )
-        # At a floored zero the Poisson density admits only a zero count.
-        # The readout with nonzero read noise can also admit a positive count.
+        rates = Rates(BANDS, "electron", planet=mean.at[0, 0, 5].set(rate))
         expected = {
-            "poisson": [True, False, True, True, True, admitted, False, True],
+            "poisson": [False, False, True, True, True, False, False, False],
             "read": [True, True, True, True, True, admitted, True, True],
-            "custom": [False, True, True, False, True, False, False, False],
+            "custom": [True, False, True, False, False, False, False, False],
         }[kind]
         for evaluate in (residual_valid, eqx.filter_jit(residual_valid)):
             np.testing.assert_array_equal(evaluate(rates).ravel(), expected)
         if kind == "custom" or precision == np.float64:
+            _, score = term.split(rates)
+            log_mass = score.map_observations(
+                lambda obs, r=rates: detector.pixel_log_prob(obs, r), BANDS
+            )
+            variance = detector.mean_and_variance(rates.floor()[0], plan)[1]
             np.testing.assert_array_equal(
-                jnp.isfinite(detector.log_prob(observed, rates, plan)).ravel(), expected
+                (jnp.isfinite(log_mass) & (variance > 0)).ravel(), expected
             )
 
 
@@ -776,7 +786,6 @@ def _wide(kind="poisson", n=48):
     """The toy setup on a detector ``n`` pixels wide: wider than the 24 pixel tables."""
     small = make_detector(kind)
     wide = type(small)(
-        photon_counting=True,
         pixel_scale_arcsec=small.pixel_scale_arcsec,
         shape=(n, n),
         qe=0.8,
@@ -832,7 +841,6 @@ def test_a_mask_on_unsupported_pixels_is_refused_at_fit_setup():
     assert lo + hi == supported.shape[-1]
     small = make_detector("poisson")
     crop = type(small)(
-        photon_counting=True,
         pixel_scale_arcsec=small.pixel_scale_arcsec,
         shape=(hi - lo, hi - lo),
         qe=0.8,
@@ -1170,7 +1178,6 @@ def _speckle_setup(table_n, detector_n, field=True):
     """
     small = make_detector("poisson")
     detector = type(small)(
-        photon_counting=True,
         pixel_scale_arcsec=small.pixel_scale_arcsec,
         shape=(detector_n, detector_n),
         qe=0.8,
@@ -1348,8 +1355,9 @@ def test_static_light_beyond_the_speckle_field_is_scored_only_under_the_option()
 def test_map_fits_flux_scale_with_a_narrow_instrument(monkeypatch):
     """A noise-free image fixes the linear flux scale at one in both instruments.
 
-    The measured MAP displacement after eight steps is 1.786e-7 in flux scale.
-    The spike bound is two float32 spacings at the unit injected scale.
+    The narrow instrument rounds the parameter at the forward boundary. A final
+    uphill line-search trial must leave the preceding estimate in place. The
+    spike bound is two float32 spacings at the unit injected scale.
     """
     model, exposure = _setup("constant")
     term = _scored(model, exposure, _mean(model, exposure))
@@ -1385,7 +1393,8 @@ def test_map_fits_flux_scale_with_a_narrow_instrument(monkeypatch):
         "model.observatory.telescope.pupil.collecting_area_m2"
         in post.info.scale_fallback_reason
     )
-    assert mean_dtypes == {np.dtype("float32")}
+    # The scoring head widens the narrow render before accumulating its moments.
+    assert mean_dtypes == {np.dtype("float64")}
     density = fit.log_density(post.samples)
     assert density.dtype == post.samples[path].dtype == jnp.float64
     assert np.all(np.isfinite(density))
@@ -1397,6 +1406,9 @@ def test_map_fits_flux_scale_with_a_narrow_instrument(monkeypatch):
         fit.information(start, kind="fisher")
     with pytest.raises(PrecisionError, match=rf"measure.*{leaf}"):
         detection.measure(fit, start)
+    trace = post.info.stages[0]
+    assert trace.n_steps == 8
+    assert trace.final_loss <= trace.loss[-1] + float(ulps(2, trace.loss[-1]))
     bound = float(np.spacing(np.float32(1)))
     np.testing.assert_allclose(wide.samples[path], 1.0, rtol=0, atol=bound)
     np.testing.assert_allclose(
@@ -1444,28 +1456,18 @@ def _finite_where_scored(term, values):
     )
 
 
-def _unrecorded(term):
-    """The term without the layout that only the data spelling records."""
-    assert term.layout is not None
-    bare = copy.copy(term)
-    object.__setattr__(bare, "layout", None)
-    return bare
-
-
 def _nan_equal(a, b):
     return np.array_equal(a, b, equal_nan=True)
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_a_term_built_from_exposure_data_is_the_released_term(measured):
-    """Fails if the data spelling stores or scores anything the array spelling does not.
+    """Binding preserves the measured values and the score on valid pixels.
 
-    Truth source: the released term on the same electrons (``observe``'s array, an
+    Truth source: the array term on the same electrons (``observe``'s array, an
     all-True mask, the instrument and the exposure). Tolerance basis: exact-algebra,
-    bitwise: both terms hold the same leaves and run the same program. The
-    ``__call__`` and ``fisher_root`` comparisons run where float64 is available;
-    ``split`` rates and ``residual`` run in both lanes, at the truth model and at a
-    displaced one.
+    bitwise agreement of measured pixels, predicted rates, residuals, scores and
+    Fisher roots at the truth and at a displaced model. Binding requires float64.
     """
     model, exposure, data, counts = measured
     np.testing.assert_array_equal(data.image.data, counts)
@@ -1474,6 +1476,10 @@ def test_a_term_built_from_exposure_data_is_the_released_term(measured):
         sampling=model.samplings[0],
         scene_path="scenes[0]",
     )
+    if not jax.config.jax_enable_x64:
+        with pytest.raises(PrecisionError, match="Observation binding"):
+            ImageTerm(data, **spec)
+        return
     supported = np.asarray(ImageTerm(data, **spec).supported_mask(model))
     assert not supported.all()
     for mask in (None, supported):
@@ -1487,7 +1493,9 @@ def test_a_term_built_from_exposure_data_is_the_released_term(measured):
             "scenes[0]",
             sampling=model.samplings[0],
         )
-        assert eqx.tree_equal(_unrecorded(new), old)
+        np.testing.assert_array_equal(new.mask, old.mask)
+        np.testing.assert_array_equal(new.observed_e[ones], old.observed_e[ones])
+        assert new.built_at and new.layout is not None
         for at in (model, _displaced(model)):
             assert eqx.tree_equal(new.split(at)[0], old.split(at)[0])
             if jax.config.jax_enable_x64:
@@ -1526,9 +1534,7 @@ def test_the_forward_is_the_term_prediction_in_either_quantity(measured):
         electrons = ImageForward(exposure=plan_exposure, **held)
         rate = ImageForward(exposure=plan_exposure, quantity="electron/s", **held)
         want = ImageTerm(
-            data,
-            scene_path="scenes[0]",
-            **{k: held[k] for k in ("observatory", "sampling")},
+            data.image.data, data.valid, exposure=exposure, **held
         ).predict(model)
         if plan_exposure is exposure:
             np.testing.assert_array_equal(electrons(model), want)
@@ -1659,6 +1665,7 @@ def test_the_exposure_path_takes_precedence_over_the_data(measured):
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
+@pytest.mark.float64_only(reason="binding observed data requires float64")
 def test_the_data_mask_is_scored_and_combined_with_an_explicit_mask(measured):
     """Fails if ``valid`` is ignored, alone or beside ``mask``, or draws are mixed.
 
@@ -1692,9 +1699,11 @@ def test_the_data_mask_is_scored_and_combined_with_an_explicit_mask(measured):
         )
 
     plain = ImageTerm(masked, **spec)
-    assert eqx.tree_equal(_unrecorded(plain), array_term(valid))
+    np.testing.assert_array_equal(plain.mask, valid)
+    np.testing.assert_array_equal(plain.observed_e, np.where(valid, counts, 0))
     both = ImageTerm(masked, extra, **spec)
-    assert eqx.tree_equal(_unrecorded(both), array_term(valid & extra))
+    np.testing.assert_array_equal(both.mask, valid & extra)
+    np.testing.assert_array_equal(both.observed_e, np.where(valid & extra, counts, 0))
     assert not bool(both.mask[0, 5, 5]) and not bool(both.mask[0, 7, 9])
     for term, ref in ((plain, array_term(valid)), (both, array_term(valid & extra))):
         got, want = _values(term, model), _values(ref, model)
@@ -1713,11 +1722,12 @@ def test_the_data_mask_is_scored_and_combined_with_an_explicit_mask(measured):
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
+@pytest.mark.float64_only(reason="binding observed data requires float64")
 def test_data_the_detector_law_cannot_score_is_refused(measured):
     """Fails if a variance is ignored, an event axis accepted or a grid unchecked.
 
-    Truth source: the contract. ``ImageTerm`` refuses data with its own variance
-    (naming the term and law that take it), data with an event axis, data on a
+    Truth source: a Poisson head accepts model variance and refuses a delivered
+    variance policy. The term rejects data with an event axis, data on a
     grid that is not the held detector's, and a quantity that is not electrons;
     ``ImageForward`` refuses an unknown quantity, an event axis and a foreign grid.
     Tolerance basis: exact (the refusals and their messages).
@@ -1729,8 +1739,10 @@ def test_data_the_detector_law_cannot_score_is_refused(measured):
         scene_path="scenes[0]",
     )
     with_variance = ExposureData(data.image, exposure, variance=np.ones(counts.shape))
-    with pytest.raises(ValueError, match=r"ForwardTerm.*MaskedLogLikelihood"):
-        ImageTerm(with_variance, **spec)
+    model_noise = ImageTerm(with_variance, variance_source="model", **spec)
+    assert model_noise.variance is None
+    with pytest.raises(ValueError, match=r"variance_source.*delivered"):
+        ImageTerm(with_variance, variance_source="delivered", **spec)
     events = stack_exposure_data([data, data])
     with pytest.raises(ValueError, match="event"):
         ImageTerm(events, **spec)
@@ -1742,8 +1754,10 @@ def test_data_the_detector_law_cannot_score_is_refused(measured):
         ImageTerm(foreign, **spec)
     with pytest.raises(ValueError, match="detector grid"):
         ImageForward.from_exposure_data(foreign, **spec)
-    flux = ExposureData(replace(data.image, quantity="photons"), exposure)
-    with pytest.raises(ValueError, match="needs electrons"):
+    flux = ExposureData(
+        replace(data.image, data=counts.astype(float), quantity="photons"), exposure
+    )
+    with pytest.raises(ValueError, match=r"image\.quantity.*cannot convert"):
         ImageTerm(flux, **spec)
     with pytest.raises(ValueError, match="predicts one of"):
         ImageForward.from_exposure_data(flux, **spec)
@@ -1930,7 +1944,19 @@ def test_a_term_holding_an_unverifiable_event_warns_and_is_silent_when_staged():
 
 
 @pytest.mark.parametrize(
-    "entry", ["term", "on_support", "term_from_data", "forward", "from_exposure_data"]
+    "entry",
+    [
+        "term",
+        "on_support",
+        pytest.param(
+            "term_from_data",
+            marks=pytest.mark.float64_only(
+                reason="binding observed data requires float64"
+            ),
+        ),
+        "forward",
+        "from_exposure_data",
+    ],
 )
 def test_every_construction_path_blames_the_callers_line_for_an_unverified_event(
     entry, measured

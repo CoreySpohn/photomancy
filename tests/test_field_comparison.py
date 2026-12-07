@@ -24,7 +24,7 @@ from image_scene import (
     make_observatory,
     make_sampling,
 )
-from optixstuff import Detector, SourcePSFs
+from optixstuff import PoissonDetector, SourcePSFs
 from orbix.observatory import GeocentricObserver, L2HaloObserver, PrecomputedObserver
 from priorities import Normal, Uniform
 from skyscapes.physical_model import GridPhysicalModel
@@ -145,9 +145,7 @@ def _stored_offset(observed, time_d=0.0, **kwargs):
 def _detector():
     grid = GaussianCoronagraph(N_FIELD).grid
     scale = float(grid.frame.lod_to_arcsec(550.0)) * STEP_LOD
-    return Detector(
-        photon_counting=True, pixel_scale_arcsec=scale, shape=(N_FIELD, N_FIELD), qe=0.8
-    )
+    return PoissonDetector(pixel_scale_arcsec=scale, shape=(N_FIELD, N_FIELD), qe=0.8)
 
 
 def _observatory():
@@ -1027,9 +1025,7 @@ def _bounded_fit(
     coronagraph = _BoundedCoronagraph(24)
     grid = coronagraph.grid
     scale = float(grid.frame.lod_to_arcsec(550.0)) * STEP_LOD
-    detector = Detector(
-        photon_counting=True, pixel_scale_arcsec=scale, shape=(24, 24), qe=0.8
-    )
+    detector = PoissonDetector(pixel_scale_arcsec=scale, shape=(24, 24), qe=0.8)
     observatory = make_observatory(detector, coronagraph=coronagraph, observer=observer)
     exposure = make_exposure(time_s=1.0e4)
     stored = _stored_offset((east, 0.01))

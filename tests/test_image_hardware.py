@@ -26,7 +26,12 @@ from image_scene import (
     make_sampling,
     make_scene,
 )
-from optixstuff import Detector, SelectedInstrument, build_facts, quadrature_facts
+from optixstuff import (
+    PoissonDetector,
+    SelectedInstrument,
+    build_facts,
+    quadrature_facts,
+)
 from optixstuff.sampling import SpectralSampling
 from optixstuff.spectral import Band, Quadrature
 from priorities import LogUniform, Normal, Uniform
@@ -541,8 +546,7 @@ def test_the_hardware_pairs_are_exclusive_and_checked_at_construction():
 def test_a_sampling_built_for_another_configuration_is_refused():
     """A held sampling carries the stamps of the hardware it was built for."""
     model, exposure = _model()
-    small = Detector(
-        photon_counting=True,
+    small = PoissonDetector(
         pixel_scale_arcsec=model.observatory.select(
             "imager"
         ).detector.pixel_scale_arcsec,
@@ -634,6 +638,7 @@ def _layout_term(model, observed, exposure, mask):
     return ImageTerm(
         data,
         mask,
+        binding_detector=model.observatory.select(exposure.instrument).detector,
         observatory_path="observatory",
         exposure_path="exposures[0]",
         scene_path="scenes[0]",
@@ -898,9 +903,7 @@ def _path_hardware():
         seed=17,
     )
     scale = float(pupil.frame(600.0).lod_to_arcsec(600.0)) * 0.25
-    detector = Detector(
-        photon_counting=True, pixel_scale_arcsec=scale, shape=(8, 8), qe=0.8
-    )
+    detector = PoissonDetector(pixel_scale_arcsec=scale, shape=(8, 8), qe=0.8)
     return Observatory(
         Telescope(pupil),
         (Instrument("imager", coronagraph=coronagraph, detector=detector),),
@@ -1032,9 +1035,7 @@ def _relay_hardware():
         seed=17,
     )
     scale = float(pupil.frame(600.0).lod_to_arcsec(600.0)) * 0.25
-    detector = Detector(
-        photon_counting=True, pixel_scale_arcsec=scale, shape=(8, 8), qe=0.8
-    )
+    detector = PoissonDetector(pixel_scale_arcsec=scale, shape=(8, 8), qe=0.8)
     return Observatory(
         telescope, (Instrument("imager", coronagraph=relay, detector=detector),)
     )
