@@ -85,7 +85,7 @@ class _Square(eqx.Module):
 
 class _Tangent(AbstractTerm):
     reads = ()
-    has_validity: ClassVar[bool] = True
+    has_trial_status: ClassVar[bool] = True
     forward: _Forward
     data: jax.Array
     x0: jax.Array
@@ -102,7 +102,7 @@ class _Tangent(AbstractTerm):
     # The word a trial beyond the radius sets: NONFINITE models a NaN field there.
     word: int = eqx.field(static=True, default=OUT_OF_LINEAR_RANGE)
 
-    def validity(self, model):
+    def trial_status(self, model):
         status = self.remainder.status(model.x - self.x0, self.tolerance)
         return jnp.where(status == 0, status, jnp.int32(self.word))
 
@@ -116,7 +116,7 @@ class _Tangent(AbstractTerm):
         score = self._score(self.predict(model))
         if allow_unverified:
             return score
-        return jnp.where(self.validity(model) == 0, score, -jnp.inf)
+        return jnp.where(self.trial_status(model) == 0, score, -jnp.inf)
 
     def draw(self, key, model):
         raise NotImplementedError
@@ -581,7 +581,7 @@ def test_exact_term_defaults():
     fit = _exact_fit()
     point = {"x": fit.model.x}
     term = fit.terms[0]
-    assert not fit.has_validity and term.check_stamps() is None
+    assert not fit.has_trial_status and term.check_stamps() is None
     assert term.exact_call(fit.model) is None and fit.relinearize(point) is None
     assert fit.trial_status(point) == 0
     assert fit.exact_log_density(point) == fit.log_density(point)
@@ -795,7 +795,7 @@ def test_a_rebuild_from_an_out_of_range_start_is_not_a_failure():
 
 class _QuadraticTerm(AbstractTerm):
     reads = ()
-    has_validity: ClassVar[bool] = True
+    has_trial_status: ClassVar[bool] = True
     offset: float = eqx.field(static=True)
 
     def __call__(self, model, *, allow_unverified=False):
@@ -839,12 +839,12 @@ def test_status_words_of_several_terms_combine_by_bitwise_or():
 
     class _DomainError(AbstractTerm):
         reads = ()
-        has_validity: ClassVar[bool] = True
+        has_trial_status: ClassVar[bool] = True
 
         def __call__(self, model, *, allow_unverified=False):
             return jnp.asarray(0.0)
 
-        def validity(self, model):
+        def trial_status(self, model):
             return jnp.int32(OUT_OF_CALIBRATION_DOMAIN)
 
         def draw(self, key, model):
@@ -891,7 +891,7 @@ def test_an_accepted_zoom_step_survives_the_stopping_rule():
 
     class _Cusp(AbstractTerm):
         reads = ()
-        has_validity: ClassVar[bool] = True
+        has_trial_status: ClassVar[bool] = True
 
         def __call__(self, model, *, allow_unverified=False):
             return -linear_loss(model.x[0])

@@ -405,10 +405,10 @@ bitwise identical.
 ## Fitting with a linearized forward model
 
 An {class}`~photomancy.infer.AbstractTerm` that scores a tangent approximation
-overrides the linear-range hooks the base class declares: `validity`,
+overrides the linear-range hooks the base class declares: `trial_status`,
 `relinearize`, `check_stamps` and `exact_call`. Each has a default that makes
-an ordinary term exact. Set the static `has_validity = True` and implement
-`validity(model)` with JAX operations.
+an ordinary term exact. Set the static `has_trial_status = True` and implement
+`trial_status(model)` with JAX operations.
 For each exposure, subtract its stored expansion coefficients from the trial
 coefficients in physical units. Call `remainder.status(displacement, tolerance)`
 and combine the exposure words with bitwise OR. The fit combines the terms in
@@ -432,7 +432,7 @@ and keeps the rebuilt Fit for subsequent stages. `trace.relinearizations` counts
 the rebuilds. With no stopping rule the stage checks at its end. An
 `EarlyStopping` rule supplies intermediate checkpoints through `check_every`.
 
-Every term with `has_validity` also implements `exact_call(model)`, which returns
+Every term with `has_trial_status` also implements `exact_call(model)`, which returns
 the exact log likelihood and must be differentiable in the model. A stage checks
 this when it starts, in either verification mode, by tracing the gradient.
 
@@ -475,6 +475,6 @@ A stage that runs out of verified progress and cannot rebuild or continue ends
 with `stalled_at_boundary`. The default rebuild cap is ten, and rebuilds at the
 boundary and at stationary points share it. Set
 `max_relinearizations=0` to disable rebuilds. A required stage raises
-`UnconvergedStageError` with the trace. Existing exact terms inherit zero
-validity, no rebuild, and an `exact_call` of `None` that selects their ordinary
+`UnconvergedStageError` with the trace. Existing exact terms inherit a zero
+trial status, no rebuild, and an `exact_call` of `None` that selects their ordinary
 score.

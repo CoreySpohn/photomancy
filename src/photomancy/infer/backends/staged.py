@@ -437,7 +437,7 @@ class StageTrace(eqx.Module):
       ``min_delta`` over the last ``patience`` steps) and the scaled gradient norm at
       the returned point is below ``grad_tol``. Only a rule with ``grad_tol`` and
       ``grad_scale`` can certify. A stage whose density has a linear range (a term
-      with ``has_validity``) also evaluates the exact log density and its gradient
+      with ``has_trial_status``) also evaluates the exact log density and its gradient
       once at that point, and converges only if the exact scaled gradient norm,
       ``exact_grad_norm``, passes the same gate.
     - ``"stalled"``: the loss half was met but the rule has no gradient gate, or the
@@ -1629,7 +1629,7 @@ def _run_stages(
         if isinstance(density, Fit):
             density = _RealLogProb(density, stored=True)
         stage_fit = density.fit if isinstance(density, _RealLogProb) else None
-        validity = isinstance(stage_fit, Fit) and stage_fit.has_validity
+        validity = isinstance(stage_fit, Fit) and stage_fit.has_trial_status
         stage_density = density
         validity_names = ()
         if validity:
@@ -2374,7 +2374,7 @@ class MAP(AbstractBackend):
         # scored by the exact forward, which no expansion state changes.
         return BackendDraws(
             samples=draws,
-            log_target=fit.exact_log_density(draws) if fit.has_validity else None,
+            log_target=fit.exact_log_density(draws) if fit.has_trial_status else None,
             log_weights=jnp.zeros(1),
             log_evidence=jnp.asarray(jnp.nan),
             log_evidence_se=jnp.asarray(jnp.nan),

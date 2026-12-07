@@ -135,7 +135,7 @@ class AbstractTerm(eqx.Module):
             only with the terms where it is False.
         twice_differentiable: Whether observed stages can take Hessian products of
             the joint score.
-        has_validity: Whether this term can return a nonzero linear-range word.
+        has_trial_status: Whether this term can return a nonzero linear-range word.
     """
 
     reads: eqx.AbstractVar[tuple[str, ...]]
@@ -146,9 +146,9 @@ class AbstractTerm(eqx.Module):
 
     twice_differentiable: ClassVar[bool] = True
 
-    has_validity: ClassVar[bool] = False
+    has_trial_status: ClassVar[bool] = False
 
-    def validity(self, model) -> jax.Array:
+    def trial_status(self, model) -> jax.Array:
         """Combine the status words of all exposures with bitwise OR.
 
         Args:
@@ -180,7 +180,7 @@ class AbstractTerm(eqx.Module):
     def exact_call(self, model) -> jax.Array | None:
         """Evaluate the exact forward model for the data held by this term.
 
-        A term with ``has_validity`` must override this with a log likelihood that
+        A term with ``has_trial_status`` must override this with a log likelihood that
         is differentiable in the model: a staged fit certifies convergence on its
         gradient.
 
@@ -1663,7 +1663,7 @@ class Fit(eqx.Module):
         total = jnp.zeros(())
         for term in terms:
             value = term.exact_call(model) if exact else None
-            if value is None and exact and term.has_validity:
+            if value is None and exact and term.has_trial_status:
                 raise ValueError(
                     f"{type(term).__name__} has a linear range and no exact_call, so "
                     "its exact log likelihood is unavailable"
@@ -1740,12 +1740,12 @@ class Fit(eqx.Module):
         return self._over_batch(self._log_density_one, x, batch_size)
 
     @property
-    def has_validity(self) -> bool:
-        """Whether any term evaluates a linear model with a validity check."""
-        return any(term.has_validity for term in self.terms)
+    def has_trial_status(self) -> bool:
+        """Whether any term evaluates a linear model with a trial status word."""
+        return any(term.has_trial_status for term in self.terms)
 
     def trial_status(self, x: dict) -> jax.Array:
-        """Combine the validity words at each draw.
+        """Combine the trial status words of the terms at each draw.
 
         Args:
             x: Stored coordinates with optional leading batch axes.
@@ -1758,8 +1758,8 @@ class Fit(eqx.Module):
             model = self.model_at(point)
             word = jnp.int32(0)
             for term in self.terms:
-                if term.has_validity:
-                    word = word | term.validity(model)
+                if term.has_trial_status:
+                    word = word | term.trial_status(model)
             return word
 
         return self._over_batch(status, x)
@@ -1773,20 +1773,20 @@ class Fit(eqx.Module):
         """Require a differentiable exact evaluator from every term with a linear range.
 
         A staged fit converges only where the gradient of the exact log density
-        passes its gate, so each term that sets ``has_validity`` must return its
+        passes its gate, so each term that sets ``has_trial_status`` must return its
         exact log likelihood from ``exact_call``, with a gradient in the free
         entries. Both are checked by tracing, without compiling or evaluating.
 
         Raises:
-            ValueError: A validity-checked term returns ``None`` from ``exact_call``,
-                or its exact log likelihood cannot be differentiated.
+            ValueError: A term with a trial status word returns ``None`` from
+                ``exact_call``, or its exact log likelihood cannot be differentiated.
         """
-        if not self.has_validity:
+        if not self.has_trial_status:
             return
         # Python leaves of the model stay static, as they do when the fit runs.
         point = eqx.filter_eval_shape(self.entries_at, self.model)
         for index, term in enumerate(self.terms):
-            if not term.has_validity:
+            if not term.has_trial_status:
                 continue
             label = f"terms[{index}] ({type(term).__name__})"
             if eqx.filter_eval_shape(term.exact_call, self.model) is None:
@@ -2246,7 +2246,7 @@ class Fit(eqx.Module):
         for term in self.terms:
             kwargs = (
                 {"allow_unverified": True}
-                if allow_unverified and term.has_validity
+                if allow_unverified and term.has_trial_status
                 else {}
             )
             if predictions:
