@@ -782,6 +782,7 @@ class _ImageScore(eqx.Module):
         detector: The detector whose ``log_prob`` scores the frame.
         plan: The frame plan.
         static_beyond_speckle: Whether the beyond-speckle set is static.
+        bands: Commanded bands in the order recorded in the data.
         variance: Bound variance of each draw when supplied.
         observable: Quantity recorded in the measured image.
         variance_source: Detector model or delivered variance policy.
@@ -794,6 +795,7 @@ class _ImageScore(eqx.Module):
     detector: eqx.Module
     plan: eqx.Module
     static_beyond_speckle: bool = eqx.field(static=True)
+    bands: tuple = eqx.field(static=True)
 
     variance: jax.Array | None = None
     observable: str | None = eqx.field(static=True, default=None)
@@ -811,6 +813,8 @@ class _ImageScore(eqx.Module):
         Returns:
             The function outputs with any leading draw axes restored.
         """
+        if tuple(bands) != self.bands:
+            raise ValueError("rates bands must match the observed bands")
 
         def evaluate(frame, variance):
             observation = Observation(
@@ -821,7 +825,7 @@ class _ImageScore(eqx.Module):
                 self.observable or self.detector.observable,
                 self.variance_source,
                 self.built_at,
-                bands,
+                self.bands,
                 self.pedestal,
             )
             return function(observation)
@@ -889,6 +893,36 @@ class ImageModel(eqx.Module):
             )
 
 
+def _plans_differ(recorded, trial):
+    """Whether two integration plans differ in structure, shape or value.
+
+    Dtype is not compared: equal values at another width are the same plan.
+
+    Args:
+        recorded: The plan recorded at binding.
+        trial: The plan of the exposure being scored.
+
+    Returns:
+        A Python bool when both plans are concrete, else a traced boolean scalar.
+    """
+    recorded_leaves, recorded_def = jax.tree.flatten(recorded)
+    trial_leaves, trial_def = jax.tree.flatten(trial)
+    if recorded_def != trial_def or any(
+        np.shape(a) != np.shape(b)
+        for a, b in zip(recorded_leaves, trial_leaves, strict=True)
+    ):
+        return True
+    if is_concrete(recorded, trial):
+        return any(
+            bool(np.any(np.asarray(a) != np.asarray(b)))
+            for a, b in zip(recorded_leaves, trial_leaves, strict=True)
+        )
+    differ = jnp.zeros((), bool)
+    for a, b in zip(recorded_leaves, trial_leaves, strict=True):
+        differ = differ | jnp.any(jnp.asarray(a) != jnp.asarray(b))
+    return differ
+
+
 class ImageTerm(_Sources, AbstractTerm):
     """Joint log likelihood of detector observations under the expected rates.
 
@@ -912,7 +946,8 @@ class ImageTerm(_Sources, AbstractTerm):
     :class:`ObservationLayout` of the recorded event, and an event read by
     ``exposure_path`` must have it: another epoch, configuration, band tuple, plan
     presence, offset presence or leaf shape raises, while the values of ``time_d`` and
-    the roll stay free.
+    the roll stay free. An observed stage respects a selected detector declaring
+    ``twice_differentiable = False``.
 
     Attributes:
         forward_fields: Forward differentiation uses ``observatory``, ``exposure`` and
@@ -1163,7 +1198,7 @@ class ImageTerm(_Sources, AbstractTerm):
         if self.bound_bands is not None and self.bound_bands != tuple(exposure.bands):
             raise ValueError("the exposure bands differ from the bound observation")
         if self.bound_plan is not None and is_concrete(self.bound_plan, exposure.plan):
-            if not eqx.tree_equal(self.bound_plan, exposure.plan):
+            if _plans_differ(self.bound_plan, exposure.plan):
                 raise ValueError("the exposure plan differs from the bound observation")
         return observatory, exposure, sampling
 
@@ -1175,7 +1210,14 @@ class ImageTerm(_Sources, AbstractTerm):
             static_beyond_speckle=self.static_beyond_speckle,
             **self._where(),
         )
-        return detector, rates, plan if self.bound_plan is None else self.bound_plan
+        if self.bound_plan is not None:
+            rates = eqx.error_if(
+                rates,
+                _plans_differ(plan, self.bound_plan),
+                "the exposure plan differs from the bound observation",
+            )
+            plan = self.bound_plan
+        return detector, rates, plan
 
     def supported_mask(self, model) -> jax.Array:
         """Return the detector pixels the coronagraph data cover, shape ``(W, ny, nx)``.
@@ -1295,6 +1337,7 @@ class ImageTerm(_Sources, AbstractTerm):
             detector,
             plan,
             self.static_beyond_speckle,
+            self.bound_bands if self.bound_bands is not None else tuple(rates.bands),
             self.variance,
             self.observable,
             self.variance_source,
@@ -1361,8 +1404,11 @@ class ImageTerm(_Sources, AbstractTerm):
             mean, variance = mean.astype(dtype), variance.astype(dtype)
             delta = jnp.where(self.mask, observation.observed, 0) - mean
             if not detector.pixels_independent:
+                status = raw_rates.status | detector.status(observation, raw_rates)
                 return jnp.where(
-                    self.mask, detector.whiten(observation, delta, rates), jnp.nan
+                    self.mask & (status == 0),
+                    detector.whiten(observation, delta, rates),
+                    jnp.nan,
                 )
             defined = ~bad & jnp.isfinite(delta) & jnp.isfinite(variance)
             try:
@@ -1391,6 +1437,33 @@ class ImageTerm(_Sources, AbstractTerm):
             lambda term: term.observed_e, self, _as_wide(self.observed_e)
         )
         return wide.residual(model)
+
+    def observed_unavailable(self, model, free_paths=()):
+        """Include the selected detector in the observed-stage capability check.
+
+        Args:
+            model: Reference model containing any hardware held by path.
+            free_paths: Model paths varied by the fit. A path that replaces the
+                selected detector leaves its smoothness to the run.
+
+        Returns:
+            A reason for refusal, or None for a twice-differentiable score.
+        """
+        observatory, exposure, _ = self._hardware(model)
+        selected = observatory.select(exposure.instrument)
+        replaced = False
+        if self.observatory_path is not None:
+            owner = canonical_path(
+                model, join(self.observatory_path, selected.owner_path("detector"))
+            )
+            replaced = any(
+                paths_overlap(owner, canonical_path(model, path)) for path in free_paths
+            )
+        if not replaced and not getattr(
+            selected.detector, "twice_differentiable", True
+        ):
+            return f"{type(selected.detector).__name__} has no second derivative"
+        return super().observed_unavailable(model, free_paths)
 
     def information_unavailable(self, model, free_paths):
         """Explain why expected information is unavailable for the free paths.
@@ -1444,22 +1517,25 @@ class ImageTerm(_Sources, AbstractTerm):
 
         _, push, (rates, score) = jax.linearize(render, point, has_aux=True)
         pull = jax.linear_transpose(push, point)
-        operators = score.map_observations(
-            lambda obs: score.detector.information(obs, rates), rates.bands
-        )
+
+        def local_information(observation):
+            operator = score.detector.information(observation, rates)
+            status = rates.status | score.detector.status(observation, rates)
+            return operator, status | getattr(operator, "status", 0)
+
+        operators, statuses = score.map_observations(local_information, rates.bands)
         batch_ndim = self.observed_e.ndim - 3
 
         def action(tangent):
             direction = push(tangent)
 
-            def product(operator):
+            def product(operator, status):
                 value = operator.product(direction)[0]
-                status = getattr(operator, "status", 0)
                 return jnp.where(status == 0, value, jnp.nan)
 
             for _ in range(batch_ndim):
                 product = jax.vmap(product)
-            result = product(operators)
+            result = product(operators, statuses)
             return pull(
                 result.sum(axis=tuple(range(batch_ndim))).astype(direction.dtype)
             )[0]

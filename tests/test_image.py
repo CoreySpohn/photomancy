@@ -273,7 +273,7 @@ def test_excluded_nonfinite_rates_do_not_enter_the_score_gradient(kind):
             supported=mask,
         )
         return _ImageScore(
-            jnp.zeros(mask.shape), mask, detector, FramePlan(time, 1), False
+            jnp.zeros(mask.shape), mask, detector, FramePlan(time, 1), False, BANDS
         )(rates)
 
     evaluate = jax.jit(jax.vmap(jax.value_and_grad(score)))
@@ -289,7 +289,7 @@ def test_excluded_nonfinite_rates_do_not_enter_the_score_gradient(kind):
     assert np.isneginf(values[3])
     rates = Rates(BANDS, "electron", planet=jnp.ones(mask.shape))
     score_frame = _ImageScore(
-        jnp.zeros(mask.shape), mask, detector, FramePlan(1, 1), False
+        jnp.zeros(mask.shape), mask, detector, FramePlan(1, 1), False, BANDS
     )
     with pytest.raises(ValueError, match="per-pixel rates"):
         score_frame(Rates(BANDS, "electron", planet=rates.planet, variance=rates))
@@ -306,7 +306,12 @@ def test_exclusion_removes_the_invalid_pixel_from_the_detector_floor():
     """
     mask = jnp.array([[[True, False]]])
     score = _ImageScore(
-        jnp.zeros(mask.shape), mask, make_detector("poisson"), FramePlan(1, 1), False
+        jnp.zeros(mask.shape),
+        mask,
+        make_detector("poisson"),
+        FramePlan(1, 1),
+        False,
+        BANDS,
     )
 
     def rates(first):

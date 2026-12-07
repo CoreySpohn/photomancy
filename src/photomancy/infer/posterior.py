@@ -734,7 +734,12 @@ class Posterior(eqx.Module):
         def one(x):
             model = fit.model_at(x)
             ratio = _as_wide(term(model))
-            return ratio if old is None else ratio - _as_wide(old(model))
+            if old is None:
+                return ratio
+            # A draw may lie beyond the old term's linear range, where its own call
+            # is minus infinity; the stored target used the exact forward.
+            exact = old.exact_call(model)
+            return ratio - _as_wide(old(model) if exact is None else exact)
 
         dead = jnp.isneginf(self.log_weights)
         ratio = fit._over_batch(

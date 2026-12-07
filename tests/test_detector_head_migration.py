@@ -2,6 +2,7 @@
 
 import ast
 from pathlib import Path
+from types import SimpleNamespace
 from typing import ClassVar
 
 import equinox as eqx
@@ -12,7 +13,14 @@ import numpy as np
 import pytest
 from hwoutils.precision import PrecisionError
 from hwoutils.provenance import StampMismatchError
-from image_scene import BANDS, make_data, make_exposure, make_observatory
+from image_scene import (
+    BANDS,
+    make_data,
+    make_exposure,
+    make_observatory,
+    make_sampling,
+    make_scene,
+)
 from optixstuff import (
     AbstractInformation,
     DeliveredVarianceDetector,
@@ -25,6 +33,7 @@ from optixstuff import (
     ZeroPoint,
 )
 from optixstuff.grids import Image, Measure
+from optixstuff.spectral import Band
 from optixstuff.status import HEAD_ACCURACY, OUT_OF_CALIBRATION_DOMAIN
 
 from photomancy import image
@@ -35,6 +44,110 @@ def _attr(node, name):
     return isinstance(node, ast.Attribute) and node.attr == name
 
 
+def _literal_string(node):
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _literal_string(node.left), _literal_string(node.right)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
+def _attributes(node):
+    return _attr(node, "__dict__") or (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "vars"
+    )
+
+
+def _reads_flag(node, constants):
+    def flag(key):
+        return _literal_string(key) == "photon_counting" or (
+            isinstance(key, ast.Name) and key.id in constants
+        )
+
+    if isinstance(node, ast.Attribute):
+        return node.attr == "photon_counting" and isinstance(node.ctx, ast.Load)
+    if isinstance(node, ast.Subscript):
+        return (
+            isinstance(node.ctx, ast.Load)
+            and _attributes(node.value)
+            and flag(node.slice)
+        )
+    if isinstance(node, ast.Compare):
+        return (
+            flag(node.left)
+            and isinstance(node.ops[0], ast.In | ast.NotIn)  # codespell:ignore notin
+            and _attributes(node.comparators[0])
+        )
+    if isinstance(node, ast.Call):
+        if isinstance(node.func, ast.Name) and node.func.id in ("getattr", "hasattr"):
+            return len(node.args) >= 2 and flag(node.args[1])
+        return (
+            _attr(node.func, "get")
+            and _attributes(node.func.value)
+            and bool(node.args)
+            and flag(node.args[0])
+        )
+    return False
+
+
+def _contract_hits(source, path):
+    hits = []
+    if "ReparameterizedDetector" in source:
+        hits.append(str(path))
+    tree = ast.parse(source)
+    constants = {
+        target.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign | ast.AnnAssign)
+        and _literal_string(node.value) == "photon_counting"
+        for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
+        if isinstance(target, ast.Name)
+    }
+    for node in ast.walk(tree):
+        old_flag = _reads_flag(node, constants)
+        identity = (
+            isinstance(node, ast.Compare)
+            and any(isinstance(op, ast.Is | ast.IsNot) for op in node.ops)
+            and any(_attr(part, "log_prob") for part in (node.left, *node.comparators))
+        )
+        old_root = (
+            isinstance(node, ast.Call)
+            and _attr(node.func, "fisher_root")
+            and "detector" in ast.unparse(node.func.value).lower()
+        )
+        if old_flag or identity or old_root:
+            hits.append(f"{path}:{node.lineno}")
+    return hits
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        "x.photon_counting",
+        'getattr(x, "photon_counting")',
+        'getattr(x, "photon_" "counting", False)',
+        'getattr(x, "photon_" + "counting")',
+        "getattr(x, FLAG)",
+        "hasattr(x, FLAG)",
+        'hasattr(x, "photon_counting")',
+        "FLAG in vars(x)",
+        'x.__dict__["photon_counting"]',
+        "x.__dict__.get(FLAG)",
+        "vars(x)[FLAG]",
+        'vars(x).get("photon_counting")',
+    ],
+)
+def test_detector_contract_scan_detects_indirect_reads(read):
+    """Each forbidden access has a matched control reading a supported field."""
+    source = 'FLAG = "photon_counting"\n' + read
+    assert _contract_hits(source, "mutant") == ["mutant:2"]
+    assert not _contract_hits(source.replace("photon_", "frame_"), "control")
+
+
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_source_uses_declared_detector_contract():
     """Scan all production modules, including helpers outside the image likelihood."""
@@ -43,24 +156,7 @@ def test_source_uses_declared_detector_contract():
     for path in (Path(__file__).resolve().parents[1] / "src").rglob("*.py"):
         scanned += 1
         source = path.read_text()
-        if "ReparameterizedDetector" in source:
-            hits.append(str(path))
-        for node in ast.walk(ast.parse(source)):
-            old_flag = _attr(node, "photon_counting") and isinstance(node.ctx, ast.Load)
-            identity = (
-                isinstance(node, ast.Compare)
-                and any(isinstance(op, ast.Is | ast.IsNot) for op in node.ops)
-                and any(
-                    _attr(part, "log_prob") for part in (node.left, *node.comparators)
-                )
-            )
-            old_root = (
-                isinstance(node, ast.Call)
-                and _attr(node.func, "fisher_root")
-                and "detector" in ast.unparse(node.func.value).lower()
-            )
-            if old_flag or identity or old_root:
-                hits.append(f"{path}:{node.lineno}")
+        hits.extend(_contract_hits(source, path))
     assert scanned > 0
     assert not hits, hits
 
@@ -147,7 +243,7 @@ def test_bound_variance_and_count_support():
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_surface_brightness_binding_keeps_the_zero_point():
     """Rate and variance carry the gain used to convert the measured exposure."""
-    detector = DeliveredVarianceDetector(pixel_scale_arcsec=1, shape=(1, 2))
+    detector = DeliveredVarianceDetector(pixel_scale_arcsec=0.005, shape=(1, 2))
     hardware = _hardware(detector, FramePlan(1, 1))
     surface = Image(
         jnp.array([[[6.0, 12.0]]]),
@@ -182,6 +278,25 @@ def test_surface_brightness_binding_keeps_the_zero_point():
         data, exposure.plan, variance_source="delivered", zero_point=zero_point
     )
     assert term.built_at == bound.built_at
+    # The physical renderer converts photons using the detector response. Check
+    # whether changing only the installed photometric gain changes those rates.
+    scene = make_scene()
+    predictions = []
+    for installed in (zero_point, calibration(4.0)):
+        obs = make_observatory(detector, zero_points=(installed,))
+        measured = ImageTerm(
+            data,
+            observatory=obs,
+            sampling=make_sampling(obs, exposure, scene),
+            zero_point=zero_point,
+            variance_source="delivered",
+        )
+        # The binding gain, not the installed one, converts the data and variance.
+        np.testing.assert_array_equal(measured.observed_e, [[[3.0, 6.0]]])
+        np.testing.assert_array_equal(measured.variance, [[[4.0, 4.0]]])
+        predictions.append(measured.predict(scene))
+    assert np.all(np.isfinite(predictions[0])) and np.any(predictions[0] > 0)
+    np.testing.assert_array_equal(*predictions)
     with pytest.raises(StampMismatchError, match="zero_point_conversion"):
         ImageTerm(bound, exposure=exposure, zero_point=calibration(4.0), **hardware)
 
@@ -261,6 +376,8 @@ def test_joint_detector_whitens_residual_and_reads_both_status_words(monkeypatch
         eqx.tree_at(lambda r: r.planet, rates, -rates.planet),
     ):
         assert np.isneginf(score(bad))
+        _render_rates(monkeypatch, bad)
+        assert np.isnan(term.residual(model)).all()
 
 
 @pytest.mark.float64_only(reason="pixel log masses require float64")
@@ -280,7 +397,8 @@ def test_masked_bright_pixel_does_not_move_independent_rate_wall(monkeypatch):
 
 @pytest.mark.float64_only(reason="the expected information requires float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
-def test_correlated_head_product_pulls_back_without_a_factor(monkeypatch):
+@pytest.mark.parametrize("draws", [(), (2, 3)])
+def test_correlated_head_product_pulls_back_without_a_factor(monkeypatch, draws):
     """For a shared amplitude the information is template.T @ precision @ template."""
     detector = _JointDetector(pixel_scale_arcsec=1, shape=(1, 2))
     hardware = _hardware(detector, FramePlan(4, 1))
@@ -301,11 +419,136 @@ def test_correlated_head_product_pulls_back_without_a_factor(monkeypatch):
         ),
     )
 
+    if draws:
+        term = eqx.tree_at(
+            lambda t: (t.observed_e, t.variance),
+            term,
+            tuple(
+                jnp.broadcast_to(a, (*draws, *a.shape))
+                for a in (term.observed_e, term.variance)
+            ),
+        )
+
     def model_at(amplitude):
         return _Model(amplitude)
 
     action = term.information_action(model_at, jnp.asarray(1.0))
     assert term.information_unavailable(model_at(1.0), ()) is None
     np.testing.assert_allclose(
-        action(jnp.asarray(3.0)), 3 * (1 + 4 - 2 * 0.6 * 2) / 0.64
+        action(jnp.asarray(3.0)), np.prod(draws) * 3 * (1 + 4 - 2 * 0.6 * 2) / 0.64
     )
+
+
+@pytest.mark.float64_only(reason="joint information requires float64")
+@pytest.mark.parametrize("bad_head", [False, True])
+def test_information_product_respects_trial_status(monkeypatch, bad_head):
+    """A finite constant precision cannot give information outside the trial domain."""
+    detector = _JointDetector(pixel_scale_arcsec=1, shape=(1, 2))
+    hw = _hardware(detector, FramePlan(1, 1))
+    plane = jnp.ones((1, 1, 2))
+    data = make_data(
+        hw["observatory"],
+        hw.pop("exposure"),
+        plane,
+        quantity="electron/s",
+        variance=plane,
+    )
+    term = ImageTerm(data, **hw, variance_source="delivered")
+
+    def render(scene, *args, **kwargs):
+        return Rates(
+            BANDS,
+            "electron",
+            planet=plane * scene.amplitude,
+            status=0 if bad_head else OUT_OF_CALIBRATION_DOMAIN,
+        )
+
+    monkeypatch.setattr(image, "expected", render)
+    action = term.information_action(_Model, jnp.array(-1.0 if bad_head else 1.0))
+    assert np.isnan(action(jnp.array(1.0)))
+
+
+@pytest.mark.float64_only(reason="binding and scoring require float64")
+def test_split_score_preserves_observed_band(monkeypatch):
+    """Changing only the wavelength labels cannot make another band scoreable."""
+    detector = PoissonDetector(pixel_scale_arcsec=1, shape=(1, 2))
+    hw = _hardware(detector, FramePlan(1, 1))
+    plane = jnp.ones((1, 1, 2))
+    data = make_data(hw["observatory"], hw.pop("exposure"), plane)
+    term = ImageTerm(data, **hw)
+    _render_rates(monkeypatch, Rates(BANDS, "electron", planet=plane))
+    rates, score = term.split(_Model())
+    assert np.isfinite(score(rates))
+    with pytest.raises(ValueError, match="band"):
+        score(Rates((Band(600, 700),), "electron", planet=plane))
+
+
+@pytest.mark.float64_only(reason="binding and scoring require float64")
+def test_bound_plan_agrees_under_jit(monkeypatch):
+    """Changing a traced frame time must trigger the same refusal as on the host."""
+    detector = PoissonDetector(pixel_scale_arcsec=1, shape=(1, 2))
+    hw = _hardware(detector, FramePlan(1, 1))
+    exposure = hw.pop("exposure")
+    plane = jnp.ones((1, 1, 2))
+    term = ImageTerm(
+        make_data(hw["observatory"], exposure, plane), exposure_path="event", **hw
+    )
+    _render_rates(monkeypatch, Rates(BANDS, "electron", planet=plane))
+
+    def score(duration):
+        event = eqx.tree_at(lambda e: e.plan.frame_time_s, exposure, duration)
+        return term(SimpleNamespace(event=event, sampling=None))
+
+    valid = exposure.plan.frame_time_s
+    compiled = eqx.filter_jit(score)
+    np.testing.assert_array_max_ulp(compiled(valid), score(valid), maxulp=8)
+    with pytest.raises(ValueError, match="plan"):
+        score(valid * 2)
+    with pytest.raises(eqx.EquinoxRuntimeError, match="plan"):
+        compiled(valid * 2).block_until_ready()
+
+
+def _plan_term(monkeypatch, plan):
+    hardware = _hardware(PoissonDetector(pixel_scale_arcsec=1, shape=(1, 2)), plan)
+    exposure = hardware.pop("exposure")
+    plane = jnp.ones((1, 1, 2))
+    term = ImageTerm(
+        make_data(hardware["observatory"], exposure, plane),
+        exposure_path="event",
+        **hardware,
+    )
+    _render_rates(monkeypatch, Rates(BANDS, "electron", planet=plane))
+
+    def score(trial):
+        event = eqx.tree_at(lambda item: item.plan, exposure, trial)
+        return term(SimpleNamespace(event=event, sampling=None))
+
+    return term, exposure, score
+
+
+@pytest.mark.float64_only(reason="plan values are compared at double precision")
+def test_a_bound_plan_is_checked_without_leaking_or_tracing_a_constant(monkeypatch):
+    """A closed-over plan, a traced plan and a plan of another dtype all pass."""
+    _, exposure, score = _plan_term(monkeypatch, FramePlan(1, 1))
+    plan = exposure.plan
+    expected = score(plan)
+    # The bound plan is a constant of the traced function.
+    np.testing.assert_allclose(eqx.filter_jit(score)(plan), expected, rtol=1e-12)
+    np.testing.assert_allclose(
+        eqx.filter_jit(lambda: score(plan))(), expected, rtol=1e-12
+    )
+    # A traced plan reaches eqx.error_if, which leaks a trace under checking_leaks
+    # with equinox 0.13.8 on any traced predicate; the closed-over plan does not.
+    with jax.checking_leaks():
+        closed = jax.jit(lambda shift: score(plan) + shift)(jnp.float64(0))
+    np.testing.assert_allclose(closed, expected, rtol=1e-12)
+    traced = FramePlan(jnp.float64(1), jnp.int32(1))
+    np.testing.assert_allclose(jax.jit(score)(traced), expected, rtol=1e-12)
+    # Equal values at another dtype are the same plan.
+    other = FramePlan(jnp.float32(1), jnp.float32(1))
+    np.testing.assert_allclose(eqx.filter_jit(score)(other), expected, rtol=1e-12)
+    different = FramePlan(2, 1)
+    with pytest.raises(ValueError, match="plan differs"):
+        score(different)
+    with pytest.raises(Exception, match="plan differs"):
+        eqx.filter_jit(score)(different)

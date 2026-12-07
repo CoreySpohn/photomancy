@@ -130,6 +130,7 @@ class AbstractTerm(eqx.Module):
             only with the terms where it is False.
         twice_differentiable: Whether observed stages can take Hessian products of
             the joint score.
+        has_validity: Whether this term can return a nonzero linear-range word.
     """
 
     reads: eqx.AbstractVar[tuple[str, ...]]
@@ -139,6 +140,45 @@ class AbstractTerm(eqx.Module):
     own_vantage: ClassVar[bool] = False
 
     twice_differentiable: ClassVar[bool] = True
+
+    has_validity: ClassVar[bool] = False
+
+    def validity(self, model) -> jax.Array:
+        """Combine the status words of all exposures with bitwise OR.
+
+        Args:
+            model: Model at the trial point. Each record checks the total physical
+                coefficient displacement from its own expansion state.
+
+        Returns:
+            Scalar int32 status word. Zero admits the trial.
+        """
+        return jnp.int32(0)
+
+    def relinearize(self, model) -> Self | None:
+        """Rebuild the linear forward map and its derived products on the host.
+
+        Args:
+            model: Model at the current iterate.
+
+        Returns:
+            Replacement term, or None when the term has no rebuild hook.
+        """
+        return None
+
+    def check_stamps(self) -> None:
+        """Raise StampMismatchError on the host for a mismatched derived product."""
+
+    def exact_call(self, model) -> jax.Array | None:
+        """Evaluate the exact forward model for the data held by this term.
+
+        Args:
+            model: Model at one trial point.
+
+        Returns:
+            Scalar exact log likelihood, or None if the ordinary call is exact.
+        """
+        return None
 
     def _check_forward_precision(self, operation, path):
         declared = self.forward_fields
@@ -186,7 +226,7 @@ class AbstractTerm(eqx.Module):
         """
         raise NotImplementedError(f"{type(self).__name__} has no prediction")
 
-    def predict_and_value(self, model) -> tuple:
+    def predict_and_value(self, model, *, allow_unverified: bool = False) -> tuple:
         """Return the prediction at ``model`` (or ``None``) and ``self(model)``.
 
         The default renders twice (:meth:`predict`, then the term itself); a term
@@ -195,6 +235,8 @@ class AbstractTerm(eqx.Module):
 
         Args:
             model: The model at one draw, every leaf an array.
+            allow_unverified: Pass the unchecked scoring keyword to a linearized
+                term when a stage will check its exact score.
 
         Returns:
             ``(prediction, value)``; the prediction is ``None`` for a term without one.
@@ -203,6 +245,8 @@ class AbstractTerm(eqx.Module):
             prediction = self.predict(model)
         except NotImplementedError:
             prediction = None
+        if allow_unverified:
+            return prediction, self(model, allow_unverified=True)
         return prediction, self(model)
 
     def merged(self, other) -> Self:
@@ -371,6 +415,21 @@ class AbstractTerm(eqx.Module):
             The observers, in field order; empty for a term that sees no sky.
         """
         return _held_observers(self, model)
+
+    def observed_unavailable(self, model, free_paths=()):
+        """Explain a missing observed Hessian at the selected model.
+
+        Args:
+            model: Reference model of the fit.
+            free_paths: Canonical paths written by the fit; a term that reads
+                hardware from the model ignores a reference leaf one of them replaces.
+
+        Returns:
+            A reason for refusal, or None for a twice-differentiable score.
+        """
+        return (
+            None if self.twice_differentiable else "the score has no second derivative"
+        )
 
     def information_unavailable(self, model, free_paths):
         """Check whether this likelihood has expected information.
@@ -1588,10 +1647,11 @@ class Fit(eqx.Module):
         return self._over_batch(self._log_prior_one, x, batch_size)
 
     @staticmethod
-    def _terms_at(terms, model):
+    def _terms_at(terms, model, *, exact=False):
         total = jnp.zeros(())
         for term in terms:
-            total = total + term(model)
+            value = term.exact_call(model) if exact else None
+            total = total + (term(model) if value is None else value)
         return total
 
     def _log_likelihood_one(self, x):
@@ -1641,9 +1701,9 @@ class Fit(eqx.Module):
                 raise NotImplementedError(f"terms[{i}]: {err}") from err
         return tuple(out)
 
-    def _log_density_one(self, x):
+    def _log_density_one(self, x, *, exact=False):
         model, prior = self._walk(x)
-        total = prior + self._terms_at(self.terms, model)
+        total = prior + self._terms_at(self.terms, model, exact=exact)
         return jnp.where(jnp.isneginf(prior), -jnp.inf, total)
 
     def log_density(self, x: dict, *, batch_size: int | None = None) -> jax.Array:
@@ -1662,14 +1722,120 @@ class Fit(eqx.Module):
         """
         return self._over_batch(self._log_density_one, x, batch_size)
 
+    @property
+    def has_validity(self) -> bool:
+        """Whether any term evaluates a linear model with a validity check."""
+        return any(term.has_validity for term in self.terms)
+
+    def trial_status(self, x: dict) -> jax.Array:
+        """Combine the validity words at each draw.
+
+        Args:
+            x: Stored coordinates with optional leading batch axes.
+
+        Returns:
+            Int32 status words with the batch shape of x.
+        """
+
+        def status(point):
+            model = self.model_at(point)
+            word = jnp.int32(0)
+            for term in self.terms:
+                if term.has_validity:
+                    word = word | term.validity(model)
+            return word
+
+        return self._over_batch(status, x)
+
+    def check_stamps(self) -> None:
+        """Raise StampMismatchError on the host for any term with a stale product."""
+        for term in self.terms:
+            term.check_stamps()
+
+    def check_exact(self) -> None:
+        """Require an exact evaluator from every term that carries a linear range.
+
+        Raises:
+            ValueError: A validity-checked term returns ``None`` from ``exact_call``,
+                so a stage could not verify its linear score against anything.
+        """
+        for index, term in enumerate(self.terms):
+            if term.has_validity and (
+                jax.eval_shape(term.exact_call, self.model) is None
+            ):
+                raise ValueError(
+                    f"terms[{index}] ({type(term).__name__}) has no exact_call, "
+                    "which unverified='allow' needs to check its linear score"
+                )
+
+    def relinearize(self, x: dict) -> Self | None:
+        """Replace terms that can rebuild their expansion at one host iterate.
+
+        Args:
+            x: One draw in stored coordinates.
+
+        Returns:
+            Fit containing the stamp-checked replacements, or None if no hook ran.
+        """
+        model = self.model_at(x)
+        fit = self
+        for index, term in enumerate(self.terms):
+            replacement = term.relinearize(model)
+            if replacement is not None:
+                replacement.check_stamps()
+                fit = fit.replace_term(index, replacement)
+        return None if fit is self else fit
+
+    def exact_log_density(self, x: dict) -> jax.Array:
+        """Evaluate the prior and every term using the exact forward.
+
+        Args:
+            x: Stored coordinates with optional leading batch axes.
+
+        Returns:
+            Exact log density with the batch shape of x.
+        """
+        return self._over_batch(
+            lambda point: self._log_density_one(point, exact=True), x
+        )
+
     # ----- curvature -------------------------------------------------------------
 
-    def check_stage(self, kind, name="") -> None:
+    def _solver_capability(self, term, curvature, needs_root):
+        """Trace the factor or weighted product requested by a nondefault solver."""
+        weighting = "IRLS" if curvature == "irls" else curvature
+        capability = f"{weighting} curvature {'root' if needs_root else 'product'}"
+
+        def apply(point):
+            action = term.information_action(self.model_at, point, curvature)
+            return action(point)
+
+        try:
+            if needs_root:
+                kwargs = {} if curvature == "expected" else {"curvature": curvature}
+                eqx.filter_eval_shape(term.fisher_root, self.model, **kwargs)
+            else:
+                jax.eval_shape(apply, self._schema)
+        except (NotImplementedError, TypeError) as err:
+            return capability, str(err)
+        except ValueError:
+            # The product traces every entry, held ones included. A derivative
+            # the fitted entries never need is decided by the run, not here.
+            if needs_root:
+                raise
+            return capability, None
+        return capability, None
+
+    def check_stage(
+        self, kind, name="", *, needs_root=False, curvature="expected"
+    ) -> None:
         """Check a bound stage before tracing the objective.
 
         Args:
             kind: Fisher, observed, or first-order stage kind.
             name: Optional stage name for diagnostics.
+            needs_root: Whether the solver requires a differentiable factor.
+            curvature: Weighting requested by a Fisher or legacy IRLS solver.
 
         Raises:
             ValueError: Unknown stage kind.
@@ -1690,8 +1856,12 @@ class Fit(eqx.Module):
             if kind == "fisher":
                 reason = term.information_unavailable(self.model, paths)
                 capability = "expected information"
-            elif not term.twice_differentiable:
-                reason = "the score has no second derivative"
+                if reason is None and (needs_root or curvature != "expected"):
+                    capability, reason = self._solver_capability(
+                        term, curvature, needs_root
+                    )
+            else:
+                reason = term.observed_unavailable(self.model, paths)
                 capability = "twice-differentiable log_prob"
             if reason is not None:
                 raise NotImplementedError(
@@ -2027,15 +2197,26 @@ class Fit(eqx.Module):
             per-term predictions (``None`` for a term without one).
         """
         x, volume = self.from_real(u)
+        score, predictions = self._score_one(x, predictions=True)
+        return score + volume, predictions
+
+    def _score_one(self, x, *, predictions=False, allow_unverified=False):
         model, prior = self._walk(x)
         total = jnp.zeros(())
-        predictions = []
+        aux = []
         for term in self.terms:
-            prediction, value = term.predict_and_value(model)
-            predictions.append(prediction)
+            kwargs = (
+                {"allow_unverified": True}
+                if allow_unverified and term.has_validity
+                else {}
+            )
+            if predictions:
+                prediction, value = term.predict_and_value(model, **kwargs)
+                aux.append(prediction)
+            else:
+                value = term(model, **kwargs)
             total = total + value
-        total = jnp.where(jnp.isneginf(prior), -jnp.inf, prior + total)
-        return total + volume, tuple(predictions)
+        return jnp.where(jnp.isneginf(prior), -jnp.inf, prior + total), tuple(aux)
 
     def real_log_prob(self, u: dict) -> jax.Array:
         """Return the density in ``u``: the density of ``from_real(u)`` plus volume.

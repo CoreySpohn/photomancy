@@ -19,6 +19,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from hwoutils.blocks import Tie
+from hwoutils.memory import MemoryLimit
 from hwoutils.testing import ulps
 from jax.flatten_util import ravel_pytree
 from priorities import HalfNormal, LogUniform, Normal, Uniform
@@ -454,3 +455,54 @@ def test_a_bounded_law_is_measured_in_its_unconstrained_coordinates(entry, law, 
         point = {"a": jnp.asarray(theta[0]), "n": jnp.asarray(theta[1:])}
         alone = widths(fit, point, of="a", prior="none")
         _close(alone.sigma, [sigma * np.sqrt(np.linalg.inv(_M.T @ _M)[0, 0])], 256)
+
+
+@pytest.mark.parametrize("method", ["dense", "cg", "auto"])
+def test_width_budget_includes_long_root_work_vectors(method):
+    """One 128-pixel root tangent exceeds the budget for a one-parameter solve."""
+    pixels = 128
+    term = ForwardTerm(
+        _Forward(jnp.arange(pixels), jnp.zeros((pixels, 2))),
+        gaussian_loglike(jnp.zeros(pixels), jnp.ones(pixels)),
+    )
+    fit = Fit(_Toy(jnp.array(0.0), jnp.ones(2)), {"a": Normal(0.0, 1.0)}, (term,))
+    with pytest.raises(MemoryLimit, match="max_bytes"):
+        widths(
+            fit,
+            {"a": jnp.array(0.0)},
+            of="a",
+            method=method,
+            curvature="fisher",
+            max_bytes=pixels * 8 - 1,
+        )
+
+
+class _ReferenceOnlyRoot(AbstractTerm):
+    """A score whose Fisher root exists for the reference response only."""
+
+    reads = ()
+
+    def __call__(self, model):
+        return -0.5 * model.a.fields["value"] ** 2
+
+    def draw(self, key, model):
+        raise NotImplementedError
+
+    def fisher_root(self, model, curvature="expected"):
+        if model.a.label != "original":
+            raise NotImplementedError("no Fisher root for the updated response")
+        return jnp.atleast_1d(model.a.fields["value"])
+
+
+@pytest.mark.parametrize("method", ["dense", "auto"])
+def test_an_observed_width_never_sizes_a_root_it_does_not_use(method):
+    """The width memory estimate asks for a root only when the solve builds one."""
+    from test_fit import _Payload, _PayloadBlock, _Written
+
+    zero = jnp.float64(0)
+    model = _Written(_Payload({"value": zero}, "original"), zero, zero)
+    fit = Fit(model, {"a": _PayloadBlock()}, (_ReferenceOnlyRoot(),))
+    result = widths(
+        fit, {"a": {"u": zero}}, of="a", method=method, curvature="observed"
+    )
+    assert np.all(np.isfinite(result.sigma))
