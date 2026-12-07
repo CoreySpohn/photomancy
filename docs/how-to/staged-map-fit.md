@@ -414,9 +414,10 @@ coefficients in physical units. Call `remainder.status(displacement, tolerance)`
 and combine the exposure words with bitwise OR. The fit combines the terms in
 the same way. Each exposure keeps its centre until its term rebuilds.
 
-Give the term's `__call__` a keyword `allow_unverified=False`. Its normal score
-is negative infinity for a nonzero status. With `allow_unverified=True`, return
-the linear log likelihood even outside the accepted range. A term that overrides
+Give the term's `__call__` a keyword `unverified="reject"`, the policy string
+`physicaloptix.Linearization.field` takes. Its normal score is negative infinity
+for a nonzero status. With `unverified="allow"`, return the linear log
+likelihood even outside the accepted range. A term that overrides
 `predict_and_value` accepts the same keyword and returns the prediction used by
 that score. The inherited implementation forwards the keyword to `__call__`.
 

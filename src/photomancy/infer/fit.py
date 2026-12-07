@@ -238,7 +238,7 @@ class AbstractTerm(eqx.Module):
         """
         raise NotImplementedError(f"{type(self).__name__} has no prediction")
 
-    def predict_and_value(self, model, *, allow_unverified: bool = False) -> tuple:
+    def predict_and_value(self, model, *, unverified: str = "reject") -> tuple:
         """Return the prediction at ``model`` (or ``None``) and ``self(model)``.
 
         The default renders twice (:meth:`predict`, then the term itself); a term
@@ -247,8 +247,10 @@ class AbstractTerm(eqx.Module):
 
         Args:
             model: The model at one draw, every leaf an array.
-            allow_unverified: Pass the unchecked scoring keyword to a linearized
-                term when a stage will check its exact score.
+            unverified: The linear-range policy of a term with a trial status
+                word: ``"reject"`` scores a trial outside the range as negative
+                infinity, ``"allow"`` scores it anyway because a stage checks its
+                exact score. A term without a trial status word ignores it.
 
         Returns:
             ``(prediction, value)``; the prediction is ``None`` for a term without one.
@@ -257,8 +259,8 @@ class AbstractTerm(eqx.Module):
             prediction = self.predict(model)
         except NotImplementedError:
             prediction = None
-        if allow_unverified:
-            return prediction, self(model, allow_unverified=True)
+        if unverified == "allow":
+            return prediction, self(model, unverified="allow")
         return prediction, self(model)
 
     def merged(self, other) -> Self:
@@ -2239,14 +2241,14 @@ class Fit(eqx.Module):
         score, predictions = self._score_one(x, predictions=True)
         return score + volume, predictions
 
-    def _score_one(self, x, *, predictions=False, allow_unverified=False):
+    def _score_one(self, x, *, predictions=False, unverified="reject"):
         model, prior = self._walk(x)
         total = jnp.zeros(())
         aux = []
         for term in self.terms:
             kwargs = (
-                {"allow_unverified": True}
-                if allow_unverified and term.has_trial_status
+                {"unverified": "allow"}
+                if unverified == "allow" and term.has_trial_status
                 else {}
             )
             if predictions:

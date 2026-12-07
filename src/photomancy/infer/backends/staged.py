@@ -938,7 +938,7 @@ def _check_update(density, params, update, propose, loss, scale, trust):
         was or the radius has collapsed, the step statistics, the trust factor for
         the next proposal and the bitwise OR of the words of the refused trials.
     """
-    allow = density.allow_unverified
+    allow = density.unverified == "allow"
     update = jax.tree.map(lambda d: d * trust, update)
     if allow:
         evaluations = jax.new_ref(jnp.int32(0))
@@ -1506,7 +1506,7 @@ def _run_stages(
                     )
                 else:
                     raise TypeError("a solver that needs curvature takes a Fit density")
-            enforce_range = validity and not ld.allow_unverified
+            enforce_range = validity and ld.unverified == "reject"
             if enforce_range:
                 # Zoom may return an earlier safe point, and Newton may return a
                 # zero update. Keep the range failures seen inside their searches.
@@ -1637,7 +1637,7 @@ def _run_stages(
             stage_fit.check_stamps()
             stage_fit.check_exact()
             stage_density = _ValidityDensity(
-                stage_fit, stored=density.stored, allow_unverified=allow
+                stage_fit, stored=density.stored, unverified=stage.unverified
             )
             validity_names = (
                 ("rejected_trials", "exact_evaluations")
@@ -2102,10 +2102,11 @@ class _ValidityDensity(_RealLogProb):
     """A stage view of a Fit with a finite linear range.
 
     Attributes:
-        allow_unverified: Whether the stage verifies reductions with exact scores.
+        unverified: The stage's linear-range policy, ``"reject"`` or ``"allow"``
+            (the stage verifies reductions with exact scores).
     """
 
-    allow_unverified: bool = eqx.field(static=True, default=False)
+    unverified: str = eqx.field(static=True, default="reject")
 
     def _status(self, point):
         return self.fit.trial_status(self._coordinates(point)[0])
@@ -2117,10 +2118,10 @@ class _ValidityDensity(_RealLogProb):
     def _linear(self, point, predictions):
         x, volume = self._coordinates(point)
         value, aux = self.fit._score_one(
-            x, predictions=predictions, allow_unverified=self.allow_unverified
+            x, predictions=predictions, unverified=self.unverified
         )
         value = value + volume
-        if not self.allow_unverified:
+        if self.unverified == "reject":
             value = jnp.where(self._status(point) == 0, value, -jnp.inf)
         return value, aux
 

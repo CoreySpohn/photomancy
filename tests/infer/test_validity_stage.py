@@ -112,9 +112,9 @@ class _Tangent(AbstractTerm):
     def _score(self, prediction):
         return -0.5 * jnp.sum((prediction - self.data) ** 2 + np.log(2 * np.pi))
 
-    def __call__(self, model, *, allow_unverified=False):
+    def __call__(self, model, *, unverified="reject"):
         score = self._score(self.predict(model))
-        if allow_unverified:
+        if unverified == "allow":
             return score
         return jnp.where(self.trial_status(model) == 0, score, -jnp.inf)
 
@@ -670,7 +670,7 @@ class _FlaggedTangent(_Tangent):
     def exact_call(self, model):
         if model.exact:
             return super().exact_call(model)
-        return self(model, allow_unverified=True)
+        return self(model, unverified="allow")
 
 
 @fit_precision
@@ -798,7 +798,7 @@ class _QuadraticTerm(AbstractTerm):
     has_trial_status: ClassVar[bool] = True
     offset: float = eqx.field(static=True)
 
-    def __call__(self, model, *, allow_unverified=False):
+    def __call__(self, model, *, unverified="reject"):
         return self.offset - jnp.sum(model.x**2)
 
     def exact_call(self, model):
@@ -841,7 +841,7 @@ def test_status_words_of_several_terms_combine_by_bitwise_or():
         reads = ()
         has_trial_status: ClassVar[bool] = True
 
-        def __call__(self, model, *, allow_unverified=False):
+        def __call__(self, model, *, unverified="reject"):
             return jnp.asarray(0.0)
 
         def trial_status(self, model):
@@ -893,7 +893,7 @@ def test_an_accepted_zoom_step_survives_the_stopping_rule():
         reads = ()
         has_trial_status: ClassVar[bool] = True
 
-        def __call__(self, model, *, allow_unverified=False):
+        def __call__(self, model, *, unverified="reject"):
             return -linear_loss(model.x[0])
 
         def exact_call(self, model):
