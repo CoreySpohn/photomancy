@@ -404,9 +404,11 @@ bitwise identical.
 
 ## Fitting with a linearized forward model
 
-An `AbstractTerm` that scores a tangent approximation can implement
-{class}`~photomancy.infer.LinearizedTerm`. Set the static
-`has_validity = True` and implement `validity(model)` with JAX operations.
+An {class}`~photomancy.infer.AbstractTerm` that scores a tangent approximation
+overrides the linear-range hooks the base class declares: `validity`,
+`relinearize`, `check_stamps` and `exact_call`. Each has a default that makes
+an ordinary term exact. Set the static `has_validity = True` and implement
+`validity(model)` with JAX operations.
 For each exposure, subtract its stored expansion coefficients from the trial
 coefficients in physical units. Call `remainder.status(displacement, tolerance)`
 and combine the exposure words with bitwise OR. The fit combines the terms in

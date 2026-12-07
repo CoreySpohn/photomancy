@@ -409,7 +409,6 @@ PUBLIC_NAMES = (
     "LeafProposal",
     "LinearGaussian",
     "LinearizedEIG",
-    "LinearizedTerm",
     "MAPInfo",
     "MAPStage",
     "MCLMCInfo",

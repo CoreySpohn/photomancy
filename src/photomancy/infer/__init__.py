@@ -83,7 +83,6 @@ from photomancy.infer.proposals import (
 from photomancy.infer.run import run
 from photomancy.infer.terms import ForwardTerm
 from photomancy.infer.update import update
-from photomancy.infer.validity import LinearizedTerm
 from photomancy.infer.widths import (
     NotStationaryError,
     UnconvergedSolveError,
@@ -117,7 +116,6 @@ __all__ = [
     "LeafProposal",
     "LinearGaussian",
     "LinearizedEIG",
-    "LinearizedTerm",
     "MAPInfo",
     "MAPStage",
     "MCLMCInfo",
