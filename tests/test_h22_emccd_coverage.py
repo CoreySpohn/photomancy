@@ -14,8 +14,9 @@ from image_scene import (
     make_sampling,
     make_scene,
 )
-from optixstuff import EMCCDDetector
+from optixstuff import EMCCDDetector, ExposureData
 from optixstuff.exposure import FramePlan
+from optixstuff.grids import Image, Measure
 from priorities import Normal
 from scipy import stats
 from test_error_budget_registry import register
@@ -65,6 +66,32 @@ def _experiment():
     return fit, detector, rates, exposure.plan, snr
 
 
+def _fit_draws(fit, counts):
+    template = fit.terms[0]
+    detector = template.observatory.select(template.exposure.instrument).detector
+    image = Image(
+        counts, detector.grid, ("draw", "band"), Measure.integral(), detector.observable
+    )
+    term = ImageTerm(
+        ExposureData(image, template.exposure),
+        observatory=template.observatory,
+        sampling=template.sampling,
+    )
+    return fit.replace_term(0, term)
+
+
+@pytest.mark.float64_only(reason="binding EMCCD counts requires float64")
+def test_simulated_exposures_enforce_count_support():
+    """A simulated exposure with more counts than frames fails before fitting."""
+    fit, detector, rates, plan, _ = _experiment()
+    keys = jax.random.split(jax.random.key(0), 2)
+    counts = jax.vmap(lambda key: detector.draw(key, rates, plan))(keys)
+    bound = _fit_draws(fit, counts)
+    np.testing.assert_array_equal(bound.terms[0].observed_e, counts)
+    with pytest.raises(ValueError, match=r"n_frames|frame count|count"):
+        _fit_draws(fit, counts.at[1, 0, 0, 0].set(plan.n_frames + 1))
+
+
 @pytest.mark.slow(reason="fits 2000 independent EMCCD exposures")
 @pytest.mark.float64_only(reason="observed flux curvature requires float64")
 @vv.case("scene-fits", "code-verification", basis="monte-carlo")
@@ -88,9 +115,15 @@ def test_emccd_flux_coverage(record_property):
 
     fit, detector, rates, plan, snr = _experiment()
 
-    def one(key):
-        counts = detector.draw(key, rates, plan)
-        trial = eqx.tree_at(lambda f: f.terms[0].observed_e, fit, counts)
+    keys = jax.random.split(jax.random.key(0), _N_EXPOSURES)
+    draw = jax.jit(jax.vmap(lambda key: detector.draw(key, rates, plan)))
+    counts = jnp.concatenate(
+        [draw(keys[i : i + 25]) for i in range(0, _N_EXPOSURES, 25)]
+    )
+    fit = _fit_draws(fit, counts)
+
+    def one(observed):
+        trial = eqx.tree_at(lambda f: f.terms[0].observed_e, fit, observed)
 
         def log_posterior(flux):
             return trial.log_density({_FLUX: jnp.atleast_1d(flux)})
@@ -107,9 +140,9 @@ def test_emccd_flux_coverage(record_property):
         return jnp.stack((mode, sigma, score(mode) * sigma))
 
     batch = jax.jit(jax.vmap(one))
-    keys = jax.random.split(jax.random.key(0), _N_EXPOSURES)
+    frames = fit.terms[0].observed_e
     modes, sigmas, gradients = np.concatenate(
-        [np.asarray(batch(keys[i : i + 25])) for i in range(0, _N_EXPOSURES, 25)]
+        [np.asarray(batch(frames[i : i + 25])) for i in range(0, _N_EXPOSURES, 25)]
     ).T
     # Residual Newton displacement in units of each reported standard deviation.
     assert np.max(np.abs(gradients)) < 1e-6

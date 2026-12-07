@@ -782,6 +782,7 @@ class _ImageScore(eqx.Module):
         detector: The detector whose ``log_prob`` scores the frame.
         plan: The frame plan.
         static_beyond_speckle: Whether the beyond-speckle set is static.
+        bands: Commanded bands in the order recorded in the data.
         variance: Bound variance of each draw when supplied.
         observable: Quantity recorded in the measured image.
         variance_source: Detector model or delivered variance policy.
@@ -794,6 +795,7 @@ class _ImageScore(eqx.Module):
     detector: eqx.Module
     plan: eqx.Module
     static_beyond_speckle: bool = eqx.field(static=True)
+    bands: tuple = eqx.field(static=True)
 
     variance: jax.Array | None = None
     observable: str | None = eqx.field(static=True, default=None)
@@ -811,6 +813,8 @@ class _ImageScore(eqx.Module):
         Returns:
             The function outputs with any leading draw axes restored.
         """
+        if tuple(bands) != self.bands:
+            raise ValueError("rates bands must match the observed bands")
 
         def evaluate(frame, variance):
             observation = Observation(
@@ -821,7 +825,7 @@ class _ImageScore(eqx.Module):
                 self.observable or self.detector.observable,
                 self.variance_source,
                 self.built_at,
-                bands,
+                self.bands,
                 self.pedestal,
             )
             return function(observation)
@@ -912,7 +916,8 @@ class ImageTerm(_Sources, AbstractTerm):
     :class:`ObservationLayout` of the recorded event, and an event read by
     ``exposure_path`` must have it: another epoch, configuration, band tuple, plan
     presence, offset presence or leaf shape raises, while the values of ``time_d`` and
-    the roll stay free.
+    the roll stay free. An observed stage respects a selected detector declaring
+    ``twice_differentiable = False``.
 
     Attributes:
         forward_fields: Forward differentiation uses ``observatory``, ``exposure`` and
@@ -1175,7 +1180,16 @@ class ImageTerm(_Sources, AbstractTerm):
             static_beyond_speckle=self.static_beyond_speckle,
             **self._where(),
         )
-        return detector, rates, plan if self.bound_plan is None else self.bound_plan
+        if self.bound_plan is not None:
+            if not is_concrete(plan, self.bound_plan):
+                rates, plan = eqx.error_if(
+                    (rates, self.bound_plan),
+                    jnp.logical_not(eqx.tree_equal(plan, self.bound_plan)),
+                    "the exposure plan differs from the bound observation",
+                )
+            else:
+                plan = self.bound_plan
+        return detector, rates, plan
 
     def supported_mask(self, model) -> jax.Array:
         """Return the detector pixels the coronagraph data cover, shape ``(W, ny, nx)``.
@@ -1295,6 +1309,7 @@ class ImageTerm(_Sources, AbstractTerm):
             detector,
             plan,
             self.static_beyond_speckle,
+            self.bound_bands if self.bound_bands is not None else tuple(rates.bands),
             self.variance,
             self.observable,
             self.variance_source,
@@ -1361,8 +1376,11 @@ class ImageTerm(_Sources, AbstractTerm):
             mean, variance = mean.astype(dtype), variance.astype(dtype)
             delta = jnp.where(self.mask, observation.observed, 0) - mean
             if not detector.pixels_independent:
+                status = raw_rates.status | detector.status(observation, raw_rates)
                 return jnp.where(
-                    self.mask, detector.whiten(observation, delta, rates), jnp.nan
+                    self.mask & (status == 0),
+                    detector.whiten(observation, delta, rates),
+                    jnp.nan,
                 )
             defined = ~bad & jnp.isfinite(delta) & jnp.isfinite(variance)
             try:
@@ -1391,6 +1409,21 @@ class ImageTerm(_Sources, AbstractTerm):
             lambda term: term.observed_e, self, _as_wide(self.observed_e)
         )
         return wide.residual(model)
+
+    def observed_unavailable(self, model):
+        """Include the selected detector in the observed-stage capability check.
+
+        Args:
+            model: Reference model containing any hardware held by path.
+
+        Returns:
+            A reason for refusal, or None for a twice-differentiable score.
+        """
+        observatory, exposure, _ = self._hardware(model)
+        detector = observatory.select(exposure.instrument).detector
+        if not getattr(detector, "twice_differentiable", True):
+            return f"{type(detector).__name__} has no second derivative"
+        return super().observed_unavailable(model)
 
     def information_unavailable(self, model, free_paths):
         """Explain why expected information is unavailable for the free paths.
@@ -1444,22 +1477,25 @@ class ImageTerm(_Sources, AbstractTerm):
 
         _, push, (rates, score) = jax.linearize(render, point, has_aux=True)
         pull = jax.linear_transpose(push, point)
-        operators = score.map_observations(
-            lambda obs: score.detector.information(obs, rates), rates.bands
-        )
+
+        def local_information(observation):
+            operator = score.detector.information(observation, rates)
+            status = rates.status | score.detector.status(observation, rates)
+            return operator, status | getattr(operator, "status", 0)
+
+        operators, statuses = score.map_observations(local_information, rates.bands)
         batch_ndim = self.observed_e.ndim - 3
 
         def action(tangent):
             direction = push(tangent)
 
-            def product(operator):
+            def product(operator, status):
                 value = operator.product(direction)[0]
-                status = getattr(operator, "status", 0)
                 return jnp.where(status == 0, value, jnp.nan)
 
             for _ in range(batch_ndim):
                 product = jax.vmap(product)
-            result = product(operators)
+            result = product(operators, statuses)
             return pull(
                 result.sum(axis=tuple(range(batch_ndim))).astype(direction.dtype)
             )[0]

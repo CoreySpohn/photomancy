@@ -65,6 +65,7 @@ from jax.flatten_util import ravel_pytree
 from photomancy.infer._precision import _as_wide
 from photomancy.infer._scale import _diagonal, _scale_of
 from photomancy.infer.fit import (
+    AbstractTerm,
     Fit,
     _admit_information,
     _mapped,
@@ -497,7 +498,7 @@ class _Problem:
             fit, x, of, conditional_on, prior
         )
         x = jax.tree.map(_as_wide, x)
-        fit._require_float64_forward("widths", x)
+        model = fit._require_float64_forward("widths", x)
         self.fit, self.x, self.prior, self.curvature = fit, x, prior, curvature
         self.interest, self.nuisance, self.condition = interest, nuisance, condition
         self.prior_on = prior_on
@@ -514,6 +515,14 @@ class _Problem:
             self.has_information = False
         else:
             self.has_information = True
+        # A root-backed product pushes a root-sized tangent before pulling it
+        # back. A term with its own product need never construct a root.
+        self.root_bytes = sum(
+            eqx.filter_eval_shape(term.fisher_root, model).size * 8
+            for term in fit.terms
+            if self.has_information
+            and type(term).information_action is AbstractTerm.information_action
+        )
 
     def with_prior(self, prior):
         """The same request under another prior policy.
@@ -622,10 +631,16 @@ def _choose(method, problem, n_rhs, batch_size, max_bytes):
     n = problem.n
 
     def dense():
-        _admit_information(n, n * 8, 2 * n * n * 8, batch_size, max_bytes)
+        root = problem.root_bytes if problem.curvature == "fisher" else 0
+        _admit_information(n, n * 8 + root, 2 * n * n * 8 + root, batch_size, max_bytes)
 
     def cg():
-        _admit_information(n_rhs, 6 * n * 8, n_rhs * n * 8, batch_size, max_bytes)
+        # Observed CG also uses an expected product to build its diagonal scale.
+        root = problem.root_bytes
+        batched_root = root if problem.curvature == "fisher" else 0
+        _admit_information(
+            n_rhs, 6 * n * 8 + batched_root, n_rhs * n * 8 + root, batch_size, max_bytes
+        )
 
     if method == "dense":
         dense()

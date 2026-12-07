@@ -19,6 +19,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from hwoutils.blocks import Tie
+from hwoutils.memory import MemoryLimit
 from hwoutils.testing import ulps
 from jax.flatten_util import ravel_pytree
 from priorities import HalfNormal, LogUniform, Normal, Uniform
@@ -454,3 +455,23 @@ def test_a_bounded_law_is_measured_in_its_unconstrained_coordinates(entry, law, 
         point = {"a": jnp.asarray(theta[0]), "n": jnp.asarray(theta[1:])}
         alone = widths(fit, point, of="a", prior="none")
         _close(alone.sigma, [sigma * np.sqrt(np.linalg.inv(_M.T @ _M)[0, 0])], 256)
+
+
+@pytest.mark.parametrize("method", ["dense", "cg", "auto"])
+def test_width_budget_includes_long_root_work_vectors(method):
+    """One 128-pixel root tangent exceeds the budget for a one-parameter solve."""
+    pixels = 128
+    term = ForwardTerm(
+        _Forward(jnp.arange(pixels), jnp.zeros((pixels, 2))),
+        gaussian_loglike(jnp.zeros(pixels), jnp.ones(pixels)),
+    )
+    fit = Fit(_Toy(jnp.array(0.0), jnp.ones(2)), {"a": Normal(0.0, 1.0)}, (term,))
+    with pytest.raises(MemoryLimit, match="max_bytes"):
+        widths(
+            fit,
+            {"a": jnp.array(0.0)},
+            of="a",
+            method=method,
+            curvature="fisher",
+            max_bytes=pixels * 8 - 1,
+        )

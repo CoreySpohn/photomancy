@@ -360,7 +360,17 @@ class MAPStage(eqx.Module):
                 "an observed stage needs a solver accepting curvature products"
             )
         if isinstance(self.fit, Fit):
-            self.fit.check_stage(kind, self.name)
+            self._check_fit(self.fit)
+
+    def _check_fit(self, fit):
+        update = None if self.solver is None else self.solver.update
+        fit.check_stage(
+            self.kind or "fisher",
+            self.name,
+            needs_root=getattr(update, "needs_curvature", False)
+            and not getattr(update, "takes_product", False),
+            curvature=getattr(update, "curvature", "expected"),
+        )
 
     def __check_init__(self):
         """Validate the step count and the group names."""
@@ -968,7 +978,7 @@ def map_fit(
         elif not prepared:
             known_density = logdensity
         if isinstance(known_density, _RealLogProb):
-            known_density.fit.check_stage(stage.kind or "fisher", stage.name)
+            stage._check_fit(known_density.fit)
     solver_names = tuple(
         dict.fromkeys(
             name
@@ -1323,7 +1333,7 @@ def map_fit(
         elif not prepared:
             density = logdensity
         if prepared and isinstance(density, _RealLogProb):
-            density.fit.check_stage(stage.kind or "fisher", stage.name)
+            stage._check_fit(density.fit)
         if stage.transforms is not None:
             table = stage.transforms
             states = init_states(table, dyn)

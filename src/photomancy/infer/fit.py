@@ -372,6 +372,19 @@ class AbstractTerm(eqx.Module):
         """
         return _held_observers(self, model)
 
+    def observed_unavailable(self, model):
+        """Explain a missing observed Hessian at the selected model.
+
+        Args:
+            model: Reference model of the fit.
+
+        Returns:
+            A reason for refusal, or None for a twice-differentiable score.
+        """
+        return (
+            None if self.twice_differentiable else "the score has no second derivative"
+        )
+
     def information_unavailable(self, model, free_paths):
         """Check whether this likelihood has expected information.
 
@@ -1664,12 +1677,35 @@ class Fit(eqx.Module):
 
     # ----- curvature -------------------------------------------------------------
 
-    def check_stage(self, kind, name="") -> None:
+    def _solver_capability(self, term, curvature, needs_root):
+        """Trace the factor or weighted product requested by a nondefault solver."""
+        weighting = "IRLS" if curvature == "irls" else curvature
+        capability = f"{weighting} curvature {'root' if needs_root else 'product'}"
+
+        def apply(point):
+            action = term.information_action(self.model_at, point, curvature)
+            return action(point)
+
+        try:
+            if needs_root:
+                kwargs = {} if curvature == "expected" else {"curvature": curvature}
+                eqx.filter_eval_shape(term.fisher_root, self.model, **kwargs)
+            else:
+                jax.eval_shape(apply, self._schema)
+        except (NotImplementedError, TypeError) as err:
+            return capability, str(err)
+        return capability, None
+
+    def check_stage(
+        self, kind, name="", *, needs_root=False, curvature="expected"
+    ) -> None:
         """Check a bound stage before tracing the objective.
 
         Args:
             kind: Fisher, observed, or first-order stage kind.
             name: Optional stage name for diagnostics.
+            needs_root: Whether the solver requires a differentiable factor.
+            curvature: Weighting requested by a Fisher or legacy IRLS solver.
 
         Raises:
             ValueError: Unknown stage kind.
@@ -1690,8 +1726,12 @@ class Fit(eqx.Module):
             if kind == "fisher":
                 reason = term.information_unavailable(self.model, paths)
                 capability = "expected information"
-            elif not term.twice_differentiable:
-                reason = "the score has no second derivative"
+                if reason is None and (needs_root or curvature != "expected"):
+                    capability, reason = self._solver_capability(
+                        term, curvature, needs_root
+                    )
+            else:
+                reason = term.observed_unavailable(self.model)
                 capability = "twice-differentiable log_prob"
             if reason is not None:
                 raise NotImplementedError(
