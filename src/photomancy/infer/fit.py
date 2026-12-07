@@ -416,11 +416,13 @@ class AbstractTerm(eqx.Module):
         """
         return _held_observers(self, model)
 
-    def observed_unavailable(self, model):
+    def observed_unavailable(self, model, free_paths=()):
         """Explain a missing observed Hessian at the selected model.
 
         Args:
             model: Reference model of the fit.
+            free_paths: Canonical paths written by the fit; a term that reads
+                hardware from the model ignores a reference leaf one of them replaces.
 
         Returns:
             A reason for refusal, or None for a twice-differentiable score.
@@ -1795,6 +1797,12 @@ class Fit(eqx.Module):
                 jax.eval_shape(apply, self._schema)
         except (NotImplementedError, TypeError) as err:
             return capability, str(err)
+        except ValueError:
+            # The product traces every entry, held ones included. A derivative
+            # the fitted entries never need is decided by the run, not here.
+            if needs_root:
+                raise
+            return capability, None
         return capability, None
 
     def check_stage(
@@ -1832,7 +1840,7 @@ class Fit(eqx.Module):
                         term, curvature, needs_root
                     )
             else:
-                reason = term.observed_unavailable(self.model)
+                reason = term.observed_unavailable(self.model, paths)
                 capability = "twice-differentiable log_prob"
             if reason is not None:
                 raise NotImplementedError(

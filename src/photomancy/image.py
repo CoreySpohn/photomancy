@@ -893,6 +893,36 @@ class ImageModel(eqx.Module):
             )
 
 
+def _plans_differ(recorded, trial):
+    """Whether two integration plans differ in structure, shape or value.
+
+    Dtype is not compared: equal values at another width are the same plan.
+
+    Args:
+        recorded: The plan recorded at binding.
+        trial: The plan of the exposure being scored.
+
+    Returns:
+        A Python bool when both plans are concrete, else a traced boolean scalar.
+    """
+    recorded_leaves, recorded_def = jax.tree.flatten(recorded)
+    trial_leaves, trial_def = jax.tree.flatten(trial)
+    if recorded_def != trial_def or any(
+        np.shape(a) != np.shape(b)
+        for a, b in zip(recorded_leaves, trial_leaves, strict=True)
+    ):
+        return True
+    if is_concrete(recorded, trial):
+        return any(
+            bool(np.any(np.asarray(a) != np.asarray(b)))
+            for a, b in zip(recorded_leaves, trial_leaves, strict=True)
+        )
+    differ = jnp.zeros((), bool)
+    for a, b in zip(recorded_leaves, trial_leaves, strict=True):
+        differ = differ | jnp.any(jnp.asarray(a) != jnp.asarray(b))
+    return differ
+
+
 class ImageTerm(_Sources, AbstractTerm):
     """Joint log likelihood of detector observations under the expected rates.
 
@@ -1168,7 +1198,7 @@ class ImageTerm(_Sources, AbstractTerm):
         if self.bound_bands is not None and self.bound_bands != tuple(exposure.bands):
             raise ValueError("the exposure bands differ from the bound observation")
         if self.bound_plan is not None and is_concrete(self.bound_plan, exposure.plan):
-            if not eqx.tree_equal(self.bound_plan, exposure.plan):
+            if _plans_differ(self.bound_plan, exposure.plan):
                 raise ValueError("the exposure plan differs from the bound observation")
         return observatory, exposure, sampling
 
@@ -1181,14 +1211,12 @@ class ImageTerm(_Sources, AbstractTerm):
             **self._where(),
         )
         if self.bound_plan is not None:
-            if not is_concrete(plan, self.bound_plan):
-                rates, plan = eqx.error_if(
-                    (rates, self.bound_plan),
-                    jnp.logical_not(eqx.tree_equal(plan, self.bound_plan)),
-                    "the exposure plan differs from the bound observation",
-                )
-            else:
-                plan = self.bound_plan
+            rates = eqx.error_if(
+                rates,
+                _plans_differ(plan, self.bound_plan),
+                "the exposure plan differs from the bound observation",
+            )
+            plan = self.bound_plan
         return detector, rates, plan
 
     def supported_mask(self, model) -> jax.Array:
@@ -1410,20 +1438,32 @@ class ImageTerm(_Sources, AbstractTerm):
         )
         return wide.residual(model)
 
-    def observed_unavailable(self, model):
+    def observed_unavailable(self, model, free_paths=()):
         """Include the selected detector in the observed-stage capability check.
 
         Args:
             model: Reference model containing any hardware held by path.
+            free_paths: Model paths varied by the fit. A path that replaces the
+                selected detector leaves its smoothness to the run.
 
         Returns:
             A reason for refusal, or None for a twice-differentiable score.
         """
         observatory, exposure, _ = self._hardware(model)
-        detector = observatory.select(exposure.instrument).detector
-        if not getattr(detector, "twice_differentiable", True):
-            return f"{type(detector).__name__} has no second derivative"
-        return super().observed_unavailable(model)
+        selected = observatory.select(exposure.instrument)
+        replaced = False
+        if self.observatory_path is not None:
+            owner = canonical_path(
+                model, join(self.observatory_path, selected.owner_path("detector"))
+            )
+            replaced = any(
+                paths_overlap(owner, canonical_path(model, path)) for path in free_paths
+            )
+        if not replaced and not getattr(
+            selected.detector, "twice_differentiable", True
+        ):
+            return f"{type(selected.detector).__name__} has no second derivative"
+        return super().observed_unavailable(model, free_paths)
 
     def information_unavailable(self, model, free_paths):
         """Explain why expected information is unavailable for the free paths.
