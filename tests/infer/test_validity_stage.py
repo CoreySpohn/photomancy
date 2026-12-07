@@ -196,7 +196,10 @@ def test_rejects_total_displacement_and_reaches_mode(rebuilt_run):
     trace = rebuilt_run.stages[0]
     positions = np.asarray(trace.metrics["position"])
     np.testing.assert_array_max_ulp(positions[:3], [0.0, 0.6 * RADIUS, 0.9 * RADIUS])
-    np.testing.assert_array_equal(trace.metrics["rejected_trials"][:2], [0, 1])
+    # The radius persists: step 2 is rejected once, so step 3 starts from half of
+    # the capped proposal and needs two halvings to reach 0.975 R, not three.
+    np.testing.assert_array_equal(trace.metrics["rejected_trials"][:3], [0, 1, 2])
+    np.testing.assert_array_max_ulp(positions[3], 0.975 * RADIUS)
     assert positions[3] > positions[2]
     assert trace.converged and 0 < trace.relinearizations <= 3
     # The unit prior alone supplies unit curvature at the planted mode.
@@ -238,7 +241,8 @@ def test_boundary_without_rebuild(required):
     else:
         trace = _run(fit, stage).stages[0]
     assert trace.status == "stalled_at_boundary"
-    assert trace.relinearizations == 0 and trace.metrics["rejected_trials"][-1] == 8
+    # The radius shrinks at every rejection until it leaves no useful step.
+    assert trace.relinearizations == 0 and trace.metrics["rejected_trials"][-1] > 0
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")

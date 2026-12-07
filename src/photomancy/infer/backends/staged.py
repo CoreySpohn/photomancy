@@ -874,9 +874,24 @@ def _step_rose(state, loss):
     return rose & (part.info.num_linesearch_steps > 0)
 
 
-def _check_update(density, params, update, propose, loss, scale):
-    """Halve a proposed update until its range or its exact reduction admits it."""
+_GROW_RATIO = 0.75  # tol: algorithm, reduction ratio that earns a larger next step
+
+
+def _check_update(density, params, update, propose, loss, scale, trust):
+    """Scale a proposed update by the trust factor, then halve it until it is admitted.
+
+    The trust factor persists between steps: a rejection of ``n`` halvings leaves
+    ``trust * 2**-n`` for the next proposal, and a step admitted whole (with a
+    ratio of actual to predicted reduction above ``_GROW_RATIO`` when exact scores
+    are checked) doubles it, up to one.
+
+    Returns:
+        ``(delta, boundary, record, trust)``: the admitted update, whether none
+        was or the radius has collapsed, the step statistics and the trust factor
+        for the next proposal.
+    """
     allow = density.allow_unverified
+    update = jax.tree.map(lambda d: d * trust, update)
     if allow:
         evaluations = jax.new_ref(jnp.int32(0))
 
@@ -894,29 +909,40 @@ def _check_update(density, params, update, propose, loss, scale):
             # A predicted gain at the roundoff of the objective has no ratio: the
             # proposal is admitted unless the exact score gets worse.
             floor = roundoff(jnp.abs(loss / scale), n_ops=2)
-            return jnp.isfinite(actual) & jnp.where(
-                predicted > floor,
+            positive = predicted > floor
+            admitted = jnp.isfinite(actual) & jnp.where(
+                positive,
                 actual > _MIN_REDUCTION_RATIO * predicted,
                 actual > -floor,
             )
-        return density._status(trial) == 0
+            good = admitted & jnp.where(
+                positive, actual > _GROW_RATIO * predicted, True
+            )
+            return admitted, good
+        admitted = density._status(trial) == 0
+        return admitted, admitted
 
     def retry(state):
-        delta, count, _ = state
+        delta, count, _, _ = state
         delta = jax.tree.map(lambda d: d * 0.5, delta)
-        return delta, count + 1, check(delta)
+        return (delta, count + 1, *check(delta))
 
-    accepted = check(update)
-    delta, count, accepted = jax.lax.while_loop(
+    delta, count, accepted, good = jax.lax.while_loop(
         lambda state: ~state[2] & (state[1] < _MAX_HALVINGS),
         retry,
-        (update, jnp.int32(0), accepted),
+        (update, jnp.int32(0), *check(update)),
+    )
+    trust = jnp.where(
+        count > 0,
+        trust * 0.5 ** count.astype(trust.dtype),
+        jnp.where(good, jnp.minimum(1.0, 2 * trust), trust),
     )
     record = {"rejected_trials": count}
     if allow:
         # One exact score at the iterate and one for each candidate evaluated.
         record["exact_evaluations"] = evaluations[...]
-    return delta, ~accepted, record
+    # A radius that has collapsed below the halving budget leaves no useful step.
+    return delta, ~accepted | (trust < 0.5**_MAX_HALVINGS), record, trust
 
 
 def map_fit(
@@ -1236,16 +1262,18 @@ def _run_stages(
 
             record = {"loss": loss}
             if isinstance(ld, _ValidityDensity):
-                updates, boundary, stats = _check_update(
+                flag, trust = pending
+                updates, boundary, stats, trust = _check_update(
                     ld,
                     rebuild(arrays),
                     dict(group_updates()),
                     lambda d: rebuild(apply(d.items())),
                     loss,
                     scale,
+                    trust,
                 )
                 record.update(stats)
-                boundary |= pending
+                boundary |= flag
                 new_arrays = jax.lax.cond(
                     boundary, lambda: arrays, lambda: apply(updates.items())
                 )
@@ -1279,7 +1307,9 @@ def _run_stages(
                 bufs,
                 count + 1,
                 aux if reported_aux else None,
-                (moved, boundary) if isinstance(ld, _ValidityDensity) else moved,
+                (moved, (boundary, trust))
+                if isinstance(ld, _ValidityDensity)
+                else moved,
             )
 
         steps[key] = step
@@ -1423,11 +1453,12 @@ def _run_stages(
                 def proposal(delta):
                     return rebuild(with_free(optax.apply_updates(fit, delta)))
 
-                update, boundary, stats = _check_update(
-                    ld, rebuild(arrays), update, proposal, loss, scale
+                flag, trust = pending
+                update, boundary, stats, trust = _check_update(
+                    ld, rebuild(arrays), update, proposal, loss, scale, trust
                 )
                 record.update(stats)
-                boundary |= pending
+                boundary |= flag
                 update = jax.tree.map(lambda d: jnp.where(boundary, 0, d), update)
                 if enforce_range:
                     zoom = _zoom_state(state)
@@ -1478,7 +1509,7 @@ def _run_stages(
                 bufs,
                 next_count,
                 aux if reported_aux else None,
-                (moved, boundary) if validity else moved,
+                (moved, (boundary, trust)) if validity else moved,
             )
 
         steps[key] = step
@@ -1567,7 +1598,11 @@ def _run_stages(
         relinearizations, segment_start = 0, 0
         rebuilt_at = None
         at_boundary = False
-        boundary = jnp.asarray(False) if validity else None
+
+        def reset(validity=validity):
+            return (jnp.asarray(False), jnp.asarray(1.0)) if validity else None
+
+        boundary = reset()
         search_stalled = False
         n_run, moved = 0, None
         for j in range(stage.n_steps):
@@ -1626,7 +1661,7 @@ def _run_stages(
                 or (stopping is not None and n_run % stopping.check_every == 0)
                 or (validity and stopping is None and n_run % STOP_CHECK_EVERY == 0)
             )
-            if validity and checkpoint and bool(boundary):
+            if validity and checkpoint and bool(boundary[0]):
                 at_boundary = True
                 if relinearizations >= stage.max_relinearizations:
                     break
@@ -1652,7 +1687,7 @@ def _run_stages(
                 if n_run == stage.n_steps:
                     break
                 at_boundary = False
-                boundary = jnp.asarray(False)
+                boundary = reset()
                 best, bad, checked = np.inf, 0, n_run
                 continue
             if stopping is not None and checkpoint:
