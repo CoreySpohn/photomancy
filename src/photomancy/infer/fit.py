@@ -76,6 +76,11 @@ from photomancy.infer._batch import map_batch
 from photomancy.infer._curvature import check_curvature
 from photomancy.infer._precision import _as_wide
 
+# The linear-range bit of the shared trial status word (optixstuff.status), kept
+# here because the inference package imports no optics library. A staged fit
+# rebuilds a term only on a word carrying this bit alone.
+OUT_OF_LINEAR_RANGE = 1 << 3
+
 __all__ = [
     "AbstractLinearGaussianTerm",
     "AbstractProposingTerm",

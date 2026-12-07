@@ -37,7 +37,7 @@ from hwoutils.precision import require_float64
 from photomancy.infer._scale import _map_scale
 from photomancy.infer.backends.base import AbstractBackend, BackendDraws
 from photomancy.infer.backends.newton import newton_cg
-from photomancy.infer.fit import Fit
+from photomancy.infer.fit import OUT_OF_LINEAR_RANGE, Fit
 from photomancy.infer.posterior import Posterior
 from photomancy.infer.widths import MAX_DECREMENT
 
@@ -326,7 +326,9 @@ class MAPStage(eqx.Module):
             ``exact_call``.
         max_relinearizations: Maximum number of host rebuilds during the stage,
             at the range boundary and at a stationary point of the linear model
-            that fails the exact gradient gate.
+            that fails the exact gradient gate. A boundary rebuilds only when the
+            refused trials carried pure ``OUT_OF_LINEAR_RANGE`` words; any other
+            bit fails the stage.
     """
 
     n_steps: int = eqx.field(static=True)
@@ -461,8 +463,11 @@ class StageTrace(eqx.Module):
       without reads its trace once at the end. The parameters returned are the last
       iterate, which can be non-finite then. It is also the status when the loss at
       the returned point (``final_loss``) is non-finite, which the trace alone cannot
-      show because it holds the loss before each step, and when the exact log
-      density or its gradient is non-finite at the convergence check.
+      show because it holds the loss before each step, when the exact log
+      density or its gradient is non-finite at the convergence check, and when
+      a trial refused at the range boundary carried a status bit other than
+      ``OUT_OF_LINEAR_RANGE`` (a NaN field sets ``NONFINITE``), which a rebuild
+      cannot recover.
 
     Attributes:
         name: The stage name.
@@ -695,7 +700,8 @@ def _refusal(index, stage, trace):
     label = f"stage {index} ({stage.name!r})" if stage.name else f"stage {index}"
     if trace.status == "failed":
         return (
-            f"{label} met a non-finite loss or exact gradient (status 'failed'; "
+            f"{label} met a non-finite loss or exact gradient, or a trial word with "
+            f"a bit other than the linear range (status 'failed'; "
             f"{numbers}). The point is not usable and is refused whatever "
             "require_converged says: lower the step size or the learning rate, or "
             "rescale the coordinates."
@@ -923,10 +929,14 @@ def _check_update(density, params, update, propose, loss, scale, trust):
     ratio of actual to predicted reduction above ``_GROW_RATIO`` when exact scores
     are checked) doubles it, up to one.
 
+    A trial whose word carries any bit but ``OUT_OF_LINEAR_RANGE`` is refused in
+    either mode, and its word is kept: a stage that meets the boundary rebuilds
+    only when the words that blocked it are pure range words.
+
     Returns:
-        ``(delta, boundary, record, trust)``: the admitted update, whether none
-        was or the radius has collapsed, the step statistics and the trust factor
-        for the next proposal.
+        ``(delta, boundary, record, trust, word)``: the admitted update, whether none
+        was or the radius has collapsed, the step statistics, the trust factor for
+        the next proposal and the bitwise OR of the words of the refused trials.
     """
     allow = density.allow_unverified
     update = jax.tree.map(lambda d: d * trust, update)
@@ -941,31 +951,40 @@ def _check_update(density, params, update, propose, loss, scale, trust):
 
     def check(delta):
         trial = propose(delta)
+        word = density._status(trial)
         if allow:
+            # The exact score replaces the range bits, not the other bits.
+            word = word & ~OUT_OF_LINEAR_RANGE
             predicted = loss / scale + density(trial)
             actual = exact(trial) - exact_base
             # A predicted gain at the roundoff of the objective has no ratio: the
             # proposal is admitted unless the exact score gets worse.
             floor = roundoff(jnp.abs(loss / scale), n_ops=2)
             positive = predicted > floor
-            admitted = jnp.isfinite(actual) & jnp.where(
-                positive,
-                actual > _MIN_REDUCTION_RATIO * predicted,
-                (predicted >= -floor) & (actual >= -floor),
+            admitted = (
+                (word == 0)
+                & jnp.isfinite(actual)
+                & jnp.where(
+                    positive,
+                    actual > _MIN_REDUCTION_RATIO * predicted,
+                    (predicted >= -floor) & (actual >= -floor),
+                )
             )
             good = admitted & jnp.where(
                 positive, actual > _GROW_RATIO * predicted, True
             )
-            return admitted, good
-        admitted = density._status(trial) == 0
-        return admitted, admitted
+        else:
+            admitted = word == 0
+            good = admitted
+        return admitted, good, jnp.where(admitted, 0, word)
 
     def retry(state):
-        delta, count, _, _ = state
+        delta, count, _, _, refused = state
         delta = jax.tree.map(lambda d: d * 0.5, delta)
-        return (delta, count + 1, *check(delta))
+        admitted, good, word = check(delta)
+        return delta, count + 1, admitted, good, refused | word
 
-    delta, count, accepted, good = jax.lax.while_loop(
+    delta, count, accepted, good, refused = jax.lax.while_loop(
         lambda state: ~state[2] & (state[1] < _MAX_HALVINGS),
         retry,
         (update, jnp.int32(0), *check(update)),
@@ -980,7 +999,8 @@ def _check_update(density, params, update, propose, loss, scale, trust):
         # One exact score at the iterate and one for each candidate evaluated.
         record["exact_evaluations"] = evaluations[...]
     # A radius that has collapsed below the halving budget leaves no useful step.
-    return delta, ~accepted | (trust < 0.5**_MAX_HALVINGS), record, trust
+    boundary = ~accepted | (trust < 0.5**_MAX_HALVINGS)
+    return delta, boundary, record, trust, refused
 
 
 def map_fit(
@@ -1320,8 +1340,8 @@ def _run_stages(
 
             record = {"loss": loss}
             if isinstance(ld, _ValidityDensity):
-                flag, trust = pending
-                updates, boundary, stats, trust = _check_update(
+                flag, trust, refused = pending
+                updates, boundary, stats, trust, word = _check_update(
                     ld,
                     rebuild(arrays),
                     dict(group_updates()),
@@ -1332,6 +1352,7 @@ def _run_stages(
                 )
                 record.update(stats)
                 boundary |= flag
+                refused |= word
                 new_arrays = jax.lax.cond(
                     boundary, lambda: arrays, lambda: apply(updates.items())
                 )
@@ -1365,7 +1386,7 @@ def _run_stages(
                 bufs,
                 count + 1,
                 aux if reported_aux else None,
-                (moved, (boundary, trust))
+                (moved, (boundary, trust, refused))
                 if isinstance(ld, _ValidityDensity)
                 else moved,
             )
@@ -1489,11 +1510,11 @@ def _run_stages(
             if enforce_range:
                 # Zoom may return an earlier safe point, and Newton may return a
                 # zero update. Keep the range failures seen inside their searches.
-                outside = jax.new_ref(jnp.asarray(False))
+                outside = jax.new_ref(jnp.int32(0))
 
             def value_fn(f):
                 if enforce_range:
-                    outside[...] |= ld._status(rebuild(with_free(f))) != 0
+                    outside[...] |= ld._status(rebuild(with_free(f)))
                 return objective(f)[0]
 
             update, state = solver.update(
@@ -1511,12 +1532,13 @@ def _run_stages(
                 def proposal(delta):
                     return rebuild(with_free(optax.apply_updates(fit, delta)))
 
-                flag, trust = pending
-                update, boundary, stats, trust = _check_update(
+                flag, trust, refused = pending
+                update, boundary, stats, trust, word = _check_update(
                     ld, rebuild(arrays), update, proposal, loss, scale, trust
                 )
                 record.update(stats)
                 boundary |= flag
+                refused |= word
                 update = jax.tree.map(lambda d: jnp.where(boundary, 0, d), update)
                 if enforce_range:
                     zoom = _zoom_state(state)
@@ -1529,9 +1551,11 @@ def _run_stages(
                                 [jnp.all(d == 0) for d in jax.tree.leaves(update)]
                             )
                         )
-                    boundary |= stalled & (
-                        outside[...] | (stats["rejected_trials"] > 0)
+                    searched = stalled & (
+                        (outside[...] != 0) | (stats["rejected_trials"] > 0)
                     )
+                    boundary |= searched
+                    refused |= jnp.where(searched, outside[...], 0)
             new_arrays = with_free(optax.apply_updates(fit, update))
             if grad_scale is not None:
                 record["grad_norm"] = _scaled_norm(grads, grad_scale, jnp.multiply)
@@ -1566,7 +1590,7 @@ def _run_stages(
                 bufs,
                 next_count,
                 aux if reported_aux else None,
-                (moved, (boundary, trust)) if validity else moved,
+                (moved, (boundary, trust, refused)) if validity else moved,
             )
 
         steps[key] = step
@@ -1664,7 +1688,9 @@ def _run_stages(
         at_boundary = False
 
         def reset(validity=validity):
-            return (jnp.asarray(False), jnp.asarray(1.0)) if validity else None
+            if not validity:
+                return None
+            return jnp.asarray(False), jnp.asarray(1.0), jnp.int32(0)
 
         boundary = reset()
         search_stalled = False
@@ -1736,10 +1762,14 @@ def _run_stages(
                 )
                 if validity and checkpoint and bool(boundary[0]):
                     # The stage leaves the compiled loop and rebuilds below. A range
-                    # exit is an infinite loss; a NaN is a failure.
+                    # exit is an infinite loss; a NaN is a failure, and so is a
+                    # refused trial with any bit but the range bit, which a
+                    # rebuild cannot recover.
                     at_boundary = True
                     window = np.asarray(bufs["loss"])[offset + checked : offset + n_run]
-                    if np.any(np.isnan(window)):
+                    if np.any(np.isnan(window)) or (
+                        int(boundary[2]) & ~OUT_OF_LINEAR_RANGE
+                    ):
                         failed = True
                     break
                 if stopping is not None and checkpoint:
@@ -1815,7 +1845,7 @@ def _run_stages(
                 # infinite objective is the range sentinel at this return, not a
                 # numerical failure.
                 if int(stage_density._status(rebuild(dyn))) != 0:
-                    failed = np.any(np.isnan(host["loss"]))
+                    failed = failed_in_steps or bool(np.any(np.isnan(host["loss"])))
             if failed:
                 status = "failed"
             elif at_boundary:

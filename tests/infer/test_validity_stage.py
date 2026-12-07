@@ -16,7 +16,12 @@ from hwoutils.provenance import (
     check_stamp_words,
     stamp_words,
 )
-from optixstuff import OUT_OF_CALIBRATION_DOMAIN, OUT_OF_LINEAR_RANGE, LinearRemainder
+from optixstuff import (
+    NONFINITE,
+    OUT_OF_CALIBRATION_DOMAIN,
+    OUT_OF_LINEAR_RANGE,
+    LinearRemainder,
+)
 from priorities import Normal, Uniform
 
 from photomancy.infer import (
@@ -94,9 +99,12 @@ class _Tangent(AbstractTerm):
     tolerance: float = eqx.field(
         static=True, default=float(RADIUS**2 * np.exp(RADIUS) / 2)
     )
+    # The word a trial beyond the radius sets: NONFINITE models a NaN field there.
+    word: int = eqx.field(static=True, default=OUT_OF_LINEAR_RANGE)
 
     def validity(self, model):
-        return self.remainder.status(model.x - self.x0, self.tolerance)
+        status = self.remainder.status(model.x - self.x0, self.tolerance)
+        return jnp.where(status == 0, status, jnp.int32(self.word))
 
     def predict(self, model):
         return self.y0 + self.jacobian @ (model.x - self.x0)
@@ -138,7 +146,7 @@ class _Tangent(AbstractTerm):
         return self.predict(model)
 
 
-def _fit(distance=3 * RADIUS, *, hook=True, stale=False):
+def _fit(distance=3 * RADIUS, *, hook=True, stale=False, word=OUT_OF_LINEAR_RANGE):
     model = _Model(jnp.zeros(3))
     forward = _Forward(jnp.tile(jnp.eye(3), (2, 1)))
     truth = jnp.array([distance, 0.0, 0.0])
@@ -164,6 +172,7 @@ def _fit(distance=3 * RADIUS, *, hook=True, stale=False):
         center,
         hook,
         stale,
+        word=word,
     )
     return Fit(model, {"x": Normal(truth, jnp.ones(3))}, (term,))
 
@@ -254,6 +263,22 @@ def test_boundary_without_rebuild(required):
     assert trace.status == "stalled_at_boundary"
     # The radius shrinks at every rejection until it leaves no useful step.
     assert trace.relinearizations == 0 and trace.metrics["rejected_trials"][-1] > 0
+
+
+@pytest.mark.parametrize("unverified", ["reject", "allow"])
+@fit_precision
+def test_a_nonfinite_word_fails_without_a_rebuild(unverified):
+    """A NaN field beyond the radius is broken, not out of range.
+
+    Fails if the stage rebuilds on any nonzero word (a NaN field then spends the
+    rebuild budget) or, checking exact scores, admits a trial whose word is
+    NONFINITE.
+    """
+    with pytest.raises(UnconvergedStageError, match="failed") as error:
+        _run(_fit(word=NONFINITE), _stage(unverified=unverified))
+    trace = error.value.trace
+    assert trace.status == "failed" and trace.relinearizations == 0
+    assert trace.metrics["rejected_trials"][-1] > 0
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
