@@ -1,12 +1,9 @@
-"""A Newton-type solver for staged MAP fits: Gauss-Newton by Fisher scoring with CG.
+"""A damped Newton solver using conjugate gradients for staged MAP fits.
 
-:func:`newton_cg` is an optax-style solver for ``MAPStage(solver=...)``. Each step
-solves ``(J^T J + P + lambda I) d = -g`` by conjugate gradients, where ``g`` is the
-gradient of the stage objective, ``J`` the Jacobian of the Fisher root of the terms
-(:meth:`photomancy.infer.fit.AbstractTerm.fisher_root`) and ``P`` the Hessian of the
-negative log prior (and log volume) in the unconstrained coordinates. The product
-``J^T J v`` costs one forward-mode and one reverse-mode pass of the root, both built
-from a single linearization per step, so the matrix itself is never formed.
+Each step solves the damped curvature system with the product supplied by the
+stage. Fisher scoring pulls expected likelihood information back through the
+model and adds the Hessian of the negative log prior and coordinate volume.
+An observed stage uses Hessian products of the complete negative log density.
 
 The step is accepted by the decrease of the objective (a Levenberg damping ``lambda``
 grows on a rejected step and relaxes on a good one), a step that falls well below the
@@ -21,10 +18,9 @@ guard against a runaway; a step that meets either says so in its statistics. A s
 truncated by ``max_cg`` or by non-positive curvature underestimates the decrement, so it
 never reports ``converged``; the damping rises instead.
 
-The solver needs a density that exposes the root and the prior (the real-coordinate
-density of a ``Fit`` run through :class:`~photomancy.infer.backends.staged.MAP`); the
-stage hands them over as the extra arguments ``root_fn`` and ``prior_fn``, which
-:func:`~photomancy.infer.backends.staged.rescaled_transform` maps like ``value_fn``.
+The stage passes its fixed-base product as the extra argument
+``curvature_product``. A direct caller may supply a differentiable Fisher root
+and prior instead, through ``root_fn`` and ``prior_fn``.
 The per-step statistics land in ``StageTrace.metrics``.
 """
 
@@ -207,7 +203,7 @@ def newton_cg(
     Use it with a stage whose ``early_stopping`` is an
     :class:`~photomancy.infer.backends.staged.EarlyStopping` of a few steps' patience
     and ``min_delta`` far below ``tol`` (a converged step is a zero update, so the
-    loss stops moving), over a ``Fit`` density whose terms all have a Fisher root.
+    loss stops moving), over a ``Fit`` density eligible for the stage kind.
     Wrap it in :func:`~photomancy.infer.backends.staged.rescaled_transform` to run in
     scaled coordinates.
 
@@ -257,7 +253,7 @@ def newton_cg(
 
     Returns:
         An ``optax.GradientTransformationExtraArgs``. Its ``update`` takes ``value``,
-        ``grad``, ``value_fn``, ``root_fn`` and ``prior_fn`` as extra arguments, and
+        ``grad``, ``value_fn`` and ``curvature_product`` as extra arguments, and
         carries the attributes ``needs_curvature``, ``curvature``,
         ``stat_names`` and ``stats`` the staged engine reads.
 
@@ -301,7 +297,16 @@ def newton_cg(
         )
 
     def update(
-        updates, state, params=None, *, value, grad, value_fn, root_fn, prior_fn
+        updates,
+        state,
+        params=None,
+        *,
+        value,
+        grad,
+        value_fn,
+        root_fn=None,
+        prior_fn=None,
+        curvature_product=None,
     ):
         del updates
         x, unravel = ravel_pytree(params)
@@ -325,14 +330,19 @@ def newton_cg(
         def prior_flat(v):
             return prior_fn(unravel(v))
 
-        _, jvp_lin = jax.linearize(root_flat, x)
-        vjp_lin = jax.linear_transpose(jvp_lin, x)
-        prior_grad = jax.grad(prior_flat)
+        if curvature_product is None:
+            _, jvp_lin = jax.linearize(root_flat, x)
+            vjp_lin = jax.linear_transpose(jvp_lin, x)
+            prior_grad = jax.grad(prior_flat)
 
-        def hessian_product(v):
-            gauss = vjp_lin(jvp_lin(v))[0]
-            prior = -jax.jvp(prior_grad, (x,), (v,))[1]
-            return gauss + prior
+            def hessian_product(v):
+                gauss = vjp_lin(jvp_lin(v))[0]
+                prior = -jax.jvp(prior_grad, (x,), (v,))[1]
+                return gauss + prior
+        else:
+
+            def hessian_product(v):
+                return ravel_pytree(curvature_product(unravel(v)))[0]
 
         def trial_cond(c):
             tries, _, _, acc, *_ = c
@@ -471,6 +481,7 @@ def newton_cg(
         step = jnp.where(acc, d, jnp.zeros_like(d))
         return unravel(step), new_state
 
+    update.takes_product = True
     update.needs_curvature = True
     update.curvature = curvature
     update.stat_names = STAT_NAMES

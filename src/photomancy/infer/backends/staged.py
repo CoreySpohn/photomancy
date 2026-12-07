@@ -36,6 +36,7 @@ from hwoutils.precision import require_float64
 
 from photomancy.infer._scale import _map_scale
 from photomancy.infer.backends.base import AbstractBackend, BackendDraws
+from photomancy.infer.backends.newton import newton_cg
 from photomancy.infer.fit import Fit
 from photomancy.infer.posterior import Posterior
 from photomancy.infer.widths import MAX_DECREMENT
@@ -164,6 +165,14 @@ def rescaled_transform(transform, scale):
         for name in ("value_fn", "root_fn", "prior_fn"):
             if extra.get(name) is not None:
                 extra[name] = _in_scaled(extra[name], scale)
+        if extra.get("curvature_product") is not None:
+            product = extra["curvature_product"]
+
+            def scaled_product(tangent):
+                physical = _scaled(tangent, scale, jnp.multiply)
+                return _scaled(product(physical), scale, jnp.multiply)
+
+            extra["curvature_product"] = scaled_product
         out, state = transform.update(
             _scaled(updates, scale, lambda x, s: x * s),
             state,
@@ -172,7 +181,13 @@ def rescaled_transform(transform, scale):
         )
         return _scaled(out, scale, lambda x, s: x * s), state
 
-    for name in ("needs_curvature", "stat_names", "stats", "curvature"):
+    for name in (
+        "needs_curvature",
+        "takes_product",
+        "stat_names",
+        "stats",
+        "curvature",
+    ):
         if hasattr(transform.update, name):
             setattr(update, name, getattr(transform.update, name))
     # a gradient the solver stored in the scaled variable, back in the leaf units
@@ -283,9 +298,9 @@ class MAPStage(eqx.Module):
             untouched, whatever ``freeze`` says, and their transform states do not
             advance. A solver whose ``update`` carries ``needs_curvature = True``
             (:func:`~photomancy.infer.backends.newton.newton_cg`) also receives
-            ``root_fn`` and ``prior_fn``, the Fisher root of the terms and the log prior
-            of the stage objective, which need a ``Fit`` density; one whose ``update``
-            carries ``stat_names`` and ``stats`` has those per-step numbers recorded in
+            ``curvature_product``, the fixed-base curvature of the stage objective
+            in the active coordinates. It needs a ``Fit`` density. A solver whose
+            ``update`` carries ``stat_names`` and ``stats`` records per-step numbers in
             ``StageTrace.metrics``. The stage excludes ``closed_form`` (an update
             outside the solver would invalidate its curvature pairs) and
             ``transforms``.
@@ -299,6 +314,8 @@ class MAPStage(eqx.Module):
             stage unless its status is ``"converged"``. A ``"failed"`` stage is
             refused whatever this says. A stage of zero steps runs nothing, ends
             ``"step_cap"`` with NaN numbers, and is never refused.
+        kind: Curvature source, one of "fisher", "observed", or "first_order".
+            Omit for a solver using robust IRLS weighting.
     """
 
     n_steps: int = eqx.field(static=True)
@@ -312,6 +329,38 @@ class MAPStage(eqx.Module):
     name: str = ""
     prepare: Callable | None = None
     require_converged: bool = eqx.field(static=True, default=True)
+
+    kind: str | None = eqx.field(static=True, default=None)
+
+    def __post_init__(self):
+        """Select a compatible solver and check any bound fit on the host."""
+        curved = self.solver is not None and getattr(
+            self.solver.update, "needs_curvature", False
+        )
+        kind = self.kind
+        irls = curved and getattr(self.solver.update, "curvature", None) == "irls"
+        if irls and kind is not None:
+            raise ValueError(f"IRLS weighting is incompatible with stage kind {kind!r}")
+        if kind is None:
+            kind = "fisher" if curved else "first_order"
+            if not irls:
+                object.__setattr__(self, "kind", kind)
+        if kind not in ("fisher", "observed", "first_order"):
+            raise ValueError(f"unknown stage kind {kind!r}")
+        if kind != "first_order" and self.solver is None:
+            object.__setattr__(self, "solver", newton_cg())
+        elif curved != (kind != "first_order"):
+            raise ValueError(
+                f"solver curvature is incompatible with stage kind {kind!r}"
+            )
+        if kind == "observed" and not getattr(
+            self.solver.update, "takes_product", False
+        ):
+            raise ValueError(
+                "an observed stage needs a solver accepting curvature products"
+            )
+        if isinstance(self.fit, Fit):
+            self.fit.check_stage(kind, self.name)
 
     def __check_init__(self):
         """Validate the step count and the group names."""
@@ -906,6 +955,20 @@ def map_fit(
     if "loss" in metrics or "grad_norm" in metrics:
         raise ValueError("'loss' and 'grad_norm' are reserved for the stage traces")
     stages = tuple(stages)
+    # Prepared objectives become known at their stage boundary. Validate all
+    # already bound objectives before the first optimizer step.
+    known_density = logdensity
+    prepared = False
+    for stage in stages:
+        if stage.prepare is not None:
+            known_density = None
+            prepared = True
+        elif stage.fit is not None:
+            known_density = stage.fit
+        elif not prepared:
+            known_density = logdensity
+        if isinstance(known_density, _RealLogProb):
+            known_density.fit.check_stage(stage.kind or "fisher", stage.name)
     solver_names = tuple(
         dict.fromkeys(
             name
@@ -1074,14 +1137,23 @@ def map_fit(
         steps[key] = step
         return step
 
-    def get_solver_step(solver, free, keep_previous, with_aux):
+    def get_solver_step(solver, stage_kind, free, keep_previous, with_aux):
         # a step reads the predictions only for a callback or a metric; any other
         # step may take its objective and gradient from the previous line search
         reported_aux = with_aux
         with_aux = with_aux or bool(metrics)
         carried_map = _carried_gradient_map(solver)
         reuse = carried_map is not None and not with_aux
-        key = ("solver", id(solver), free, keep_previous, with_aux, reuse, reported_aux)
+        key = (
+            "solver",
+            id(solver),
+            stage_kind,
+            free,
+            keep_previous,
+            with_aux,
+            reuse,
+            reported_aux,
+        )
         if key in steps:
             return steps[key]
         keep_alive.append(solver)
@@ -1126,11 +1198,6 @@ def map_fit(
                 loss, grads = jax.lax.cond(known, carried, fresh)
             extra = {}
             if curvature:
-                if not (hasattr(ld, "fisher_root") and hasattr(ld, "real_log_prior")):
-                    raise TypeError(
-                        "a solver that needs curvature takes a Fit density (MAP), "
-                        f"not {type(ld).__name__}"
-                    )
 
                 def rebuilt(f):
                     full = list(arrays)
@@ -1139,15 +1206,48 @@ def map_fit(
                             full[k] = v
                     return rebuild(full)
 
-                kind = getattr(solver.update, "curvature", "expected")
+                if isinstance(ld, _RealLogProb) and getattr(
+                    solver.update, "takes_product", False
+                ):
+                    if stage_kind == "observed":
+                        _, product = jax.linearize(
+                            jax.grad(lambda f: objective(f)[0]), fit
+                        )
+                    else:
 
-                def root(f):
-                    return ld.fisher_root(rebuilt(f), curvature=kind)
+                        def model_at(f):
+                            x, _ = ld.fit.from_real(rebuilt(f))
+                            return ld.fit.model_at(x)
 
-                extra = dict(
-                    root_fn=lambda f: jnp.sqrt(scale) * root(f),
-                    prior_fn=lambda f: scale * ld.real_log_prior(rebuilt(f)),
-                )
+                        weighting = getattr(solver.update, "curvature", "expected")
+                        likelihood = ld.fit._information_action(
+                            model_at, fit, weighting
+                        )
+                        _, prior = jax.linearize(
+                            jax.grad(lambda f: ld.real_log_prior(rebuilt(f))), fit
+                        )
+
+                        def product(v):
+                            return jax.tree.map(
+                                lambda a, b: scale * (a - b), likelihood(v), prior(v)
+                            )
+
+                    extra = dict(curvature_product=product)
+                elif (
+                    stage_kind == "fisher"
+                    and hasattr(ld, "fisher_root")
+                    and hasattr(ld, "real_log_prior")
+                ):
+                    weighting = getattr(solver.update, "curvature", "expected")
+                    extra = dict(
+                        root_fn=lambda f: (
+                            jnp.sqrt(scale)
+                            * ld.fisher_root(rebuilt(f), curvature=weighting)
+                        ),
+                        prior_fn=lambda f: scale * ld.real_log_prior(rebuilt(f)),
+                    )
+                else:
+                    raise TypeError("a solver that needs curvature takes a Fit density")
             update, state = solver.update(
                 grads,
                 state,
@@ -1222,6 +1322,8 @@ def map_fit(
             density = stage.fit
         elif not prepared:
             density = logdensity
+        if prepared and isinstance(density, _RealLogProb):
+            density.fit.check_stage(stage.kind or "fisher", stage.name)
         if stage.transforms is not None:
             table = stage.transforms
             states = init_states(table, dyn)
@@ -1230,8 +1332,13 @@ def map_fit(
             free = tuple(stage.groups)
             # a stage with a rule keeps the pre-step point, so a step taken by a
             # line search that failed can be undone when the stage ends on it
+            keep_previous = stage.early_stopping is not None
             solver_step = functools.partial(
-                get_solver_step, stage.solver, free, stage.early_stopping is not None
+                get_solver_step,
+                stage.solver,
+                stage.kind or "fisher",
+                free,
+                keep_previous,
             )
             # fresh buffers: a solver state may hold one array in two places, and
             # the step donates its inputs
@@ -1634,7 +1741,7 @@ class MAP(AbstractBackend):
     scale, so it compiles its own step). A second stall, or a stage that reaches
     ``n_steps`` without converging, raises :class:`UnconvergedStageError` unless
     ``require_converged=False``. A fit
-    with a term that lacks a Fisher root runs unscaled, as does one with
+    with a term that lacks expected information runs unscaled, as does one with
     ``scale=False``. A float32 forward owner also runs unscaled, with a warning
     naming the leaf and the reason recorded in ``info.scale_fallback_reason``.
     The unscaled stage runs all ``n_steps`` and cannot certify convergence, so it
@@ -1734,7 +1841,7 @@ class MAP(AbstractBackend):
                 unscaled = scale_fallback_reason or (
                     "MAP was built with scale=False."
                     if not self.scale
-                    else "A term of the fit has no Fisher root."
+                    else "A term has no expected information (Fisher root or product)."
                 )
             stages = (
                 default_stage(
@@ -1755,7 +1862,7 @@ class MAP(AbstractBackend):
             raise UnconvergedStageError(
                 f"The default MAP stage ran unscaled and cannot certify convergence "
                 f"(it ended 'step_cap': {numbers}). {unscaled} Remedies: give every "
-                "term a Fisher root, run the forward in float64, or pass "
+                "term expected information, run the forward in float64, or pass "
                 "require_converged=False.",
                 stage=err.stage,
                 trace=err.trace,

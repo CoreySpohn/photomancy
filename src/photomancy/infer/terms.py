@@ -210,6 +210,16 @@ class ForwardTerm(AbstractTerm):
         require_float64("ForwardTerm log likelihood")
         return _score_prediction(self.likelihood, self.forward(model))
 
+    @property
+    def twice_differentiable(self):
+        """Whether the forward and likelihood support observed Hessian products."""
+        if isinstance(self.likelihood, MaskedLogLikelihood):
+            if self.likelihood.kind in ("laplace", "huber"):
+                return False
+        return getattr(self.forward, "twice_differentiable", True) and getattr(
+            self.likelihood, "twice_differentiable", True
+        )
+
     def fisher_root(self, model, curvature="expected"):
         """Return the likelihood's Fisher root of the forward model's output.
 

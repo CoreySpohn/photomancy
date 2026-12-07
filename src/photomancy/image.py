@@ -1,10 +1,8 @@
-"""The pixel likelihood: one frame of electrons scored against the expected rates.
+"""The joint likelihood of detector observations given the expected electron rates.
 
-:class:`ImageTerm` is one frame of observed electrons. At a model it renders the
-expected electron rates with :func:`coronagraphoto.expected`, hands them to the
-detector's own ``log_prob`` (a Poisson mass for a photon-counting detector, the
-moment-matched Gaussian otherwise; elementwise, normalized, constants included), masks
-the pixels the term does not use and sums in float64. The same function drives
+:class:`ImageTerm` renders the expected electron rates with
+:func:`coronagraphoto.expected` and passes them to the detector's joint
+``log_prob`` over valid pixels. The same function drives
 :func:`photomancy.detection.detect` (a matched-filter map) and
 :func:`photomancy.detection.measure` (a measurement with its covariance), and it is a
 fit term in ``Fit.terms``.
@@ -43,7 +41,8 @@ detector pixels covered at a reference model. An explicit mask can select a subs
 outside the selected component's source domain at a band centre. ``Fit`` checks at
 setup and at both prior endpoints of any free leaf that moves the field of view
 (the wavelength nodes, the primary, the detector). If a proposal loses coverage
-of a scored pixel, the image log likelihood is NaN.
+of a scored pixel, the image log likelihood is NaN. A nonzero trial status from
+the renderer or the detector takes precedence and yields negative infinity.
 
 **Static light beyond a speckle field.** A speckle field ends where its data end and
 the drift beyond it is unknown, so by default the render zeroes those pixels and they
@@ -59,9 +58,6 @@ checks that the static map beyond the field is bright enough. A fit, a
 :class:`photomancy.detection.LikelihoodEstimate` and a
 :class:`photomancy.detection.DetectionMap` name it in their ``assumptions``.
 
-Count regime. The Poisson form needs integer counts, and a detector that is not
-``photon_counting`` scores the moment-matched Gaussian, which is not exact at a few
-electrons per pixel with read noise.
 """
 
 import os
@@ -80,15 +76,17 @@ from coronagraphoto import (
 )
 from hwoutils.epoch import Epoch
 from hwoutils.leaves import as_float_leaf, is_concrete, is_traced
-from hwoutils.model_paths import canonical_path, join
-from hwoutils.precision import require_float64
-from hwoutils.provenance import bind_reads, warn_unverified
+from hwoutils.model_paths import canonical_path, join, paths_overlap
+from hwoutils.precision import PrecisionError, float_dtype, require_float64
+from hwoutils.provenance import bind_reads, build_stamps, check_stamps, warn_unverified
 from optixstuff import (
     ELECTRON_COUNT_QUANTITIES,
-    AbstractDetector,
     Exposure,
     ExposureData,
+    FramePlan,
+    Observation,
     Observatory,
+    RampPlan,
     SpectralSampling,
 )
 from optixstuff.coronagraph import MultiBandCoronagraph
@@ -108,10 +106,8 @@ def _masked_rates(rates, mask, *, preserve_floor=False, only_nonfinite=False):
     """Give excluded pixels zero source rates before evaluating detector moments.
 
     The detector laws handle zero mean and variance with safe operands. For the
-    likelihood, preclip tolerated negative totals using the original frame peak
-    (with nonfinite excluded components set to zero). This keeps the detector's
-    floor decision for scored pixels after zeroing the excluded ones. Draws only
-    replace nonfinite excluded inputs so finite rates keep their sampling behavior.
+    likelihood, preclip tolerated negative totals using the peak over the scored
+    pixels. Draws replace only nonfinite excluded inputs.
     """
     pixel_mask = mask[:, None, :, :] if rates.spectral else mask
     total = rates.total()
@@ -122,10 +118,7 @@ def _masked_rates(rates, mask, *, preserve_floor=False, only_nonfinite=False):
     values = tuple(getattr(rates, name) for name in names)
     keep = pixel_mask
     if preserve_floor:
-        magnitude = sum(
-            jnp.abs(jnp.where(pixel_mask | jnp.isfinite(value), value, 0))
-            for value in values
-        )
+        magnitude = sum(jnp.abs(jnp.where(pixel_mask, value, 0)) for value in values)
         peak = jnp.max(magnitude, axis=tuple(range(1, total.ndim)), keepdims=True)
         _, bad = floor_rate(total, peak)
         keep = pixel_mask & ~((total < 0) & ~bad)
@@ -274,21 +267,24 @@ class ObservationLayout:
         epoch: Day zero of the event time.
         instrument: Name of the configuration.
         bands: The commanded bands, in order.
-        plan: Whether the event carries a frame plan.
+        plan: The plan type, or None for an unplanned exposure.
         offset: Whether the pointing carries an offset.
         time_shape: Shape of the time leaf.
         roll_shape: Shape of the roll leaf.
-        plan_shapes: Shapes of the plan's frame time and frame count, or ``None``.
+        plan_shapes: Shapes of the time and count leaves, or None.
+        n_groups: Fixed number of groups for a ramp plan.
     """
 
     epoch: Epoch
     instrument: str
     bands: tuple[Band, ...]
-    plan: bool
+    plan: type | None
     offset: bool
     time_shape: tuple[int, ...]
     roll_shape: tuple[int, ...]
     plan_shapes: tuple[tuple[int, ...], tuple[int, ...]] | None
+
+    n_groups: int | None = None
 
     @classmethod
     def of(cls, exposure: Exposure) -> Self:
@@ -301,20 +297,21 @@ class ObservationLayout:
             Its layout.
         """
         plan = exposure.plan
+        shapes = None
+        if isinstance(plan, FramePlan):
+            shapes = (plan.frame_time_s.shape, plan.n_frames.shape)
+        elif isinstance(plan, RampPlan):
+            shapes = (plan.group_time_s.shape, plan.n_integrations.shape)
         return cls(
             exposure.epoch,
             exposure.instrument,
             tuple(exposure.bands),
-            plan is not None,
+            type(plan) if plan is not None else None,
             exposure.pointing.offset_mas is not None,
             tuple(jnp.shape(exposure.time_d)),
             tuple(jnp.shape(exposure.pointing.roll_deg)),
-            None
-            if plan is None
-            else (
-                tuple(jnp.shape(plan.frame_time_s)),
-                tuple(jnp.shape(plan.n_frames)),
-            ),
+            shapes,
+            plan.n_groups if isinstance(plan, RampPlan) else None,
         )
 
     def require(self, exposure: Exposure, where: str) -> None:
@@ -698,36 +695,69 @@ def _check_data_image(image, detector, *, what):
         )
 
 
-def _from_exposure_data(data, observatory, exposure, exposure_path):
-    """Electrons, the usable-pixel mask and the exposure a term holds, from data."""
-    image = data.image
-    if image.quantity not in ELECTRON_COUNT_QUANTITIES:
+def _bind_data(data, detector, variance_source, zero_point):
+    """Bind each draw separately and retain one shared scoring mask."""
+    if detector is None:
         raise ValueError(
-            f"ImageTerm needs electrons, but the data holds {image.quantity!r}: "
-            "score a rate image through ForwardTerm(ImageForward.from_exposure_data"
-            "(data), MaskedLogLikelihood.from_exposure_data(data))"
+            "binding ExposureData with observatory_path requires binding_detector "
+            "or ImageTerm.on_support(model, ...)"
         )
-    detector = _held_detector(observatory, data.exposure.instrument)
-    _check_data_image(image, detector, what="ImageTerm")
-    if data.variance is not None:
-        raise ValueError(
-            "the data carries its own variance, but ImageTerm scores with the "
-            "detector law as the noise model: use ForwardTerm(ImageForward"
-            ".from_exposure_data(data), MaskedLogLikelihood.from_exposure_data(data))"
+    if "event" in data.image.leading_axes:
+        raise ValueError("select one event with ExposureData.take(index)")
+    if _data_grid(data.image.grid) != _data_grid(detector.grid):
+        raise ValueError("the data must be on the detector grid")
+    batched = "draw" in data.image.leading_axes
+    if batched and not np.all(np.asarray(data.valid) == np.asarray(data.valid[:1])):
+        raise ValueError("the draws have unequal valid masks: score them apart")
+    draws = (
+        [data.take(i, axis="draw") for i in range(data.image.data.shape[0])]
+        if batched
+        else [data]
+    )
+    bound = [
+        detector.bind(
+            draw,
+            data.exposure.plan,
+            variance_source=variance_source,
+            zero_point=zero_point,
         )
-    if exposure is not None:
-        raise ValueError(
-            "ExposureData supplies the exposure: drop exposure=, or name the "
-            "model's exposure with exposure_path"
+        for draw in draws
+    ]
+    if zero_point is not None:
+        for item in bound:
+            if "zero_point_conversion" in dict(item.built_at):
+                item.check_zero_point(zero_point)
+    first = bound[0]
+    if not batched:
+        return first
+    return replace(
+        first,
+        observed=jnp.stack([item.observed for item in bound]),
+        variance=None
+        if first.variance is None
+        else jnp.stack([item.variance for item in bound]),
+        built_at=tuple(
+            sorted(
+                (
+                    ("detector_class", dict(first.built_at)["detector_class"]),
+                    *build_stamps(observations=tuple(item.built_at for item in bound)),
+                )
+            )
+        ),
+    )
+
+
+def _check_bound_detector(stamps, detector):
+    """Require the class that bound the detector observable."""
+    identity = dict(stamps).get("detector_class")
+    found = f"{type(detector).__module__}.{type(detector).__qualname__}"
+    if identity is not None:
+        check_stamps(
+            stamps,
+            build_stamps(detector_class=found),
+            what="bound detector",
+            labels=("detector_class",),
         )
-    valid = data.valid
-    if "draw" in image.leading_axes:
-        if is_traced(valid):
-            raise ValueError("valid must be concrete to compare it across draws")
-        if not bool(jnp.all(valid == valid[:1])):
-            raise ValueError("the draws have unequal valid masks: score them apart")
-        valid = valid[0]
-    return image.data, valid, data.exposure if exposure_path is None else None
 
 
 def _check_score_shape(mask, observed, shape):
@@ -752,6 +782,11 @@ class _ImageScore(eqx.Module):
         detector: The detector whose ``log_prob`` scores the frame.
         plan: The frame plan.
         static_beyond_speckle: Whether the beyond-speckle set is static.
+        variance: Bound variance of each draw when supplied.
+        observable: Quantity recorded in the measured image.
+        variance_source: Detector model or delivered variance policy.
+        built_at: Provenance from the exposure binding.
+        pedestal: Fixed electronic pedestal removed from count data.
     """
 
     observed_e: jax.Array = eqx.field(converter=as_float_leaf)
@@ -760,26 +795,63 @@ class _ImageScore(eqx.Module):
     plan: eqx.Module
     static_beyond_speckle: bool = eqx.field(static=True)
 
+    variance: jax.Array | None = None
+    observable: str | None = eqx.field(static=True, default=None)
+    variance_source: str = eqx.field(static=True, default="model")
+    built_at: tuple = eqx.field(static=True, default=())
+    pedestal: jax.Array | None = None
+
+    def map_observations(self, function, bands):
+        """Evaluate a single-exposure function on each observed frame.
+
+        Args:
+            function: Callable of one Observation.
+            bands: Bands of the input rate image.
+
+        Returns:
+            The function outputs with any leading draw axes restored.
+        """
+
+        def evaluate(frame, variance):
+            observation = Observation(
+                jnp.where(self.mask, frame, 0),
+                self.mask,
+                None if variance is None else jnp.where(self.mask, variance, 1),
+                self.plan,
+                self.observable or self.detector.observable,
+                self.variance_source,
+                self.built_at,
+                bands,
+                self.pedestal,
+            )
+            return function(observation)
+
+        mapped = evaluate
+        for _ in self.observed_e.shape[:-3]:
+            mapped = jax.vmap(mapped, in_axes=(0, None if self.variance is None else 0))
+        return mapped(self.observed_e, self.variance)
+
     def __call__(self, rates) -> jax.Array:
+        """Evaluate the joint log probability at the rendered electron rates.
+
+        Args:
+            rates: Per-pixel electron rates of the trial.
+
+        Returns:
+            Joint log probability across the exposure and any independent draws.
+        """
         require_float64("image log likelihood")
-        total = rates.total()
-        _check_score_shape(self.mask, self.observed_e, total.shape)
-        observed = jnp.where(self.mask, _as_wide(self.observed_e), 0.0)
-        masked = _masked_rates(
-            rates,
-            self.mask,
-            preserve_floor=type(self.detector).log_prob is AbstractDetector.log_prob,
-        )
-        log_prob = self.detector.log_prob(observed, masked, self.plan)
-        value = jnp.sum(_as_wide(jnp.where(self.mask, log_prob, 0.0)))
-        nan_rate = jnp.isnan(total)
-        if rates.variance is not None:
-            nan_rate = nan_rate | jnp.isnan(rates.variance.total())
-        value = jnp.where(jnp.any(self.mask & nan_rate), jnp.nan, value)
+        _check_score_shape(self.mask, self.observed_e, rates.total().shape)
         support = _scored_flag(rates, self.static_beyond_speckle)
-        if support is None:
-            return value
-        return jnp.where(jnp.any(self.mask & ~support), jnp.nan, value)
+        missing = False if support is None else jnp.any(self.mask & ~support)
+
+        def score(observation):
+            value = self.detector.log_prob(observation, rates)
+            status = rates.status | self.detector.status(observation, rates)
+            return jnp.where(status != 0, -jnp.inf, jnp.where(missing, jnp.nan, value))
+
+        values = self.map_observations(score, rates.bands)
+        return jnp.where(jnp.any(jnp.isneginf(values)), -jnp.inf, jnp.sum(values))
 
 
 class ImageModel(eqx.Module):
@@ -818,7 +890,7 @@ class ImageModel(eqx.Module):
 
 
 class ImageTerm(_Sources, AbstractTerm):
-    """Log likelihood of one frame of observed electrons under the expected rates.
+    """Joint log likelihood of detector observations under the expected rates.
 
     The observed frame may be given as the :class:`optixstuff.grids.Image` that a
     detector readout produces or as a bare array. An ``Image`` is checked at
@@ -830,13 +902,12 @@ class ImageTerm(_Sources, AbstractTerm):
     at construction and the grid is not checked; when the exposure is read from the
     model the roll is not checked.
 
-    The observed frame may also be an :class:`optixstuff.ExposureData` whose image
-    holds integral electrons, which supplies the exposure, so ``exposure`` is not
-    passed. Its ``valid`` array is combined by logical and with ``mask`` (``mask`` is
-    then optional). A variance is refused, because this term scores with the detector
-    law as its noise model: score a rate image through ``ForwardTerm`` with
-    :meth:`ImageForward.from_exposure_data` instead. A leading ``draw`` axis is
-    scored jointly as further frames of the exposure, and the draws must share one
+    An :class:`optixstuff.ExposureData` supplies the exposure and is bound to the
+    selected detector on the host. The optional analysis mask further restricts
+    the pixels scored from the bound observation. The binding chooses the observable
+    and variance according to the supplied variance source and zero point.
+    A previously bound :class:`optixstuff.Observation` is accepted directly.
+    A leading ``draw`` axis is scored jointly. All draws share one
     ``valid``; an event axis is refused. The term then keeps the static
     :class:`ObservationLayout` of the recorded event, and an event read by
     ``exposure_path`` must have it: another epoch, configuration, band tuple, plan
@@ -846,8 +917,8 @@ class ImageTerm(_Sources, AbstractTerm):
     Attributes:
         forward_fields: Forward differentiation uses ``observatory``, ``exposure`` and
             ``sampling``.
-        observed_e: Observed electrons, shape ``(*batch, W, ny, nx)``. Leading batch
-            axes are further frames of the same exposure model (scored jointly).
+        observed_e: Values in the detector observable, shape ``(*batch, W, ny, nx)``.
+            Batch axes hold further frames of the same exposure model, scored jointly.
         mask: Boolean array of shape ``(W, ny, nx)``, true at the pixels scored
             in every frame. Use :meth:`on_support` to select the pixels covered by
             a reference model. A proposal that loses coverage of any scored pixel
@@ -880,6 +951,13 @@ class ImageTerm(_Sources, AbstractTerm):
             :attr:`assumptions`.
         layout: The static layout of the recorded event, or ``None`` when the frame
             did not come from ``ExposureData``.
+        variance: Delivered per-pixel variance when selected.
+        observable: Bound detector observable, or None for a bare frame.
+        variance_source: Detector model or delivered variance policy.
+        built_at: Provenance stamps from the detector binding.
+        pedestal: Fixed electronic pedestal removed from the observed lattice.
+        bound_bands: Recorded bands of a bound observation.
+        bound_plan: Recorded integration plan when the exposure is read by path.
     """
 
     forward_fields = ("observatory", "exposure", "sampling")
@@ -895,6 +973,15 @@ class ImageTerm(_Sources, AbstractTerm):
     static_beyond_speckle: bool = eqx.field(static=True, default=False)
     layout: ObservationLayout | None = eqx.field(static=True, default=None)
 
+    variance: jax.Array | None = None
+    observable: str | None = eqx.field(static=True, default=None)
+    variance_source: str = eqx.field(static=True, default="model")
+    built_at: tuple = eqx.field(static=True, default=())
+    pedestal: jax.Array | None = None
+
+    bound_bands: tuple | None = eqx.field(static=True, default=None)
+    bound_plan: FramePlan | RampPlan | None = None
+
     def __init__(
         self,
         observed_e,
@@ -908,6 +995,9 @@ class ImageTerm(_Sources, AbstractTerm):
         sampling: SpectralSampling | None = None,
         sampling_path: str | None = None,
         static_beyond_speckle: bool = False,
+        variance_source: str = "model",
+        zero_point=None,
+        binding_detector=None,
     ):
         """Store the frame, checking an ``Image`` against the held hardware.
 
@@ -931,6 +1021,10 @@ class ImageTerm(_Sources, AbstractTerm):
             static_beyond_speckle: Keep the static light where only the speckle
                 field lacks data (see the class docstring). A Python, NumPy or
                 concrete 0-d JAX boolean, stored as a Python bool.
+            variance_source: Variance policy passed to the detector binding.
+            zero_point: Calibration for converting the measured quantity.
+            binding_detector: Detector used at setup for data whose observatory
+                is read from the model. Its class must match the selected detector.
 
         Raises:
             TypeError: When the mask or ``static_beyond_speckle`` is not boolean.
@@ -938,34 +1032,70 @@ class ImageTerm(_Sources, AbstractTerm):
                 neither of a held and path pair are given, the event names a
                 configuration the held observatory lacks, a held sampling was built
                 for another event or hardware, the observed image has the wrong
-                quantity, detector grid or sky orientation, or ``ExposureData`` has a
-                variance, an event axis, draws with unequal ``valid``, or comes with
+                quantity, detector grid or sky orientation, or ``ExposureData`` has
+                an incompatible binding, an event axis, unequal draw masks or
                 an explicit ``exposure``.
         """
-        data_valid = None
+        if mask is not None:
+            mask = jnp.asarray(mask)
+            if mask.dtype != jnp.bool_:
+                raise TypeError(f"mask must be boolean, got {mask.dtype}")
         layout = None
+        observation = None
         if isinstance(observed_e, ExposureData):
-            layout = ObservationLayout.of(observed_e.exposure)
-            observed_e, data_valid, exposure = _from_exposure_data(
-                observed_e, observatory, exposure, exposure_path
+            if exposure is not None:
+                raise ValueError("ExposureData supplies the exposure: drop exposure=")
+            data = observed_e
+            layout = ObservationLayout.of(data.exposure)
+            detector = _held_detector(observatory, data.exposure.instrument)
+            observation = _bind_data(
+                data,
+                detector if detector is not None else binding_detector,
+                variance_source,
+                zero_point,
             )
+            exposure = data.exposure if exposure_path is None else None
+        elif isinstance(observed_e, Observation):
+            observation = observed_e
+            if zero_point is not None:
+                observation.check_zero_point(zero_point)
         elif isinstance(observed_e, Image):
             detector = _held_detector(
                 observatory, None if exposure is None else exposure.instrument
             )
             _check_image(observed_e, detector, exposure)
             observed_e = observed_e.data
-        self.observed_e = as_float_leaf(observed_e)
-        if mask is None and data_valid is None:
+        if observation is not None:
+            self.bound_bands = observation.bands
+            if exposure is None:
+                self.bound_plan = observation.plan
+            elif tuple(exposure.bands) != observation.bands or not eqx.tree_equal(
+                exposure.plan, observation.plan
+            ):
+                raise ValueError("the exposure bands and plan must match the binding")
+            detector = _held_detector(
+                observatory, None if exposure is None else exposure.instrument
+            )
+            if detector is not None:
+                _check_bound_detector(observation.built_at, detector)
+            self.observable = observation.observable
+            self.variance_source = observation.variance_source
+            self.built_at = observation.built_at
+            self.pedestal = observation.pedestal
+            mask = observation.valid if mask is None else observation.valid & mask
+            self.variance = (
+                None
+                if observation.variance is None
+                else jnp.where(mask, observation.variance, 1)
+            )
+            observed_e = jnp.where(mask, observation.observed, 0)
+        elif variance_source != "model" or zero_point is not None:
+            raise ValueError("bind variance_source and zero_point with ExposureData")
+        if mask is None:
             raise ValueError(
                 "give a boolean mask or use ImageTerm.on_support(model, ...)"
             )
-        if mask is not None:
-            mask = jnp.asarray(mask)
-            if mask.dtype != jnp.bool_:
-                raise TypeError(f"mask must be boolean, got {mask.dtype}")
-        if data_valid is not None:
-            mask = data_valid if mask is None else mask & data_valid
+        self.observed_e = as_float_leaf(observed_e)
         self.mask = mask
         self.observatory = observatory
         self.exposure = exposure
@@ -1003,7 +1133,16 @@ class ImageTerm(_Sources, AbstractTerm):
         Returns:
             A term whose mask is ``supported_mask(model)`` at construction.
         """
-        if isinstance(observed_e, ExposureData):
+        if (
+            isinstance(observed_e, ExposureData)
+            and kwargs.get("observatory_path") is not None
+        ):
+            observatory = _resolve_or_explain(model, kwargs["observatory_path"])
+            kwargs.setdefault(
+                "binding_detector",
+                observatory.select(observed_e.exposure.instrument).detector,
+            )
+        if isinstance(observed_e, ExposureData | Observation):
             term = cls(observed_e, **kwargs)
         else:
             data = observed_e.data if isinstance(observed_e, Image) else observed_e
@@ -1016,14 +1155,27 @@ class ImageTerm(_Sources, AbstractTerm):
         """``("static_beyond_speckle",)`` when the option is set, else empty."""
         return _assumptions(self.static_beyond_speckle)
 
+    def _hardware(self, model):
+        """Resolve the hardware and check it against the bound exposure."""
+        observatory, exposure, sampling = super()._hardware(model)
+        detector = observatory.select(exposure.instrument).detector
+        _check_bound_detector(self.built_at, detector)
+        if self.bound_bands is not None and self.bound_bands != tuple(exposure.bands):
+            raise ValueError("the exposure bands differ from the bound observation")
+        if self.bound_plan is not None and is_concrete(self.bound_plan, exposure.plan):
+            if not eqx.tree_equal(self.bound_plan, exposure.plan):
+                raise ValueError("the exposure plan differs from the bound observation")
+        return observatory, exposure, sampling
+
     def _rates(self, model):
-        """Return ``(detector, rates, plan)`` at ``model``."""
+        """Return the selected detector, source rates and bound integration plan."""
         self._hardware(model)
-        return _render(
+        detector, rates, plan = _render(
             model,
             static_beyond_speckle=self.static_beyond_speckle,
             **self._where(),
         )
+        return detector, rates, plan if self.bound_plan is None else self.bound_plan
 
     def supported_mask(self, model) -> jax.Array:
         """Return the detector pixels the coronagraph data cover, shape ``(W, ny, nx)``.
@@ -1096,14 +1248,15 @@ class ImageTerm(_Sources, AbstractTerm):
         _check_planets(scene, observatory, exposure, sampling)
 
     def __call__(self, model) -> jax.Array:
-        """Return the scalar log likelihood, summed over scored pixels in float64.
+        """Return the joint log likelihood of the scored data in float64.
 
         Args:
             model: The model PyTree holding the scene, and the observatory, exposure
                 and sampling at their paths when they are not held by the term.
 
         Returns:
-            The scalar log likelihood, or NaN if a scored pixel lacks support.
+            The scalar log likelihood. A nonzero trial status gives negative
+            infinity. With a clear status, missing support gives NaN.
 
         Raises:
             PrecisionError: If float64 is unavailable.
@@ -1137,7 +1290,16 @@ class ImageTerm(_Sources, AbstractTerm):
         """
         detector, rates, plan = self._rates(model)
         score = _ImageScore(
-            self.observed_e, self.mask, detector, plan, self.static_beyond_speckle
+            self.observed_e,
+            self.mask,
+            detector,
+            plan,
+            self.static_beyond_speckle,
+            self.variance,
+            self.observable,
+            self.variance_source,
+            self.built_at,
+            self.pedestal,
         )
         return rates, score
 
@@ -1151,8 +1313,15 @@ class ImageTerm(_Sources, AbstractTerm):
         Returns:
             Expected electron counts per pixel, shape ``(W, ny, nx)``.
         """
-        detector, rates, plan = self._rates(model)
-        return detector.mean_and_variance(rates, plan)[0]
+        rates, score = self.split(model)
+        if self.variance is None:
+            return score.detector.mean_and_variance(rates, score.plan)[0]
+        return score.map_observations(
+            lambda obs: score.detector.mean_and_variance(
+                rates, obs.plan, variance=obs.variance
+            )[0],
+            rates.bands,
+        )
 
     def residual(self, model) -> jax.Array:
         """Return ``(observed - mean) / sqrt(variance)`` per pixel, NaN where unscored.
@@ -1176,28 +1345,46 @@ class ImageTerm(_Sources, AbstractTerm):
             Whitened residual with the shape of ``observed_e``, NaN where a pixel is not
             scored or has no residual.
         """
-        detector, rates, plan = self._rates(model)
-        observed = jnp.where(self.mask, self.observed_e, 0)
-        preserve_floor = type(detector).log_prob is AbstractDetector.log_prob
-        rates = _masked_rates(rates, self.mask, preserve_floor=preserve_floor)
+        rates, score = self.split(model)
+        detector = score.detector
+        raw_rates = rates
+        rates = _masked_rates(
+            rates, self.mask, preserve_floor=detector.pixels_independent
+        )
         floored, bad = rates.floor()
-        mean, variance = detector.mean_and_variance(floored, plan)
-        dtype = jnp.result_type(observed, mean, variance)
-        mean, variance = mean.astype(dtype), variance.astype(dtype)
-        if preserve_floor:
-            # A residual needs the domain and moments, without a log density.
-            defined = ~bad & jnp.isfinite(observed) & jnp.isfinite(mean)
-            if detector.photon_counting:
-                # gammaln(y + 1) has poles at negative integer counts.
-                at_pole = (observed < 0) & (observed == jnp.floor(observed))
-                defined &= ~at_pole & ((mean > 0) | ((mean == 0) & (observed == 0)))
-            else:
-                defined &= jnp.isfinite(variance)
-        else:
-            defined = jnp.isfinite(detector.log_prob(observed, rates, plan))
-        ok = self.mask & defined & (variance > 0)
-        whitened = (observed - mean) / jnp.sqrt(jnp.where(ok, variance, 1.0))
-        return jnp.where(ok, whitened, jnp.nan)
+
+        def residual(observation):
+            mean, variance = detector.mean_and_variance(
+                floored, score.plan, variance=observation.variance
+            )
+            dtype = jnp.result_type(observation.observed, mean, variance)
+            mean, variance = mean.astype(dtype), variance.astype(dtype)
+            delta = jnp.where(self.mask, observation.observed, 0) - mean
+            if not detector.pixels_independent:
+                return jnp.where(
+                    self.mask, detector.whiten(observation, delta, rates), jnp.nan
+                )
+            defined = ~bad & jnp.isfinite(delta) & jnp.isfinite(variance)
+            try:
+                defined &= jnp.isfinite(detector.pixel_log_prob(observation, raw_rates))
+            except PrecisionError:
+                if float_dtype() == np.float64:
+                    raise
+                # Native-precision diagnostics remain available for count images.
+                if detector.law == "exact" and detector.count_law:
+                    value = observation.observed
+                    defined &= (value >= 0) & (value == jnp.floor(value))
+                    defined &= (mean > 0) | (value == 0)
+                    if detector.observable == "counted frame" and isinstance(
+                        score.plan, FramePlan
+                    ):
+                        frames = jnp.asarray(score.plan.n_frames).reshape((-1, 1, 1))
+                        defined &= value <= frames
+            defined &= rates.status == 0
+            ok = self.mask & defined & (variance > 0)
+            return jnp.where(ok, delta / jnp.sqrt(jnp.where(ok, variance, 1)), jnp.nan)
+
+        return score.map_observations(residual, rates.bands)
 
     def _fit_residual(self, model):
         wide = eqx.tree_at(
@@ -1205,40 +1392,108 @@ class ImageTerm(_Sources, AbstractTerm):
         )
         return wide.residual(model)
 
-    def fisher_root(self, model, curvature="expected") -> jax.Array:
-        """Return the detector's Fisher root of the expected rates, flat and masked.
-
-        The detector's own :meth:`optixstuff.AbstractDetector.fisher_root` (``2
-        sqrt(mean)`` for a photon counter, the mean-and-variance stack otherwise) is
-        repeated for every frame of ``observed_e`` and set to zero where ``mask`` is
-        false, so ``J^T J`` of this vector is the expected information of
-        ``__call__``. Masked entries are zeroed in place, not removed: the mask is a
-        traced leaf under ``jit``, and a zero entry adds nothing to ``J^T J``.
+    def information_unavailable(self, model, free_paths):
+        """Explain why expected information is unavailable for the free paths.
 
         Args:
-            model: The model PyTree holding the scene, and the observatory, exposure
-                and sampling at their paths when they are not held by the term.
-            curvature: ``"expected"``; the detector likelihood has no reweighted
-                curvature.
+            model: Reference model containing any hardware held by path.
+            free_paths: Model paths varied by the fit.
 
         Returns:
-            Flat vector holding the Fisher root of every pixel of every frame of
-            ``observed_e``, zero where ``mask`` is false.
+            A reason for refusal, or None for an eligible detector.
+        """
+        observatory, exposure, _ = self._hardware(model)
+        selected = observatory.select(exposure.instrument)
+        if not selected.detector.has_information:
+            return f"{type(selected.detector).__name__} has no expected information"
+        if self.observatory_path is not None:
+            owner = canonical_path(
+                model, join(self.observatory_path, selected.owner_path("detector"))
+            )
+            for path in free_paths:
+                if paths_overlap(owner, canonical_path(model, path)):
+                    return f"free detector leaf {path} has no expected information"
+        if self.exposure_path is not None:
+            plan_path = canonical_path(model, join(self.exposure_path, "plan"))
+            for path in free_paths:
+                if paths_overlap(plan_path, canonical_path(model, path)):
+                    return f"the exposure plan must be fixed ({path})"
+        return None
+
+    def information_action(self, model_at, point, curvature="expected"):
+        """Pull the detector information at a fixed rate image back to fit coordinates.
+
+        Args:
+            model_at: Function mapping fit coordinates to a model.
+            point: Fit coordinates at the base of the linearization.
+            curvature: Requested curvature convention.
+
+        Returns:
+            Function mapping fit tangents to fit cotangents.
 
         Raises:
-            ValueError: ``curvature`` is not one of its names.
-            NotImplementedError: ``curvature="irls"``.
+            NotImplementedError: If the requested curvature is unavailable.
+        """
+        check_curvature(curvature)
+        if curvature != "expected":
+            raise NotImplementedError(f"the detector has no {curvature!r} information")
+
+        def render(coords):
+            rates, score = self.split(model_at(coords))
+            return rates.total(), (rates, score)
+
+        _, push, (rates, score) = jax.linearize(render, point, has_aux=True)
+        pull = jax.linear_transpose(push, point)
+        operators = score.map_observations(
+            lambda obs: score.detector.information(obs, rates), rates.bands
+        )
+        batch_ndim = self.observed_e.ndim - 3
+
+        def action(tangent):
+            direction = push(tangent)
+
+            def product(operator):
+                value = operator.product(direction)[0]
+                status = getattr(operator, "status", 0)
+                return jnp.where(status == 0, value, jnp.nan)
+
+            for _ in range(batch_ndim):
+                product = jax.vmap(product)
+            result = product(operators)
+            return pull(
+                result.sum(axis=tuple(range(batch_ndim))).astype(direction.dtype)
+            )[0]
+
+        return action
+
+    def fisher_root(self, model, curvature="expected") -> jax.Array:
+        """Apply the fixed-base detector factor to the current total rate image.
+
+        Args:
+            model: Model at the base of the detector information.
+            curvature: Requested curvature convention.
+
+        Returns:
+            A flat vector whose local Jacobian applies the detector factor.
+
+        Raises:
+            NotImplementedError: If the requested factor is unavailable.
         """
         check_curvature(curvature)
         if curvature != "expected":
             raise NotImplementedError(
-                f"the detector likelihood has no {curvature!r} curvature root"
+                f"the detector has no {curvature!r} curvature root"
             )
-        detector, rates, plan = self._rates(model)
-        root = detector.fisher_root(_masked_rates(rates, self.mask), plan)
-        parts = root if root.ndim == 4 else root[None]
-        used = jnp.broadcast_to(self.mask, self.observed_e.shape)
-        return jnp.ravel(jnp.where(used[..., None, :, :, :], parts, 0.0))
+        rates, score = self.split(model)
+        if not score.detector.has_factor:
+            raise NotImplementedError("the detector has no expected-information factor")
+
+        def factor(observation):
+            operator = score.detector.information(observation, rates)
+            operator = jax.tree.map(jax.lax.stop_gradient, operator)
+            return operator.factor(rates.total())
+
+        return score.map_observations(factor, rates.bands).ravel()
 
     def draw(self, key, model) -> Self:
         """Copy with frames drawn at ``model``; masked pixels keep their values.
@@ -1259,13 +1514,19 @@ class ImageTerm(_Sources, AbstractTerm):
         for size in batch:
             n_frames *= size
         keys = jax.random.split(key, n_frames)
-        frames = jax.vmap(lambda k: detector.draw(k, rates, plan))(keys)
+        if self.variance is None:
+            frames = jax.vmap(lambda k: detector.draw(k, rates, plan))(keys)
+        else:
+            variances = self.variance.reshape((n_frames, *self.mask.shape))
+            frames = jax.vmap(lambda k, v: detector.draw(k, rates, plan, variance=v))(
+                keys, variances
+            )
         frames = frames.reshape(*batch, *frames.shape[1:])
         observed = jnp.where(self.mask, frames, self.observed_e)
         return eqx.tree_at(lambda term: term.observed_e, self, observed)
 
 
-_QUANTITIES = (*ELECTRON_COUNT_QUANTITIES, "electron/s")
+_QUANTITIES = (*ELECTRON_COUNT_QUANTITIES, "electron/s", "counted frame")
 
 
 class ImageForward(_Sources, eqx.Module):
@@ -1293,12 +1554,13 @@ class ImageForward(_Sources, eqx.Module):
         observatory_path: Model path of the observatory, or ``None`` when it is held.
         exposure_path: Model path of the exposure, or ``None`` when it is held.
         sampling_path: Model path of the sampling, or ``None`` when it is held.
-        quantity: ``"electrons"`` (or its singular spelling ``"electron"``, kept as
-            given in :meth:`image`), the mean electrons accumulated over the plan (what
-            :meth:`ImageTerm.predict` returns), or ``"electron/s"``, that mean divided
-            by the plan's live time: the mean detector count rate, dark terms included.
+        quantity: Output units. A native electron rate or counted-frame mean is
+            returned directly. An electron count can also be expressed in electron/s
+            using the frame plan's live time. The electron and electrons spellings
+            are both accepted and preserved in :meth:`image`.
         static_beyond_speckle: The option of :class:`ImageTerm`.
         layout: The static layout of the recorded event, or ``None``.
+        variance: Delivered variance passed to a head that requires it.
     """
 
     observatory: Observatory | None = None
@@ -1311,6 +1573,8 @@ class ImageForward(_Sources, eqx.Module):
     quantity: str = eqx.field(static=True, default="electrons")
     static_beyond_speckle: bool = eqx.field(static=True, default=False)
     layout: ObservationLayout | None = eqx.field(static=True, default=None)
+
+    variance: jax.Array | None = None
 
     def __check_init__(self):
         """Require one owner each for hardware, event, sampling and a known quantity."""
@@ -1335,7 +1599,7 @@ class ImageForward(_Sources, eqx.Module):
     ) -> Self:
         """Build the forward of a measured image: its quantity, grid and exposure.
 
-        The quantity is the data's (``"electrons"`` or ``"electron/s"``). The data's
+        The output quantity is taken from the measured image. The data's
         exposure is held unless ``exposure_path`` is given, which takes precedence for
         values and must match the data's layout (see :class:`ObservationLayout`).
 
@@ -1374,6 +1638,7 @@ class ImageForward(_Sources, eqx.Module):
             exposure_path=exposure_path,
             sampling_path=sampling_path,
             quantity=image.quantity,
+            variance=data.variance,
             static_beyond_speckle=static_beyond_speckle,
             layout=ObservationLayout.of(data.exposure),
         )
@@ -1406,10 +1671,22 @@ class ImageForward(_Sources, eqx.Module):
             The mean detector prediction in ``quantity``.
         """
         detector, rates, plan = self.rates(model)
-        mean = detector.mean_and_variance(rates, plan)[0]
-        if self.quantity in ELECTRON_COUNT_QUANTITIES:
+        variance = self.variance if "model" not in detector.variance_sources else None
+        mean = detector.mean_and_variance(rates, plan, variance=variance)[0]
+        quantity = (
+            "electron" if self.quantity in ELECTRON_COUNT_QUANTITIES else self.quantity
+        )
+        if quantity == detector.observable:
             return mean
-        return mean / jnp.atleast_1d(plan.live_time_s)[:, None, None]
+        if (
+            quantity == "electron/s"
+            and detector.observable == "electron"
+            and isinstance(plan, FramePlan)
+        ):
+            return mean / jnp.atleast_1d(plan.live_time_s)[:, None, None]
+        raise ValueError(
+            f"cannot predict {quantity!r} from observable {detector.observable!r}"
+        )
 
     def image(self, model) -> Image:
         """Return the prediction as a named :class:`optixstuff.grids.Image`.
