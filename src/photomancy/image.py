@@ -1521,7 +1521,7 @@ class ImageTerm(_Sources, AbstractTerm):
         def local_information(observation):
             operator = score.detector.information(observation, rates)
             status = rates.status | score.detector.status(observation, rates)
-            return operator, status | getattr(operator, "status", 0)
+            return operator, status | operator.status
 
         operators, statuses = score.map_observations(local_information, rates.bands)
         batch_ndim = self.observed_e.ndim - 3
