@@ -112,7 +112,8 @@ def update(
     Raises:
         ValueError: On the host, as :meth:`Posterior.append_term`, when the new term
             shares marginalized latents with more than one held term (named in the
-            message), or for a refit whose layout differs from the cloud's.
+            message), or for a refit whose layout or ``exact_target`` differs from
+            the cloud's.
         NotImplementedError: When the term to merge into has no ``merged``.
     """
     if index is None:
@@ -151,6 +152,11 @@ def update(
                 f"the refit backend returned kind {new.kind!r}, the posterior is "
                 f"{moved.kind!r}"
             )
+        if new.exact_target != moved.exact_target:
+            raise ValueError(
+                "the refit backend must score the target as the cloud does; got "
+                f"exact_target={new.exact_target} against {moved.exact_target}"
+            )
         fresh = _dynamic(new)
         if _signature(fresh) != _signature(kept):
             raise ValueError(
@@ -173,4 +179,5 @@ def update(
         fit=moved.fit,
         info=UpdateInfo(reweight=moved.info, refit=refit_info),
         kind=moved.kind,
+        exact_target=moved.exact_target,
     )

@@ -786,6 +786,27 @@ def test_replacing_a_rebuilt_tangent_by_its_exact_forward_keeps_the_weights():
     np.testing.assert_allclose(again.log_target, posterior.log_target, rtol=1e-12)
 
 
+@fit_precision
+def test_replacing_a_rebuilt_tangent_by_itself_keeps_the_weights():
+    """Fails if an identity swap on an exact target scores the new term linearly.
+
+    The point lies beyond the original tangent's range, where its ordinary call is
+    minus infinity, so the swap must score both sides by the exact forward.
+    """
+    fit = _fit()
+    transform = optax.chain(optax.clip_by_global_norm(2.4 * RADIUS), optax.scale(-0.25))
+    backend = MAP(
+        labels={"x": "x"},
+        init={"x": fit.model.x},
+        transforms={"x": transform},
+        stages=(_stage(),),
+    )
+    posterior = run(fit, backend, jax.random.key(0))
+    again = posterior.replace_term(0, fit.terms[0], min_n_eff=1, max_khat=np.inf)
+    assert not again.info.refused
+    np.testing.assert_allclose(again.log_target, posterior.log_target, rtol=1e-12)
+
+
 class _BoundedOnly(_Tangent):
     exact_call = AbstractTerm.exact_call
 

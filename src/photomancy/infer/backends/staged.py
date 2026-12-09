@@ -2440,6 +2440,7 @@ class MAP(AbstractBackend):
         return BackendDraws(
             samples=draws,
             log_target=fit.exact_log_density(draws) if fit.has_trial_status else None,
+            exact_target=fit.has_trial_status,
             log_weights=jnp.zeros(1),
             log_evidence=jnp.asarray(jnp.nan),
             log_evidence_se=jnp.asarray(jnp.nan),
