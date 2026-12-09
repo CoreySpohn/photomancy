@@ -37,7 +37,7 @@ from photomancy.infer import (
     widths,
 )
 from photomancy.infer.likelihoods import gaussian_loglike
-from photomancy.infer.widths import _widths
+from photomancy.infer.widths import CG_RTOL, _widths
 
 pytestmark = pytest.mark.float64_only(reason="widths are float64-only inference")
 
@@ -341,6 +341,64 @@ def test_an_early_conjugate_gradient_stop_is_a_lower_bound(toy):
     )
     assert bound.lower_bound and not stationary
     _close(bound.sigma, caught.value.sigma_bound)
+    assert np.all(np.isnan(bound.prior_pull))
+
+
+class _DiagonalQuadratic(AbstractTerm):
+    """Quadratic log likelihood without expected information, so CG uses unit scale."""
+
+    reads = ()
+
+    def __call__(self, model):
+        return -0.5 * (model.a**2 + 2 * model.n[0] ** 2 + 3 * model.n[1] ** 2)
+
+    def draw(self, key, model):
+        raise NotImplementedError
+
+
+@pytest.fixture(scope="module")
+def diagonal_fit():
+    """Likelihood mode at zero with curvature diag(1, 2, 3) and unit prior slopes."""
+    model = _Toy(jnp.asarray(0.0), jnp.zeros(2))
+    free = {"a": Normal(1.0, 1.0), "n": Normal(jnp.ones(2), jnp.ones(2))}
+    return Fit(model, free, (_DiagonalQuadratic(),)), {"a": model.a, "n": model.n}
+
+
+@vv.case("scene-fits", "code-verification", basis="exact-algebra")
+def test_cg_prior_pull_unconverged_is_refused(diagonal_fit):
+    """Fails if a converged width hides an unconverged prior pull.
+
+    The first unit vector is an eigenvector. One CG step on the prior gradient
+    (1, 1, 1) leaves residual (0.5, 0, -0.5), with relative norm 1 / sqrt(6).
+    """
+    fit, x = diagonal_fit
+    with pytest.raises(UnconvergedSolveError, match="prior") as caught:
+        widths(fit, x, of="a", prior="none", method="cg", max_iterations=1)
+    _close(caught.value.sigma_bound, [1.0])
+    _close(caught.value.residual, 1 / np.sqrt(6))
+
+    got = widths(
+        fit, x, of="a", prior="none", method="cg", max_iterations=1, accept_bound=True
+    )
+    assert np.all(np.isnan(got.prior_pull))
+    assert not got.lower_bound
+    _close(got.sigma, [1.0])
+    _close(got.residual, 1 / np.sqrt(6))
+    assert got.residual > CG_RTOL
+
+    solved = widths(fit, x, of="a", prior="none", method="cg", max_iterations=None)
+    # tol: the first pull error equals the first residual, at most ||rhs|| * CG_RTOL.
+    np.testing.assert_allclose(
+        solved.prior_pull, [1.0], rtol=0, atol=np.sqrt(3) * CG_RTOL
+    )
+
+
+@vv.case("scene-fits", "code-verification", basis="exact-algebra")
+def test_dense_prior_pull_matches_diagonal_inverse(diagonal_fit):
+    """Fails if the dense solve misses the first component of the exact prior pull."""
+    fit, x = diagonal_fit
+    solved = widths(fit, x, of="a", prior="none", method="dense")
+    _close(solved.prior_pull, [1.0])
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
