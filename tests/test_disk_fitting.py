@@ -74,7 +74,7 @@ def make_system():
     from skyscapes.scene import FlatStar, Scene
     from zodi import DensityDust
 
-    def construct(sma, alpha_in, alpha_out, ksi0, incl, pa):
+    def construct(sma, alpha_in, alpha_out, ksi0, incl, pa, n_los_nodes):
         """Star + Augereau disk Scene; orientation held as arrays so it is fittable."""
         disk = from_augereau(
             sma_AU=jnp.array(sma),
@@ -93,7 +93,7 @@ def make_system():
             ),
             taper_width_AU=1.0,
             reference_wavelength_nm=550.0,
-            n_los_nodes=31,
+            n_los_nodes=n_los_nodes,
         )
         star = FlatStar(flux_phot_per_nm_m2=1e9)
         return Scene.from_classical(
@@ -114,16 +114,29 @@ def make_system():
             midplane_position_angle_deg=jnp.array(pa),
         )
 
-    def build(sma=50.0, alpha_in=5.0, alpha_out=-5.0, ksi0=1.0, incl=55.0, pa=30.0):
+    def build(
+        sma=50.0,
+        alpha_in=5.0,
+        alpha_out=-5.0,
+        ksi0=1.0,
+        incl=55.0,
+        pa=30.0,
+        n_los_nodes=31,
+    ):
         """The truth scene with its six free leaves at the requested Augereau values.
+
+        ``n_los_nodes`` is the line-of-sight quadrature of the disk: 31 nodes
+        resolve the 1 AU truth to 2e-11 of the image peak, but a fit that visits a
+        thick disk (6.65 AU, 3 sigma of the height prior) needs 64 (6e-3; 31 gives
+        0.26).
 
         ``from_augereau`` derives the density level and the height radius from its
         arguments, so a fit start built from other arguments would differ from the
         truth in leaves the fit holds fixed. The start therefore carries the truth's
         fixed leaves and takes only the six free ones from the requested disk.
         """
-        system = construct(50.0, 5.0, -5.0, 1.0, 55.0, 30.0)
-        requested = construct(sma, alpha_in, alpha_out, ksi0, incl, pa)
+        system = construct(50.0, 5.0, -5.0, 1.0, 55.0, 30.0, n_los_nodes)
+        requested = construct(sma, alpha_in, alpha_out, ksi0, incl, pa, n_los_nodes)
         for path in PATHS:
             system = assign(system, path, resolve(requested, path))
         return system
@@ -217,10 +230,16 @@ def test_map_and_laplace_recover_disk_shape_and_orientation(make_system):
     Fails if the default stage has no stopping rule: converged, it takes steps that
     raise the loss and can end in an alias of the optimum.
     """
-    truth = make_system()  # Augereau sma=50, ai=5, ao=-5, ksi0=1, incl=55, pa=30
+    # Augereau sma=50, ai=5, ao=-5, ksi0=1, incl=55, pa=30. The fit reaches disk
+    # heights of several AU on its way, where the default 31-node line-of-sight
+    # quadrature is wrong by a quarter of the image peak and the loss grows
+    # spurious minima (one at 6.65 AU, 860 nats below truth); 64 nodes are converged
+    # to 6e-3 of the peak there, a third of the noise.
+    nodes = 64
+    truth = make_system(n_los_nodes=nodes)
     forward = radiance_forward(WL, TIME, grid=GRID)
     data, sigma = _data(truth, forward)
-    init = make_system(**INIT)
+    init = make_system(**INIT, n_los_nodes=nodes)
     fit = _fit(init, data, sigma, forward)
     x0 = _x(init)
 
