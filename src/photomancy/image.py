@@ -61,7 +61,6 @@ checks that the static map beyond the field is bright enough. A fit, a
 """
 
 import dataclasses
-import inspect
 import operator
 import os
 from collections.abc import Mapping, Sequence
@@ -99,7 +98,10 @@ from optixstuff import (
     SpectralSampling,
     TelescopeEpoch,
     check_epoch_records,
+    check_node_images,
+    check_observation_optics,
     check_zero_point,
+    surface_stamp,
 )
 from optixstuff.coronagraph import MultiBandCoronagraph
 from optixstuff.grids import Image, Measure, SkyOrientation, plane_unit
@@ -1191,9 +1193,9 @@ def _check_observation_model(model):
                 "a scene with field sources needs observatory.observer: the offsets "
                 "of the field sources depend on where the telescope is"
             )
-    _check_wavefront_binding(model)
     for optics in model.optics:
-        _check_optics_protocol(optics)
+        check_observation_optics(optics)
+    _check_wavefront_binding(model)
     names = [o.name for o in model.optics]
     for kind, records in (
         ("state", model.states),
@@ -1238,28 +1240,14 @@ def _check_observation_model(model):
     _check_calibration(model)
 
 
-def _surface_stamp(what, surface):
-    """The weight stamp of a surface that the keyed forward can read, else raise."""
-    missing = [name for name in ("opd", "grid", "basis") if not hasattr(surface, name)]
-    if missing:
-        raise TypeError(
-            f"{what} holds a {type(surface).__name__} with no {', '.join(missing)}: "
-            "the keyed forward reads a stamped OPD surface (opd() on its pupil grid, "
-            "and a basis that carries its weight_digest)"
-        )
-    stamp = getattr(surface.basis, "weight_digest", None)
-    if stamp is None:
-        raise ValueError(f"{what}: the basis carries no weight stamp")
-    return stamp
-
-
 def _check_wavefront_binding(model):
     """Check at assembly that every wavefront lives on the optics' pupil.
 
-    The fixed baseline and each epoch residual must be stamped OPD surfaces on a
-    grid in meters whose coordinates are the optics' ``pupil_xy_m``, made on one
-    nominal weight (a same-shaped, different pupil is refused). An optics that
-    states ``ote_weight_digest`` or ``n_si_coeffs`` has them checked as well.
+    The fixed baseline and each epoch residual must be stamped OPD surfaces
+    (:class:`optixstuff.AbstractStampedOpdSurface`) on a grid in meters whose
+    coordinates are the optics' ``pupil_xy_m``, made on the optics' nominal pupil
+    weight (``ote_weight_digest``; a same-shaped, different pupil is refused), and
+    each instrument epoch holds ``n_si_coeffs`` coefficients.
 
     Raises:
         TypeError: For a surface the forward cannot read.
@@ -1271,12 +1259,8 @@ def _check_wavefront_binding(model):
     surfaces += [
         (f"telescope epoch {e.name!r}", e.surface) for e in model.telescope_epochs
     ]
-    stamps = {what: _surface_stamp(what, surface) for what, surface in surfaces}
+    stamps = {what: surface_stamp(what, surface) for what, surface in surfaces}
     for what, surface in surfaces:
-        if surface.grid.unit != "meter":
-            raise ValueError(
-                f"{what}: the pupil grid is in {surface.grid.unit!r}, not meters"
-            )
         for optics in model.optics:
             if not is_concrete(optics.pupil_xy_m):
                 continue
@@ -1294,62 +1278,20 @@ def _check_wavefront_binding(model):
             f"the wavefront surfaces were made on different pupil weights: {stamps}"
         )
     for optics in model.optics:
-        nominal = getattr(optics, "ote_weight_digest", None)
-        if nominal is not None and any(s != nominal for s in stamps.values()):
+        nominal = optics.ote_weight_digest
+        if any(s != nominal for s in stamps.values()):
             raise ValueError(
                 f"optics {optics.name!r} states the nominal pupil weight {nominal!r} "
                 f"but the surfaces were made on {sorted(set(stamps.values()))}"
             )
-        count = getattr(optics, "n_si_coeffs", None)
         for epoch in model.instrument_epochs:
-            if (
-                count is not None
-                and epoch.instrument == optics.name
-                and epoch.si_coeffs.shape != (count,)
+            if epoch.instrument == optics.name and epoch.si_coeffs.shape != (
+                optics.n_si_coeffs,
             ):
                 raise ValueError(
                     f"instrument epoch {epoch.name!r} holds {epoch.si_coeffs.shape[0]} "
-                    f"coefficients but optics {optics.name!r} has {count}"
+                    f"coefficients but optics {optics.name!r} has {optics.n_si_coeffs}"
                 )
-
-
-_ORTHOGONAL_ATOL = 1e-12  # tol: algorithm, host float64 test of a declared 2 by 2 map
-
-
-def _check_optics_protocol(optics):
-    """Require the members of the optics that the forward reads beyond the contract.
-
-    The forward converts sky positions to detector offsets with the sky parity, then
-    to entrance offsets with the relay's own ``entrance_from_detector``, and gives the
-    detector's registration to ``node_fractions`` as ``registration_arcsec``: three
-    signs that are declared separately and never folded.
-
-    Raises:
-        ValueError: For a missing or non-orthogonal ``entrance_from_detector`` or a
-            ``node_fractions`` that takes no ``registration_arcsec``.
-    """
-    entrance = getattr(optics, "entrance_from_detector", None)
-    if entrance is None:
-        raise ValueError(
-            f"optics {optics.name!r} declares no entrance_from_detector: the 2 by 2 "
-            "map from detector offsets to entrance offsets (the relay reflection), "
-            "which is not the sky parity"
-        )
-    matrix = np.asarray(entrance, dtype=np.float64)
-    if (
-        matrix.shape != (2, 2)
-        or not np.all(np.isfinite(matrix))
-        or not np.allclose(matrix @ matrix.T, np.eye(2), rtol=0, atol=_ORTHOGONAL_ATOL)
-    ):
-        raise ValueError(
-            f"entrance_from_detector of {optics.name!r} must be a 2 by 2 orthogonal "
-            f"map, got {matrix.tolist()}"
-        )
-    if "registration_arcsec" not in inspect.signature(optics.node_fractions).parameters:
-        raise ValueError(
-            f"optics {optics.name!r}: node_fractions takes no registration_arcsec, "
-            "so the detector registration could not reach the final evaluator"
-        )
 
 
 def _check_calibration(model):
@@ -1357,15 +1299,18 @@ def _check_calibration(model):
 
     Every zero point is built on the infinite aperture (a finite aperture leaves the
     prediction low by its encircled fraction, because the live reference fraction
-    replaces the throughput of the whole pupil). Across the rows that read a band,
-    PHOTMJSR, the pixel solid angle, the count unit and the instrument flux scale
-    agree, and the gain and readout agree through
-    :meth:`optixstuff.ZeroPoint.require_gain`.
+    replaces the throughput of the whole pupil). Each zero point is paired with the
+    detector of its row through ``detector.check_zero_point`` (the live gain and
+    readout mode against the stamps; a detector with no gain of its own has nothing to
+    disagree with). Across the rows that read a band, PHOTMJSR, the pixel solid angle,
+    the count unit and the instrument flux scale agree, and the gain and readout agree
+    through :meth:`optixstuff.ZeroPoint.require_gain`.
 
     Raises:
         ValueError: For a finite aperture, a zero point that states no gain, or
             disagreeing calibrations.
-        optixstuff.StampMismatchError: For a gain or a readout that differs.
+        optixstuff.StampMismatchError: For a gain or a readout that differs from the
+            detector's or from another zero point's.
     """
     table = model.table
     first = {}
@@ -1380,16 +1325,19 @@ def _check_calibration(model):
                     f"{zero_point.aperture.kind} aperture; the live reference "
                     "fraction needs an infinite-aperture calibration"
                 )
-            if not is_concrete(zero_point, selected.flux_scale):
+            if not is_concrete(zero_point, selected.flux_scale, selected.detector):
                 continue
+            if zero_point.gain_e_per_dn is None:
+                raise ValueError(
+                    f"row {row}: the zero point of {band!r} stamps no gain: it has "
+                    "no header calibration"
+                )
+            selected.detector.check_zero_point(zero_point)
             photmjsr = float(zero_point.data_per_electron_rate) * float(
                 zero_point.gain_e_per_dn
-                if zero_point.gain_e_per_dn is not None
-                else 1.0
             )
             if band not in first:
                 first[band] = (row, zero_point, photmjsr, float(selected.flux_scale))
-                zero_point.require_gain(zero_point.gain_e_per_dn, zero_point.readout)
                 continue
             other, ref, ref_photmjsr, ref_scale = first[band]
             zero_point.require_gain(ref.gain_e_per_dn, ref.readout)
@@ -2453,6 +2401,9 @@ def _surface_opd(surface, pupil_xy_m, dtype):
     return jnp.asarray(surface.opd())
 
 
+_UNQUALIFIED_PLACEMENT = ("clock_rad", "log_magnification", "shear")
+
+
 def _row_sources(scene, sampling, exposure, optics, observer, sky_grid):
     """Flux density and detector offset of every source of one exposure.
 
@@ -2489,36 +2440,6 @@ def _row_sources(scene, sampling, exposure, optics, observer, sky_grid):
     return jnp.concatenate(flux, axis=2), jnp.stack([x, y], axis=-1)
 
 
-def _collect_on_native_grid(rate, grid):
-    """Hook: the electron rate on the measured native grid, from the rate image.
-
-    ``rate`` is the fine-grid electron-rate :class:`optixstuff.Image` with the
-    metadata of the node images (axes, measure, reconstruction, grid) intact. The
-    detector's steps belong here, in order: ``collect(rate, grid)`` integrates over
-    the native pixels, then ``charge_rate`` applies flat and coupling to the mean,
-    both on the measured native grid. ``detector.electrons`` is never called: the
-    calibrated contraction already yields electrons. Until the detector library
-    supplies those steps, only a rate that is already on the native grid passes.
-
-    Args:
-        rate: Electron rate per fine cell, an integral-measure Image.
-        grid: The measured native :class:`optixstuff.PixelGrid`.
-
-    Returns:
-        Electron rate per native pixel, shape ``(ny, nx)``.
-
-    Raises:
-        NotImplementedError: For a fine grid that differs from the native grid.
-    """
-    if _data_grid(rate.grid) != _data_grid(grid):
-        raise NotImplementedError(
-            "the node images are on a refined grid and the detector's collect and "
-            "charge_rate steps are not wired yet; give node_fractions on the "
-            "measured native grid"
-        )
-    return rate.data
-
-
 def _row_image(
     row,
     *,
@@ -2527,20 +2448,26 @@ def _row_image(
     sampling,
     baseline,
     grid,
+    crop_origin,
     sky_grid,
     observer,
     registration_arcsec,
 ):
-    """The predicted image of one exposure, in the data unit, shape ``(W, ny, nx)``."""
+    """The predicted image of one exposure, in the data unit, shape ``(W, ny, nx)``.
+
+    The offsets reach ``node_fractions`` on the entrance frame: this is the one place
+    the relay reflection ``entrance_from_detector`` is applied. The node images come
+    on ``grid.refined(q, detector.margin_px())``; the detector turns the electron
+    rate into the charge rate of the crop (``detector.native_rate``), and the zero
+    point converts it to the data unit.
+    """
     scene, exposure, surface, state, reference, si_coeffs = row
     exposure = exposure.on_epoch(scene.epoch)
     quadrature = sampling.quadrature
     flux, detector_offsets = _row_sources(
         scene, sampling, exposure, optics, observer, sky_grid
     )
-    entrance = jnp.asarray(
-        np.asarray(optics.entrance_from_detector), dtype=detector_offsets.dtype
-    )
+    entrance = jnp.asarray(optics.entrance_from_detector, dtype=detector_offsets.dtype)
     offsets = detector_offsets @ entrance.T
     registration = (
         jnp.zeros(2, flux.dtype) if registration_arcsec is None else registration_arcsec
@@ -2548,6 +2475,7 @@ def _row_image(
     opd = _surface_opd(baseline, optics.pupil_xy_m, flux.dtype) + _surface_opd(
         surface, optics.pupil_xy_m, flux.dtype
     )
+    margin = selected.detector.margin_px()
     images = []
     for index, band in enumerate(sampling.bands):
         nodes = quadrature.nodes_nm[index]
@@ -2558,50 +2486,30 @@ def _row_image(
         node_images = optics.node_fractions(
             nodes_nm=nodes,
             offsets_arcsec=offsets,
+            registration_arcsec=registration,
             grid=grid,
+            margin_px=margin,
             opd_nm=opd,
             si_coeffs=si_coeffs,
             state=state,
-            registration_arcsec=registration,
         )
-        _check_node_images(node_images, offsets.shape[0], nodes.shape[0])
+        check_node_images(
+            node_images,
+            n_sources=offsets.shape[0],
+            n_nodes=nodes.shape[0],
+            grid=grid,
+            margin_px=margin,
+        )
         weighted = live.node_gain[None, :] * flux[index].T
         rate = selected.flux_scale * jnp.einsum(
             "sq,sqyx->yx", weighted, node_images.data
         )
-        rate = Image(
-            rate,
-            node_images.grid,
-            (),
-            Measure.integral(),
-            "electron s^-1",
-            node_images.reconstruction,
+        rate = dataclasses.replace(
+            node_images, data=rate, leading_axes=(), quantity="electron s^-1"
         )
-        images.append(live.to_data(_collect_on_native_grid(rate, grid)))
+        native = selected.detector.native_rate(rate, grid, crop_origin=crop_origin)
+        images.append(live.to_data(native.data))
     return jnp.stack(images)
-
-
-def _check_node_images(images, n_sources, n_nodes):
-    """Require the node images as an integral Image over (source, node)."""
-    if not isinstance(images, Image):
-        raise TypeError(
-            "node_fractions must return an optixstuff.Image over (source, node) so "
-            f"that its grid and reconstruction survive the contraction, got "
-            f"{type(images).__name__}"
-        )
-    if (
-        images.leading_axes != ("source", "node")
-        or images.measure != Measure.integral()
-    ):
-        raise ValueError(
-            "node_fractions must return cell-integrated fractions with leading axes "
-            f"('source', 'node'), got {images.leading_axes} as {images.measure}"
-        )
-    if images.data.shape[:2] != (n_sources, n_nodes):
-        raise ValueError(
-            f"node_fractions returned {images.data.shape[:2]} source and node "
-            f"images for {(n_sources, n_nodes)}"
-        )
 
 
 def _group_images(records, fixed):
@@ -2636,17 +2544,20 @@ class ObservationForward(eqx.Module):
     (``ZeroPoint.with_reference_fraction``), so the throughput of the calibration
     state is divided out once. The exposure time is stated on the scene's epoch.
 
-    The node images are an :class:`optixstuff.Image` over (source, node) that may sit
-    on a refined grid; the contraction keeps their grid and reconstruction, yields
-    electrons and never calls ``detector.electrons``. The detector's registration
-    reaches ``node_fractions`` as ``registration_arcsec``, a displacement of the
-    image on the detector (the mask shadow moves with it, unlike a pointing change),
-    and the offsets of the sources are given in the entrance frame through the
-    optics' ``entrance_from_detector``, applied once to every source including the
-    star. Beyond the :class:`optixstuff.AbstractObservationOptics` members, the
-    optics declare ``entrance_from_detector`` and take ``registration_arcsec``; they
-    may also state ``ote_weight_digest`` and ``n_si_coeffs`` to have the wavefront
-    stamps checked at assembly.
+    The node images are an :class:`optixstuff.Image` over (source, node) on the
+    measured grid padded by ``detector.margin_px()`` native pixels and refined by an
+    integer; the contraction carries every tag (grid, reconstruction, footprint,
+    band-limit cutoff), yields electrons and never calls ``detector.electrons``, and
+    ``detector.native_rate`` returns the charge rate of the crop, which the zero point
+    converts to the data unit. The detector's registration reaches ``node_fractions``
+    as ``registration_arcsec``, a displacement of the image on the detector (the mask
+    shadow moves with it, unlike a pointing change), and the offsets of the sources
+    are given in the entrance frame through the optics' ``entrance_from_detector``,
+    applied here once to every source including the star; the optics apply no
+    reflection of their own to them. The optics are checked with
+    :func:`optixstuff.check_observation_optics` and the node images with
+    :func:`optixstuff.check_node_images`. Sky handedness is the optics' ``parity``;
+    every sky orientation that comes with the data or the sky grid must repeat it.
 
     Rows that agree in the structure of their records, their instrument, their
     sampling and their grid are evaluated together under ``vmap``; a row that fits no
@@ -2659,6 +2570,10 @@ class ObservationForward(eqx.Module):
         identities: The host identity of each row's measured exposure (instrument,
             epoch, bands, time, roll), which replacement data must
             carry in the same order.
+        crop_origins: Static ``(row, column)`` of each row's crop on the detector, the
+            place a detector reads its per-pixel flat. It is stated here because
+            :class:`optixstuff.ExposureData` carries none; rows with different origins
+            are not evaluated together.
         sky_grid: Sky grid, in arcsec with a sky orientation, on which a scene's
             disk is sampled; ``None`` when no scene has a disk.
         grouped: Evaluate compatible rows together; ``False`` evaluates each alone.
@@ -2668,6 +2583,7 @@ class ObservationForward(eqx.Module):
     grid: PixelGrid = eqx.field(static=True)
     layouts: tuple[ObservationLayout, ...] = eqx.field(static=True)
     identities: tuple = eqx.field(static=True)
+    crop_origins: tuple = eqx.field(static=True)
     sky_grid: PixelGrid | None = eqx.field(static=True, default=None)
     grouped: bool = eqx.field(static=True, default=True)
 
@@ -2678,6 +2594,7 @@ class ObservationForward(eqx.Module):
         rows: Sequence[int],
         data: Sequence[ExposureData],
         *,
+        crop_origins: Sequence[tuple[int, int]] | None = None,
         sky_grid: PixelGrid | None = None,
         grouped: bool = True,
     ) -> Self:
@@ -2689,6 +2606,8 @@ class ObservationForward(eqx.Module):
             data: The measured values, one :class:`optixstuff.ExposureData` per row,
                 in the data unit of the zero point with an integral-free surface
                 brightness measure and a crop-local grid shared by every row.
+            crop_origins: See the class: one ``(row, column)`` per row, or ``None``
+                for every crop at the detector origin ``(0, 0)``.
             sky_grid: See the class; required when a scene of a row has a disk.
             grouped: See the class.
 
@@ -2698,8 +2617,9 @@ class ObservationForward(eqx.Module):
         Raises:
             ValueError: For no table, an unknown row, grids that differ, an event or
                 a unit that the row does not match, data that is not the row's
-                exposure, rows that their data cannot tell apart, or a disk without
-                a sky grid.
+                exposure, rows that their data cannot tell apart, a crop origin that
+                is not a non-negative integer pair for every row, a disk without a
+                sky grid, or a sky orientation whose parity is not the optics'.
         """
         if model.table is None:
             raise ValueError("the model has no ObservationTable")
@@ -2715,11 +2635,13 @@ class ObservationForward(eqx.Module):
         identities = tuple(_exposure_identity(item.exposure) for item in data)
         _check_distinguishable(model, rows, identities)
         _check_sky_grid(model, rows, sky_grid)
+        origins = _crop_origins(crop_origins, len(rows))
         return cls(
             rows=rows,
             grid=data[0].image.grid,
             layouts=tuple(ObservationLayout.of(model.exposures[r]) for r in rows),
             identities=identities,
+            crop_origins=origins,
             sky_grid=sky_grid,
             grouped=grouped,
         )
@@ -2815,7 +2737,10 @@ class ObservationForward(eqx.Module):
 
         The fixed baseline surface of the telescope when epoch records are present
         (the epoch records hold the residual, so a free baseline would be a second
-        owner of the same wavefront), and the optics, which are static data.
+        owner of the same wavefront), the optics, which are static data, and the
+        placement coordinates that no stop renderer qualifies (clock, magnification
+        and shear of every state: at the nominal placement their gradient is exactly
+        zero, so a fit that frees one would run and never move it).
 
         Args:
             model: The model the paths are read on.
@@ -2825,6 +2750,11 @@ class ObservationForward(eqx.Module):
         """
         paths = [f"optics[{i}]" for i in range(len(model.optics))]
         paths += [f"observatory.instruments[{o.name}].flux_scale" for o in model.optics]
+        paths += [
+            f"states[{i}].placement.{leaf}"
+            for i in range(len(model.states))
+            for leaf in _UNQUALIFIED_PLACEMENT
+        ]
         if model.telescope_epochs and model.observatory.telescope.surface is not None:
             paths.append("observatory.telescope.surface")
         return tuple(paths)
@@ -2843,6 +2773,12 @@ class ObservationForward(eqx.Module):
             return "the optics are static data of the instrument"
         if read.endswith(".flux_scale"):
             return "the instrument flux scale is fixed at the calibration"
+        if ".placement." in read:
+            return (
+                "only the stop shift and the edge offset are qualified against an "
+                "off-nominal reference; a freed clock, magnification or shear would "
+                "run with a gradient of exactly zero"
+            )
         return (
             "the telescope baseline is fixed while telescope epochs hold the "
             "residual; free the epoch's surface instead"
@@ -2887,6 +2823,7 @@ class ObservationForward(eqx.Module):
                 key = (
                     table.instrument[row],
                     table.sampling[row],
+                    self.crop_origins[position],
                     jax.tree.structure(self._row(model, row)),
                     tuple(
                         jnp.shape(leaf)
@@ -2921,6 +2858,7 @@ class ObservationForward(eqx.Module):
                 sampling=model.samplings[table.sampling[first]],
                 baseline=model.observatory.telescope.surface,
                 grid=self.grid,
+                crop_origin=self.crop_origins[group[0]],
                 sky_grid=self.sky_grid,
                 observer=model.observatory.observer,
                 registration_arcsec=None
@@ -2959,6 +2897,9 @@ def _check_observation_data(model, row, data, grid):
         )
     if data.image.measure != Measure.density("sr"):
         raise ValueError(f"row {row}: the data must be a density per steradian")
+    _require_parity(
+        data.image.grid.orientation, optics, f"row {row}: the data grid's orientation"
+    )
     selected = model.observatory.select(optics.name)
     for band in model.samplings[table.sampling[row]].bands:
         unit = selected.zero_point(band).data_unit
@@ -3003,6 +2944,43 @@ def _check_distinguishable(model, rows, identities):
         seen.setdefault(identity, (row, keys))
 
 
+def _require_parity(orientation, optics, what):
+    """Refuse a sky orientation whose handedness is not the optics' declaration.
+
+    Parity is one fact: the optics' ``parity`` converts every sky offset (star,
+    planets, field sources, disk cells) to the detector frame, so a second
+    orientation that says otherwise would describe another sky.
+    """
+    if orientation is not None and orientation.parity != optics.parity:
+        raise ValueError(
+            f"{what} has parity {orientation.parity} but optics {optics.name!r} "
+            f"declare {optics.parity}: handedness of the sky is one fact, so the "
+            "orientation must repeat the optics' parity"
+        )
+
+
+def _crop_origins(origins, n_rows):
+    """One static ``(row, column)`` per row; the detector origin for ``None``."""
+    if origins is None:
+        return ((0, 0),) * n_rows
+    origins = tuple(origins)
+    if len(origins) != n_rows:
+        raise ValueError(f"give one crop origin per row ({n_rows}), got {len(origins)}")
+    out = []
+    for origin in origins:
+        try:
+            pair = tuple(operator.index(v) for v in origin)
+        except TypeError:
+            pair = ()
+        if len(pair) != 2 or min(pair) < 0:
+            raise ValueError(
+                f"a crop origin is a (row, column) pair of non-negative integers, "
+                f"got {origin!r}"
+            )
+        out.append(pair)
+    return tuple(out)
+
+
 def _check_sky_grid(model, rows, sky_grid):
     """Require a sky grid exactly when a scene of the rows has a disk."""
     needs = any(model.scenes[model.table.scene[row]].disk is not None for row in rows)
@@ -3015,5 +2993,9 @@ def _check_sky_grid(model, rows, sky_grid):
         sky_grid.unit != "arcsec" or sky_grid.orientation is None
     ):
         raise ValueError("sky_grid must be in arcsec with a SkyOrientation")
+    if sky_grid is not None:
+        for row in rows:
+            optics = model.optics[model.table.instrument[row]]
+            _require_parity(sky_grid.orientation, optics, f"row {row}: the sky_grid")
     if sky_grid is not None and not needs:
         raise ValueError("no scene of these rows has a disk, so no sky_grid is read")

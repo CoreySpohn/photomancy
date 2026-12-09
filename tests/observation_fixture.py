@@ -30,9 +30,11 @@ from optixstuff import (
 from optixstuff.grids import Image, Measure
 from skyscapes.scene import FlatStar, Scene
 from toy_observation import (
+    GAIN,
     NAME,
     PIXEL_ARCSEC,
     THROUGHPUT_0,
+    ToyDetector,
     ToyOptics,
     ToySurface,
     make_grid,
@@ -42,7 +44,6 @@ from toy_observation import (
 from photomancy.image import ImageModel, ObservationForward, ObservationTable
 
 PHOTMJSR = 0.5
-GAIN = 2.0
 
 
 def reference_scene():
@@ -76,12 +77,27 @@ def _telescope(surface):
     )
 
 
-def _observatory(surface, zero_points=(), registration_mas=None, observer=None):
-    detector = (
-        make_detector("poisson")
-        if registration_mas is None
-        else make_detector("poisson", registration_mas=registration_mas)
+def toy_detector(registration_mas=None, **kwargs):
+    """The toy detector on the coronagraph grid of the scene helpers.
+
+    ``kwargs`` are ``gain_e_per_dn``, ``coupling`` and ``flat`` of
+    :class:`toy_observation.ToyDetector`.
+    """
+    base = make_detector("poisson")
+    return ToyDetector(
+        pixel_scale_arcsec=base.pixel_scale_arcsec,
+        shape=base.shape,
+        qe=0.8,
+        registration_mas=registration_mas,
+        **kwargs,
     )
+
+
+def _observatory(
+    surface, zero_points=(), registration_mas=None, observer=None, detector=None
+):
+    if detector is None:
+        detector = toy_detector(registration_mas)
     instrument = Instrument(NAME, detector=detector, zero_points=zero_points)
     return Observatory(_telescope(surface), (instrument,), observer)
 
@@ -118,7 +134,15 @@ def states(outline):
     )
 
 
-def build(*, target=None, time_d=0.0, registration_mas=None, observer=None):
+def build(
+    *,
+    target=None,
+    time_d=0.0,
+    registration_mas=None,
+    observer=None,
+    detector=None,
+    optics=None,
+):
     """The 4-row fixture of A1 as ``(model, measured)``.
 
     Rows 0 and 1 look at the target (a star and a planet) on one grid at two rolls
@@ -132,7 +156,9 @@ def build(*, target=None, time_d=0.0, registration_mas=None, observer=None):
     reference = reference_scene()
     outline = make_outline()
     surface = ToySurface(jnp.array([0.0, 0.0]))
-    bare = _observatory(surface, registration_mas=registration_mas, observer=observer)
+    bare = _observatory(
+        surface, registration_mas=registration_mas, observer=observer, detector=detector
+    )
     exposures = (
         make_exposure(
             instrument=NAME, roll_deg=0.0, offset_mas=(11.0, -7.0), time_d=time_d
@@ -153,6 +179,7 @@ def build(*, target=None, time_d=0.0, registration_mas=None, observer=None):
         (_zero_point(first.quadrature),),
         registration_mas=registration_mas,
         observer=observer,
+        detector=detector,
     )
     samplings = (
         make_sampling(observatory, exposures[0], target),
@@ -179,7 +206,7 @@ def build(*, target=None, time_d=0.0, registration_mas=None, observer=None):
     ]
     for row, name in zip(rows, ("i0", "i1", "i1", "i0"), strict=True):
         row["si_epoch"] = name
-    optics = (ToyOptics(),)
+    optics = (ToyOptics(),) if optics is None else (optics,)
     table = ObservationTable.from_names(
         rows,
         telescope_epochs=telescope_epochs,
@@ -224,13 +251,24 @@ def _data(grid, exposure, seed):
     return ExposureData(image, exposure, variance=jnp.full((1, ny, nx), 0.01))
 
 
-def forwards(model, measured, *, grouped=True, sky_grid=None):
-    """One forward per measured grid: rows (0, 1) and rows (2, 3)."""
+def forwards(model, measured, *, grouped=True, sky_grid=None, crop_origins=None):
+    """One forward per measured grid: rows (0, 1) and rows (2, 3).
+
+    ``crop_origins`` is one ``(row, column)`` for each of the four rows, or None.
+    """
+    origins = (
+        (None, None) if crop_origins is None else (crop_origins[:2], crop_origins[2:])
+    )
     return (
         ObservationForward.from_exposure_data(
-            model, (0, 1), measured[:2], grouped=grouped, sky_grid=sky_grid
+            model,
+            (0, 1),
+            measured[:2],
+            grouped=grouped,
+            sky_grid=sky_grid,
+            crop_origins=origins[0],
         ),
         ObservationForward.from_exposure_data(
-            model, (2, 3), measured[2:], grouped=grouped
+            model, (2, 3), measured[2:], grouped=grouped, crop_origins=origins[1]
         ),
     )
