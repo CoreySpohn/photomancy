@@ -350,7 +350,8 @@ class Posterior(eqx.Module):
             ``(*batch, N, R)``. The draw axis is flat, in the backend's stored order.
         log_weights: Normalized log weights ``(*batch, N)``, float64
             (``logsumexp`` over ``N`` is zero). A slice that has no support is NaN.
-        log_target: ``fit.log_density`` at the draws ``(*batch, N)``, float64: the
+        log_target: ``fit.log_density`` at the draws ``(*batch, N)`` (its exact form
+            when :attr:`exact_target`), float64: the
             normalized prior plus terms against Lebesgue measure on the stored
             coordinates, exactly ``-inf`` off the prior's support. It is never a
             proposal density.
@@ -384,6 +385,9 @@ class Posterior(eqx.Module):
         kind: Describes the draws: ``"monte_carlo"`` (random draws, so a random
             estimator) or ``"quadrature"`` (a positive-weight rule whose error is
             judged by refinement). A resampled grid is ``"monte_carlo"``.
+        exact_target: Whether the backend that produced the draws scored every term
+            in ``log_target`` by its exact forward. ``append_term`` and
+            ``replace_term`` use the same scoring rule.
     """
 
     samples: dict
@@ -394,6 +398,7 @@ class Posterior(eqx.Module):
     fit: Fit
     info: eqx.Module | None
     kind: str = eqx.field(static=True)
+    exact_target: bool = eqx.field(static=True, default=False)
 
     def __check_init__(self):
         """Refuse a malformed posterior on the host.
@@ -501,6 +506,7 @@ class Posterior(eqx.Module):
             fit=self.fit,
             info=None,
             kind="monte_carlo",
+            exact_target=self.exact_target,
         )
 
     # ----- reweighting -----------------------------------------------------------
@@ -581,6 +587,7 @@ class Posterior(eqx.Module):
             fit=new_fit,
             info=info,
             kind=self.kind,
+            exact_target=self.exact_target,
         )
 
     def with_priors(self, priors, *, min_n_eff, max_khat, batch_size=None):
@@ -726,20 +733,18 @@ class Posterior(eqx.Module):
     def _term_ratio(self, term, old, batch_size):
         """Per-draw ``term(model) - old(model)`` (just ``term`` when ``old`` is None).
 
-        The one code path of ``append_term`` and ``replace_term``: each stored draw is
-        built into its model once and both terms read it.
+        Both terms read the same model and follow the stored target's scoring rule.
         """
         fit = self.fit
 
         def one(x):
             model = fit.model_at(x)
-            ratio = _as_wide(term(model))
+            ratio = _as_wide(fit._terms_at((term,), model, exact=self.exact_target))
             if old is None:
                 return ratio
-            # A draw may lie beyond the old term's linear range, where its own call
-            # is minus infinity; the stored target used the exact forward.
-            exact = old.exact_call(model)
-            return ratio - _as_wide(old(model) if exact is None else exact)
+            return ratio - _as_wide(
+                fit._terms_at((old,), model, exact=self.exact_target)
+            )
 
         dead = jnp.isneginf(self.log_weights)
         ratio = fit._over_batch(
@@ -778,7 +783,9 @@ class Posterior(eqx.Module):
 
         Raises:
             ValueError: On the host, for a term whose reads meet a free path, a NaN
-                gate limit, or gate arguments that do not match ``kind``.
+                gate limit, or gate arguments that do not match ``kind``, or, on a
+                posterior with an exact target, for a term with a linear range and
+                no ``exact_call``.
         """
         self._require_slice("append_term")
         new_fit = self.fit.append_term(term)

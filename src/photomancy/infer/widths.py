@@ -205,15 +205,16 @@ class Widths(eqx.Module):
             gradient carried to the stored coordinates, shape ``(D,)``: the shift a
             ``MAP`` point carries relative to the maximum of this objective, to be read
             against :attr:`sigma`. Under ``"nuisance"`` it is the pull of the interest
-            prior; zero under ``"all"``.
+            prior. It is zero under ``"all"`` and NaN if its solve was accepted
+            unconverged.
         newton_decrement: ``0.5 g' A^-1 g`` at the point, in nats.
         min_eigenvalue: Smallest eigenvalue of ``A`` in correlation form for a dense
             solve; NaN for conjugate gradients, which do not compute it.
         n_iterations: Conjugate-gradient iterations per right-hand side (the
             reported scalars, then the gradient and the left-out prior gradient);
             empty for a dense solve.
-        residual: Largest relative residual of the conjugate-gradient systems of the
-            reported scalars; zero for a dense solve.
+        residual: Largest relative residual among the conjugate-gradient solves for
+            the reported scalars and the prior pull. Zero for a dense solve.
         kind: ``"marginal"`` when nothing is conditioned on (``conditional_on`` and
             ``held`` both empty), else ``"conditional"``.
         marginal_over: The free entries integrated out (the nuisance set).
@@ -706,6 +707,7 @@ def _solve(problem, method, rtol, max_iterations, batch_size, extra_rhs=True):
             residual=jnp.zeros((), grad.dtype),
             width_converged=True,
             step_converged=True,
+            pull_converged=True,
             info=info,
             grad=grad,
         )
@@ -743,9 +745,10 @@ def _solve(problem, method, rtol, max_iterations, batch_size, extra_rhs=True):
         min_eig=jnp.full((), jnp.nan, grad.dtype),
         finite=bool(jnp.all(jnp.isfinite(z)) & jnp.all(jnp.isfinite(grad))),
         n_iterations=jnp.asarray(k, jnp.int32),
-        residual=jnp.max(relative[:d]) if d else jnp.zeros((), grad.dtype),
+        residual=jnp.max(relative[:d], initial=relative[d + 1] if extra_rhs else 0.0),
         width_converged=bool(jnp.all(relative[:d] <= rtol)),
         step_converged=bool(relative[d] <= rtol),
+        pull_converged=bool(relative[d + 1] <= rtol) if extra_rhs else True,
         bound=jnp.sqrt(jnp.abs(jnp.diag(block))),
         grad=grad,
     )
@@ -784,8 +787,8 @@ def _widths(
 
     ``refuse_point`` refuses a point that is not stationary (or whose stationarity an
     unconverged solve cannot verify); ``refuse_solve`` refuses a curvature that is
-    not finite, singular or negative and an unconverged width solve. Without them the
-    result reports these through the returned flags.
+    not finite, singular or negative and an unconverged width or prior-pull solve.
+    Without them the result reports these through the returned flags.
 
     Returns:
         ``(widths, positive_definite, stationary)``.
@@ -841,21 +844,33 @@ def _widths_of(
                 "has no widths"
             )
         cov, pull = nan, jnp.full((d,), jnp.nan, s.grad.dtype)
-    elif method == "cg" and not s.width_converged:
-        if refuse_solve and not accept_bound:
-            raise UnconvergedSolveError(
-                "conjugate gradients stopped at relative residual "
-                f"{float(s.residual):.3g} above rtol={rtol:g} after at most "
-                f"{int(jnp.max(s.n_iterations[:d]))} iterations: the curvature is "
-                "singular or too ill-conditioned for this many iterations. The "
-                "variances reached are lower bounds (sigma at least "
-                f"{np.asarray(_carry(p, s.bound))}); raise max_iterations, or pass "
-                "accept_bound=True to take them labelled as bounds",
-                sigma_bound=_carry(p, s.bound),
-                residual=s.residual,
-                n_iterations=s.n_iterations,
-            )
-        lower_bound = True
+    elif method == "cg":
+        if not s.width_converged:
+            if refuse_solve and not accept_bound:
+                raise UnconvergedSolveError(
+                    "conjugate gradients stopped at relative residual "
+                    f"{float(s.residual):.3g} above rtol={rtol:g} after at most "
+                    f"{int(jnp.max(s.n_iterations[:d]))} iterations: the curvature is "
+                    "singular or too ill-conditioned for this many iterations. The "
+                    "variances reached are lower bounds (sigma at least "
+                    f"{np.asarray(_carry(p, s.bound))}); raise max_iterations, or pass "
+                    "accept_bound=True to take them labelled as bounds",
+                    sigma_bound=_carry(p, s.bound),
+                    residual=s.residual,
+                    n_iterations=s.n_iterations,
+                )
+            lower_bound = True
+        if not s.pull_converged:
+            if refuse_solve and not accept_bound:
+                raise UnconvergedSolveError(
+                    "the prior-pull solve stopped at relative residual "
+                    f"{float(s.residual):.3g} above rtol={rtol:g} after at most "
+                    f"{int(s.n_iterations[d + 1])} iterations",
+                    sigma_bound=_carry(p, s.bound),
+                    residual=s.residual,
+                    n_iterations=s.n_iterations,
+                )
+            pull = jnp.full((d,), jnp.nan, s.grad.dtype)
     verified = s.finite and s.positive and s.step_converged
     stationary = verified and bool(s.decrement <= max_decrement)
     if (
@@ -1030,8 +1045,8 @@ def widths(
         rtol: Relative residual at which a conjugate-gradient solve stops.
         max_iterations: Iterations of each solve at the most; twice the number of
             solved scalars when ``None``.
-        accept_bound: Return the widths of an unconverged conjugate-gradient width
-            solve, labelled ``lower_bound=True``, instead of raising.
+        accept_bound: Accept unconverged conjugate-gradient widths as lower bounds
+            (``lower_bound=True``) and an unconverged prior pull as NaN.
         batch_size: Hessian columns, or conjugate-gradient right-hand sides, per
             batch (``None`` for all at once).
         max_bytes: Memory limit of the closed-form estimate of the solve.
@@ -1045,8 +1060,9 @@ def widths(
             held and not named, a curvature that is singular or has a negative
             direction, or a non-finite curvature.
         NotStationaryError: If the Newton decrement is above ``max_decrement``.
-        UnconvergedSolveError: If a conjugate-gradient width solve ends above
-            ``rtol`` and ``accept_bound`` is false, or the Newton-step solve does.
+        UnconvergedSolveError: If a conjugate-gradient width or prior-pull solve ends
+            above ``rtol`` and ``accept_bound`` is false, or the Newton-step solve
+            ends above ``rtol``.
         NotImplementedError: For ``curvature="fisher"`` when a term lacks information.
         MemoryLimit: If neither solve fits ``max_bytes``.
     """

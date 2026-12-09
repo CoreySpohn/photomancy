@@ -2435,11 +2435,12 @@ class MAP(AbstractBackend):
             )
         x, _ = fit.from_real(result.params)
         draws = jax.tree.map(lambda a: jnp.asarray(a)[None], x)
-        # A result beyond a linear range (after a rebuild, or checked exactly) is
-        # scored by the exact forward, which no expansion state changes.
+        # MAP stores the exact score at its point, independent of any expansion
+        # used during optimization.
         return BackendDraws(
             samples=draws,
-            log_target=fit.exact_log_density(draws) if fit.has_trial_status else None,
+            log_target=fit.exact_log_density(draws),
+            exact_target=True,
             log_weights=jnp.zeros(1),
             log_evidence=jnp.asarray(jnp.nan),
             log_evidence_se=jnp.asarray(jnp.nan),

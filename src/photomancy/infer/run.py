@@ -82,4 +82,5 @@ def run(
         fit=fit,
         info=draws.info,
         kind=draws.kind,
+        exact_target=draws.exact_target,
     )
