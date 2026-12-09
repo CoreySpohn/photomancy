@@ -142,6 +142,7 @@ def build(
     observer=None,
     detector=None,
     optics=None,
+    origins=((0, 0),) * 4,
 ):
     """The 4-row fixture of A1 as ``(model, measured)``.
 
@@ -199,10 +200,10 @@ def build(
         instrument_epochs=instrument_epochs,
     )
     rows = [
-        dict(scene=0, sampling=0, epoch="t0", state="s0", instrument=NAME),
-        dict(scene=0, sampling=0, epoch="t0", state="s1", instrument=NAME),
-        dict(scene=1, sampling=1, epoch="t1", state="s0", instrument=NAME),
-        dict(scene=1, sampling=1, epoch="t1", state="s1", instrument=NAME),
+        dict(scene=0, sampling=0, epoch="t0", state="s0"),
+        dict(scene=0, sampling=0, epoch="t0", state="s1"),
+        dict(scene=1, sampling=1, epoch="t1", state="s0"),
+        dict(scene=1, sampling=1, epoch="t1", state="s1"),
     ]
     for row, name in zip(rows, ("i0", "i1", "i1", "i0"), strict=True):
         row["si_epoch"] = name
@@ -210,7 +211,6 @@ def build(
     table = ObservationTable.from_names(
         rows,
         telescope_epochs=telescope_epochs,
-        optics=optics,
         states=records["states"],
         instrument_epochs=instrument_epochs,
     )
@@ -227,8 +227,10 @@ def build(
         make_grid((11, 13), (5.4, 6.2)),
     ) * 2
     measured = tuple(
-        _data(grid, exposure, seed)
-        for seed, (grid, exposure) in enumerate(zip(grids, exposures, strict=True))
+        _data(grid, exposure, seed, origin)
+        for seed, (grid, exposure, origin) in enumerate(
+            zip(grids, exposures, origins, strict=True)
+        )
     )
     return model, measured
 
@@ -238,7 +240,7 @@ def fields(model):
     return {f.name: getattr(model, f.name) for f in dataclasses.fields(model)}
 
 
-def _data(grid, exposure, seed):
+def _data(grid, exposure, seed, origin_yx=(0, 0)):
     rng = np.random.default_rng(seed)
     ny, nx = grid.shape
     image = Image(
@@ -248,27 +250,16 @@ def _data(grid, exposure, seed):
         Measure.density("sr"),
         "MJy",
     )
-    return ExposureData(image, exposure, variance=jnp.full((1, ny, nx), 0.01))
-
-
-def forwards(model, measured, *, grouped=True, sky_grid=None, crop_origins=None):
-    """One forward per measured grid: rows (0, 1) and rows (2, 3).
-
-    ``crop_origins`` is one ``(row, column)`` for each of the four rows, or None.
-    """
-    origins = (
-        (None, None) if crop_origins is None else (crop_origins[:2], crop_origins[2:])
+    return ExposureData(
+        image, exposure, variance=jnp.full((1, ny, nx), 0.01), origin_yx=origin_yx
     )
+
+
+def forwards(model, measured, *, sky_grid=None):
+    """One forward per measured grid: rows (0, 1) and rows (2, 3)."""
     return (
         ObservationForward.from_exposure_data(
-            model,
-            (0, 1),
-            measured[:2],
-            grouped=grouped,
-            sky_grid=sky_grid,
-            crop_origins=origins[0],
+            model, (0, 1), measured[:2], sky_grid=sky_grid
         ),
-        ObservationForward.from_exposure_data(
-            model, (2, 3), measured[2:], grouped=grouped, crop_origins=origins[1]
-        ),
+        ObservationForward.from_exposure_data(model, (2, 3), measured[2:]),
     )

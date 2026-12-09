@@ -48,7 +48,7 @@ from toy_observation import (
 
 from photomancy import image
 from photomancy.image import ImageModel, ObservationForward, ObservationTable
-from photomancy.infer import MAP, Fit, run
+from photomancy.infer import MAP, Fit, likelihoods, run
 from photomancy.infer.likelihoods import huber_loglike
 
 
@@ -103,7 +103,6 @@ def _permuted(model, families=FAMILIES):
             scene=1 - tables.scene[e] if flip else tables.scene[e],
             sampling=1 - tables.sampling[e] if flip else tables.sampling[e],
             epoch=model.telescope_epochs[tables.epoch[e]].name,
-            instrument=NAME,
             state=model.states[tables.state[e]].name,
             calibration_state=model.states[tables.calibration_state[e]].name,
             si_epoch=model.instrument_epochs[tables.si_epoch[e]].name,
@@ -113,7 +112,6 @@ def _permuted(model, families=FAMILIES):
     table = ObservationTable.from_names(
         rows,
         telescope_epochs=reverse["telescope_epochs"],
-        optics=model.optics,
         states=reverse["states"],
         instrument_epochs=reverse["instrument_epochs"],
     )
@@ -135,7 +133,6 @@ def _raw(table):
         for name in (
             "scene",
             "epoch",
-            "instrument",
             "state",
             "calibration_state",
             "si_epoch",
@@ -225,51 +222,12 @@ def _case_si_coefficient_count(model):
     return {"instrument_epochs": epochs}, "holds 3 coefficients"
 
 
-def _case_entrance_map_not_orthogonal(model):
-    bent = ToyOptics(entrance_from_detector=((1.0, 0.0), (0.0, 2.0)))
-    return {"optics": (bent,)}, "orthonormal"
-
-
-def _case_no_weight_digest(model):
-    return {"optics": (ToyOptics(ote_weight_digest=""),)}, "ote_weight_digest"
-
-
 def _case_another_nominal_weight(model):
     other = ToyOptics(ote_weight_digest="0" * 64)
     return {"optics": (other,)}, "nominal pupil weight"
 
 
-class _NoRegistration(ToyOptics):
-    def node_fractions(
-        self, *, nodes_nm, offsets_arcsec, grid, margin_px, opd_nm, si_coeffs, state
-    ):
-        raise AssertionError("never called")
-
-
-def _case_no_registration_argument(model):
-    return {"optics": (_NoRegistration(),)}, "no registration_arcsec"
-
-
-class _NoMargin(ToyOptics):
-    def node_fractions(
-        self,
-        *,
-        nodes_nm,
-        offsets_arcsec,
-        registration_arcsec,
-        grid,
-        opd_nm,
-        si_coeffs,
-        state,
-    ):
-        raise AssertionError("never called")
-
-
-def _case_no_margin_argument(model):
-    return {"optics": (_NoMargin(),)}, "no margin_px"
-
-
-def _case_finite_aperture(model):
+def _finite_aperture_observatory(model):
     zero_point = model.observatory.select(NAME).zero_point(fx.BANDS[0])
     nodes = model.samplings[0].quadrature.nodes_nm[0]
     finite = ZeroPoint.build(
@@ -287,8 +245,7 @@ def _case_finite_aperture(model):
     instrument = eqx.tree_at(
         lambda i: i.zero_points, model.observatory.instruments[0], (finite,)
     )
-    observatory = eqx.tree_at(lambda o: o.instruments, model.observatory, (instrument,))
-    return {"observatory": observatory}, "infinite-aperture"
+    return eqx.tree_at(lambda o: o.instruments, model.observatory, (instrument,))
 
 
 REFUSALS = [
@@ -304,12 +261,7 @@ REFUSALS = [
     _case_other_pupil_weight,
     _case_surface_off_the_pupil_grid,
     _case_si_coefficient_count,
-    _case_entrance_map_not_orthogonal,
-    _case_no_weight_digest,
     _case_another_nominal_weight,
-    _case_no_registration_argument,
-    _case_no_margin_argument,
-    _case_finite_aperture,
 ]
 
 
@@ -323,9 +275,8 @@ def test_the_assembled_model_refuses_each_bad_key_and_record(case, monkeypatch):
     exposure that names another instrument, a state of an instrument no optics serves,
     a state made for another outline, samplings of one instrument on different
     quadratures, records without a table, a surface that is not a stamped OPD, and
-    optics that ``optixstuff.check_observation_optics`` refuses (a map that is not
-    orthonormal, no weight digest, a node renderer that takes no registration or no
-    margin) or that state another nominal pupil weight.
+    optics that state another nominal pupil weight (the optics' own field checks run
+    in their constructor and are optixstuff's).
     Tolerance basis: exact-algebra (a refusal, no tolerance).
     Fails if: ``_check_observation_model`` is disabled: the failing mutant builds every
     one of these models.
@@ -341,14 +292,27 @@ def test_the_assembled_model_refuses_each_bad_key_and_record(case, monkeypatch):
         _with(model, **changes)
 
 
+def test_a_finite_aperture_zero_point_is_refused_by_the_live_reference_fraction():
+    """A finite-aperture calibration is refused where it is used, by the zero point.
+
+    Truth source: ``ZeroPoint.with_reference_fraction`` owns the rule (the live
+    reference fraction replaces the throughput of the whole pupil, so only an
+    infinite-aperture calibration pairs with it); the assembled model does not repeat
+    it. Tolerance basis: exact-algebra (a refusal, no tolerance).
+    Fails if: the finite zero point is accepted by the forward.
+    """
+    model, measured = fx.build()
+    finite = _with(model, observatory=_finite_aperture_observatory(model))
+    with pytest.raises(ValueError, match="infinite-aperture"):
+        fx.forwards(finite, measured)[0](finite)
+
+
 def test_a_valid_model_builds_and_names_its_groups():
     """The fixture model passes every check; rows of one grid share one group."""
     model, measured = fx.build()
     first, second = fx.forwards(model, measured)
     assert first._groups(model) == [[0, 1]]
     assert second._groups(model) == [[0, 1]]
-    single, _ = fx.forwards(model, measured, grouped=False)
-    assert single._groups(model) == [[0], [1]]
 
 
 # ------------------------------------------------------------------------- A1
@@ -498,24 +462,6 @@ def test_a_fixed_state_read_fails_the_perturbation_test(monkeypatch):
     assert all(np.array_equal(a, b) for a, b in zip(before, after, strict=True))
 
 
-@pytest.mark.float64_only(reason="float64 per-row comparison at 16 ulp")
-@vv.case("scene-fits", "code-verification", basis="floating-point")
-def test_grouped_rows_equal_rows_evaluated_alone():
-    """Rows evaluated together under vmap equal the same rows evaluated one at a time.
-
-    Truth source: the individual route of the same forward.
-    Tolerance basis: floating-point, 16 ulp of the peak (batched and single reductions
-    differ in order only).
-    Fails if: the stacked records are paired with the wrong row.
-    """
-    model, measured = fx.build()
-    grouped = _images(model, measured)
-    alone = _images(model, measured, grouped=False)
-    atol = ulps(16, _peak(grouped))
-    for a, b in zip(grouped, alone, strict=True):
-        np.testing.assert_allclose(b, a, rtol=0, atol=atol)
-
-
 # ---------------------------------------------------------------- the algebra
 
 
@@ -551,10 +497,9 @@ def _expected_image(model, row, sources, calibration_state=None, grid=None):
     north = jnp.asarray([n for _, _, n in sources])
     x, y = exposure.pointing.detector_offsets_arcsec(east, north, optics.parity)
     grid = fx.make_grid((11, 13), (5.4, 6.2)) if grid is None else grid
-    entrance = jnp.asarray(optics.entrance_from_detector)
     node_images = optics.node_fractions(
         nodes_nm=nodes,
-        offsets_arcsec=jnp.stack([x, y], axis=-1) @ entrance.T,
+        offsets_arcsec=jnp.stack([x, y], axis=-1),
         grid=grid,
         margin_px=0,
         opd_nm=opd,
@@ -761,17 +706,23 @@ def test_a_free_baseline_surface_beside_epoch_records_is_refused_when_the_fit_is
 
 @pytest.mark.float64_only(reason="Fit requires x64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
-@pytest.mark.parametrize("leaf", ["clock_rad", "log_magnification", "shear"])
-def test_a_placement_coordinate_no_renderer_qualifies_is_refused_when_the_fit_is_built(
-    leaf, monkeypatch
+@pytest.mark.parametrize(
+    "path, shape",
+    [
+        ("placement.clock_rad", ()),
+        ("placement.log_magnification", ()),
+        ("placement.shear", (2,)),
+    ],
+)
+def test_a_placement_coordinate_the_optics_do_not_qualify_is_refused_at_fit(
+    path, shape, monkeypatch
 ):
-    """Freeing a clock, magnification or shear of a stop state is refused at ``Fit``.
+    """Freeing a coordinate absent from ``placement_qualified`` is refused at ``Fit``.
 
-    The rule: the stop renderer moves the stop by the shift and the edge offset only,
-    so at the nominal placement the gradient of any other coordinate is exactly zero and
-    a fit that frees one runs without ever moving it. ``resolved_reads`` names the
-    coordinates and ``Fit`` refuses them before anything is traced; the shift is still
-    free. Tolerance basis: exact-algebra (a refusal, no tolerance).
+    The rule: the refused paths are derived from the optics' own list of qualified
+    coordinates, so the shift is free for the toy and the clock, magnification and shear
+    are not. ``resolved_reads`` names them and ``Fit`` refuses them before anything is
+    traced. Tolerance basis: exact-algebra (a refusal, no tolerance).
     Fails if: the forward does not name the coordinates (the mutant empties the list and
     the fit builds).
     """
@@ -779,14 +730,32 @@ def test_a_placement_coordinate_no_renderer_qualifies_is_refused_when_the_fit_is
     term = fx.forwards(model, measured)[0].term(
         measured[:2], kind="huber", shape_param=1.345
     )
-    shape = jnp.zeros(2) if leaf == "shear" else 0.0
-    free = {f"states[0].placement.{leaf}": Normal(shape, 0.01)}
+    free = {f"states[0].{path}": Normal(jnp.zeros(shape), 0.01)}
     with pytest.raises(ValueError, match="qualified"):
         Fit(model, free, (term,))
     with monkeypatch.context() as patch:
-        patch.setattr(image, "_UNQUALIFIED_PLACEMENT", ())
+        patch.setattr(ObservationForward, "resolved_reads", lambda self, model: ())
         Fit(model, free, (term,))
     Fit(model, {"states[0].placement.shift_m": Normal(jnp.zeros(2), 0.05)}, (term,))
+
+
+@pytest.mark.float64_only(reason="Fit requires x64")
+@vv.case("scene-fits", "code-verification", basis="exact-algebra")
+def test_the_refused_placement_paths_follow_what_the_optics_qualify():
+    """A qualified clock is free; an unqualified edge offset is refused.
+
+    Truth source: ``placement_qualified`` of the optics, mapped to leaves by
+    ``optixstuff.placement.COORDINATE_LEAVES``. Tolerance basis: exact-algebra.
+    Fails if: the refusal is a fixed list instead of the optics' declaration.
+    """
+    optics = ToyOptics(placement_qualified=("shift_x", "shift_y", "clock"))
+    model, measured = fx.build(optics=optics)
+    term = fx.forwards(model, measured)[0].term(
+        measured[:2], kind="huber", shape_param=1.345
+    )
+    Fit(model, {"states[0].placement.clock_rad": Normal(0.0, 0.01)}, (term,))
+    with pytest.raises(ValueError, match="qualified"):
+        Fit(model, {"states[0].edge_offset_m": Normal(0.0, 0.01)}, (term,))
 
 
 # ----------------------------------------------------------------- the likelihood
@@ -839,11 +808,7 @@ def test_an_outlier_pixel_is_scored_by_the_huber_density_at_the_runs_delta(monke
     )
     np.testing.assert_allclose(got, float(direct), rtol=1e-12)
     with monkeypatch.context() as patch:
-        patch.setitem(
-            image._LIKELIHOODS,
-            "huber",
-            lambda data, s, mask, shape: image.gaussian_loglike(data, s, mask),
-        )
+        patch.setitem(likelihoods._KERNELS, "huber", likelihoods._KERNELS["gaussian"])
         gaussian = float(forward.term(scored, kind="huber", shape_param=delta)(model))
     assert abs(gaussian - want) > 20.0
 
@@ -854,7 +819,7 @@ def test_the_loss_and_its_shape_are_never_defaulted():
     forward = fx.forwards(model, measured)[0]
     with pytest.raises(TypeError):
         forward.term(measured[:2])
-    with pytest.raises(ValueError, match="needs the run's shape_param"):
+    with pytest.raises(ValueError, match="needs shape_param"):
         forward.term(measured[:2], kind="huber", shape_param=None)
     with pytest.raises(ValueError, match="takes no shape_param"):
         forward.term(measured[:2], kind="gaussian", shape_param=1.0)
@@ -876,9 +841,8 @@ def _star_row_centroid(model, measured):
 def _star_row_prediction(model):
     """Where row 2 puts the star, in pixels: centre, pointing, SI shift, registration.
 
-    The toy relay reflects y (``RELAY``) and the forward hands it the entrance offset
-    that the declared ``entrance_from_detector`` makes of the detector-frame pointing,
-    so the star sits at its detector-frame pointing offset plus the SI term; the
+    The forward hands the optics detector-frame offsets and the toy places the image
+    there, so the star sits at its detector-frame pointing offset plus the SI term; the
     registration adds to both axes.
     """
     exposure = model.exposures[2]
@@ -925,28 +889,22 @@ def test_a_registration_shift_fails_when_the_conversion_is_dropped(monkeypatch):
 
 
 @vv.case("scene-fits", "code-verification", basis="floating-point")
-def test_the_relay_reflection_is_applied_once_to_the_star_and_every_source():
-    """The star lands at its pointing offset, not at its reflection.
+def test_the_star_lands_at_its_detector_frame_pointing_offset():
+    """The star lands at its pointing offset, with no reflection applied by the forward.
 
-    Truth source: the toy relay reflects y with its own fixed ``RELAY``, which the
-    declaration ``entrance_from_detector`` must invert; one application of the
-    declaration in the forward puts the star at the detector-frame pointing offset of
-    the row. The relay does not read the declaration, so a wrong declaration is seen
-    (the toy no longer inverts whatever is declared). Tolerance basis: 0.01 and 0.06
-    pixel as above; the row's y offset is 0.1 pixel so a second reflection, or a
-    declaration that does not invert the relay, moves the star by 0.2 pixel. This
-    anchors the forward against the toy relay only; the anchor against the real
-    relay is the A1(c) test of the integration package.
-    Fails if: the forward reflects the offsets twice or not at all, or the declaration
-    does not invert the relay.
+    Truth source: the pointing offset of the row in the detector frame; the optics own
+    any map from there to their evaluator (a relay reflection is the relay's, tested
+    where the relay is). Tolerance basis: 0.01 and 0.06 pixel as above; the row's y
+    offset is 0.1 pixel, so a reflection in the forward moves the star by 0.2 pixel.
+    Fails if: the forward reflects or otherwise transforms the offsets it hands over.
     """
     model, measured = fx.build()
     got = _star_row_centroid(model, measured)
     _assert_centroid(got, _star_row_prediction(model))
 
 
-def test_a_second_reflection_fails_the_reflection_test(monkeypatch):
-    """The mutant reflects the source offsets once more in the source reader."""
+def test_a_reflection_in_the_source_reader_fails_the_pointing_test(monkeypatch):
+    """The mutant reflects the source offsets in the source reader."""
     original = image._row_sources
 
     def reflected(*args):
@@ -955,17 +913,7 @@ def test_a_second_reflection_fails_the_reflection_test(monkeypatch):
 
     monkeypatch.setattr(image, "_row_sources", reflected)
     with pytest.raises(AssertionError):
-        test_the_relay_reflection_is_applied_once_to_the_star_and_every_source()
-
-
-def test_a_declaration_that_does_not_invert_the_relay_fails_the_reflection_test():
-    """Declaring the identity for a y-reflecting relay puts the star at its mirror."""
-    model, measured = fx.build(
-        optics=ToyOptics(entrance_from_detector=((1.0, 0.0), (0.0, 1.0)))
-    )
-    got = _star_row_centroid(model, measured)
-    with pytest.raises(AssertionError):
-        _assert_centroid(got, _star_row_prediction(model))
+        test_the_star_lands_at_its_detector_frame_pointing_offset()
 
 
 DISK_FLUX = 1e6  # the flat star's node-effective flux density at every node
@@ -1150,16 +1098,21 @@ def test_the_registration_is_a_sky_plane_displacement_on_a_sheared_grid():
 
 
 def _spy_native_rate(monkeypatch):
-    """Record what the forward hands to the toy detector's ``native_rate``."""
-    seen = []
+    """Record what the forward hands to the toy detector's ``native_rate``.
+
+    The rows run under ``vmap``, so the data are tracers: the spy keeps the tags and
+    reports the summed rate of each call through a callback.
+    """
+    seen, totals = [], []
     original = ToyDetector.native_rate
 
-    def native_rate(self, image, grid, *, crop_origin=(0, 0)):
-        seen.append((image, grid, crop_origin))
-        return original(self, image, grid, crop_origin=crop_origin)
+    def native_rate(self, image, grid, *, origin_yx=(0, 0)):
+        seen.append((image, grid, origin_yx))
+        jax.debug.callback(lambda v: totals.append(float(v)), jnp.sum(image.data))
+        return original(self, image, grid, origin_yx=origin_yx)
 
     monkeypatch.setattr(ToyDetector, "native_rate", native_rate)
-    return seen
+    return seen, totals
 
 
 FINE_CASES = {
@@ -1192,9 +1145,9 @@ def test_the_detector_gets_the_fine_rate_with_every_tag_of_the_node_images(
     model, measured = fx.build(
         optics=optics, detector=fx.toy_detector(coupling=coupling)
     )
-    seen = _spy_native_rate(monkeypatch)
-    out = np.asarray(fx.forwards(model, measured, grouped=False)[1](model))
-    rate, grid, crop_origin = seen[0]
+    seen, totals = _spy_native_rate(monkeypatch)
+    out = np.asarray(fx.forwards(model, measured)[1](model))
+    rate, grid, origin_yx = seen[0]
     margin = 1 if coupling else 0
     assert rate.grid == grid.refined(oversample, margin)
     assert rate.leading_axes == ()
@@ -1203,14 +1156,14 @@ def test_the_detector_gets_the_fine_rate_with_every_tag_of_the_node_images(
     assert rate.reconstruction == "band_limited"
     assert rate.cutoff_cycles_per_sample == (CUTOFF_NATIVE / oversample,) * 2
     assert rate.footprint == footprint
-    assert crop_origin == (0, 0)
+    assert origin_yx == (0, 0)
     if not coupling:
         zero_point = model.observatory.select(NAME).zero_point(
             model.samplings[1].bands[0]
         )
         np.testing.assert_allclose(
             out[0, 0].sum(),
-            float(zero_point.data_per_electron_rate) * float(np.sum(rate.data)),
+            float(zero_point.data_per_electron_rate) * totals[0],
             rtol=64 * np.finfo(out.dtype).eps,
             atol=0,
         )
@@ -1301,17 +1254,11 @@ def test_the_flat_is_read_at_the_crop_origin_of_each_row():
     """
     rows, cols = np.meshgrid(np.arange(24), np.arange(24), indexing="ij")
     flat = 1.0 + 0.02 * rows + 0.01 * cols
-    plain, measured = fx.build()
-    flatted, _ = fx.build(detector=fx.toy_detector(flat=flat))
-    base = [
-        row
-        for f in fx.forwards(plain, measured, crop_origins=CROP_ORIGINS)
-        for row in np.asarray(f(plain))
-    ]
+    plain, measured = fx.build(origins=CROP_ORIGINS)
+    flatted, _ = fx.build(detector=fx.toy_detector(flat=flat), origins=CROP_ORIGINS)
+    base = [row for f in fx.forwards(plain, measured) for row in np.asarray(f(plain))]
     got = [
-        row
-        for f in fx.forwards(flatted, measured, crop_origins=CROP_ORIGINS)
-        for row in np.asarray(f(flatted))
+        row for f in fx.forwards(flatted, measured) for row in np.asarray(f(flatted))
     ]
     grids = (fx.make_grid((15, 15), (7.0, 7.0)),) * 2 + (
         fx.make_grid((11, 13), (5.4, 6.2)),
@@ -1329,31 +1276,29 @@ def test_the_flat_is_read_at_the_crop_origin_of_each_row():
 
 def test_a_dropped_crop_origin_fails_the_flat_window_test(monkeypatch):
     """The mutant reads every flat at the detector origin."""
-    monkeypatch.setattr(
-        image, "_crop_origins", lambda origins, n_rows: ((0, 0),) * n_rows
-    )
+    original = ToyDetector.native_rate
+
+    def at_origin(self, image, grid, *, origin_yx=(0, 0)):
+        return original(self, image, grid, origin_yx=(0, 0))
+
+    monkeypatch.setattr(ToyDetector, "native_rate", at_origin)
     with pytest.raises(AssertionError):
         test_the_flat_is_read_at_the_crop_origin_of_each_row()
 
 
-@pytest.mark.parametrize(
-    "origins, message",
-    [
-        (((0, 0),), "one crop origin per row"),
-        (((0, -1), (0, 0)), "non-negative"),
-        (((0.5, 0), (0, 0)), "non-negative"),
-        (((0, 0, 0), (0, 0)), "non-negative"),
-    ],
-)
-def test_a_crop_origin_must_be_a_non_negative_integer_pair_for_every_row(
-    origins, message
-):
-    """A malformed origin is refused when the forward is built."""
+def test_replacement_data_with_another_crop_origin_is_refused():
+    """The crop origin is part of the data identity a term is bound to.
+
+    Truth source: the origin sits on the measured data, so a replacement that was
+    cropped elsewhere is not the observation the forward was built for. Tolerance
+    basis: exact, a refusal.
+    Fails if: the origin is left out of the identity (the mutant drops it).
+    """
     model, measured = fx.build()
-    with pytest.raises(ValueError, match=message):
-        ObservationForward.from_exposure_data(
-            model, (0, 1), measured[:2], crop_origins=origins
-        )
+    forward = fx.forwards(model, measured)[0]
+    moved = tuple(dataclasses.replace(d, origin_yx=(1, 2)) for d in measured[:2])
+    with pytest.raises(ValueError, match="crop origin"):
+        forward.term(moved, kind="gaussian", shape_param=None)
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
@@ -1450,9 +1395,10 @@ def _two_instrument_calibration(second, flux_scale=1.0):
             )
 
     detector = fx.toy_detector()
-    table = SimpleNamespace(n_rows=2, instrument=[0, 1], sampling=[0, 0])
+    table = SimpleNamespace(n_rows=2, sampling=[0, 0])
     return SimpleNamespace(
         table=table,
+        optics_keys=(0, 1),
         observatory=Observatory(),
         optics=[SimpleNamespace(name="a"), SimpleNamespace(name="b")],
         samplings=[SimpleNamespace(bands=(band,), quadrature=quadrature)],
@@ -1506,7 +1452,7 @@ def test_a_swap_is_accepted_when_the_row_identity_check_is_removed(monkeypatch):
     model, measured = fx.build()
     forward = fx.forwards(model, measured)[0]
     forward = dataclasses.replace(forward, identities=(None, None))
-    monkeypatch.setattr(image, "_exposure_identity", lambda exposure: None)
+    monkeypatch.setattr(image, "_data_identity", lambda data: None)
     forward.term(measured[1::-1], kind="gaussian", shape_param=None)
 
 

@@ -239,18 +239,69 @@ class MaskedLogLikelihood(_FixedNoiseLikelihood):
             ValueError: For data without a variance, an unknown ``kind`` or a
                 ``shape_param`` the kind does not take.
         """
-        values, sigma, used = _law_inputs(data, mask)
-        if kind in ("gaussian", "laplace"):
-            if shape_param is not None:
-                raise ValueError(f"the {kind} density takes no shape_param")
-            return _build(values, sigma, used, kind)
+        if shape_param is None:
+            shape_param = {"huber": 1.345, "student_t": 4.0}.get(kind)
+        return cls.from_arrays(
+            data.image.data,
+            data.variance,
+            data.valid,
+            kind=kind,
+            shape_param=shape_param,
+            mask=mask,
+        )
+
+    @classmethod
+    def from_arrays(
+        cls,
+        values: jax.Array,
+        variance: jax.Array | None,
+        valid: jax.Array,
+        *,
+        kind: str,
+        shape_param: float | None,
+        mask: jax.Array | None = None,
+    ) -> "MaskedLogLikelihood":
+        """Build the density of measured arrays, the kind and its shape explicit.
+
+        The one place that knows the kinds, the variance requirement and the mask
+        rule; :meth:`from_exposure_data` supplies the default shape parameters and
+        reads the arrays from the data.
+
+        Args:
+            values: Measured values.
+            variance: Variance of each value; ``None`` is refused.
+            valid: Boolean, True where a value is usable.
+            kind: ``"gaussian"``, ``"laplace"``, ``"huber"`` or ``"student_t"``.
+            shape_param: ``delta`` for Huber, ``nu`` for Student-t; ``None`` for the
+                other two.
+            mask: Optional boolean array broadcastable to the values, combined with
+                ``valid`` by logical and.
+
+        Returns:
+            The log likelihood ``predicted -> scalar``.
+
+        Raises:
+            ValueError: For no variance, an unknown ``kind``, or a ``shape_param`` that
+                the kind needs and lacks or does not take.
+        """
+        if kind not in _KERNELS:
+            raise ValueError(f"kind must be one of {tuple(_KERNELS)}, got {kind!r}")
+        takes = kind in ("huber", "student_t")
+        if takes != (shape_param is not None):
+            raise ValueError(
+                f"the {kind} density "
+                + (
+                    "needs shape_param (delta or nu)"
+                    if takes
+                    else "takes no shape_param"
+                )
+            )
+        values, sigma, used = _law_arrays(values, variance, valid, mask)
         if kind == "huber":
-            delta = 1.345 if shape_param is None else shape_param
-            return huber_loglike(values, sigma, used, delta=delta)
+            return huber_loglike(values, sigma, used, delta=shape_param)
         if kind == "student_t":
-            nu = 4.0 if shape_param is None else shape_param
-            return student_t_loglike(values, sigma, used, nu=nu)
-        raise ValueError(f"kind must be one of {tuple(_KERNELS)}, got {kind!r}")
+            return student_t_loglike(values, sigma, used, nu=shape_param)
+        return _build(values, sigma, used, kind)
 
     def __call__(self, predicted):
         """Return the log-likelihood of ``predicted`` (broadcastable to ``data``).
@@ -630,13 +681,17 @@ def _kernel_log_const(kind, shape):
 
 def _law_inputs(data, mask):
     """Values, scale and used-pixel mask of measured data that states its variance."""
-    if data.variance is None:
+    return _law_arrays(data.image.data, data.variance, data.valid, mask)
+
+
+def _law_arrays(values, variance, valid, mask):
+    if variance is None:
         raise ValueError(
             "the data states no variance: use ImageTerm for the detector's own noise "
             "law, or build the data with a variance"
         )
-    used = data.valid if mask is None else data.valid & jnp.asarray(mask, dtype=bool)
-    return data.image.data, jnp.sqrt(data.variance), used
+    used = valid if mask is None else valid & jnp.asarray(mask, dtype=bool)
+    return values, jnp.sqrt(variance), used
 
 
 def _build(data, sigma, mask, kind, shape_param=0.0):

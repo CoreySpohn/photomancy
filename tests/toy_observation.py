@@ -9,12 +9,9 @@ file, and no record is held by the optics: the state, the wavefront and the resi
 arrive as arguments, as they do for a real instrument.
 
 The optics implement :class:`optixstuff.AbstractObservationOptics` exactly: offsets
-arrive on the entrance frame, the relay reflects them with its own ``RELAY``
-(a fixed physical fact of this toy, independent of the declared
-``entrance_from_detector``), and the node images come on the native grid padded by
-``margin_px`` and refined by ``oversample``. The declaration
-``entrance_from_detector`` is what the forward uses to get from the detector frame to
-the entrance frame, so it is right only when it inverts ``RELAY``.
+arrive on the detector frame, and the node images come on the native grid padded by
+``margin_px`` and refined by ``oversample``. The toy has no relay of its own, so a
+source lands at its detector-frame offset.
 """
 
 import dataclasses
@@ -22,7 +19,7 @@ import dataclasses
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.provenance import stamp_value
+from hwoutils.provenance import check_stamps, stamp_value
 from optixstuff import (
     AbstractObservationOptics,
     AbstractStampedOpdSurface,
@@ -30,6 +27,7 @@ from optixstuff import (
     PixelGrid,
     PoissonDetector,
     Segment,
+    gain_stamps,
 )
 from optixstuff.grids import Image, Measure
 
@@ -43,7 +41,6 @@ EDGE_SLOPE = 6.0
 STOP_SHIFT_PX_PER_M = 40.0
 WIDTH_PER_EDGE_M = 5.0
 GAIN = 2.0  # electrons per data count of the toy detector
-RELAY = ((1.0, 0.0), (0.0, -1.0))  # the toy relay maps entrance offsets to the detector
 CUTOFF_NATIVE = 0.4  # cycles per native pixel; the toy Gaussian is below 1e-3 there
 
 
@@ -118,15 +115,13 @@ def throughput(state):
 class ToyOptics(AbstractObservationOptics):
     """Gaussian relay behind the builder protocol; the optics hold only static data.
 
-    The relay reflects y, as the NIRCam relay does: the image of a source that enters
-    with the offset ``e`` lands at ``RELAY @ e`` on the detector, and the registration
-    then moves the whole image and not only the source. The forward hands over
-    ``entrance_from_detector @ p`` for a source meant to land at ``p``, so the image
-    sits at ``p`` exactly when the declaration inverts the relay.
+    The image of a source with the detector-frame offset ``p`` sits at ``p``, and the
+    registration then moves the whole image and not only the source.
 
     ``oversample`` and ``footprint`` are toy knobs beyond the contract: the node
     images come on ``grid.refined(oversample, margin_px)`` and may be tagged as true
-    cell integrals.
+    cell integrals. ``placement_qualified`` lists the placement coordinates a fit may
+    free: the toy responds to the stop shift and the edge offset.
     """
 
     name: str = eqx.field(static=True, default=NAME)
@@ -136,7 +131,9 @@ class ToyOptics(AbstractObservationOptics):
         default_factory=lambda: jnp.stack(pupil_grid().coordinates())
     )
     path: str = eqx.field(static=True, default="")
-    entrance_from_detector: tuple = eqx.field(static=True, default=RELAY)
+    placement_qualified: tuple = eqx.field(
+        static=True, default=("shift_x", "shift_y", "edge_offset")
+    )
     ote_weight_digest: str = eqx.field(static=True, default_factory=weight_stamp)
     n_si_coeffs: int = eqx.field(static=True, default=2)
     oversample: int = eqx.field(static=True, default=1)
@@ -166,7 +163,7 @@ class ToyOptics(AbstractObservationOptics):
         dtype = jnp.result_type(nodes_nm, offsets_arcsec)
         fine = grid.refined(self.oversample, margin_px)
         x, y = fine.coordinates(dtype=dtype)
-        detector = offsets_arcsec @ jnp.asarray(RELAY, dtype).T
+        detector = offsets_arcsec
         shift = state.placement.shift_m
         cx = (
             detector[:, 0]
@@ -237,16 +234,21 @@ class ToyDetector(PoissonDetector):
 
     def check_zero_point(self, zero_point):
         """Refuse a zero point stamped with another gain."""
-        zero_point.require_gain(self.gain_e_per_dn)
+        check_stamps(
+            zero_point.built_at,
+            gain_stamps(self.gain_e_per_dn),
+            what="zero point",
+            labels=("gain",),
+        )
 
-    def native_rate(self, image, grid, *, crop_origin=(0, 0)):
+    def native_rate(self, image, grid, *, origin_yx=(0, 0)):
         """Collect on the padded crop, apply the flat and the coupling, cut the crop."""
         margin = self.margin_px()
         collected = self.collect(image, grid.padded(margin))
         data = collected.data
         ny, nx = grid.shape
         if self.flat is not None:
-            row, col = crop_origin
+            row, col = origin_yx
             window = self.flat[
                 row - margin : row + ny + margin, col - margin : col + nx + margin
             ]

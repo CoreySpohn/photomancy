@@ -57,7 +57,10 @@ def get_fwhm(grid: PixelGrid, frame: Frame, wavelength_nm: float) -> float:
 
 
 def sky_offset_to_position(
-    observed: Image | ExposureData, east_arcsec: float, north_arcsec: float
+    observed: Image | ExposureData,
+    east_arcsec: float,
+    north_arcsec: float,
+    parity: int | None = None,
 ) -> jnp.ndarray:
     """Map sky offsets to (y, x) pixel-center coordinates of an observation.
 
@@ -72,12 +75,19 @@ def sky_offset_to_position(
         observed: ExposureData, or an Image on an oriented arcsec detector grid.
         east_arcsec: Offset toward sky east from the star, in arcsec.
         north_arcsec: Offset toward sky north from the star, in arcsec.
+        parity: Detector handedness, -1 or +1, that the instrument declares; required
+            for ExposureData, which does not carry it (an Image's grid does).
 
     Returns:
         (2,) array of the position (y, x) in pixel-center coordinates.
+
+    Raises:
+        ValueError: For ExposureData without a parity.
     """
     if isinstance(observed, ExposureData):
-        x, y = observed.sky_to_pixel(east_arcsec, north_arcsec)
+        if parity is None:
+            raise ValueError("ExposureData needs the instrument's parity")
+        x, y = observed.sky_to_pixel(east_arcsec, north_arcsec, parity)
         return jnp.stack([y, x])
     grid = observed.grid
     if grid.unit != "arcsec" or grid.orientation is None:
