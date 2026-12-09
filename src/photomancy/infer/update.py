@@ -65,9 +65,11 @@ def update(
     backend's k-hat there (``info.refit.importance.khat`` for ``Laplace`` and
     ``Pathfinder``). The refit must return the cloud's own layout: the
     same draw count, sample shapes and dtypes and the same ``kind``; a backend that
-    does not raises ``ValueError`` on the host when traced. Its draw count is the
-    backend's, so build it with the posterior's size. The evidence of a refit follows
-    the contract on :attr:`Posterior.log_evidence`.
+    does not raises ``ValueError`` on the host when traced. The refit must also score
+    the target as the cloud does (the same ``exact_target``). ``MAP`` always scores
+    the exact target, so a ``MAP`` cloud refits only with a backend that does too.
+    The refit's draw count is the backend's, so build it with the posterior's size.
+    The evidence of a refit follows the contract on :attr:`Posterior.log_evidence`.
 
     The choice is one ``jax.lax.cond``. For one slice it is lazy: the backend runs
     only on a refusal. Under ``eqx.filter_vmap`` over worlds the predicate is batched

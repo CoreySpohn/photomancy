@@ -783,7 +783,9 @@ class Posterior(eqx.Module):
 
         Raises:
             ValueError: On the host, for a term whose reads meet a free path, a NaN
-                gate limit, or gate arguments that do not match ``kind``.
+                gate limit, or gate arguments that do not match ``kind``, or, on a
+                posterior with an exact target, for a term with a linear range and
+                no ``exact_call``.
         """
         self._require_slice("append_term")
         new_fit = self.fit.append_term(term)
