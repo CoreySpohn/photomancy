@@ -10,6 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.constants import arcsec2rad
 from hwoutils.epoch import Epoch
 from hwoutils.leaves import canonical
 from hwoutils.model_paths import resolve
@@ -41,14 +42,20 @@ from optixstuff.exposure import FramePlan
 from optixstuff.grids import Image, Measure, PixelGrid, SkyOrientation
 from optixstuff.sampling import SpectralSampling
 from optixstuff.speckle import SpeckleRealization
-from optixstuff.spectral import Band, Quadrature
+from optixstuff.spectral import Band, Quadrature, Resolution
 from priorities import LogUniform, Normal
 from scipy import stats
 from skyscapes.physical_model import LambertianPhysicalModel
 from skyscapes.scene import FlatStar
 
 from photomancy import detection
-from photomancy.image import ImageForward, ImageModel, ImageTerm, _ImageScore
+from photomancy.image import (
+    ImageForward,
+    ImageModel,
+    ImageTerm,
+    _ImageScore,
+    disk_node_flux_density,
+)
 from photomancy.infer import MAP, Fit, run
 from photomancy.infer.likelihoods import MaskedLogLikelihood, gaussian_loglike
 from photomancy.infer.terms import ForwardTerm
@@ -1989,3 +1996,63 @@ def test_every_construction_path_blames_the_callers_line_for_an_unverified_event
     with pytest.warns(UnverifiedWarning, match="spectral sampling") as seen:
         builds[entry]()
     assert seen[0].filename == __file__
+
+
+@pytest.mark.parametrize("step_arcsec", [0.1, 0.3])
+def test_disk_node_flux_density_matches_an_equal_flux_point_source(step_arcsec):
+    """Fails if the disk flux uses a detector pixel area, or omits the cell solid angle.
+
+    Truth: a uniform patch of radiance ``level`` times the star, on a sky grid of
+    12 by 12 cells of 0.1 arcsec or 4 by 4 of 0.3 arcsec (both cover 1.2 arcsec and
+    differ from any detector pixel), carries the flux of a point source of strength
+    ``level * Omega * S_k`` at every node, with ``Omega`` the patch solid angle from
+    its side and ``S_k`` the node-effective star with its scale 1.7 and its colour.
+    The cell centres lie 0.05 arcsec or more inside the patch edge, so the cell count
+    carries no rounding. The tolerance is 1e-5 relative in float32 (a few ulps of
+    the summed cells) and 1e-12 in float64.
+    """
+    from skyscapes.disk import AbstractDisk
+    from skyscapes.scene import BlackbodyStar, Scene
+
+    half_side, level = 0.6, 3.0e-3
+
+    class Patch(AbstractDisk):
+        flux_scale: jax.Array = eqx.field(default_factory=lambda: jnp.asarray(1.0))
+
+        def _photon_radiance_at(self, wavelength_nm, time_d, east, north, *, star, **_):
+            inside = (jnp.abs(east) < half_side) & (jnp.abs(north) < half_side)
+            flux = star.photon_flux_density(wavelength_nm, time_d, dist_pc=10.0)
+            return level * flux[..., None, None] * inside
+
+    scene = Scene.from_classical(
+        star=BlackbodyStar(5800.0, 6.957e8, flux_scale=1.7),
+        planets=(),
+        disk=Patch(),
+        star_mass_Msun=1.0,
+        planet_mass_Msun=jnp.empty(0),
+        dist_pc=10.0,
+        a_AU=jnp.empty(0),
+        e=jnp.empty(0),
+        i_rad=jnp.empty(0),
+        W_rad=jnp.empty(0),
+        w_rad=jnp.empty(0),
+        M0_rad=jnp.empty(0),
+        epoch=EPOCH,
+    )
+    rule = Quadrature.build(BANDS, order=3)
+    sampling = SpectralSampling(
+        rule, Resolution.build((rule,), *scene.spectral_tables())
+    )
+    n = round(1.2 / step_arcsec)
+    grid = PixelGrid.regular(
+        (n, n), step_arcsec, "arcsec", orientation=SkyOrientation(0.0)
+    )
+    nodes = disk_node_flux_density(scene, sampling, grid, 0.0)
+    point = (
+        level
+        * (2 * half_side * arcsec2rad) ** 2
+        * scene.sources(rule, sampling.resolution, 0.0).star[..., 0]
+    )
+    assert nodes.shape == rule.nodes_nm.shape + grid.shape
+    rtol = 1e-12 if jax.config.jax_enable_x64 else 1e-5
+    np.testing.assert_allclose(nodes.sum((-2, -1)), point, rtol=rtol)
