@@ -14,6 +14,7 @@ import jax.numpy as jnp
 from optixstuff import ELECTRON_COUNT_QUANTITIES, ExposureData
 
 from photomancy.image import _check_data_image
+from photomancy.infer.fit import _DEFAULT_READ_REASON
 from photomancy.infer.likelihoods import MaskedLogLikelihood
 from photomancy.infer.terms import ForwardTerm
 
@@ -42,6 +43,11 @@ class DispersedForward(eqx.Module):
         """Model paths the render's held build read: its ``reads``, else none."""
         return tuple(getattr(self.render, "reads", ()))
 
+    @property
+    def footprint_paths(self) -> tuple[str, ...]:
+        """Model paths that move the render's field of view."""
+        return tuple(getattr(self.render, "footprint_paths", ()))
+
     def resolved_reads(self, model) -> tuple[str, ...]:
         """Return the render's resolved reads, falling back to its static reads.
 
@@ -64,9 +70,7 @@ class DispersedForward(eqx.Module):
             The footprint paths.
         """
         resolve = getattr(self.render, "resolved_footprint", None)
-        if resolve is None:
-            return tuple(getattr(self.render, "footprint_paths", ()))
-        return tuple(resolve(model))
+        return self.footprint_paths if resolve is None else tuple(resolve(model))
 
     def describe_read(self, read, model) -> str:
         """Return the render's reason for freezing a read, or the default reason.
@@ -80,7 +84,7 @@ class DispersedForward(eqx.Module):
         """
         describe = getattr(self.render, "describe_read", None)
         if describe is None:
-            return "the term holds a build that cached it"
+            return _DEFAULT_READ_REASON
         return describe(read, model)
 
     def check_block(self, block, model) -> None:

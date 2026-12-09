@@ -190,7 +190,7 @@ def test_the_dispersed_term_delegates_resolved_reads_and_footprint():
 
 
 def test_the_dispersed_term_uses_static_read_and_footprint_fallbacks():
-    """Fails if a render with only static paths loses them or the default reason."""
+    """Fails if static paths or the default read reason are lost at the term."""
     data, render, *_ = _world(seed=0)
     model = _ReadModel(jnp.asarray(2.0), jnp.asarray(1.0))
     held = _Render(
@@ -199,6 +199,7 @@ def test_the_dispersed_term_uses_static_read_and_footprint_fallbacks():
     term = DispersedTerm.from_exposure_data(data, held)
     assert term.resolved_reads(model) == ("amplitude",)
     assert term.resolved_footprint(model) == ("dispersion",)
+    assert term.footprint_paths == ("dispersion",)
     assert term.describe_read("amplitude", model) == (
         "the term holds a build that cached it"
     )
