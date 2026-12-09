@@ -195,6 +195,13 @@ def test_fit_density_matches_the_prior_adjusted_golden(make_system):
 
     The stored values adjust the legacy densities by the change in log prior.
     Subtract the Gaussian normalization from the fit to compare in the same measure.
+    Likelihood and prior parts of the stored values (Gaussian normalization removed):
+    init -79528.40 + -19.60, truth -1296.27 + -19.41, between -23949.57 + -19.42. The
+    prior parts agree within 0.2 nat, so the 4 to 5 percent moves of init and between
+    against the legacy values (-84249.52, -22942.47) are the likelihood: the freed
+    leaves (peak radius, shifted slopes, e-folding height) make the init and between
+    scenes different images from the legacy init and between images, not a
+    regression. The truth moved by 0.03 nats.
     Tolerance basis: floating-point (rtol 1e-12, float64).
     Fails if: a path, a law, a scale or the forward changed in the port.
     """
