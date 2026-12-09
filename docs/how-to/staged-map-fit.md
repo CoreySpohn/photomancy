@@ -290,7 +290,7 @@ matters, say so in the prior you choose rather than hiding it.
 
 One `MAP` point is one answer. Two kinds of repeated answer look alike and are not.
 
-- **An alias is the same model written another way.** A Grater disk at `(i, PA)` gives
+- **An alias is the same model written another way.** A parametric disk at `(i, PA)` gives
   the same image at `(180 - i, PA + 180)` and `(i + 180, PA)`. Exchanging the two radial
   slopes also preserves the image. All angles here are in degrees. At fixed inclination,
   rotating PA by 180 degrees alone reverses the near side, which anisotropic scattering
