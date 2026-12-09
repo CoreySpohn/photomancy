@@ -1445,7 +1445,9 @@ def _run_stages(
         steps[key] = step
         return step
 
-    def get_solver_step(solver, stage_kind, free, keep_previous, with_aux):
+    def get_solver_step(
+        solver, stage_kind, free, keep_previous, restore_last, with_aux
+    ):
         # a step reads the predictions only for a callback or a metric; any other
         # step may take its objective and gradient from the previous line search
         reported_aux = with_aux
@@ -1458,6 +1460,7 @@ def _run_stages(
             stage_kind,
             free,
             keep_previous,
+            restore_last,
             with_aux,
             reuse,
             reported_aux,
@@ -1471,7 +1474,7 @@ def _run_stages(
         weighting = "irls" if stage_kind == "irls" else "fisher"
 
         @eqx.filter_jit(donate="all-except-first")
-        def step(static_args, arrays, state, bufs, count, pending=None):
+        def step(static_args, arrays, state, bufs, count, pending=None, last=None):
             ld, scale, grad_scale = static_args
 
             def with_free(fit):
@@ -1617,6 +1620,12 @@ def _run_stages(
                 searched = stalled & blocked
                 boundary |= searched
                 refused |= jnp.where(searched, outside[...], 0)
+            if restore_last and not validity:
+                # A stage without a rule runs all its steps and returns the last
+                # iterate: undo the final step when its search applied an uphill
+                # one, so the stage never ends above the point it began that step at.
+                undo = _step_rose(state, loss) & (count == last)
+                update = jax.tree.map(lambda d: jnp.where(undo, 0, d), update)
             new_arrays = with_free(optax.apply_updates(fit, update))
             if grad_scale is not None:
                 record["grad_norm"] = _scaled_norm(grads, grad_scale, jnp.multiply)
@@ -1717,15 +1726,16 @@ def _run_stages(
         solver_state = None
         if stage.solver is not None:
             free = tuple(stage.groups)
-            # every stage keeps the pre-step point, so a step taken by a line
-            # search that failed can be undone when the stage ends on it
-            keep_previous = True
+            # a stage with a rule keeps the pre-step point, so a step taken by a
+            # line search that failed can be undone when the stage ends on it
+            keep_previous = stage.early_stopping is not None
             solver_step = functools.partial(
                 get_solver_step,
                 stage.solver,
                 stage.kind,
                 free,
                 keep_previous,
+                stage.early_stopping is None,
             )
             solver_state = init_solver(stage, dyn)
         else:
@@ -1766,11 +1776,17 @@ def _run_stages(
                     )
                 else:
                     dyn, solver_state, bufs, count, aux, moved = solver_step(with_aux)(
-                        static_args, dyn, solver_state, bufs, count, boundary
+                        static_args,
+                        dyn,
+                        solver_state,
+                        bufs,
+                        count,
+                        boundary,
+                        jnp.int32(offset + stage.n_steps - 1),
                     )
                 if validity:
                     moved, boundary = moved
-                if solver_state is not None:
+                if solver_state is not None and stopping is not None:
                     moved, rose, previous = moved
                 n_run = j + 1
                 if pre is not None:
@@ -1796,22 +1812,19 @@ def _run_stages(
                 # stage runs its n_steps (a failed search in badly scaled coordinates
                 # can be followed by steps that make progress).
                 stalled = False
-                if solver_state is not None:
-                    if stopping is not None:
-                        stalled = _line_search_stalled(solver_state)
-                    if bool(rose) and (stopping is not None or n_run == stage.n_steps):
+                if stopping is not None and solver_state is not None:
+                    stalled = _line_search_stalled(solver_state)
+                    if bool(rose):
                         # The step the search applied went uphill (a failed search,
                         # or an accepted step under the approximate decrease
                         # condition): the stage returns the point before it and ends,
                         # as for a failed search, since the solver's memory now holds
-                        # that step. A stage without a rule undoes only its last
-                        # step, so earlier uphill steps can still recover.
+                        # that step.
                         full = list(dyn)
                         for g, group in zip(free, previous, strict=True):
                             for k, v in zip(members[g], group, strict=True):
                                 full[k] = v
-                        dyn, moved = tuple(full), jnp.zeros(())
-                        stalled = stopping is not None
+                        dyn, moved, stalled = tuple(full), jnp.zeros(()), True
                 search_stalled = search_stalled or stalled
                 checkpoint = (
                     n_run == stage.n_steps
