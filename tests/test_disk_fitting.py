@@ -89,7 +89,7 @@ def make_system():
             g_HG_grid=jnp.array([0.3, 0.3]),
             Ag_grid=jnp.array([0.5, 0.5]),
             amplitude=DensityDust(
-                level=1.0, profile_id="grater-1999", calibration_id="unit-profile"
+                level=1.0, profile_id="parametric-disk", calibration_id="unit-profile"
             ),
             taper_width_AU=1.0,
             reference_wavelength_nm=550.0,
@@ -128,7 +128,8 @@ def make_system():
         ``n_los_nodes`` is the line-of-sight quadrature of the disk: 31 nodes
         resolve the 1 AU truth to 2e-11 of the image peak, but a fit that visits a
         thick disk (6.65 AU, 3 sigma of the height prior) needs 64 (6e-3; 31 gives
-        0.26).
+        0.26); skyscapes' ``test_a_thick_disk_needs_more_than_31_line_of_sight_nodes``
+        pins the node-count requirement.
 
         ``from_augereau`` derives the density level and the height radius from its
         arguments, so a fit start built from other arguments would differ from the
@@ -296,16 +297,25 @@ def test_disk_aliases_have_equal_likelihood_and_equal_or_zero_prior(make_system)
     # peak), so they are the same point with the two slope entries swapped.
     truth = _x(make_system())
     exchanged = {**truth, INNER: truth[OUTER], OUTER: truth[INNER]}
+    # Asymmetric slopes (the fit's init values): the exchange also moves the
+    # peak position derived from the slopes, which the symmetric truth hides.
+    skewed = _x(make_system(alpha_in=4.0, alpha_out=-6.0))
+    skewed_exchanged = {**skewed, INNER: skewed[OUTER], OUTER: skewed[INNER]}
     points = [
         truth,
         _x(make_system(incl=125.0, pa=210.0)),
         _x(make_system(incl=235.0)),
         _x(make_system(pa=390.0)),
         exchanged,
+        skewed_exchanged,
     ]
-    values = [float(fit.log_likelihood(x)) for x in points]
+    values = [float(fit.log_likelihood(x)) for x in points[:5]]
     np.testing.assert_allclose(values, values[0], rtol=1e-12)
+    np.testing.assert_allclose(
+        fit.log_likelihood(skewed_exchanged), fit.log_likelihood(skewed), rtol=1e-12
+    )
     log_priors = [float(fit.log_prior(x)) for x in points]
+    assert math.isfinite(float(fit.log_prior(skewed)))
     assert math.isfinite(log_priors[0])
     assert log_priors[1] == log_priors[0]
     assert all(p == -math.inf for p in log_priors[2:])
