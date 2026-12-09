@@ -1445,7 +1445,9 @@ def _run_stages(
         steps[key] = step
         return step
 
-    def get_solver_step(solver, stage_kind, free, keep_previous, with_aux):
+    def get_solver_step(
+        solver, stage_kind, free, keep_previous, restore_last, with_aux
+    ):
         # a step reads the predictions only for a callback or a metric; any other
         # step may take its objective and gradient from the previous line search
         reported_aux = with_aux
@@ -1458,6 +1460,7 @@ def _run_stages(
             stage_kind,
             free,
             keep_previous,
+            restore_last,
             with_aux,
             reuse,
             reported_aux,
@@ -1471,7 +1474,7 @@ def _run_stages(
         weighting = "irls" if stage_kind == "irls" else "fisher"
 
         @eqx.filter_jit(donate="all-except-first")
-        def step(static_args, arrays, state, bufs, count, pending=None):
+        def step(static_args, arrays, state, bufs, count, pending=None, last=None):
             ld, scale, grad_scale = static_args
 
             def with_free(fit):
@@ -1617,6 +1620,12 @@ def _run_stages(
                 searched = stalled & blocked
                 boundary |= searched
                 refused |= jnp.where(searched, outside[...], 0)
+            if restore_last and not validity:
+                # A stage without a rule runs all its steps and returns the last
+                # iterate: undo the final step when its search applied an uphill
+                # one, so the stage never ends above the point it began that step at.
+                undo = _step_rose(state, loss) & (count == last)
+                update = jax.tree.map(lambda d: jnp.where(undo, 0, d), update)
             new_arrays = with_free(optax.apply_updates(fit, update))
             if grad_scale is not None:
                 record["grad_norm"] = _scaled_norm(grads, grad_scale, jnp.multiply)
@@ -1726,6 +1735,7 @@ def _run_stages(
                 stage.kind,
                 free,
                 keep_previous,
+                stage.early_stopping is None,
             )
             solver_state = init_solver(stage, dyn)
         else:
@@ -1766,7 +1776,13 @@ def _run_stages(
                     )
                 else:
                     dyn, solver_state, bufs, count, aux, moved = solver_step(with_aux)(
-                        static_args, dyn, solver_state, bufs, count, boundary
+                        static_args,
+                        dyn,
+                        solver_state,
+                        bufs,
+                        count,
+                        boundary,
+                        jnp.int32(offset + stage.n_steps - 1),
                     )
                 if validity:
                     moved, boundary = moved
