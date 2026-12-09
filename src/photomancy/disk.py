@@ -99,37 +99,51 @@ def radiance_forward(wavelength_nm, time_d, *, grid):
 
 
 def default_disk_prior(system):
-    """Return the six independent leaf laws for a Grater disk fit.
+    """Return the six independent leaf laws for a parametric disk fit.
 
-    The disk orientation is isotropic. Inclination i in [0, 180] degrees has
-    density (pi/360) * sin(i * pi/180) per degree. The position angle is
-    uniform over one 360-degree turn centered on the scene's current angle.
-    At fixed inclination, a half-turn reverses the near side seen in anisotropic
-    scattered light. Reflecting the inclination as well gives the same image,
-    and both labels have the same prior density when inside these intervals.
+    The disk is a ``ParametricDisk`` whose surface density is a
+    ``TwoPowerLawRadialProfile`` and whose vertical law has an
+    ``e_folding_height_AU`` leaf. The disk orientation is isotropic.
+    Inclination i in [0, 180] degrees has density (pi/360) * sin(i * pi/180)
+    per degree. The position angle is uniform over one 360-degree turn
+    centered on the scene's current angle. At fixed inclination, a half-turn
+    reverses the near side seen in anisotropic scattered light. Reflecting
+    the inclination as well gives the same image, and both labels have the
+    same prior density when inside these intervals.
 
-    The radial and vertical scales have LogNormal laws with the current values
-    as medians and log standard deviation 0.5. The slope laws are Normals of
-    width 3 centered on the current slopes, conditioned on a positive inner
-    slope and a negative outer slope. The continuous laws assign zero mass to zero.
+    The peak radius and the vertical e-folding height have LogNormal laws
+    with the current values as medians and log standard deviation 0.5. The
+    slope laws are Normals of width 3 centered on the current slopes of the
+    surface density (the volume-density slopes shifted by the flaring index),
+    conditioned on a positive inner slope and a negative outer slope. The
+    continuous laws assign zero mass to zero.
 
     Fit maps the scalar support bounds to unconstrained coordinates, so these
     laws introduce no walls for NUTS or MCLMC. Use interior values for an
     explicit sampler start.
 
     Args:
-        system: A skyscapes Scene with a Grater disk.
+        system: A skyscapes Scene with a ``ParametricDisk`` built on a
+            ``TwoPowerLawRadialProfile``.
 
     Returns:
         A dict from the six free model paths to their normalized laws.
     """
-    disk = system.disk
+    density = system.disk.surface_density
     pa = system.midplane_position_angle_deg
     return {
-        "disk.sma_AU": LogNormal(jnp.log(disk.sma_AU), 0.5),
-        "disk.alpha_in": TruncatedDistribution(Normal(disk.alpha_in, 3.0), low=0.0),
-        "disk.alpha_out": TruncatedDistribution(Normal(disk.alpha_out, 3.0), high=0.0),
-        "disk.ksi0_AU": LogNormal(jnp.log(disk.ksi0_AU), 0.5),
+        "disk.surface_density.peak_radius_AU": LogNormal(
+            jnp.log(density.peak_radius_AU), 0.5
+        ),
+        "disk.surface_density.inner_slope": TruncatedDistribution(
+            Normal(density.inner_slope, 3.0), low=0.0
+        ),
+        "disk.surface_density.outer_slope": TruncatedDistribution(
+            Normal(density.outer_slope, 3.0), high=0.0
+        ),
+        "disk.vertical.e_folding_height_AU": LogNormal(
+            jnp.log(system.disk.vertical.e_folding_height_AU), 0.5
+        ),
         "midplane_inc_deg": _IsotropicInclinationDeg(IsotropicInclination()),
         "midplane_position_angle_deg": Uniform(pa - 180.0, pa + 180.0),
     }
