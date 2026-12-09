@@ -9,8 +9,10 @@ import pytest
 from image_scene import make_data, make_detector, make_exposure, make_observatory
 from optixstuff.data import ExposureData
 from optixstuff.grids import Image, Measure
+from priorities import Uniform
 
 from photomancy import DispersedForward, DispersedTerm
+from photomancy.infer import Fit
 from photomancy.infer.terms import ForwardTerm
 
 
@@ -18,21 +20,42 @@ class _Model(eqx.Module):
     amplitude: jax.Array
 
 
+class _ReadModel(_Model):
+    dispersion: jax.Array
+
+
 class _Render(eqx.Module):
     """Expected counts amplitude * template: the simplest linear dispersed render."""
 
     template: jax.Array
     reads: tuple[str, ...] = eqx.field(static=True, default=())
+    footprint_paths: tuple[str, ...] = eqx.field(static=True, default=())
 
     def __call__(self, model):
         return model.amplitude * self.template
 
 
-def _world():
+class _ResolvedRender(_Render):
+    """A zero frame with model-resolved reads and footprint paths."""
+
+    def __call__(self, model):
+        return jnp.zeros_like(self.template)
+
+    def resolved_reads(self, model):
+        return ("amplitude",)
+
+    def resolved_footprint(self, model):
+        return ("dispersion",)
+
+    def describe_read(self, read, model):
+        return f"the dispersed render cached {read}"
+
+
+def _world(*, seed=3):
     detector = make_detector("poisson")
     observatory = make_observatory(detector)
     exposure = make_exposure()
-    rng = np.random.default_rng(3)
+    rng = np.random.default_rng(seed)
     shape = (1, *detector.shape)
     template = rng.uniform(1.0, 5.0, size=shape)
     variance = rng.uniform(0.5, 2.0, size=shape)
@@ -149,3 +172,43 @@ def test_the_dispersed_forward_reports_reads_and_refuses_a_draw_axis():
     )
     with pytest.raises(ValueError, match="not an integral per pixel"):
         DispersedForward.from_exposure_data(density, render)
+
+
+def test_the_dispersed_term_delegates_resolved_reads_and_footprint():
+    """Fails if the term loses a resolved read, footprint, or read description."""
+    data, render, *_ = _world(seed=0)
+    model = _ReadModel(jnp.asarray(2.0), jnp.asarray(1.0))
+    resolved = _ResolvedRender(
+        render.template, reads=("dispersion",), footprint_paths=("amplitude",)
+    )
+    term = DispersedTerm.from_exposure_data(data, resolved)
+    assert term.resolved_reads(model) == ("amplitude",)
+    assert term.resolved_footprint(model) == ("dispersion",)
+    assert term.describe_read("amplitude", model) == (
+        "the dispersed render cached amplitude"
+    )
+
+
+def test_the_dispersed_term_uses_static_read_and_footprint_fallbacks():
+    """Fails if a render with only static paths loses them or the default reason."""
+    data, render, *_ = _world(seed=0)
+    model = _ReadModel(jnp.asarray(2.0), jnp.asarray(1.0))
+    held = _Render(
+        render.template, reads=("amplitude",), footprint_paths=("dispersion",)
+    )
+    term = DispersedTerm.from_exposure_data(data, held)
+    assert term.resolved_reads(model) == ("amplitude",)
+    assert term.resolved_footprint(model) == ("dispersion",)
+    assert term.describe_read("amplitude", model) == (
+        "the term holds a build that cached it"
+    )
+
+
+@pytest.mark.float64_only(reason="float64 Fit coordinates")
+def test_a_fit_refuses_a_read_resolved_by_the_dispersed_render():
+    """Fails if a fit can free a path frozen only in the render's resolved reads."""
+    data, render, *_ = _world(seed=0)
+    model = _ReadModel(jnp.asarray(2.0), jnp.asarray(1.0))
+    term = DispersedTerm.from_exposure_data(data, _ResolvedRender(render.template))
+    with pytest.raises(ValueError, match="the dispersed render cached amplitude"):
+        Fit(model, {"amplitude": Uniform(1.0, 3.0)}, (term,))
