@@ -99,7 +99,59 @@ from photomancy.infer._curvature import check_curvature
 from photomancy.infer._precision import _as_wide
 from photomancy.infer.fit import AbstractTerm, _resolve_or_explain
 
-__all__ = ["ImageForward", "ImageModel", "ImageTerm", "ObservationLayout"]
+__all__ = [
+    "ImageForward",
+    "ImageModel",
+    "ImageTerm",
+    "ObservationLayout",
+    "disk_node_flux_density",
+]
+
+
+def disk_node_flux_density(system, sampling, grid, time_d):
+    """The disk's node-effective flux density in every sky cell of ``grid``.
+
+    The disk is read as a monochromatic radiance per steradian at each node of the
+    sampling's band rule, against the node-effective star of that node (so a disk
+    defined relative to the star carries the star's band integral, not its point
+    sample), and multiplied by the steradians of one cell of ``grid``. The result
+    is the flux density a point source of the same total flux would have at the
+    cell centre, so a disk cell and a planet enter the detector forward in the
+    same units. The cell solid angle is the sky grid's own, never a detector pixel
+    area. The radiance is a midpoint sample at each cell centre, so a disk with
+    structure finer than a cell is resolved only as well as the grid resolves it.
+
+    The quadrature weight and the throughput are not applied here: they belong to
+    the node gain of the forward, as for a point source. ``radiance_forward`` in
+    ``photomancy.disk`` is a separate read of the radiance per steradian that goes
+    straight to a likelihood and is unchanged.
+
+    Args:
+        system: A skyscapes Scene. Without a disk the result is zero.
+        sampling: An :class:`optixstuff.SpectralSampling` built for ``system``;
+            its quadrature and resolution give the nodes and the node-effective
+            star.
+        grid: Sky ``PixelGrid`` in arcsec with an orientation, the cells the disk
+            is sampled on.
+        time_d: Scalar observation time in days from the scene epoch.
+
+    Returns:
+        Flux density in ph s^-1 m^-2 nm^-1 per cell, shape
+        ``quadrature.nodes_nm.shape + grid.shape`` (bands, nodes, then the grid).
+    """
+    quadrature = sampling.quadrature
+    sources = system.sources(quadrature, sampling.resolution, time_d)
+    cell_sr = grid.cell_area("sr")
+    bands = [
+        system.photon_radiance(
+            quadrature.nodes_nm[w],
+            time_d,
+            grid=grid,
+            star=sources.node_star(w, None),
+        ).data
+        for w in range(quadrature.nodes_nm.shape[0])
+    ]
+    return jnp.stack(bands) * cell_sr
 
 
 def _masked_rates(rates, mask, *, preserve_floor=False, only_nonfinite=False):
