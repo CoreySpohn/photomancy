@@ -14,6 +14,7 @@ import jax.numpy as jnp
 from optixstuff import ELECTRON_COUNT_QUANTITIES, ExposureData
 
 from photomancy.image import _check_data_image
+from photomancy.infer.fit import _DEFAULT_READ_REASON
 from photomancy.infer.likelihoods import MaskedLogLikelihood
 from photomancy.infer.terms import ForwardTerm
 
@@ -25,8 +26,8 @@ class DispersedForward(eqx.Module):
 
     ``render(model)`` returns the expected counts, ``(ny, nx)`` or ``(1, ny, nx)``,
     from the model. The forward checks its shape against the frame it was built
-    from and reports the render's ``reads``, so a ``Fit`` refuses to free a value
-    the render froze.
+    from and reports the render's resolved reads, footprint paths, and read
+    descriptions so a ``Fit`` can enforce the render's constraints.
 
     Attributes:
         render: ``model -> expected electrons``, an ``eqx.Module`` so the arrays
@@ -41,6 +42,50 @@ class DispersedForward(eqx.Module):
     def reads(self) -> tuple[str, ...]:
         """Model paths the render's held build read: its ``reads``, else none."""
         return tuple(getattr(self.render, "reads", ()))
+
+    @property
+    def footprint_paths(self) -> tuple[str, ...]:
+        """Model paths that move the render's field of view."""
+        return tuple(getattr(self.render, "footprint_paths", ()))
+
+    def resolved_reads(self, model) -> tuple[str, ...]:
+        """Return the render's resolved reads, falling back to its static reads.
+
+        Args:
+            model: The model the paths are read on.
+
+        Returns:
+            The model paths a fit must not write.
+        """
+        resolve = getattr(self.render, "resolved_reads", None)
+        return self.reads if resolve is None else tuple(resolve(model))
+
+    def resolved_footprint(self, model) -> tuple[str, ...]:
+        """Return the render's resolved footprint, falling back to its static paths.
+
+        Args:
+            model: The model the paths are read on.
+
+        Returns:
+            The footprint paths.
+        """
+        resolve = getattr(self.render, "resolved_footprint", None)
+        return self.footprint_paths if resolve is None else tuple(resolve(model))
+
+    def describe_read(self, read, model) -> str:
+        """Return the render's reason for freezing a read, or the default reason.
+
+        Args:
+            read: A path from :meth:`resolved_reads`.
+            model: The model the paths are read on.
+
+        Returns:
+            The sentence appended to the refusal.
+        """
+        describe = getattr(self.render, "describe_read", None)
+        if describe is None:
+            return _DEFAULT_READ_REASON
+        return describe(read, model)
 
     def check_block(self, block, model) -> None:
         """Run the render's ``check_block`` when it has one.

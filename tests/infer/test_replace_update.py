@@ -54,6 +54,15 @@ class _Padded(AbstractTerm):
         return self
 
 
+class _GaussWithExactOffset(_Gauss):
+    """A Gaussian whose exact score has a radius-dependent offset."""
+
+    has_trial_status = True
+
+    def exact_call(self, model):
+        return self(model) + model.planets[0].Rp_Rearth[0]
+
+
 def _empty():
     return _Padded(jnp.zeros(3), jnp.zeros(3, bool))
 
@@ -89,6 +98,26 @@ def test_fit_replace_term_edits_one_slot_and_refuses_a_bad_index():
     for bad in (2, -1):
         with pytest.raises(IndexError, match="outside range"):
             fit.replace_term(bad, _with_row(1.8))
+
+
+def test_replace_term_with_itself_keeps_a_non_staged_cloud():
+    """Fails if an identity swap on a grid cloud subtracts the exact score.
+
+    The grid uses the ordinary score, so the ratio is zero on all 16 draws.
+    Tolerance basis: 1e-12 absolute for float64 weight renormalization.
+    """
+    term = _GaussWithExactOffset(jnp.asarray(1.5))
+    fit = Fit(_radius_model(), {KEY: Uniform(0.0, HIGH)}, (term,))
+    backend = Grid({KEY: midpoint_rule(0.0, HIGH, 16)})
+    posterior = run(fit, backend, jax.random.key(0))
+    swapped = posterior.replace_term(0, term, min_n_eff=None, max_khat=None)
+
+    np.testing.assert_allclose(
+        swapped.log_weights, posterior.log_weights, rtol=0, atol=1e-12, equal_nan=False
+    )
+    np.testing.assert_allclose(
+        swapped.log_target, posterior.log_target, rtol=0, atol=1e-12, equal_nan=False
+    )
 
 
 @pytest.mark.slow(

@@ -32,6 +32,7 @@ from photomancy.infer import (
     ForwardTerm,
     MAPStage,
     run,
+    update,
 )
 from photomancy.infer import fit as fit_module
 from photomancy.infer.backends.newton import newton_cg
@@ -786,6 +787,27 @@ def test_replacing_a_rebuilt_tangent_by_its_exact_forward_keeps_the_weights():
     np.testing.assert_allclose(again.log_target, posterior.log_target, rtol=1e-12)
 
 
+@fit_precision
+def test_replacing_a_rebuilt_tangent_by_itself_keeps_the_weights():
+    """Fails if an identity swap on an exact target scores the new term linearly.
+
+    The point lies beyond the original tangent's range, where its ordinary call is
+    minus infinity, so the swap must score both sides by the exact forward.
+    """
+    fit = _fit()
+    transform = optax.chain(optax.clip_by_global_norm(2.4 * RADIUS), optax.scale(-0.25))
+    backend = MAP(
+        labels={"x": "x"},
+        init={"x": fit.model.x},
+        transforms={"x": transform},
+        stages=(_stage(),),
+    )
+    posterior = run(fit, backend, jax.random.key(0))
+    again = posterior.replace_term(0, fit.terms[0], min_n_eff=1, max_khat=np.inf)
+    assert not again.info.refused
+    np.testing.assert_allclose(again.log_target, posterior.log_target, rtol=1e-12)
+
+
 class _BoundedOnly(_Tangent):
     exact_call = AbstractTerm.exact_call
 
@@ -860,6 +882,81 @@ def _map_backend(fit, stages, transform=None, **kwargs):
         stages=stages,
         **kwargs,
     )
+
+
+@pytest.fixture
+def map_term_replacement():
+    """Return equivalent fits and a MAP backend traceable by ``update``."""
+    tangent_fit = _fit()
+    tangent = tangent_fit.terms[0]
+    exact = ForwardTerm(tangent.forward, gaussian_loglike(tangent.data, 1.0))
+    exact_fit = tangent_fit.replace_term(0, exact)
+    # An empty stage sequence avoids host optimizer checks during refit tracing.
+    # Both scores are finite and differ at this draw inside the tangent's range.
+    init = {"x": tangent_fit.model.x.at[0].set(RADIUS / 2)}
+    backend = replace(_map_backend(tangent_fit, ()), init=init)
+    return tangent_fit, exact_fit, backend
+
+
+@fit_precision
+def test_update_with_map_replaces_a_tangent_by_its_exact_forward(map_term_replacement):
+    """Fails if removing the last tangent makes MAP reject the term replacement."""
+    tangent_fit, exact_fit, backend = map_term_replacement
+    key = jax.random.key(0)
+    posterior = run(tangent_fit, backend, key)
+    updated = update(
+        posterior,
+        exact_fit.terms[0],
+        backend,
+        key,
+        min_n_eff=1,
+        max_khat=np.inf,
+        index=0,
+    )
+    np.testing.assert_allclose(
+        updated.log_target,
+        exact_fit.exact_log_density(updated.samples),
+        rtol=1e-12,
+        equal_nan=False,
+    )
+
+
+@fit_precision
+def test_update_with_map_replaces_an_exact_forward_by_a_tangent(map_term_replacement):
+    """Fails if adding a tangent breaks MAP update or keeps its linear score."""
+    tangent_fit, exact_fit, backend = map_term_replacement
+    key = jax.random.key(0)
+    posterior = run(exact_fit, backend, key)
+    updated = update(
+        posterior,
+        tangent_fit.terms[0],
+        backend,
+        key,
+        min_n_eff=1,
+        max_khat=np.inf,
+        index=0,
+    )
+    np.testing.assert_allclose(
+        updated.log_target,
+        tangent_fit.exact_log_density(updated.samples),
+        rtol=1e-12,
+        equal_nan=False,
+    )
+
+
+@fit_precision
+def test_append_to_an_exact_target_refuses_a_trial_term_without_exact_call():
+    """Fails if an exact-target append accepts a tangent with no exact score."""
+    fit = _fit()
+    posterior = run(fit, _map_backend(fit, (_stage(),)), jax.random.key(0))
+    tangent = fit.terms[0]
+    term = _BoundedOnly(**{f.name: getattr(tangent, f.name) for f in fields(tangent)})
+    with pytest.raises(
+        ValueError,
+        match=r"^_BoundedOnly has a linear range and no exact_call, so "
+        r"its exact log likelihood is unavailable",
+    ):
+        posterior.append_term(term, min_n_eff=1, max_khat=np.inf)
 
 
 @fit_precision
@@ -965,6 +1062,27 @@ class _QuadraticTerm(AbstractTerm):
 
     def draw(self, key, model):
         raise NotImplementedError
+
+
+@fit_precision
+def test_append_to_a_map_posterior_scores_the_new_term_exactly():
+    """Fails if appending the first trial-status term drops its exact offset."""
+
+    class _OffsetTerm(_QuadraticTerm):
+        def exact_call(self, model):
+            return self(model) + 0.5
+
+    fit = _exact_fit()
+    stage = _stage(1, require_converged=False)
+    posterior = run(fit, _map_backend(fit, (stage,)), jax.random.key(0))
+    term = _OffsetTerm(-1.0)
+    updated = posterior.append_term(term, min_n_eff=1, max_khat=np.inf)
+    np.testing.assert_allclose(
+        updated.log_target,
+        fit.append_term(term).exact_log_density(updated.samples),
+        rtol=1e-12,
+        equal_nan=False,
+    )
 
 
 @fit_precision

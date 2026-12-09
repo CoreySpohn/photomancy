@@ -21,7 +21,7 @@ import numpy as np
 from hwoutils.leaves import as_float_leaf, is_concrete
 from hwoutils.model_paths import resolve
 from hwoutils.precision import require_float64
-from orbix.observatory import AbstractObserver
+from orbix.observatory import AbstractObserver, PrecomputedObserver
 from orbix.system import System, sky_design
 
 from photomancy.infer._precision import _as_wide
@@ -598,15 +598,12 @@ class FieldAstrometryTerm(AbstractTerm):
     slot of the scene's ``FieldSources`` in its ``slot`` entry; it is the same
     bivariate Gaussian as :class:`RelativeAstrometryTerm`, so a bound planet and a
     background object are scored by one kernel on the same records. Data ``time_d`` is
-    days from the scene epoch. Invalid rows are sanitized before prediction and
-    returned as zeros.
+    days from the scene epoch.
 
-    An invalid row is read at the time of the first valid row, not at its own time,
-    on purpose: :meth:`check` places that time inside the observer's span, while a
-    masked row's own time may lie outside a tabulated observer, whose position there
-    is NaN, and a masked NaN still poisons the gradient. :meth:`check` runs on the
-    host; a traced time outside the table gives NaN, so the caller checks the times
-    on the host.
+    Invalid rows return zero and use the first valid row's time, which
+    :meth:`check` requires to be inside the observer's span. When all rows are
+    invalid, they use the middle of a tabulated observer's span or day zero of
+    the scene for an analytic observer. These covered times keep gradients finite.
 
     Attributes:
         data: Relative astrometry in arcsec, with the field-source slot of each
@@ -645,7 +642,7 @@ class FieldAstrometryTerm(AbstractTerm):
             )
 
     def check(self, model) -> None:
-        """Require every valid row to name a real slot inside the observer's span.
+        """Require valid rows that name real slots inside the observer's span.
 
         The span check reads the rows' times and the observer on the host and is
         skipped when either is traced.
@@ -655,10 +652,9 @@ class FieldAstrometryTerm(AbstractTerm):
                 values.
 
         Raises:
-            ValueError: For a valid row whose slot is negative, at least the capacity,
-                or a padded slot, or whose time the observer's trajectory does not
-                cover (its position there is NaN, which poisons the gradient even
-                where the row is masked).
+            ValueError: If the scene has no field sources or a valid row names a
+                negative, out-of-range, or padded slot or lies outside the observer's
+                span.
         """
         scene = resolve(model, self.scene_path)
         field = scene.field_sources
@@ -687,11 +683,20 @@ class FieldAstrometryTerm(AbstractTerm):
             )
 
     def _prediction_and_data(self, model):
+        scene = resolve(model, self.scene_path)
         valid = self.data.valid
-        # An invalid row is read at the first valid row's time, which check() has
-        # placed inside the observer's span: a time outside it is NaN, and the
-        # masked NaN would still poison the gradient.
-        covered_d = self.data.time_d[jnp.argmax(valid)]
+        fallback_d = 0.0
+        if isinstance(self.observer, PrecomputedObserver):
+            # The middle of the table leaves room for rounding in the epoch
+            # conversion.
+            nodes = self.observer.times_d
+            shift_d = scene.epoch.days_between(self.observer.epoch)
+            lookup_dtype = jnp.result_type(nodes, self.data.time_d)
+            middle_d = 0.5 * (nodes[0] + nodes[-1])
+            fallback_d = middle_d - jnp.asarray(shift_d, lookup_dtype)
+        covered_d = jnp.where(
+            jnp.any(valid), self.data.time_d[jnp.argmax(valid)], fallback_d
+        )
         data = FieldAstrometryData(
             time_d=jnp.where(valid, self.data.time_d, covered_d),
             east_arcsec=jnp.where(valid, self.data.east_arcsec, 0.0),
@@ -702,7 +707,6 @@ class FieldAstrometryTerm(AbstractTerm):
             slot=jnp.where(valid, self.data.slot, 0),
             valid=valid,
         )
-        scene = resolve(model, self.scene_path)
         offsets = scene.field_offsets(data.time_d, self.observer)
         prediction = offsets[:, data.slot, jnp.arange(data.time_d.size)]
         return jnp.where(valid[None, :], prediction, 0.0), data
