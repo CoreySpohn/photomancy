@@ -801,6 +801,21 @@ def _table_observer(first_d, last_d):
     return PrecomputedObserver(nodes, OBSERVER.position_AU(EPOCH, nodes), epoch=EPOCH)
 
 
+@pytest.mark.parametrize("method", ["check", "predict"])
+def test_field_astrometry_term_refuses_all_invalid_rows(method):
+    """Fails if a concrete term with only padding is accepted.
+
+    Both rows are at day 0, outside the table's span. With neither row valid,
+    there is no covered observation time to substitute for the padding.
+    """
+    observer = _table_observer(100.0, 500.0)
+    scene = _scene(planet_scale=0.0, field=_field([0.03], [0.01]))
+    rows = _astrometry_data([0, 0], [False, False])
+    term = FieldAstrometryTerm(rows, observer, scene_path="")
+    with pytest.raises(ValueError, match="no valid row"):
+        getattr(term, method)(scene)
+
+
 def test_a_padded_row_outside_the_observer_table_keeps_gradients_finite():
     """Fails if a masked row is read where the observer's table is NaN.
 

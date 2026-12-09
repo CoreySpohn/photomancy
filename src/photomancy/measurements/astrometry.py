@@ -601,12 +601,12 @@ class FieldAstrometryTerm(AbstractTerm):
     days from the scene epoch. Invalid rows are sanitized before prediction and
     returned as zeros.
 
-    An invalid row is read at the time of the first valid row, not at its own time,
-    on purpose: :meth:`check` places that time inside the observer's span, while a
-    masked row's own time may lie outside a tabulated observer, whose position there
-    is NaN, and a masked NaN still poisons the gradient. :meth:`check` runs on the
-    host; a traced time outside the table gives NaN, so the caller checks the times
-    on the host.
+    Invalid rows use the first valid row's time, which :meth:`check` requires to be
+    inside the observer's span. An invalid row's own time could lie outside a
+    tabulated observer's span, where its position is NaN. A masked NaN still poisons
+    the gradient. A term needs at least one valid row to read the observer at a
+    covered time. A traced all-invalid mask is not checked. Call :meth:`check` on
+    the host before tracing because times outside the table give NaN.
 
     Attributes:
         data: Relative astrometry in arcsec, with the field-source slot of each
@@ -644,8 +644,17 @@ class FieldAstrometryTerm(AbstractTerm):
                 f"{type(self.observer).__name__}"
             )
 
+    def _require_valid_row(self) -> None:
+        """Require at least one valid row when the mask is concrete."""
+        valid = self.data.valid
+        if is_concrete(valid) and not np.asarray(valid, bool).any():
+            raise ValueError(
+                "FieldAstrometryTerm: no valid row; the term needs at least one "
+                "valid row to read the observer at a covered time"
+            )
+
     def check(self, model) -> None:
-        """Require every valid row to name a real slot inside the observer's span.
+        """Require valid rows that name real slots inside the observer's span.
 
         The span check reads the rows' times and the observer on the host and is
         skipped when either is traced.
@@ -655,11 +664,10 @@ class FieldAstrometryTerm(AbstractTerm):
                 values.
 
         Raises:
-            ValueError: For a valid row whose slot is negative, at least the capacity,
-                or a padded slot, or whose time the observer's trajectory does not
-                cover (its position there is NaN, which poisons the gradient even
-                where the row is masked).
+            ValueError: If there is no valid row, or if a valid row names a negative,
+                out-of-range, or padded slot or has a time outside the observer's span.
         """
+        self._require_valid_row()
         scene = resolve(model, self.scene_path)
         field = scene.field_sources
         if field is None:
@@ -687,6 +695,7 @@ class FieldAstrometryTerm(AbstractTerm):
             )
 
     def _prediction_and_data(self, model):
+        self._require_valid_row()
         valid = self.data.valid
         # An invalid row is read at the first valid row's time, which check() has
         # placed inside the observer's span: a time outside it is NaN, and the
