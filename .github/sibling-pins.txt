@@ -2,10 +2,10 @@
 # Each pins the sibling's release head; delete a pin once PyPI carries that version.
 hwoutils @ git+https://github.com/CoreySpohn/hwoutils@5ed07a587648d781578ae94c8e0473b04068e188
 orbix @ git+https://github.com/CoreySpohn/orbix@193d94cee2ce0121b3bbafb33ab4d1e63da5f1ed
-optixstuff @ git+https://github.com/CoreySpohn/optixstuff@e33205cabb71c4d0b1dc7fc0bbceae010d6d00aa
+optixstuff @ git+https://github.com/CoreySpohn/optixstuff@26ea4b103352f889da1a9f942a80eff94ae60e92
 yippy @ git+https://github.com/HabitableWorldsObservatory/yippy@e5b2a49371f09554cabe3ba41f138a696ebcc9c2
 skyscapes @ git+https://github.com/CoreySpohn/skyscapes@368efec4f7ce00203e89785f985717e771df348c
 jaxedith @ git+https://github.com/CoreySpohn/jaxEDITH@0a8f571ae7060b051cae54fee427a45988473958
-physicaloptix @ git+https://github.com/CoreySpohn/physicaloptix@5b692319a83231b63e561c446b23c2336ea12026
+physicaloptix @ git+https://github.com/CoreySpohn/physicaloptix@8d549cb0ba8f95a57902a531c2b28b467723cc2c
 coronachrome @ git+https://github.com/CoreySpohn/coronachrome@30e3dd7173a6b501ecb9bf2d18e1ee1b96d26c0b
 coronagraphoto @ git+https://github.com/CoreySpohn/coronagraphoto@5d2c048f317291ce061afdc97c858f0ec313d892
