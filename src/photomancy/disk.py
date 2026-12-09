@@ -118,6 +118,14 @@ def default_disk_prior(system):
     conditioned on a positive inner slope and a negative outer slope. The
     continuous laws assign zero mass to zero.
 
+    The height law reaches thick disks: three log standard deviations above the
+    median is 4.5 times it. The disk's ``n_los_nodes`` must resolve the thickest
+    disk the fit visits. A disk with an e-folding height of 6.65 AU at 50 AU is
+    under-resolved by 31 nodes (peak-relative image error 2.5e-2 on 5 AU pixels,
+    0.26 at the brightest pixel of the forward-fit fixture) and resolved by 64
+    (3e-4), so build the scene with ``n_los_nodes=64`` or more for a fit that
+    frees the height.
+
     Fit maps the scalar support bounds to unconstrained coordinates, so these
     laws introduce no walls for NUTS or MCLMC. Use interior values for an
     explicit sampler start.
