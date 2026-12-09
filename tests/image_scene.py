@@ -147,6 +147,8 @@ def make_detector(kind="poisson", **kwargs):
     grid = GaussianCoronagraph().grid
     scale = float(grid.frame.lod_to_arcsec(550.0)) * STEP_LOD
     common = dict(pixel_scale_arcsec=scale, shape=(N_PIX, N_PIX), qe=0.8)
+    if "registration_mas" in kwargs:
+        common["registration_mas"] = kwargs["registration_mas"]
     if kind == "poisson":
         return PoissonDetector(**common)
     if kind == "read":

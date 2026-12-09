@@ -12,9 +12,15 @@ arrive as arguments, as they do for a real instrument.
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
-from optixstuff import AbstractSurface, Outline, PixelGrid, Segment
-
-from photomancy.image import AbstractObservationOptics
+from hwoutils.provenance import stamp_value
+from optixstuff import (
+    AbstractObservationOptics,
+    AbstractSurface,
+    Outline,
+    PixelGrid,
+    Segment,
+)
+from optixstuff.grids import Image, Measure
 
 NAME = "nircam"
 FRAME = "stop"
@@ -37,17 +43,48 @@ def make_outline():
     return Outline.from_loops([loop], unit="m", frame=FRAME)
 
 
-class ToySurface(AbstractSurface):
-    """A tilt surface, in nm: ``c0 * x / R + c1 * y / R`` over the pupil."""
+def pupil_grid(step_m=1.0):
+    """The 5 by 5 pupil grid in meters that every toy surface lives on."""
+    return PixelGrid.regular((5, 5), step_m, "meter")
 
+
+def weight_stamp(weight=None):
+    """The stamp of a pupil weight, as the production tilt-free bases make it."""
+    weight = np.ones((5, 5)) if weight is None else weight
+    return stamp_value(np.ascontiguousarray(weight, dtype=np.float64), label="weight")
+
+
+class ToyBasis(eqx.Module):
+    """Tilt modes in nm with their coefficients and the stamp of their weight."""
+
+    B: jnp.ndarray
     coeffs: jnp.ndarray
-    radius_m: float = eqx.field(static=True, default=3.0)
+    weight_digest: str = eqx.field(static=True)
 
-    def opd_nm(self, x_m, y_m):
-        """The wavefront at the pupil coordinates, in nm."""
-        return (
-            self.coeffs[0] * x_m / self.radius_m + self.coeffs[1] * y_m / self.radius_m
+    def opd(self):
+        """The coefficient-weighted map, shape ``(5, 5)``, in nm."""
+        return jnp.tensordot(self.coeffs, self.B, axes=1)
+
+
+class ToySurface(AbstractSurface):
+    """A stamped OPD surface on the pupil grid: ``c0 * x / R + c1 * y / R`` in nm."""
+
+    basis: ToyBasis
+    grid: PixelGrid = eqx.field(static=True)
+
+    def __init__(self, coeffs, *, weight=None, radius_m=3.0, step_m=1.0):
+        """Build the tilt modes on the pupil grid and stamp the pupil weight."""
+        self.grid = pupil_grid(step_m)
+        x, y = self.grid.coordinates()
+        self.basis = ToyBasis(
+            jnp.stack([x / radius_m, y / radius_m]),
+            jnp.asarray(coeffs),
+            weight_stamp(weight),
         )
+
+    def opd(self):
+        """The wavefront on the pupil grid, in nm."""
+        return self.basis.opd()
 
 
 def throughput(state):
@@ -60,17 +97,26 @@ def throughput(state):
 
 
 class ToyOptics(AbstractObservationOptics):
-    """Gaussian relay behind the builder protocol; the optics hold only static data."""
+    """Gaussian relay behind the builder protocol; the optics hold only static data.
+
+    The relay reflects y, as the NIRCam relay does: a source whose image sits at the
+    detector offset ``p`` enters with the offset ``entrance_from_detector @ p``, and
+    the image lands at ``p`` plus the detector registration, which moves the whole
+    image and not only the source.
+    """
 
     name: str = eqx.field(static=True, default=NAME)
     outline: Outline = eqx.field(default_factory=make_outline)
     parity: int = eqx.field(static=True, default=-1)
     pupil_xy_m: jnp.ndarray = eqx.field(
-        default_factory=lambda: jnp.stack(
-            jnp.meshgrid(jnp.linspace(-2.0, 2.0, 5), jnp.linspace(-2.0, 2.0, 5))
-        )
+        default_factory=lambda: jnp.stack(pupil_grid().coordinates())
     )
     path: str = eqx.field(static=True, default="")
+    entrance_from_detector: tuple = eqx.field(
+        static=True, default=((1.0, 0.0), (0.0, -1.0))
+    )
+    ote_weight_digest: str = eqx.field(static=True, default_factory=weight_stamp)
+    n_si_coeffs: int = eqx.field(static=True, default=2)
 
     def response_at(self, nodes_nm):
         """A flat relative response."""
@@ -81,35 +127,65 @@ class ToyOptics(AbstractObservationOptics):
         return throughput(state) * (0.9 + 0.1 * nodes_nm / 550.0)
 
     def node_fractions(
-        self, *, nodes_nm, offsets_arcsec, grid, opd_nm, si_coeffs, state
+        self,
+        *,
+        nodes_nm,
+        offsets_arcsec,
+        grid,
+        opd_nm,
+        si_coeffs,
+        state,
+        registration_arcsec,
     ):
-        """Gaussian node images at the source pixels, shape ``(S, Q, ny, nx)``."""
-        ny, nx = grid.shape
-        (sx, _), (_, sy) = grid.basis
+        """Gaussian node images, an Image over (source, node) on the measured grid."""
         dtype = jnp.result_type(nodes_nm, offsets_arcsec)
-        col = jnp.arange(nx, dtype=dtype)[None, :] - grid.center_x
-        row = jnp.arange(ny, dtype=dtype)[:, None] - grid.center_y
+        x, y = grid.coordinates(dtype=dtype)
+        detector = offsets_arcsec @ jnp.asarray(self.entrance_from_detector, dtype)
         shift = state.placement.shift_m
-        cx = offsets_arcsec[:, 0] / sx + si_coeffs[0] + STOP_SHIFT_PX_PER_M * shift[0]
-        cy = offsets_arcsec[:, 1] / sy + si_coeffs[1] + STOP_SHIFT_PX_PER_M * shift[1]
+        cx = (
+            detector[:, 0]
+            + registration_arcsec[0]
+            + (si_coeffs[0] + STOP_SHIFT_PX_PER_M * shift[0]) * PIXEL_ARCSEC
+        )
+        cy = (
+            detector[:, 1]
+            + registration_arcsec[1]
+            + (si_coeffs[1] + STOP_SHIFT_PX_PER_M * shift[1]) * PIXEL_ARCSEC
+        )
         sigma = (
-            SIGMA_PX * nodes_nm / 550.0 * (1.0 + WIDTH_PER_EDGE_M * state.edge_offset_m)
+            SIGMA_PX
+            * PIXEL_ARCSEC
+            * nodes_nm
+            / 550.0
+            * (1.0 + WIDTH_PER_EDGE_M * state.edge_offset_m)
         )
         strehl = jnp.exp(-((2 * np.pi) ** 2) * jnp.mean(opd_nm**2) / nodes_nm**2)
-        r2 = (col[None, None] - cx[:, None, None, None]) ** 2 + (
-            row[None, None] - cy[:, None, None, None]
+        r2 = (x[None, None] - cx[:, None, None, None]) ** 2 + (
+            y[None, None] - cy[:, None, None, None]
         ) ** 2
         s2 = sigma[None, :, None, None] ** 2
-        profile = jnp.exp(-r2 / (2 * s2)) / (2 * np.pi * s2)
-        return throughput(state) * strehl[None, :, None, None] * profile
+        profile = jnp.exp(-r2 / (2 * s2)) / (2 * np.pi * s2) * grid.pixel_area
+        data = throughput(state) * strehl[None, :, None, None] * profile
+        return Image(
+            data,
+            grid,
+            ("source", "node"),
+            Measure.integral(),
+            "stellar_flux_fraction",
+            reconstruction="band_limited",
+        )
 
 
-def make_grid(shape=(15, 15), center=(7.0, 7.0)):
-    """A crop-local grid in arcseconds with the header mask centre."""
+def make_grid(shape=(15, 15), center=(7.0, 7.0), shear=0.0):
+    """A crop-local grid in arcseconds with the header mask centre.
+
+    ``shear`` is the off-diagonal basis term in arcsec per pixel; its default is an
+    axis-aligned grid.
+    """
     return PixelGrid(
         shape,
         center[0],
         center[1],
-        ((PIXEL_ARCSEC, 0.0), (0.0, PIXEL_ARCSEC)),
+        ((PIXEL_ARCSEC, shear), (0.0, PIXEL_ARCSEC)),
         "arcsec",
     )

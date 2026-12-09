@@ -15,13 +15,31 @@ import jax.numpy as jnp
 import numpy as np
 import observation_fixture as fx
 import pytest
+from hwoutils.conversions import arcsec_to_rad, mas_to_arcsec
 from hwoutils.model_paths import resolve
 from hwoutils.testing import ulps
 from image_scene import make_exposure, make_sampling, make_scene
-from optixstuff import InstrumentEpoch, InstrumentState, Outline, Placement, Segment
+from optixstuff import (
+    InstrumentEpoch,
+    InstrumentState,
+    Outline,
+    Placement,
+    ReferenceAperture,
+    Segment,
+    ZeroPoint,
+)
+from optixstuff.grids import Measure, PixelGrid, SkyOrientation
 from priorities import Normal
 from scipy import special
-from toy_observation import NAME, make_outline, throughput
+from skyscapes.scene import FlatStar
+from toy_observation import (
+    NAME,
+    PIXEL_ARCSEC,
+    ToyOptics,
+    ToySurface,
+    make_outline,
+    throughput,
+)
 
 from photomancy import image
 from photomancy.image import ImageModel, ObservationForward, ObservationTable
@@ -52,13 +70,33 @@ def _scored(data, values, valid=None):
     return data if valid is None else eqx.tree_at(lambda d: d.valid, data, valid)
 
 
-def _permuted(model):
-    """The same model with every record tuple reversed and the keys remapped."""
+FAMILIES = ("telescope_epochs", "states", "instrument_epochs", "scenes")
+
+
+def _permuted(model, families=FAMILIES):
+    """The model with the named record families reversed, each on its own.
+
+    The keys are rebuilt from record names (scenes and samplings, which are coupled
+    by the sampling check, are reversed together), so a family that is not named
+    keeps its order.
+    """
     tables = model.table
+    flip = "scenes" in families
+
+    def order(name, records):
+        return records[::-1] if name in families else records
+
+    reverse = {
+        "telescope_epochs": order("telescope_epochs", model.telescope_epochs),
+        "states": order("states", model.states),
+        "instrument_epochs": order("instrument_epochs", model.instrument_epochs),
+        "scenes": model.scenes[::-1] if flip else model.scenes,
+        "samplings": model.samplings[::-1] if flip else model.samplings,
+    }
     rows = [
         dict(
-            scene=1 - tables.scene[e],
-            sampling=1 - tables.sampling[e],
+            scene=1 - tables.scene[e] if flip else tables.scene[e],
+            sampling=1 - tables.sampling[e] if flip else tables.sampling[e],
             epoch=model.telescope_epochs[tables.epoch[e]].name,
             instrument=NAME,
             state=model.states[tables.state[e]].name,
@@ -67,13 +105,6 @@ def _permuted(model):
         )
         for e in range(tables.n_rows)
     ]
-    reverse = {
-        "telescope_epochs": model.telescope_epochs[::-1],
-        "states": model.states[::-1],
-        "instrument_epochs": model.instrument_epochs[::-1],
-        "scenes": model.scenes[::-1],
-        "samplings": model.samplings[::-1],
-    }
     table = ObservationTable.from_names(
         rows,
         telescope_epochs=reverse["telescope_epochs"],
@@ -163,7 +194,69 @@ def _case_surface_without_opd(model):
         pass
 
     epoch = eqx.tree_at(lambda e: e.surface, model.telescope_epochs[0], Bare())
-    return {"telescope_epochs": (epoch, *model.telescope_epochs[1:])}, "no opd_nm"
+    return {"telescope_epochs": (epoch, *model.telescope_epochs[1:])}, "with no opd"
+
+
+def _case_other_pupil_weight(model):
+    other = ToySurface(jnp.zeros(2), weight=np.full((5, 5), 2.0))
+    epoch = eqx.tree_at(lambda e: e.surface, model.telescope_epochs[0], other)
+    return {"telescope_epochs": (epoch, *model.telescope_epochs[1:])}, "different pupil"
+
+
+def _case_surface_off_the_pupil_grid(model):
+    other = ToySurface(jnp.zeros(2), step_m=2.0)
+    epoch = eqx.tree_at(lambda e: e.surface, model.telescope_epochs[0], other)
+    return {"telescope_epochs": (epoch, *model.telescope_epochs[1:])}, "not the pupil"
+
+
+def _case_si_coefficient_count(model):
+    epochs = tuple(
+        InstrumentEpoch(jnp.zeros(3), instrument=NAME, name=e.name)
+        for e in model.instrument_epochs
+    )
+    return {"instrument_epochs": epochs}, "holds 3 coefficients"
+
+
+def _case_no_entrance_map(model):
+    return {"optics": (ToyOptics(entrance_from_detector=None),)}, "no entrance_from"
+
+
+def _case_entrance_map_not_orthogonal(model):
+    bent = ToyOptics(entrance_from_detector=((1.0, 0.0), (0.0, 2.0)))
+    return {"optics": (bent,)}, "orthogonal"
+
+
+class _NoRegistration(ToyOptics):
+    def node_fractions(
+        self, *, nodes_nm, offsets_arcsec, grid, opd_nm, si_coeffs, state
+    ):
+        raise AssertionError("never called")
+
+
+def _case_no_registration_argument(model):
+    return {"optics": (_NoRegistration(),)}, "no registration_arcsec"
+
+
+def _case_finite_aperture(model):
+    zero_point = model.observatory.select(NAME).zero_point(fx.BANDS[0])
+    nodes = model.samplings[0].quadrature.nodes_nm[0]
+    finite = ZeroPoint.build(
+        band=fx.BANDS[0],
+        aperture=ReferenceAperture("circular", 0.4, None, NAME),
+        nodes_nm=nodes,
+        weights_nm=model.samplings[0].quadrature.weights_nm[0],
+        response=jnp.ones_like(nodes),
+        reference_node_fractions=zero_point.reference_node_rates * 0 + 0.5,
+        pixel_solid_angle_sr=float(zero_point.pixel_solid_angle_sr),
+        photmjsr=fx.PHOTMJSR,
+        gain=fx.GAIN,
+        encircled_fraction=0.8,
+    )
+    instrument = eqx.tree_at(
+        lambda i: i.zero_points, model.observatory.instruments[0], (finite,)
+    )
+    observatory = eqx.tree_at(lambda o: o.instruments, model.observatory, (instrument,))
+    return {"observatory": observatory}, "infinite-aperture"
 
 
 REFUSALS = [
@@ -176,6 +269,13 @@ REFUSALS = [
     _case_second_quadrature,
     _case_records_without_table,
     _case_surface_without_opd,
+    _case_other_pupil_weight,
+    _case_surface_off_the_pupil_grid,
+    _case_si_coefficient_count,
+    _case_no_entrance_map,
+    _case_entrance_map_not_orthogonal,
+    _case_no_registration_argument,
+    _case_finite_aperture,
 ]
 
 
@@ -217,47 +317,78 @@ def test_a_valid_model_builds_and_names_its_groups():
 # ------------------------------------------------------------------------- A1
 
 
+PERMUTED = (
+    ("telescope_epochs",),
+    ("states",),
+    ("instrument_epochs",),
+    ("scenes",),
+    FAMILIES,
+)
+
+
 @pytest.mark.float64_only(reason="float64 per-row comparison at 16 ulp")
 @vv.case("scene-fits", "code-verification", basis="floating-point")
-def test_permuting_records_independently_of_exposures_changes_nothing():
-    """A1(a): reversed record tuples with remapped keys give the same predictions.
+@pytest.mark.parametrize("families", PERMUTED, ids="+".join)
+def test_permuting_records_independently_of_exposures_changes_nothing(families):
+    """A1(a): reversing record families, each alone or all, changes no prediction.
 
-    Truth source: the same model with its scenes, samplings, telescope epochs, states
-    and instrument epochs in reverse order and the table rebuilt from names.
+    Truth source: the same model with the named families (scenes with their
+    samplings, telescope epochs, states, instrument epochs) in reverse order and the
+    table rebuilt from names. The instrument epoch of a row differs from its
+    telescope epoch (rows read i0, i1, i1, i0 beside t0, t0, t1, t1), so the two
+    keys never coincide.
     Tolerance basis: floating-point, 16 ulp of the peak (a gathered record is the same
     value; the stacked scene and the single scene differ in summation order only).
-    Fails if: an exposure reads a record by a fixed position (the mutant reads epoch 0
-    for every row, which is a different record once the tuples are permuted).
+    Fails if: an exposure reads a record by a fixed position or one family by
+    another's key (the mutants below read telescope epoch 0 for every row, or the
+    instrument epoch by the telescope epoch's key).
     """
     model, measured = fx.build()
     want = _images(model, measured)
-    got = _images(_permuted(model), measured)
+    got = _images(_permuted(model, families), measured)
     atol = ulps(16, _peak(want))
     for a, b in zip(want, got, strict=True):
         np.testing.assert_allclose(b, a, rtol=0, atol=atol)
 
 
+def _epoch_zero(self, model, row):
+    record = _ORIGINAL_ROW(self, model, row)
+    return (record[0], record[1], model.telescope_epochs[0].surface, *record[3:])
+
+
+def _si_by_the_epoch_key(self, model, row):
+    record = _ORIGINAL_ROW(self, model, row)
+    si = model.instrument_epochs[model.table.epoch[row]].si_coeffs
+    return (*record[:5], si)
+
+
+_ORIGINAL_ROW = ObservationForward._row
+
+
 @pytest.mark.float64_only(reason="float64 per-row comparison at 16 ulp")
-def test_a_fixed_epoch_read_fails_the_permutation_test(monkeypatch):
-    """The failing mutant of A1(a): every row reads telescope epoch 0."""
+@pytest.mark.parametrize(
+    ("mutant", "families"),
+    [
+        (_epoch_zero, ("telescope_epochs",)),
+        (_si_by_the_epoch_key, ("telescope_epochs",)),
+        (_si_by_the_epoch_key, ("instrument_epochs",)),
+    ],
+    ids=["epoch-zero", "si-by-epoch-key-t", "si-by-epoch-key-i"],
+)
+def test_a_wrong_record_read_fails_the_permutation_test(mutant, families, monkeypatch):
+    """The failing mutants of A1(a): a fixed epoch, or the SI read by the epoch key."""
     model, measured = fx.build()
-    original = ObservationForward._row
-
-    def epoch_zero(self, model, row):
-        record = original(self, model, row)
-        return (record[0], record[1], model.telescope_epochs[0].surface, *record[3:])
-
-    monkeypatch.setattr(ObservationForward, "_row", epoch_zero)
+    monkeypatch.setattr(ObservationForward, "_row", mutant)
     want = _images(model, measured)
-    got = _images(_permuted(model), measured)
+    got = _images(_permuted(model, families), measured)
     assert max(
         float(np.max(np.abs(a - b))) for a, b in zip(want, got, strict=True)
     ) > 1e-3 * _peak(want)
 
 
 PERTURBATIONS = {
-    "telescope_epochs[1].surface.coeffs": (
-        lambda m: m.telescope_epochs[1].surface.coeffs,
+    "telescope_epochs[1].surface.basis.coeffs": (
+        lambda m: m.telescope_epochs[1].surface.basis.coeffs,
         lambda v: v * 1.5 + 5.0,
         {2, 3},
     ),
@@ -269,7 +400,12 @@ PERTURBATIONS = {
     "instrument_epochs[0].si_coeffs": (
         lambda m: m.instrument_epochs[0].si_coeffs,
         lambda v: v + 0.5,
-        {0, 1},
+        {0, 3},
+    ),
+    "instrument_epochs[1].si_coeffs": (
+        lambda m: m.instrument_epochs[1].si_coeffs,
+        lambda v: v + 0.5,
+        {1, 2},
     ),
     "exposures[0].pointing.offset_mas": (
         lambda m: m.exposures[0].pointing.offset_mas,
@@ -290,7 +426,7 @@ def test_perturbing_one_record_changes_only_the_rows_that_reference_it(name):
     """A1(b): one perturbed record moves its rows; the other rows are bit-identical.
 
     Truth source: the table. Rows 0 to 3 read telescope epochs (t0, t0, t1, t1), states
-    (s0, s1, s0, s1), instrument epochs (i0, i0, i1, i1) and scenes (target, target,
+    (s0, s1, s0, s1), instrument epochs (i0, i1, i1, i0) and scenes (target, target,
     reference, reference); each exposure is its own record.
     Tolerance basis: exact-algebra (unreferenced rows compare equal bit for bit; a
     referenced row moves by more than 1e-3 of the peak).
@@ -346,12 +482,17 @@ def test_grouped_rows_equal_rows_evaluated_alone():
 # ---------------------------------------------------------------- the algebra
 
 
-def _expected_star_row(model, row, calibration_state=None):
-    """Closed form of a star-only row from the zero point and the toy's own images."""
+def _expected_image(model, row, sources, calibration_state=None, grid=None):
+    """Closed form of a row from the zero point and the toy's own images.
+
+    ``sources`` lists ``(flux, east, north)`` per source: the node-effective flux
+    density at each node (shape ``(Q,)``) and the sky offset from the star in arcsec.
+    """
     table = model.table
     exposure = model.exposures[row]
     sampling = model.samplings[table.sampling[row]]
-    zero_point = model.observatory.select(NAME).zero_point(sampling.bands[0])
+    selected = model.observatory.select(NAME)
+    zero_point = selected.zero_point(sampling.bands[0])
     optics = model.optics[0]
     nodes = sampling.quadrature.nodes_nm[0]
     state = model.states[table.state[row]]
@@ -363,23 +504,37 @@ def _expected_star_row(model, row, calibration_state=None):
     ratio = zero_point.reference_fraction / (jnp.sum(q * r) / jnp.sum(q))
     gain = zero_point.node_gain * ratio
     surface = model.telescope_epochs[table.epoch[row]].surface
-    opd = model.observatory.telescope.surface.opd_nm(*optics.pupil_xy_m)
-    opd = opd + surface.opd_nm(*optics.pupil_xy_m)
-    x, y = exposure.pointing.detector_offsets_arcsec(
-        jnp.zeros(1), jnp.zeros(1), optics.parity
-    )
-    grid = fx.make_grid((11, 13), (5.4, 6.2))
+    opd = model.observatory.telescope.surface.opd() + surface.opd()
+    east = jnp.asarray([e for _, e, _ in sources])
+    north = jnp.asarray([n for _, _, n in sources])
+    x, y = exposure.pointing.detector_offsets_arcsec(east, north, optics.parity)
+    grid = fx.make_grid((11, 13), (5.4, 6.2)) if grid is None else grid
+    entrance = jnp.asarray(optics.entrance_from_detector)
     node_images = optics.node_fractions(
         nodes_nm=nodes,
-        offsets_arcsec=jnp.stack([x, y], axis=-1),
+        offsets_arcsec=jnp.stack([x, y], axis=-1) @ entrance.T,
         grid=grid,
         opd_nm=opd,
         si_coeffs=model.instrument_epochs[table.si_epoch[row]].si_coeffs,
         state=state,
-    )
-    star = 1e6  # FlatStar: the node-effective flux density of a flat spectrum
-    rate = jnp.einsum("q,qyx->yx", gain * star, node_images[0])
+        registration_arcsec=mas_to_arcsec(
+            jnp.zeros(2)
+            if selected.detector.registration_mas is None
+            else selected.detector.registration_mas
+        ),
+    ).data
+    flux = jnp.stack([f for f, _, _ in sources])
+    rate = jnp.einsum("q,sq,sqyx->yx", gain, flux, node_images)
     return zero_point.data_per_electron_rate * rate
+
+
+STAR = 1e6  # FlatStar: the node-effective flux density of a flat spectrum
+
+
+def _expected_star_row(model, row, calibration_state=None):
+    """Closed form of a star-only row."""
+    flux = STAR * jnp.ones(model.samplings[0].quadrature.nodes_nm[0].shape)
+    return _expected_image(model, row, [(flux, 0.0, 0.0)], calibration_state)
 
 
 @vv.case("scene-fits", "code-verification", basis="floating-point")
@@ -469,7 +624,7 @@ def test_the_exposure_time_is_stated_on_the_scene_epoch(monkeypatch):
 def _leaf_paths(n_epoch=2):
     paths = {}
     for i in range(2):
-        paths[f"telescope_epochs[{i}].surface.coeffs"] = Normal(jnp.zeros(2), 5.0)
+        paths[f"telescope_epochs[{i}].surface.basis.coeffs"] = Normal(jnp.zeros(2), 5.0)
         paths[f"states[{i}].edge_offset_m"] = Normal(0.0, 0.05)
         paths[f"states[{i}].placement.shift_m"] = Normal(jnp.zeros(2), 0.05)
         paths[f"instrument_epochs[{i}].si_coeffs"] = Normal(jnp.zeros(2), 1.0)
@@ -483,9 +638,9 @@ def test_a_fit_update_moves_exactly_the_records_its_rows_key():
     """One Fit update: gradients are nonzero for the keyed records and zero elsewhere.
 
     Truth source: the table. A term on rows 0 and 1 reads telescope epoch 0, both stop
-    states and instrument epoch 0; telescope epoch 1 and instrument epoch 1 belong to
-    rows 2 and 3, which the fit does not score. Data are the prediction of a truth model
-    whose records differ from the start.
+    states and both instrument epochs (rows read i0 and i1); telescope epoch 1 belongs
+    to rows 2 and 3, which the fit does not score. Data are the prediction of a truth
+    model whose records differ from the start.
     Tolerance basis: exact-algebra (an unkeyed record's gradient is exactly zero; a
     keyed one is nonzero and the MAP update changes it).
     Fails if: the forward reads a record outside its keys (the unkeyed gradient is not
@@ -495,7 +650,7 @@ def test_a_fit_update_moves_exactly_the_records_its_rows_key():
     forward = fx.forwards(model, measured)[0]
     truth = eqx.tree_at(
         lambda m: (
-            m.telescope_epochs[0].surface.coeffs,
+            m.telescope_epochs[0].surface.basis.coeffs,
             m.instrument_epochs[0].si_coeffs,
         ),
         model,
@@ -507,12 +662,13 @@ def test_a_fit_update_moves_exactly_the_records_its_rows_key():
     x0 = {path: resolve(fit.model, path) for path in fit.free}
     grads = eqx.filter_grad(lambda m: term(m))(fit.model)
     keyed = {
-        "telescope_epochs[0].surface.coeffs",
+        "telescope_epochs[0].surface.basis.coeffs",
         "states[0].edge_offset_m",
         "states[0].placement.shift_m",
         "states[1].edge_offset_m",
         "states[1].placement.shift_m",
         "instrument_epochs[0].si_coeffs",
+        "instrument_epochs[1].si_coeffs",
     }
     for path in fit.free:
         size = float(jnp.max(jnp.abs(resolve(grads, path))))
@@ -552,7 +708,7 @@ def test_a_free_baseline_surface_beside_epoch_records_is_refused_when_the_fit_is
     term = fx.forwards(model, measured)[0].term(
         measured[:2], kind="huber", shape_param=1.345
     )
-    free = {"observatory.telescope.surface.coeffs": Normal(jnp.zeros(2), 1.0)}
+    free = {"observatory.telescope.surface.basis.coeffs": Normal(jnp.zeros(2), 1.0)}
     with pytest.raises(ValueError, match="telescope baseline is fixed"):
         Fit(model, free, (term,))
     with monkeypatch.context() as patch:
@@ -631,20 +787,440 @@ def test_the_loss_and_its_shape_are_never_defaulted():
         forward.term(measured[:2], kind="gaussian", shape_param=1.0)
 
 
-def test_a_traced_baseline_beside_epoch_records_is_refused_when_the_model_is_built():
-    """The construction half of the baseline rule: traced baseline leaves are refused.
+def _centroid(image):
+    """The intensity-weighted centre of an image in (column, row) pixel units."""
+    image = np.asarray(image)
+    rows, cols = np.mgrid[: image.shape[0], : image.shape[1]]
+    total = image.sum()
+    return np.array([(image * cols).sum() / total, (image * rows).sum() / total])
 
-    A baseline built from tracers is free in the program being traced, and the epoch
-    records hold the residual, so ``ImageModel`` refuses it (the check of
-    ``optixstuff.check_epoch_records``) while the model is constructed under ``jit``.
+
+def _star_row_centroid(model, measured):
+    """The centroid of the star-only row 2, band 0."""
+    return _centroid(np.asarray(fx.forwards(model, measured)[1](model))[0, 0])
+
+
+def _star_row_prediction(model):
+    """Where row 2 puts the star, in pixels: centre, pointing, SI shift, registration.
+
+    The toy relay reflects y, and the toy's node images reflect it back, so the star
+    sits at its detector-frame pointing offset plus the SI term; the registration adds
+    to both axes.
     """
-    model, _ = fx.build()
+    exposure = model.exposures[2]
+    offset = np.asarray(
+        exposure.pointing.detector_offsets_arcsec(0.0, 0.0, model.optics[0].parity)
+    )
+    si = np.asarray(model.instrument_epochs[1].si_coeffs)
+    return np.array([5.4, 6.2]) + offset / PIXEL_ARCSEC + si
 
-    def build(coeffs):
-        observatory = eqx.tree_at(
-            lambda o: o.telescope.surface.coeffs, model.observatory, coeffs
+
+# The Gaussian tail cut by the 11 by 13 crop biases the centroid by 0.002 pixel in
+# column and 0.04 pixel in row (the star sits 4 pixels from the last row; measured at
+# the unregistered position and at a 1.5 pixel shift). The bounds are 0.01 and 0.06.
+_CENTROID_ATOL_PX = (0.01, 0.06)
+
+
+def _assert_centroid(got, want):
+    for axis, atol in enumerate(_CENTROID_ATOL_PX):
+        np.testing.assert_allclose(got[axis], want[axis], rtol=0, atol=atol)
+
+
+@vv.case("scene-fits", "code-verification", basis="floating-point")
+def test_the_detector_registration_displaces_the_whole_image_toward_higher_pixels():
+    """A registration of (+20, +10) mas moves the star by (+1.0, +0.5) pixel.
+
+    Truth source: the registration is a displacement of the image on the detector,
+    positive toward higher column and row, in mas on the detector and arcsec in the
+    renderer (0.02 arcsec per pixel in the toy). Tolerance basis: the cropped Gaussian
+    tail, measured 0.002 pixel in column and 0.04 in row, so 0.01 and 0.06 pixel.
+    Fails if: the registration is not converted to arcsec, is dropped, has the wrong
+    sign, or moves only the source and not the image.
+    """
+    model, measured = fx.build()
+    moved, _ = fx.build(registration_mas=(20.0, 10.0))
+    shift = _star_row_centroid(moved, measured) - _star_row_centroid(model, measured)
+    _assert_centroid(shift, [1.0, 0.5])
+
+
+def test_a_registration_shift_fails_when_the_conversion_is_dropped(monkeypatch):
+    """The registration test fails if the mas value reaches the renderer as zeros."""
+    monkeypatch.setattr(image, "mas_to_arcsec", lambda value: jnp.zeros_like(value))
+    with pytest.raises(AssertionError):
+        test_the_detector_registration_displaces_the_whole_image_toward_higher_pixels()
+
+
+@vv.case("scene-fits", "code-verification", basis="floating-point")
+def test_the_relay_reflection_is_applied_once_to_the_star_and_every_source():
+    """The star lands at its pointing offset, not at its reflection.
+
+    Truth source: the toy reflects the entrance ramp back, so a single reflection in
+    the forward puts the star at the detector-frame pointing offset of the row.
+    Tolerance basis: 0.01 and 0.06 pixel as above; the row's y offset is 0.1 pixel so
+    a second reflection moves the star by 0.2 pixel.
+    Fails if: the forward reflects the offsets twice or not at all.
+    """
+    model, measured = fx.build()
+    got = _star_row_centroid(model, measured)
+    _assert_centroid(got, _star_row_prediction(model))
+
+
+def test_a_second_reflection_fails_the_reflection_test(monkeypatch):
+    """The mutant reflects the source offsets once more in the source reader."""
+    original = image._row_sources
+
+    def reflected(*args):
+        flux, offsets = original(*args)
+        return flux, offsets * jnp.asarray([1.0, -1.0])
+
+    monkeypatch.setattr(image, "_row_sources", reflected)
+    with pytest.raises(AssertionError):
+        test_the_relay_reflection_is_applied_once_to_the_star_and_every_source()
+
+
+DISK_FLUX = 1e6  # the flat star's node-effective flux density at every node
+CELL_EAST = 0.12  # arcsec; the lit cell centre in the disk frame, 6 pixels off axis
+# L * Omega of the lit cell relative to the star, fixed across both cell sizes.
+CELL_FLUX_FRACTION = 1e-2
+
+
+def _disk_scene(step_arcsec):
+    """A star with no planet signal and one lit disk cell at 0.12 arcsec east.
+
+    The radiance is scaled so that ``L * Omega`` is the same for both cell sizes.
+    """
+    from skyscapes.disk import AbstractDisk
+
+    level = CELL_FLUX_FRACTION / float(arcsec_to_rad(step_arcsec)) ** 2
+
+    class Cell(AbstractDisk):
+        flux_scale: jax.Array = eqx.field(default_factory=lambda: jnp.asarray(1.0))
+
+        def _photon_radiance_at(self, wavelength_nm, time_d, east, north, *, star, **_):
+            inside = (jnp.abs(east - CELL_EAST) < 0.015) & (jnp.abs(north) < 0.015)
+            flux = star.photon_flux_density(wavelength_nm, time_d, dist_pc=10.0)
+            return level * flux[..., None, None] * inside
+
+    scene = make_scene(contrast=0.0)
+    return eqx.tree_at(lambda s: s.disk, scene, Cell(), is_leaf=lambda x: x is None)
+
+
+def _sky_grid(step_arcsec):
+    n = 2 * round(CELL_EAST / step_arcsec) + 1
+    return PixelGrid.regular(
+        (n, n), step_arcsec, "arcsec", orientation=SkyOrientation(0.0)
+    )
+
+
+def _disk_forward(step_arcsec):
+    model, measured = fx.build(target=_disk_scene(step_arcsec))
+    forward = fx.forwards(model, measured, sky_grid=_sky_grid(step_arcsec))[0]
+    return model, forward
+
+
+def _expected_disk_row(model):
+    """Row 0 from the toy images: the star, and the cell 0.12 arcsec east."""
+    star = DISK_FLUX * jnp.ones(model.samplings[0].quadrature.nodes_nm[0].shape)
+    cell = CELL_FLUX_FRACTION * star
+    return _expected_image(
+        model,
+        0,
+        [(star, 0.0, 0.0), (cell, CELL_EAST, 0.0)],
+        grid=fx.make_grid((15, 15), (7.0, 7.0)),
+    )
+
+
+@vv.case("scene-fits", "code-verification", basis="floating-point")
+@pytest.mark.parametrize("step_arcsec", [0.04, 0.12])
+def test_a_disk_cell_is_a_point_source_at_its_signed_position(step_arcsec):
+    """One lit cell renders as the equal-flux point source at the cell centre.
+
+    Truth source: the toy images at the star and at the cell, weighted on the host by
+    the zero-point algebra of ``_expected_image`` with the flux ``L * Omega * S_k``
+    held fixed across the two sky cell sizes (0.04 and 0.12 arcsec, neither a detector
+    pixel), so both sky grids must give the same image. The cell centre is 0.12 arcsec
+    east of the star, off axis. Tolerance basis: floating-point, 64 ulp of the peak
+    (a sum over 49 or 9 cells of mostly zero terms).
+    Fails if: the cell area is replaced by the detector pixel area, the cell is
+    placed at the origin or at its mirror position, or the cell is not rendered.
+    """
+    model, forward = _disk_forward(step_arcsec)
+    got = np.asarray(forward(model))[0, 0]
+    want = np.asarray(_expected_disk_row(model))
+    np.testing.assert_allclose(got, want, rtol=0, atol=ulps(64, np.max(np.abs(want))))
+
+
+def test_a_disk_cell_test_fails_when_the_pixel_area_replaces_the_cell_area(
+    monkeypatch,
+):
+    """The mutant scales the cells by the detector pixel solid angle per cell area."""
+    original = image.disk_node_flux_density
+
+    def pixel_area(scene, sampling, grid, time_d):
+        cells = original(scene, sampling, grid, time_d)
+        pixel = float(arcsec_to_rad(PIXEL_ARCSEC)) ** 2
+        return cells * pixel / grid.cell_area("sr")
+
+    monkeypatch.setattr(image, "disk_node_flux_density", pixel_area)
+    with pytest.raises(AssertionError):
+        test_a_disk_cell_is_a_point_source_at_its_signed_position(0.12)
+
+
+def test_a_disk_without_a_sky_grid_is_refused_when_the_forward_is_built():
+    """A disk scene needs the sky grid its cells are placed on."""
+    model, measured = fx.build(target=_disk_scene(0.1))
+    with pytest.raises(ValueError, match="sky_grid"):
+        fx.forwards(model, measured)
+
+
+def test_a_field_point_source_is_rendered_at_its_offset():
+    """A field point source adds the toy image at ``scene.field_offsets``.
+
+    Truth source: the library's field offsets and node flux densities at the scene
+    time and the toy images, through ``_expected_image``. Tolerance basis:
+    floating-point, 64 ulp of the peak.
+    Fails if: the field source is dropped (the mutant zeroes the offsets, so the
+    source lands on the star).
+    """
+    from orbix.observatory import GeocentricObserver
+    from skyscapes.scene import FieldSources
+
+    scene = make_scene(contrast=0.0)
+    field = FieldSources.from_sources(
+        east_arcsec=[0.2],
+        north_arcsec=[0.1],
+        parallax_mas=[100.0],
+        spectra=[FlatStar(1e5)],
+    )
+    scene = eqx.tree_at(
+        lambda s: (
+            s.field_sources,
+            s.dynamics.frame.pm_east_mas_per_yr,
+            s.dynamics.frame.pm_north_mas_per_yr,
+        ),
+        scene,
+        (field, jnp.asarray(0.0), jnp.asarray(0.0)),
+        is_leaf=lambda x: x is None,
+    )
+    observer = GeocentricObserver()
+    model, measured = fx.build(target=scene, observer=observer)
+    sampling = model.samplings[0]
+    read = scene.sources(sampling.quadrature, sampling.resolution, 0.0)
+    offsets = scene.field_offsets(jnp.zeros(1), observer)
+    star = DISK_FLUX * jnp.ones(sampling.quadrature.nodes_nm[0].shape)
+    want = np.asarray(
+        _expected_image(
+            model,
+            0,
+            [
+                (star, 0.0, 0.0),
+                (read.field_sources[0, :, 0, 0], offsets[0, 0, 0], offsets[1, 0, 0]),
+            ],
+            grid=fx.make_grid((15, 15), (7.0, 7.0)),
         )
-        return _with(model, observatory=observatory).table.n_rows
+    )
+    forward = fx.forwards(model, measured)[0]
+    got = np.asarray(forward(model))[0, 0]
+    atol = ulps(64, np.max(np.abs(want)))
+    np.testing.assert_allclose(got, want, rtol=0, atol=atol)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            type(scene), "field_offsets", lambda self, t, o: jnp.zeros_like(offsets)
+        )
+        zeroed = np.asarray(fx.forwards(model, measured)[0](model))[0, 0]
+    assert np.max(np.abs(zeroed - want)) > 1e-3 * np.max(np.abs(want))
 
-    with pytest.raises(ValueError, match="free leaves"):
-        jax.jit(build)(jnp.zeros(2))
+
+@vv.case("scene-fits", "code-verification", basis="floating-point")
+def test_the_registration_is_a_sky_plane_displacement_on_a_sheared_grid():
+    """On a sheared grid the registration moves the star by d in arcsec, not in pixels.
+
+    Truth source: the intensity-weighted centre of the star-only row in the grid's own
+    (x, y) arcsec coordinates moves by the registration (+20, +10) mas. Tolerance
+    basis: the cropped tail, 0.002 pixel in column and 0.04 in row on the unsheared
+    grid, so 0.01 and 0.06 pixel of 0.02 arcsec; the shear of 0.004 arcsec per pixel
+    does not change the order of the truncation.
+    Fails if: the registration is applied as a pixel shift, which the shear turns
+    into a different arcsec displacement.
+    """
+    grid = fx.make_grid((11, 13), (5.4, 6.2), shear=0.004)
+    x, y = (np.asarray(c) for c in grid.coordinates())
+
+    def centre(registration):
+        model, measured = fx.build(registration_mas=registration)
+        measured = (
+            *measured[:2],
+            *(fx._data(grid, e, 9 + i) for i, e in enumerate(model.exposures[2:])),
+        )
+        out = np.asarray(fx.forwards(model, measured)[1](model))[0, 0]
+        return np.array([(out * x).sum(), (out * y).sum()]) / out.sum()
+
+    shift = (centre((20.0, 10.0)) - centre(None)) / PIXEL_ARCSEC
+    _assert_centroid(shift, [1.0, 0.5])
+
+
+class _FineOptics(ToyOptics):
+    """The toy relay with node images on a grid refined twice, as the optics may."""
+
+    def node_fractions(
+        self,
+        *,
+        nodes_nm,
+        offsets_arcsec,
+        grid,
+        opd_nm,
+        si_coeffs,
+        state,
+        registration_arcsec,
+    ):
+        return super().node_fractions(
+            nodes_nm=nodes_nm,
+            offsets_arcsec=offsets_arcsec,
+            grid=grid.refined(2),
+            opd_nm=opd_nm,
+            si_coeffs=si_coeffs,
+            state=state,
+            registration_arcsec=registration_arcsec,
+        )
+
+
+def _fine_model():
+    model, measured = fx.build()
+    return _with(model, optics=(_FineOptics(),)), measured
+
+
+def test_a_refined_node_image_reaches_the_collect_hook_with_its_metadata(monkeypatch):
+    """The hook sees the electron rate as an integral Image on the refined grid.
+
+    Truth source: the hook's argument, recorded. Its grid is the refined measured
+    grid, its leading axes are empty, its measure is the integral, its quantity is
+    electrons per second and its reconstruction is the node images' band-limited one.
+    The hook sums 2 by 2 blocks to the native grid, so the prediction conserves the
+    electrons: the summed prediction equals the summed refined rate to 64 ulp.
+    Fails if: the contraction returns a bare array, or the metadata is rebuilt.
+    """
+    model, measured = _fine_model()
+    seen = []
+
+    def collect(rate, grid):
+        seen.append((rate, grid))
+        ny, nx = grid.shape
+        return rate.data.reshape(ny, 2, nx, 2).sum((1, 3))
+
+    monkeypatch.setattr(image, "_collect_on_native_grid", collect)
+    out = np.asarray(fx.forwards(model, measured, grouped=False)[1](model))
+    rate, grid = seen[0]
+    assert rate.grid == grid.refined(2)
+    assert rate.leading_axes == ()
+    assert rate.measure == Measure.integral()
+    assert rate.quantity == "electron s^-1"
+    assert rate.reconstruction == "band_limited"
+    zero_point = model.observatory.select(NAME).zero_point(model.samplings[1].bands[0])
+    electrons = float(np.sum(np.asarray(rate.data)))
+    np.testing.assert_allclose(
+        out[0, 0].sum(),
+        float(zero_point.data_per_electron_rate) * electrons,
+        rtol=64 * np.finfo(out.dtype).eps,
+        atol=0,
+    )
+
+
+def test_an_unwired_refined_grid_is_refused_until_the_detector_steps_exist():
+    """A refined node grid raises NotImplementedError at the named hook."""
+    model, measured = _fine_model()
+    with pytest.raises(NotImplementedError, match="collect"):
+        fx.forwards(model, measured)[1](model)
+
+
+def _two_instrument_calibration(second, flux_scale=1.0):
+    """A stand-in model whose rows read two instruments of one band."""
+    from types import SimpleNamespace
+
+    model, _ = fx.build()
+    quadrature = model.samplings[0].quadrature
+    band = model.samplings[0].bands[0]
+    zero_points = {"a": fx._zero_point(quadrature), "b": second}
+    scales = {"a": 1.0, "b": flux_scale}
+
+    class Observatory:
+        def select(self, name):
+            return SimpleNamespace(
+                zero_point=lambda _band: zero_points[name], flux_scale=scales[name]
+            )
+
+    table = SimpleNamespace(n_rows=2, instrument=[0, 1], sampling=[0, 0])
+    return SimpleNamespace(
+        table=table,
+        observatory=Observatory(),
+        optics=[SimpleNamespace(name="a"), SimpleNamespace(name="b")],
+        samplings=[SimpleNamespace(bands=(band,), quadrature=quadrature)],
+    )
+
+
+@vv.case("scene-fits", "code-verification", basis="exact-algebra")
+def test_calibrations_that_disagree_across_exposures_are_refused():
+    """One photometric system per band: PHOTMJSR, gain and flux scale must agree.
+
+    Truth source: the stand-in model reads one band through two zero points that
+    differ in one stated quantity each. Tolerance basis: exact, the checks compare
+    stated values (64 eps relative for the floats).
+    Fails if: the check is skipped, or a difference is accepted.
+    """
+    quadrature = fx.build()[0].samplings[0].quadrature
+    same = fx._zero_point(quadrature)
+    image._check_calibration(_two_instrument_calibration(same))
+    with pytest.raises(ValueError, match="PHOTMJSR"):
+        image._check_calibration(
+            _two_instrument_calibration(
+                fx._zero_point(quadrature, photmjsr=2 * fx.PHOTMJSR)
+            )
+        )
+    with pytest.raises(Exception, match="gain"):
+        image._check_calibration(
+            _two_instrument_calibration(fx._zero_point(quadrature, gain=3 * fx.GAIN))
+        )
+    with pytest.raises(ValueError, match="flux scale"):
+        image._check_calibration(_two_instrument_calibration(same, flux_scale=1.1))
+
+
+@vv.case("scene-fits", "code-verification", basis="exact-algebra")
+def test_scoring_data_swapped_between_two_same_grid_exposures_is_refused():
+    """The term is bound to the rows: rows 0 and 1 share a grid and differ in roll.
+
+    Truth source: the fixture's exposures 0 and 1 (rolls 0 and 30 degrees) share one
+    grid, so counts, variance and grid alone cannot tell the data apart. Tolerance
+    basis: exact, a refusal.
+    Fails if: the swapped data are accepted (the mutant makes every identity equal).
+    """
+    model, measured = fx.build()
+    forward = fx.forwards(model, measured)[0]
+    forward.term(measured[:2], kind="gaussian", shape_param=None)
+    with pytest.raises(ValueError, match="not the observation of row"):
+        forward.term(measured[1::-1], kind="gaussian", shape_param=None)
+
+
+def test_a_swap_is_accepted_when_the_row_identity_check_is_removed(monkeypatch):
+    """The mutant of the swap test: identities that all compare equal."""
+    model, measured = fx.build()
+    forward = fx.forwards(model, measured)[0]
+    forward = dataclasses.replace(forward, identities=(None, None))
+    monkeypatch.setattr(image, "_exposure_identity", lambda exposure: None)
+    forward.term(measured[1::-1], kind="gaussian", shape_param=None)
+
+
+def test_data_with_a_draw_axis_cannot_be_scored_as_rows():
+    """Two draws for two rows would broadcast as rows; the named axes refuse them."""
+    model, measured = fx.build()
+    forward = fx.forwards(model, measured)[0]
+    drawn = dataclasses.replace(
+        measured[0].image,
+        data=jnp.stack([measured[0].image.data] * 2),
+        leading_axes=("draw", "band"),
+    )
+    bad = eqx.tree_at(
+        lambda d: (d.image, d.variance),
+        measured[0],
+        (drawn, jnp.stack([measured[0].variance] * 2)),
+    )
+    with pytest.raises(ValueError, match="axes"):
+        forward.term((bad, measured[1]), kind="gaussian", shape_param=None)

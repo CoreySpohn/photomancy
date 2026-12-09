@@ -1998,6 +1998,21 @@ def test_every_construction_path_blames_the_callers_line_for_an_unverified_event
     assert seen[0].filename == __file__
 
 
+def _feature_star():
+    """A tabulated star with a narrow emission line between the band's nodes."""
+    from skyscapes.scene import Star
+
+    wavelengths = np.linspace(400.0, 700.0, 61)
+    flux = 1.0 + 3.0 * np.exp(-0.5 * ((wavelengths - 530.0) / 4.0) ** 2)
+    return Star(
+        wavelengths_nm=wavelengths,
+        times_d=jnp.zeros(1),
+        flux_density_jy=jnp.asarray(flux[:, None] * 1e6),
+        flux_scale=1.7,
+        interpolation_method="linear",
+    )
+
+
 @pytest.mark.parametrize("step_arcsec", [0.1, 0.3])
 def test_disk_node_flux_density_matches_an_equal_flux_point_source(step_arcsec):
     """Fails if the disk flux uses a detector pixel area, or omits the cell solid angle.
@@ -2006,13 +2021,15 @@ def test_disk_node_flux_density_matches_an_equal_flux_point_source(step_arcsec):
     12 by 12 cells of 0.1 arcsec or 4 by 4 of 0.3 arcsec (both cover 1.2 arcsec and
     differ from any detector pixel), carries the flux of a point source of strength
     ``level * Omega * S_k`` at every node, with ``Omega`` the patch solid angle from
-    its side and ``S_k`` the node-effective star with its scale 1.7 and its colour.
+    its side and ``S_k`` the node-effective star with its scale 1.7 and a 530 nm
+    emission line (4 nm sigma) that lies between nodes, so the node-effective value
+    differs from the point sample.
     The cell centres lie 0.05 arcsec or more inside the patch edge, so the cell count
     carries no rounding. The tolerance is 1e-5 relative in float32 (a few ulps of
     the summed cells) and 1e-12 in float64.
     """
     from skyscapes.disk import AbstractDisk
-    from skyscapes.scene import BlackbodyStar, Scene
+    from skyscapes.scene import Scene
 
     half_side, level = 0.6, 3.0e-3
 
@@ -2025,7 +2042,7 @@ def test_disk_node_flux_density_matches_an_equal_flux_point_source(step_arcsec):
             return level * flux[..., None, None] * inside
 
     scene = Scene.from_classical(
-        star=BlackbodyStar(5800.0, 6.957e8, flux_scale=1.7),
+        star=_feature_star(),
         planets=(),
         disk=Patch(),
         star_mass_Msun=1.0,
@@ -2056,3 +2073,23 @@ def test_disk_node_flux_density_matches_an_equal_flux_point_source(step_arcsec):
     assert nodes.shape == rule.nodes_nm.shape + grid.shape
     rtol = 1e-12 if jax.config.jax_enable_x64 else 1e-5
     np.testing.assert_allclose(nodes.sum((-2, -1)), point, rtol=rtol)
+
+
+def test_the_disk_node_flux_fails_when_the_node_star_is_dropped(monkeypatch):
+    """The feature-star oracle separates the node-effective star from a point sample.
+
+    Truth: with ``star=`` removed from the disk read, the radiance follows the star
+    sampled at the node wavelength; the 530 nm line between nodes makes that differ
+    from the node-effective star by far more than the 1e-5 relative bound of the
+    oracle test, so the oracle fails.
+    """
+    from skyscapes.scene import Scene
+
+    original = Scene.photon_radiance
+
+    def point_sampled(self, wavelength, time_d, *, grid, star=None, **kwargs):
+        return original(self, wavelength, time_d, grid=grid, **kwargs)
+
+    monkeypatch.setattr(Scene, "photon_radiance", point_sampled)
+    with pytest.raises(AssertionError):
+        test_disk_node_flux_density_matches_an_equal_flux_point_source(0.1)

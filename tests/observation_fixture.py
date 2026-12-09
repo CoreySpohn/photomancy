@@ -76,14 +76,17 @@ def _telescope(surface):
     )
 
 
-def _observatory(surface, zero_points=()):
-    instrument = Instrument(
-        NAME, detector=make_detector("poisson"), zero_points=zero_points
+def _observatory(surface, zero_points=(), registration_mas=None, observer=None):
+    detector = (
+        make_detector("poisson")
+        if registration_mas is None
+        else make_detector("poisson", registration_mas=registration_mas)
     )
-    return Observatory(_telescope(surface), (instrument,), None)
+    instrument = Instrument(NAME, detector=detector, zero_points=zero_points)
+    return Observatory(_telescope(surface), (instrument,), observer)
 
 
-def _zero_point(quadrature):
+def _zero_point(quadrature, photmjsr=PHOTMJSR, gain=GAIN):
     nodes = quadrature.nodes_nm[0]
     return ZeroPoint.build(
         band=BANDS[0],
@@ -93,8 +96,8 @@ def _zero_point(quadrature):
         response=jnp.ones_like(nodes),
         reference_node_fractions=THROUGHPUT_0 * (0.9 + 0.1 * nodes / 550.0),
         pixel_solid_angle_sr=float(arcsec_to_rad(PIXEL_ARCSEC)) ** 2,
-        photmjsr=PHOTMJSR,
-        gain=GAIN,
+        photmjsr=photmjsr,
+        gain=gain,
     )
 
 
@@ -115,18 +118,21 @@ def states(outline):
     )
 
 
-def build(*, target=None, time_d=0.0):
-    """The 4-row fixture of A1 as ``(model, measured, spec)``.
+def build(*, target=None, time_d=0.0, registration_mas=None, observer=None):
+    """The 4-row fixture of A1 as ``(model, measured)``.
 
     Rows 0 and 1 look at the target (a star and a planet) on one grid at two rolls
-    and two stop states; rows 2 and 3 look at the star alone on another grid.
+    and two stop states; rows 2 and 3 look at the star alone on another grid. The
+    rows read telescope epochs (t0, t0, t1, t1), stop states (s0, s1, s0, s1),
+    instrument epochs (i0, i1, i1, i0) and scenes (target, target, reference,
+    reference), so the instrument epoch crosses the telescope epoch.
     """
     if target is None:
         target = make_scene(separation_arcsec=0.12, sky_pa_deg=40.0, contrast=1e-3)
     reference = reference_scene()
     outline = make_outline()
     surface = ToySurface(jnp.array([0.0, 0.0]))
-    bare = _observatory(surface)
+    bare = _observatory(surface, registration_mas=registration_mas, observer=observer)
     exposures = (
         make_exposure(
             instrument=NAME, roll_deg=0.0, offset_mas=(11.0, -7.0), time_d=time_d
@@ -142,7 +148,12 @@ def build(*, target=None, time_d=0.0):
         ),
     )
     first = make_sampling(bare, exposures[0], target)
-    observatory = _observatory(surface, (_zero_point(first.quadrature),))
+    observatory = _observatory(
+        surface,
+        (_zero_point(first.quadrature),),
+        registration_mas=registration_mas,
+        observer=observer,
+    )
     samplings = (
         make_sampling(observatory, exposures[0], target),
         make_sampling(observatory, exposures[2], reference),
@@ -166,7 +177,7 @@ def build(*, target=None, time_d=0.0):
         dict(scene=1, sampling=1, epoch="t1", state="s0", instrument=NAME),
         dict(scene=1, sampling=1, epoch="t1", state="s1", instrument=NAME),
     ]
-    for row, name in zip(rows, ("i0", "i0", "i1", "i1"), strict=True):
+    for row, name in zip(rows, ("i0", "i1", "i1", "i0"), strict=True):
         row["si_epoch"] = name
     optics = (ToyOptics(),)
     table = ObservationTable.from_names(
@@ -213,11 +224,11 @@ def _data(grid, exposure, seed):
     return ExposureData(image, exposure, variance=jnp.full((1, ny, nx), 0.01))
 
 
-def forwards(model, measured, *, grouped=True):
+def forwards(model, measured, *, grouped=True, sky_grid=None):
     """One forward per measured grid: rows (0, 1) and rows (2, 3)."""
     return (
         ObservationForward.from_exposure_data(
-            model, (0, 1), measured[:2], grouped=grouped
+            model, (0, 1), measured[:2], grouped=grouped, sky_grid=sky_grid
         ),
         ObservationForward.from_exposure_data(
             model, (2, 3), measured[2:], grouped=grouped
