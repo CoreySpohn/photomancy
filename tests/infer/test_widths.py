@@ -395,7 +395,7 @@ def test_cg_prior_pull_unconverged_is_refused(diagonal_fit):
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_dense_prior_pull_matches_diagonal_inverse(diagonal_fit):
-    """Fails if the dense solve misses the first component of the exact prior pull."""
+    """Pin the dense prior pull for coordinate a to its diagonal-inverse value."""
     fit, x = diagonal_fit
     solved = widths(fit, x, of="a", prior="none", method="dense")
     _close(solved.prior_pull, [1.0])
