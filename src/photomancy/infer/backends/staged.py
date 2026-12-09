@@ -1717,9 +1717,9 @@ def _run_stages(
         solver_state = None
         if stage.solver is not None:
             free = tuple(stage.groups)
-            # a stage with a rule keeps the pre-step point, so a step taken by a
-            # line search that failed can be undone when the stage ends on it
-            keep_previous = stage.early_stopping is not None
+            # every stage keeps the pre-step point, so a step taken by a line
+            # search that failed can be undone when the stage ends on it
+            keep_previous = True
             solver_step = functools.partial(
                 get_solver_step,
                 stage.solver,
@@ -1770,7 +1770,7 @@ def _run_stages(
                     )
                 if validity:
                     moved, boundary = moved
-                if solver_state is not None and stopping is not None:
+                if solver_state is not None:
                     moved, rose, previous = moved
                 n_run = j + 1
                 if pre is not None:
@@ -1796,19 +1796,22 @@ def _run_stages(
                 # stage runs its n_steps (a failed search in badly scaled coordinates
                 # can be followed by steps that make progress).
                 stalled = False
-                if stopping is not None and solver_state is not None:
-                    stalled = _line_search_stalled(solver_state)
-                    if bool(rose):
+                if solver_state is not None:
+                    if stopping is not None:
+                        stalled = _line_search_stalled(solver_state)
+                    if bool(rose) and (stopping is not None or n_run == stage.n_steps):
                         # The step the search applied went uphill (a failed search,
                         # or an accepted step under the approximate decrease
                         # condition): the stage returns the point before it and ends,
                         # as for a failed search, since the solver's memory now holds
-                        # that step.
+                        # that step. A stage without a rule undoes only its last
+                        # step, so earlier uphill steps can still recover.
                         full = list(dyn)
                         for g, group in zip(free, previous, strict=True):
                             for k, v in zip(members[g], group, strict=True):
                                 full[k] = v
-                        dyn, moved, stalled = tuple(full), jnp.zeros(()), True
+                        dyn, moved = tuple(full), jnp.zeros(())
+                        stalled = stopping is not None
                 search_stalled = search_stalled or stalled
                 checkpoint = (
                     n_run == stage.n_steps
