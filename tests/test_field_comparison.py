@@ -801,19 +801,20 @@ def _table_observer(first_d, last_d):
     return PrecomputedObserver(nodes, OBSERVER.position_AU(EPOCH, nodes), epoch=EPOCH)
 
 
-@pytest.mark.parametrize("method", ["check", "predict"])
-def test_field_astrometry_term_refuses_all_invalid_rows(method):
-    """Fails if a concrete term with only padding is accepted.
+@pytest.mark.parametrize("tabulated", [True, False], ids=["tabulated", "analytic"])
+def test_field_astrometry_term_accepts_all_invalid_rows(tabulated):
+    """Fails if all padding is refused or yields nonzero offsets or nonfinite gradients.
 
-    Both rows are at day 0, outside the table's span. With neither row valid,
-    there is no covered observation time to substitute for the padding.
+    Both invalid rows are at day 0. The tabulated observer covers days 100 to 500.
     """
-    observer = _table_observer(100.0, 500.0)
-    scene = _scene(planet_scale=0.0, field=_field([0.03], [0.01]))
+    observer = _table_observer(100.0, 500.0) if tabulated else OBSERVER
+    scene = _scene(planet_scale=0.0, field=_field([0.03], [0.01], parallax=[2.0]))
     rows = _astrometry_data([0, 0], [False, False])
     term = FieldAstrometryTerm(rows, observer, scene_path="")
-    with pytest.raises(ValueError, match="no valid row"):
-        getattr(term, method)(scene)
+    term.check(scene)
+    np.testing.assert_array_equal(term.predict(scene), np.zeros((2, 2)))
+    grads = eqx.filter_grad(lambda s: term(s))(scene)
+    assert np.all(np.isfinite(grads.field_sources.parallax_mas))
 
 
 def test_a_padded_row_outside_the_observer_table_keeps_gradients_finite():
