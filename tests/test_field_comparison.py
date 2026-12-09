@@ -14,6 +14,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from hwoutils.constants import Mearth2kg, Msun2kg
+from hwoutils.epoch import Epoch
 from hwoutils.testing import ulps
 from image_scene import (
     EPOCH,
@@ -795,19 +796,34 @@ def test_field_astrometry_term_reads_the_scene_from_its_own_observer():
     assert drop == pytest.approx(0.5 * chi2, rel=1e-9)
 
 
-def _table_observer(first_d, last_d):
-    """The geocentric trajectory tabulated every 5 days on the scene epoch."""
+def _table_observer(first_d, last_d, epoch=EPOCH):
+    """The geocentric trajectory tabulated every 5 days on ``epoch``."""
     nodes = jnp.arange(first_d, last_d + 1.0, 5.0)
-    return PrecomputedObserver(nodes, OBSERVER.position_AU(EPOCH, nodes), epoch=EPOCH)
+    return PrecomputedObserver(nodes, OBSERVER.position_AU(epoch, nodes), epoch=epoch)
 
 
-@pytest.mark.parametrize("tabulated", [True, False], ids=["tabulated", "analytic"])
-def test_field_astrometry_term_accepts_all_invalid_rows(tabulated):
+@pytest.mark.parametrize(
+    "observer_epoch_offset_d",
+    [0.0, 300.0, None],
+    ids=["tabulated", "tabulated_on_a_later_epoch", "analytic"],
+)
+def test_field_astrometry_term_accepts_all_invalid_rows(observer_epoch_offset_d):
     """Fails if all padding is refused or yields nonzero offsets or nonfinite gradients.
 
-    Both invalid rows are at day 0. The tabulated observer covers days 100 to 500.
+    Both invalid rows are at day 0. The tabulated observer covers days 100 to 500
+    on its own epoch. An epoch 300 days after the scene's, more than half the
+    span, puts the table at scene days 400 to 800, so a fallback that converts
+    between the clocks with the wrong sign lands outside it.
+
+    Args:
+        observer_epoch_offset_d: Days from the scene epoch to the table's epoch,
+            or ``None`` for the analytic observer.
     """
-    observer = _table_observer(100.0, 500.0) if tabulated else OBSERVER
+    if observer_epoch_offset_d is None:
+        observer = OBSERVER
+    else:
+        table_epoch = Epoch(EPOCH.jd1 + observer_epoch_offset_d, EPOCH.jd2)
+        observer = _table_observer(100.0, 500.0, table_epoch)
     scene = _scene(planet_scale=0.0, field=_field([0.03], [0.01], parallax=[2.0]))
     rows = _astrometry_data([0, 0], [False, False])
     term = FieldAstrometryTerm(rows, observer, scene_path="")

@@ -602,7 +602,7 @@ class FieldAstrometryTerm(AbstractTerm):
 
     Invalid rows return zero and use the first valid row's time, which
     :meth:`check` requires to be inside the observer's span. When all rows are
-    invalid, they use an interior node of a tabulated observer or day zero of
+    invalid, they use the middle of a tabulated observer's span or day zero of
     the scene for an analytic observer. These covered times keep gradients finite.
 
     Attributes:
@@ -687,11 +687,13 @@ class FieldAstrometryTerm(AbstractTerm):
         valid = self.data.valid
         fallback_d = 0.0
         if isinstance(self.observer, PrecomputedObserver):
-            # An interior node leaves room for rounding in the epoch conversion.
+            # The middle of the table leaves room for rounding in the epoch
+            # conversion.
             nodes = self.observer.times_d
             shift_d = scene.epoch.days_between(self.observer.epoch)
             lookup_dtype = jnp.result_type(nodes, self.data.time_d)
-            fallback_d = nodes[nodes.size // 2] - jnp.asarray(shift_d, lookup_dtype)
+            middle_d = 0.5 * (nodes[0] + nodes[-1])
+            fallback_d = middle_d - jnp.asarray(shift_d, lookup_dtype)
         covered_d = jnp.where(
             jnp.any(valid), self.data.time_d[jnp.argmax(valid)], fallback_d
         )
