@@ -51,9 +51,8 @@ class BackendDraws(eqx.Module):
         log_target: The fit's log density at ``samples`` when the backend already
             computed it (the importance backends do), else ``None`` and ``run``
             evaluates it.
-        exact_target: Whether ``log_target`` scores each term by its
-            ``exact_call`` (the staged ``MAP`` backend on a fit with trial status)
-            rather than its ordinary call.
+        exact_target: Whether the backend scores every term in ``log_target`` by
+            its exact forward. The ``MAP`` backend does this for every fit.
     """
 
     samples: dict
