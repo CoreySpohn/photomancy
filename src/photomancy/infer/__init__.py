@@ -10,6 +10,7 @@ Nothing here imports an astronomy library or any other part of photomancy; a
 test of the import graph holds the boundary.
 """
 
+from photomancy.infer.affine import AbstractAffineTerm, Affine, AffineLeaves
 from photomancy.infer.backends import (
     MAP,
     MCLMC,
@@ -96,6 +97,7 @@ __all__ = [
     "MAP",
     "MCLMC",
     "NUTS",
+    "AbstractAffineTerm",
     "AbstractBackend",
     "AbstractDensityProposal",
     "AbstractLinearGaussianTerm",
@@ -103,6 +105,8 @@ __all__ = [
     "AbstractProposingTerm",
     "AbstractTerm",
     "AdaptiveImportance",
+    "Affine",
+    "AffineLeaves",
     "DefensiveProposal",
     "EIGEstimate",
     "EarlyStopping",
