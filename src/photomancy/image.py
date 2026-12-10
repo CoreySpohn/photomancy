@@ -2368,6 +2368,14 @@ def _stack_arrays(trees):
     return stacked, eqx.filter(trees[0], eqx.is_array, inverse=True)
 
 
+def _calibration_key(table, row):
+    """The key under which rows share one reference value: their calibration state."""
+    # check (invariant: within a group the optics and the sampling are common, so the
+    # calibration state is the only input of the reference node fractions that can
+    # differ between rows; rows with one key read one record of ``model.states``)
+    return table.calibration_state[row]
+
+
 def _unnamed(state):
     """The state without its key name, so that rows with different states stack."""
     return dataclasses.replace(state, name="state")
@@ -2431,13 +2439,18 @@ def _row_image(
 ):
     """The predicted image of one exposure, in the data unit, shape ``(W, ny, nx)``.
 
+    ``reference_fractions`` holds, per band, the optics' reference node fractions of
+    the row's calibration state, computed once per state by the caller.
+
     The offsets reach ``node_fractions`` in the detector frame; the optics own the
     map from there to their evaluator's frame. The node images come
     on ``grid.refined(q, detector.margin_px())``; the detector turns the electron
     rate into the charge rate of the crop (``detector.native_rate``), and the zero
     point converts it to the data unit.
     """
-    scene, exposure, surface, state, reference, si_coeffs, si_drift_coeffs = row
+    scene, exposure, surface, state, reference_fractions, si_coeffs, si_drift_coeffs = (
+        row
+    )
     exposure = exposure.on_epoch(scene.epoch)
     quadrature = sampling.quadrature
     flux, offsets = _row_sources(scene, sampling, exposure, optics, observer, sky_grid)
@@ -2452,7 +2465,7 @@ def _row_image(
     for index, band in enumerate(sampling.bands):
         nodes = quadrature.nodes_nm[index]
         zero_point = selected.zero_point(band)
-        fractions = optics.reference_node_fractions(nodes_nm=nodes, state=reference)
+        fractions = reference_fractions[index]
         q = zero_point.reference_node_rates
         live = zero_point.with_reference_fraction(jnp.sum(q * fractions) / jnp.sum(q))
         node_images = optics.node_fractions(
@@ -2780,6 +2793,34 @@ class ObservationForward(eqx.Module):
             model.instrument_epochs[table.si_epoch[row]].si_drift_coeffs,
         )
 
+    def _reference_fractions(self, model, group, optics, sampling):
+        """Reference node fractions per band, once per calibration state of a group.
+
+        The fractions depend on the optics, the nodes of the band and the calibration
+        state only. A group shares its optics and its sampling, so rows that name the
+        same calibration state share the value and it is computed once, outside the
+        row map.
+
+        Returns:
+            The tuple of per-band fractions of each row of ``group``, in its order.
+        """
+        table = model.table
+        by_key = {}
+        for position in group:
+            key = _calibration_key(table, self.rows[position])
+            if key in by_key:
+                continue
+            state = _unnamed(model.states[key])
+            by_key[key] = tuple(
+                optics.reference_node_fractions(
+                    nodes_nm=sampling.quadrature.nodes_nm[index], state=state
+                )
+                for index in range(len(sampling.bands))
+            )
+        return [
+            by_key[_calibration_key(table, self.rows[position])] for position in group
+        ]
+
     def _groups(self, model):
         """Row positions grouped by what must agree for ``vmap``."""
         table = model.table
@@ -2828,7 +2869,17 @@ class ObservationForward(eqx.Module):
                 if registration is None
                 else mas_to_arcsec(registration),
             )
-            records = [self._row(model, self.rows[p]) for p in group]
+            fractions = self._reference_fractions(
+                model, group, optics, model.samplings[table.sampling[first]]
+            )
+            records = [
+                (*record[:4], shared, *record[5:])
+                for record, shared in zip(
+                    (self._row(model, self.rows[p]) for p in group),
+                    fractions,
+                    strict=True,
+                )
+            ]
             images = _group_images(records, fixed, self.batch_size)
             for place, position in enumerate(group):
                 out[position] = images[place]

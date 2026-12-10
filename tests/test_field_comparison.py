@@ -433,6 +433,9 @@ def background_starts(background_terms, setting):
     return _starts(background_terms, setting)
 
 
+@pytest.mark.medium(
+    reason="measured 8 s of setup and call on the CI runner, compile excluded"
+)
 def test_each_hypothesis_scores_its_own_frames_best_at_the_candidate(
     background_starts, setting
 ):
@@ -1111,6 +1114,9 @@ def _bounded_fit(
     return Fit(model, {block.owns: block} if free else {}, (term, *extra))
 
 
+@pytest.mark.medium(
+    reason="measured 4.3 s of setup and call on the CI runner, compile excluded"
+)
 def test_a_freed_field_slot_outside_the_source_domain_is_refused():
     """Fails if a freed slot the coronagraph cannot image is fitted silently.
 
