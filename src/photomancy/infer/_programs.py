@@ -256,6 +256,15 @@ class _Lin:
         return _scale_of(self.diagonal())
 
 
+def noise_ratio(actual, predicted, eps):
+    """Ratio of actual to predicted decrease, regularized by the noise ``eps``.
+
+    Both decreases are at the noise floor near a stationary point; ``(0 + eps)`` over
+    ``(0 + eps)`` is one, where the bare ratio is ``0 / 0``.
+    """
+    return (actual + eps) / (predicted + eps)
+
+
 def steihaug(apply: Callable, g, radius, tol, max_cg):
     """Steihaug conjugate gradients for ``min g.w + w.A.w / 2`` in ``|w| <= radius``.
 
@@ -351,7 +360,7 @@ def newton_step(key: StepKey, fit, theta, radius, scale, stale) -> StepOut:
         cand = theta + scale * w
         value, _ = lin.objective(cand)
         actual = lin.value - value
-        rho = (actual + eps) / (predicted + eps)
+        rho = noise_ratio(actual, predicted, eps)
         ok = jnp.isfinite(value) & jnp.isfinite(rho) & (rho > spec.accept)
         norm = jnp.linalg.norm(w)
         grown = jnp.minimum(2.0 * radius, spec.radius_max)

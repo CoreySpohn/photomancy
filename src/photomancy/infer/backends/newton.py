@@ -638,7 +638,9 @@ class Certificate:
             smallest Ritz value, which never lies below the true one, so this is an
             estimate and not a bound.
         decrement_upper: The same with a lower bound of the spectrum: rigorous where
-            every nonlinear leaf has a proper prior, else ``None``.
+            every nonlinear leaf has a proper prior, else ``None``. It bounds the
+            decrement of the Fisher model ``S`` with the recursive CG residual, not
+            of the observed Hessian.
         lambda_min: Smallest Ritz value of the scaled ``S``.
         lambda_max: Largest Ritz value.
         ritz_settled: Whether the smallest Ritz value held over the last Lanczos steps
@@ -717,7 +719,9 @@ def _ritz_settled(ritz, size, steps, n):
 def _singular_leaves(names, data_diag, lanczos_vector, lambda_min):
     """Names of the nonlinear leaves the data cannot identify.
 
-    A leaf whose data curvature is zero relative to the largest is unidentified (a
+    ``data_diag`` is the data curvature in scaled (dimensionless) coordinates, so
+    leaves of different units compare. A leaf whose curvature is zero relative to the
+    largest is unidentified (a
     planet position at zero flux): its row of ``S`` holds the prior only. A singular
     Ritz direction names the leaves that carry it.
     """
@@ -819,7 +823,7 @@ def judge(
         t = t + np.diag(host.beta[: size - 1], -1)
         _, vectors = np.linalg.eigh(t)
         vector = host.basis[:size].T @ vectors[:, 0]
-    singular = _singular_leaves(names, host.data_diag, vector, lam_min)
+    singular = _singular_leaves(names, host.data_diag * host.scale**2, vector, lam_min)
     settled = refresh_change <= refresh_tol
     failed, unverified = [], []
     if not np.isfinite(host.value) or not np.isfinite(host.grad_norm):
@@ -880,15 +884,20 @@ def judge(
 def _refresh(term, model):
     """Return the term with its covariance refreshed at ``model`` and the change.
 
-    The change is the largest relative difference of the arrays in
-    :meth:`~photomancy.infer.affine.AbstractAffineTerm.held_noise`.
+    The change is the largest per-element relative difference of the arrays in
+    :meth:`~photomancy.infer.affine.AbstractAffineTerm.held_noise`, so a faint pixel
+    (the largest weight) cannot hide behind a bright one. A term that cannot refresh
+    (``refreshed`` returns the term itself) reports ``inf``: its covariance is held, not
+    settled.
     """
     new = term.refreshed(model)
+    if new is term:
+        return new, float("inf")
     change = 0.0
     for old, now in zip(term.held_noise(), new.held_noise(), strict=True):
         old, now = np.asarray(old, np.float64), np.asarray(now, np.float64)
-        scale = max(float(np.max(np.abs(old))), _TINY)
-        change = max(change, float(np.max(np.abs(now - old))) / scale)
+        size = np.maximum(np.maximum(np.abs(old), np.abs(now)), _TINY)
+        change = max(change, float(np.max(np.abs(now - old) / size)))
     return new, change
 
 
@@ -1029,7 +1038,8 @@ class Newton(AbstractBackend):
         scale, stale = jnp.ones(theta.size), True
         records = {name: [] for name in _STEP_FIELDS}
         round_steps, changes = [], []
-        refreshed = self.max_refresh > 0 and bool(term_of(fit).held_noise())
+        held = bool(term_of(fit).held_noise())
+        refreshed = self.max_refresh > 0 and held
         for round_ in range(self.max_refresh + 1):
             count = 0
             for _ in range(self.max_steps):
@@ -1051,7 +1061,7 @@ class Newton(AbstractBackend):
             model = leaves.write(_theta_model(fit.model, theta_paths, theta), c)
             term, change = _refresh(term_of(fit), model)
             changes.append(change)
-            if change <= self.refresh_tol:
+            if change <= self.refresh_tol or not np.isfinite(change):
                 break
             fit = eqx.tree_at(lambda f: f.terms, fit, (term,))
         out = probe(skey, fit, theta, jnp.asarray(CG_RTOL))
@@ -1065,7 +1075,7 @@ class Newton(AbstractBackend):
             theta_paths=theta_paths,
             affine_paths=leaves.paths,
             refresh_count=len(changes),
-            refresh_change=changes[-1] if changes else 0.0,
+            refresh_change=changes[-1] if changes else (np.inf if held else 0.0),
             refresh_tol=self.refresh_tol,
             exact_gap=gap,
             on_rank_loss=self.on_rank_loss,
