@@ -896,9 +896,11 @@ def test_fisher_root_gauss_newton_on_a_linear_model():
     )
 
 
-def _stacked_problem(seed=11, exposures=4, shape=(3, 4), k_shared=2, k_own=1):
+def _stacked_problem(seed=11, groups=(0, 0, 1, 1), shape=(3, 4), k_shared=2, k_own=1):
     """Stacked exposures in two groups, with per-exposure scaled shared blocks."""
     rng = np.random.default_rng(seed)
+    groups = np.asarray(groups)
+    exposures = len(groups)
     n = int(np.prod(shape))
     data = rng.normal(size=(exposures, *shape))
     sigma = rng.uniform(0.5, 2.0, size=(exposures, *shape))
@@ -907,7 +909,6 @@ def _stacked_problem(seed=11, exposures=4, shape=(3, 4), k_shared=2, k_own=1):
     scale = rng.uniform(0.6, 1.8, size=exposures)
     shared = scale[:, None, None] * pattern[None]
     own = 0.7 * rng.normal(size=(exposures, n, k_own))
-    groups = np.array([0, 0, 1, 1])[:exposures]
     mask = rng.uniform(size=(exposures, *shape)) < 0.85
     return data, sigma, shared, own, groups, mask
 
@@ -929,18 +930,23 @@ def _dense_stacked_covariance(sigma, shared, own, groups, mask):
 
 
 @pytest.mark.float64_only(reason="inference log density")
-def test_stacked_loglike_equals_dense_multivariate_normal():
+@pytest.mark.parametrize(
+    "groups", [(0, 0, 1, 1), (5, 5, 2), (0, 1, 1, 2, 2, 2), (3, 1, 3, 1, 3)]
+)
+def test_stacked_loglike_equals_dense_multivariate_normal(groups):
     """Fails if the stacked density differs from the dense normal over exposures.
 
     The dense covariance is assembled block by block with a scaled shared block per
-    exposure and no shared coefficients across groups, so a tile, a wrong grouping
+    exposure and no shared coefficients across groups (unequal and non-contiguous
+    groups included), so a tile, a wrong grouping
     or a lost own block shows up in the cross-exposure entries.
     """
-    data, sigma, shared, own, groups, mask = _stacked_problem()
+    data, sigma, shared, own, groups, mask = _stacked_problem(groups=groups)
     like = LowRankGaussianLogLikelihood.from_stacked(
         data, sigma, shared, groups, own=own, mask=mask
     )
-    assert like.basis.shape == (data.size, 2 * 2 + 4 * 1)
+    rank = 2 * len(np.unique(groups)) + len(groups)
+    assert like.basis.shape == (data.size, rank)
     cov = _dense_stacked_covariance(sigma, shared, own, groups, mask)
     predicted = np.random.default_rng(5).normal(size=data.shape)
     expected = stats.multivariate_normal.logpdf(
@@ -987,15 +993,39 @@ def test_stacked_mutant_with_flipped_signs_fails_the_dense_test():
         ({"groups": np.array([0.0, 0, 1, 1])}, "E integer labels"),
         ({"shared": np.zeros((4, 5, 2))}, "shape"),
         ({"own": np.zeros((3, 12, 1))}, "own must"),
+        ({"sigma": np.ones((4, 5))}, "sigma must"),
+        ({"shared": np.zeros((4, 12, 0))}, "K_c > 0"),
+        ({"data": np.zeros((0, 3, 4))}, "at least one exposure"),
     ],
 )
 def test_stacked_constructor_refuses_mismatched_inputs(bad, match):
     """Fails if a grouping or block of the wrong shape builds a likelihood."""
-    data, sigma, shared, own, groups, mask = _stacked_problem()
-    args = {"shared": shared, "groups": groups, "own": own} | bad
+    data, sigma, shared, own, groups, _ = _stacked_problem()
+    args = {"data": data, "sigma": sigma, "shared": shared, "groups": groups}
+    args = args | {"own": own} | bad
     with pytest.raises(ValueError, match=match):
         LowRankGaussianLogLikelihood.from_stacked(
-            data, sigma, args["shared"], args["groups"], own=args["own"], mask=mask
+            args["data"],
+            args["sigma"],
+            args["shared"],
+            args["groups"],
+            own=args["own"],
+            mask=None,
+        )
+
+
+def test_stacked_constructor_refuses_an_oversized_basis_and_keeps_float32(monkeypatch):
+    """Fails if the dense basis ignores its size limit or widens float32 inputs."""
+    data, sigma, shared, own, groups, mask = _stacked_problem()
+    f32 = [np.asarray(x, np.float32) for x in (data, sigma, shared, own)]
+    like = LowRankGaussianLogLikelihood.from_stacked(
+        f32[0], f32[1], f32[2], groups, own=f32[3], mask=mask
+    )
+    assert like.basis.dtype == np.float32
+    monkeypatch.setattr("photomancy.infer.likelihoods._STACKED_BASIS_MAX_BYTES", 100)
+    with pytest.raises(ValueError, match="GiB"):
+        LowRankGaussianLogLikelihood.from_stacked(
+            data, sigma, shared, groups, own=own, mask=mask
         )
 
 
