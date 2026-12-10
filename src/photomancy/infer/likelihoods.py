@@ -105,6 +105,29 @@ def _information_constant(kind, shape_param):
     return core / (core + 2.0 * math.exp(-0.5 * delta**2) / delta)
 
 
+def _gram_eigen(sigma, basis):
+    """Eigenpairs ``(g, Q)`` of the whitened Gram matrix ``V^T V``.
+
+    ``V = basis / sigma`` and ``V^T V = Q diag(g) Q^T``. Concrete inputs are
+    decomposed on the host in float64, even with x64 disabled, and stored at the
+    working precision; traced inputs are decomposed in the trace. Rounding
+    negatives of a positive semidefinite matrix are clipped to zero.
+    """
+    working = float_dtype()
+    traced = any(is_traced(x) for x in (sigma, basis))
+    dtype = working if traced else np.float64
+    linalg = jnp if traced else np
+    v = linalg.asarray(basis, dtype) / linalg.asarray(sigma, dtype).ravel()[:, None]
+    g, q = linalg.linalg.eigh(v.T @ v)
+    return as_float_leaf(linalg.maximum(g, 0.0)), as_float_leaf(q)
+
+
+def _root_gain(g):
+    """Return ``(1 - (1 + g)**-1/2) / g`` in a form that is finite at ``g = 0``."""
+    s = jnp.sqrt(1.0 + g)
+    return 1.0 / (s * (1.0 + s))
+
+
 # Stored observations (data, sigma, basis) keep their delivered precision as
 # bulk leaves and are cast to the factors' precision at use. To store them at
 # the working precision instead, make this ``as_leaf``: a float64 process then
@@ -453,6 +476,7 @@ class LowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
     """
 
     basis: jax.Array = eqx.field(converter=_OBSERVATIONS)
+    _eigen: tuple
 
     @property
     def U(self):
@@ -505,6 +529,7 @@ class LowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
         self._factors = _noise_factors(
             self.sigma, self.mask, self.basis, -_LOG_SQRT_2PI
         )
+        self._eigen = _gram_eigen(self.sigma, self.basis)
 
     @classmethod
     def from_exposure_data(
@@ -556,6 +581,41 @@ class LowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
         if self.U.shape[1]:
             z = z - self.whitened @ self._coefficients(z)
         return z.reshape(self.data.shape) / self._like(self.sigma)
+
+    def fisher_root(self, predicted):
+        """Return ``W @ predicted`` with ``W^T W`` the inverse covariance.
+
+        With ``D = diag(sigma**2)``, ``V = D**-1/2 U`` and ``V^T V = Q diag(g) Q^T``,
+        the symmetric root is ``W = M D**-1/2`` with
+        ``M = I - V Q diag(f(g)) Q^T V^T`` and
+        ``f(g) = 1 / (sqrt(1 + g) (1 + sqrt(1 + g)))``, so that ``W^T W`` is
+        ``(D + U U^T)**-1`` exactly (Higham 2008, theorem 1.35; Rasmussen and
+        Williams 2006, appendix A.3). The data are whitened by ``D**-1/2`` first,
+        then ``M`` is applied. ``f`` is finite for zero columns, where ``W`` is
+        ``D**-1/2``. The cost is ``O(n K)`` per application. The root is linear
+        in ``predicted``, so its Jacobian is ``W`` times the model Jacobian.
+
+        Args:
+            predicted: Model prediction, broadcastable to ``data``.
+
+        Returns:
+            Flat vector of shape ``(data.size,)``, zero at excluded elements.
+        """
+        z = self._whiten(predicted)
+        if not self.U.shape[1]:
+            return z
+        g, q = self._eigen
+        v = self.whitened
+        return z - v @ (q @ (_root_gain(g) * (q.T @ (v.T @ z))))
+
+    def logdet(self):
+        """Return ``log det (D + U U^T)`` over the used elements.
+
+        Returns:
+            Scalar in the precision of the factors; excluded elements add zero.
+        """
+        mask_sigma = jnp.where(self.mask, self._like(self.sigma), 1.0)
+        return 2.0 * jnp.sum(jnp.log(mask_sigma)) + jnp.sum(jnp.log1p(self._eigen[0]))
 
     def posterior_term(self, predicted):
         """Return ``U E[a | data, predicted]`` for the unit Gaussian coefficients.

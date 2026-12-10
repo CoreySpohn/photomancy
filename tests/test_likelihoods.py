@@ -761,3 +761,136 @@ def test_laws_from_data_refuse_what_they_cannot_score():
     np.testing.assert_allclose(
         flat(predicted), gauss(predicted), rtol=float(ulps(8, gauss(predicted)))
     )
+
+
+def _fisher_problem(rank=3, seed=3):
+    """A masked problem with non-constant sigma and a strong low-rank part."""
+    rng = np.random.default_rng(seed)
+    shape = (4, 5)
+    data = rng.normal(size=shape)
+    sigma = rng.uniform(0.4, 2.5, size=shape)
+    basis = 1.5 * rng.normal(size=(data.size, rank))
+    mask = rng.uniform(size=shape) < 0.75
+    return data, sigma, basis, mask
+
+
+def _dense_root(like):
+    """Apply ``fisher_root`` to the columns of the identity: the dense ``W``."""
+    n = like.data.size
+    columns = jax.vmap(lambda e: like.fisher_root(e.reshape(like.data.shape)))(
+        jnp.eye(n)
+    )
+    return np.asarray(columns).T
+
+
+def _dense_precision(sigma, basis, mask):
+    """Dense ``C**-1`` on the used elements, zero elsewhere, and ``C``'s logdet."""
+    used = mask.ravel()
+    u = basis[used]
+    cov = np.diag(sigma.ravel()[used] ** 2) + u @ u.T
+    full = np.zeros((mask.size, mask.size))
+    full[np.ix_(used, used)] = np.linalg.inv(cov)
+    return full, np.linalg.slogdet(cov)[1]
+
+
+def test_fisher_root_squares_to_inverse_covariance():
+    """Fails if W^T W differs from the dense inverse covariance (varying sigma)."""
+    data, sigma, basis, mask = _fisher_problem()
+    like = LowRankGaussianLogLikelihood(data, sigma, basis, mask)
+    precision, _ = _dense_precision(sigma, basis, mask)
+    root = _dense_root(like)
+    atol = float(ulps(200, np.max(np.abs(precision)) * like.sigma.dtype.type(1)))
+    np.testing.assert_allclose(root.T @ root, precision, rtol=0, atol=atol)
+    # Excluded elements contribute nothing.
+    assert not root[~mask.ravel()].any()
+
+
+def test_fisher_root_order_is_not_a_constant_sigma_test():
+    """Fails if the non-constant-sigma problem cannot tell M D^-1/2 from D^-1/2 M."""
+    data, sigma, basis, mask = _fisher_problem()
+    used = mask.ravel()
+    like = LowRankGaussianLogLikelihood(data, sigma, basis, mask)
+    precision, _ = _dense_precision(sigma, basis, mask)
+    whiten = np.diag(1.0 / sigma.ravel()[used])
+    v = whiten @ basis[used]
+    g, q = np.linalg.eigh(v.T @ v)
+    inner = (
+        np.eye(used.sum())
+        - v @ q @ np.diag(1 / (np.sqrt(1 + g) * (1 + np.sqrt(1 + g)))) @ q.T @ v.T
+    )
+    right = (inner @ whiten).T @ (inner @ whiten)
+    wrong = (whiten @ inner).T @ (whiten @ inner)
+    used_precision = precision[np.ix_(used, used)]
+    assert np.allclose(right, used_precision)
+    assert not np.allclose(wrong, used_precision, rtol=1e-3, atol=1e-3)
+    assert like.fisher_root(data).shape == (data.size,)
+
+
+@pytest.mark.float64_only(reason="inference log density")
+def test_logdet_matches_dense_slogdet():
+    """Fails if logdet differs from the dense log determinant of the used block."""
+    data, sigma, basis, mask = _fisher_problem()
+    like = LowRankGaussianLogLikelihood(data, sigma, basis, mask)
+    _, expected = _dense_precision(sigma, basis, mask)
+    np.testing.assert_allclose(
+        like.logdet(), expected, rtol=0, atol=float(ulps(50, expected))
+    )
+    # It agrees with the normalization the density already carries.
+    prediction = jnp.asarray(data)
+    z = like.fisher_root(prediction - like.data)
+    reconstructed = (
+        -0.5 * jnp.sum(z**2)
+        - 0.5 * like.logdet()
+        - 0.5 * mask.sum() * math.log(2 * math.pi)
+    )
+    np.testing.assert_allclose(like(prediction), reconstructed, rtol=1e-12)
+
+
+@pytest.mark.parametrize("columns", [0, 3])
+def test_fisher_root_zero_columns_is_the_diagonal_case(columns):
+    """Fails if zero basis columns (a 0/0 factor) do not leave D^-1/2."""
+    data, sigma, _, mask = _fisher_problem()
+    like = LowRankGaussianLogLikelihood(
+        data, sigma, np.zeros((data.size, columns)), mask
+    )
+    prediction = np.where(mask, data + 1.0, np.nan)
+    with jax.debug_nans(True):
+        root = like.fisher_root(prediction)
+    expected = np.where(mask, prediction / sigma, 0.0).ravel()
+    np.testing.assert_allclose(
+        root, expected, rtol=0, atol=float(ulps(4, np.max(np.abs(expected))))
+    )
+    np.testing.assert_allclose(
+        like.logdet(), 2 * np.sum(np.log(sigma[mask])), atol=float(ulps(20, 10.0))
+    )
+
+
+def test_fisher_root_gain_is_finite_at_zero():
+    """Fails if the gain is the 0/0 form (1 - (1+g)^-1/2) / g."""
+    from photomancy.infer.likelihoods import _root_gain
+
+    g = jnp.array([0.0, 1e-12, 1.0, 1e6])
+    gain = _root_gain(g)
+    assert np.all(np.isfinite(gain))
+    np.testing.assert_allclose(gain[0], 0.5, rtol=0, atol=float(ulps(2, gain[0])))
+    naive = (1 - (1 + g) ** -0.5) / g
+    assert not np.all(np.isfinite(naive))
+
+
+@pytest.mark.float64_only(reason="inference log density")
+def test_fisher_root_gauss_newton_on_a_linear_model():
+    """Fails if J^T W^T W J is not the exact Hessian of a linear model's log density."""
+    data, sigma, basis, mask = _fisher_problem()
+    like = LowRankGaussianLogLikelihood(data, sigma, basis, mask)
+    design = np.random.default_rng(8).normal(size=(data.size, 4))
+
+    def model(theta):
+        return (design @ theta).reshape(data.shape)
+
+    theta = jnp.array([0.3, -0.2, 0.5, 0.1])
+    jac = jax.jacfwd(lambda t: like.fisher_root(model(t)))(theta)
+    hessian = jax.hessian(lambda t: -like(model(t)))(theta)
+    scale = jnp.max(jnp.abs(hessian))
+    np.testing.assert_allclose(
+        jac.T @ jac, hessian, rtol=0, atol=float(ulps(500, scale))
+    )
