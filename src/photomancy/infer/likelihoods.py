@@ -50,6 +50,7 @@ from photomancy.infer._precision import _as_wide
 __all__ = [
     "LowRankGaussianLogLikelihood",
     "MaskedLogLikelihood",
+    "StackedLowRankGaussianLogLikelihood",
     "gaussian_loglike",
     "huber_loglike",
     "laplace_loglike",
@@ -133,10 +134,6 @@ def _root_gain(g):
 # the working precision instead, make this ``as_leaf``: a float64 process then
 # widens float32 observations (exactly) at construction.
 _OBSERVATIONS = as_bulk_leaf
-
-# Largest dense stacked basis ``from_stacked`` builds; the class holds about five
-# copies of it (basis, whitened basis, host copies).
-_STACKED_BASIS_MAX_BYTES = 2**30  # tol: algorithm, 1 GiB of basis at its dtype
 
 
 def _noise_factors(sigma, mask, basis, log_const):
@@ -563,92 +560,6 @@ class LowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
         values, sigma, used = _law_inputs(data, mask)
         return low_rank_gaussian_loglike(values, sigma, basis, used)
 
-    @classmethod
-    def from_stacked(
-        cls, data, sigma, shared, groups, *, own=None, mask=None
-    ) -> "LowRankGaussianLogLikelihood":
-        """Build the stacked likelihood of exposures that share a low-rank pattern.
-
-        The ``E`` exposures are stacked into one data array of shape ``(E, ...)``.
-        The covariance is ``diag(sigma**2) + U U^T`` with
-        ``U = [U_c | blockdiag(U_e)]``, rank ``G K_c + E K_e`` for ``G`` groups,
-        and unit Gaussian coefficients (``Lambda = I``: the scale lives in the
-        basis). Exposures of one group share the coefficients of their ``K_c``
-        shared columns, so a pattern common to the group is counted once, not
-        once per exposure. Exposures of different groups are independent.
-
-        ``shared`` holds each exposure's own block of the shared basis, not one
-        block tiled: in fractional units the blocks differ by the held model
-        scale of each exposure. The stacked class is the existing one at stacked
-        shape; the engine keeps the rows independent and the stacked form is the
-        dense reference and the check on widths. Construct outside JAX tracing.
-
-        This builds the dense ``(E n) x (G K_c + E K_e)`` basis, and the class holds
-        about five copies of it. It is the dense reference for tests and small
-        problems, not a path for full-scale data; a basis over one GiB is refused.
-
-        Args:
-            data: Stacked images of shape ``(E, ...)``.
-            sigma: Diagonal noise standard deviation, broadcastable to ``data``.
-            shared: Array of shape ``(E, n, K_c)`` with ``n`` the pixels of one
-                exposure, in flattened image order and data units.
-            groups: Integer labels of length ``E``, by default the instrument
-                configuration; the shared coefficients are shared within a label.
-            own: Optional array of shape ``(E, n, K_e)``, the per-exposure part;
-                its coefficients are independent for each exposure.
-            mask: Optional boolean array broadcastable to ``data``.
-
-        Returns:
-            The likelihood at stacked shape; its basis has ``E n`` rows.
-
-        Raises:
-            ValueError: If the shapes or the grouping do not match the data.
-        """
-        data = np.asarray(data)
-        shared = np.asarray(shared)
-        groups = np.asarray(groups)
-        n_exposures = data.shape[0] if data.ndim else 0
-        if n_exposures == 0:
-            raise ValueError("data must hold at least one exposure")
-        n_pixels = data[0].size
-        sigma = np.asarray(sigma)
-        if sigma.ndim > data.ndim or any(
-            a not in (1, b)
-            for a, b in zip(sigma.shape[::-1], data.shape[::-1], strict=False)
-        ):
-            raise ValueError("sigma must be broadcastable to data")
-        if shared.ndim != 3 or shared.shape[:2] != (n_exposures, n_pixels):
-            raise ValueError("shared must have shape (E, n_pixels, K_c)")
-        if shared.shape[2] == 0:
-            raise ValueError("shared must have at least one column (K_c > 0)")
-        if groups.shape != (n_exposures,) or groups.dtype.kind not in "iu":
-            raise ValueError("groups must be E integer labels")
-        labels, group_of = np.unique(groups, return_inverse=True)
-        dtype = np.result_type(shared.dtype, data.dtype, np.float32)
-        k_own = 0
-        if own is not None:
-            own = np.asarray(own)
-            if own.ndim != 3 or own.shape[:2] != (n_exposures, n_pixels):
-                raise ValueError("own must have shape (E, n_pixels, K_e)")
-            k_own = own.shape[2]
-            dtype = np.result_type(dtype, own.dtype)
-        rank = len(labels) * shared.shape[2] + n_exposures * k_own
-        size = n_exposures * n_pixels * rank * dtype.itemsize
-        if size > _STACKED_BASIS_MAX_BYTES:
-            raise ValueError(
-                f"the stacked basis would take {size / 2**30:.1f} GiB, over the "
-                f"{_STACKED_BASIS_MAX_BYTES / 2**30:.0f} GiB limit of the dense "
-                "reference constructor"
-            )
-        columns = np.zeros((n_exposures, n_pixels, len(labels), shared.shape[2]), dtype)
-        columns[np.arange(n_exposures), :, group_of, :] = shared
-        blocks = [columns.reshape(n_exposures * n_pixels, -1)]
-        if own is not None:
-            diagonal = np.zeros((n_exposures, n_pixels, n_exposures, k_own), dtype)
-            diagonal[np.arange(n_exposures), :, np.arange(n_exposures), :] = own
-            blocks.append(diagonal.reshape(n_exposures * n_pixels, -1))
-        return cls(data, sigma, np.concatenate(blocks, axis=1), mask)
-
     def _whiten(self, image):
         return (jnp.where(self.mask, image, 0) / self._like(self.sigma)).ravel()
 
@@ -764,6 +675,329 @@ class LowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
         a = jsp.linalg.cho_solve((chol, True), whitened.T @ z)
         # Avoid subtracting two large quadratic forms for strongly aligned images.
         return log_norm - 0.5 * (jnp.sum((z - whitened @ a) ** 2) + jnp.sum(a**2))
+
+
+def _sum_by_group(rows, group_of, n_groups):
+    """Sum the leading-axis rows of each group: ``(E, ...)`` to ``(n_groups, ...)``."""
+    out = np.zeros((n_groups, *rows.shape[1:]), rows.dtype)
+    np.add.at(out, group_of, rows)
+    return out
+
+
+def _stacked_gram(shared, own, sigma, mask, group_of, n_groups):
+    """Gram matrix ``V^T V`` of the whitened stacked basis, in float64 on the host.
+
+    ``V = D^-1/2 U`` for ``U = [U_c | blockdiag(U_e)]``. Its blocks are the shared
+    Gram of each group (the whitened ``shared`` Gram of its exposures, summed within
+    the group and never across groups), the cross block between a group's shared
+    columns and each of its exposures' own columns, and the own Gram of each
+    exposure. Exposures are streamed one at a time, so the peak beyond the inputs is
+    one exposure's whitened blocks.
+
+    Args:
+        shared: ``(E, n, K_c)`` shared blocks.
+        own: ``(E, n, K_e)`` own blocks (``K_e`` may be zero).
+        sigma: ``(E, n)`` noise scales, one outside the mask.
+        mask: ``(E, n)`` boolean, True at used pixels.
+        group_of: ``(E,)`` group index of each exposure.
+        n_groups: Number of groups.
+
+    Returns:
+        The ``(G K_c + E K_e)`` square Gram matrix.
+    """
+    n_exposures, _, k_c = shared.shape
+    k_e = own.shape[2]
+    shared_gram = np.empty((n_exposures, k_c, k_c))
+    cross = np.empty((n_exposures, k_c, k_e))
+    own_gram = np.empty((n_exposures, k_e, k_e))
+    for e in range(n_exposures):
+        used = mask[e][:, None]
+        weight = np.where(used, 1.0 / sigma[e][:, None], 0.0)
+        s = np.where(used, np.asarray(shared[e], np.float64), 0.0) * weight
+        o = np.where(used, np.asarray(own[e], np.float64), 0.0) * weight
+        shared_gram[e], cross[e], own_gram[e] = s.T @ s, s.T @ o, o.T @ o
+    size = n_groups * k_c + n_exposures * k_e
+    gram = np.zeros((size, size))
+    within = _sum_by_group(shared_gram, group_of, n_groups)
+    for g in range(n_groups):
+        gram[g * k_c : (g + 1) * k_c, g * k_c : (g + 1) * k_c] = within[g]
+    for e in range(n_exposures):
+        g = group_of[e]
+        rows = slice(g * k_c, (g + 1) * k_c)
+        cols = slice(n_groups * k_c + e * k_e, n_groups * k_c + (e + 1) * k_e)
+        gram[rows, cols] = cross[e]
+        gram[cols, rows] = cross[e].T
+        gram[cols, cols] = own_gram[e]
+    return gram
+
+
+def _scaled_blocks(s, o, used, scale, dtype):
+    """One exposure's blocks, zero off the mask, divided by ``scale``, at ``dtype``."""
+    used = used[:, None]
+    return (
+        jnp.where(used, s, 0).astype(dtype) / scale[:, None],
+        jnp.where(used, o, 0).astype(dtype) / scale[:, None],
+    )
+
+
+class StackedLowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
+    """Gaussian of exposures that share a low-rank pattern, never forming its basis.
+
+    The ``E`` exposures are stacked into one data array of shape ``(E, ...)``. The
+    covariance is ``diag(sigma**2) + U U^T`` with ``U = [U_c | blockdiag(U_e)]``, rank
+    ``G K_c + E K_e`` for ``G`` groups, and unit Gaussian coefficients (``Lambda = I``:
+    the scale lives in the basis). Exposures of one group share the coefficients of
+    their ``K_c`` shared columns, so a pattern common to the group is counted once,
+    not once per exposure. Exposures of different groups are independent. It is the
+    density of :class:`LowRankGaussianLogLikelihood` at the stacked basis, with the
+    same methods (``__call__``, ``solve``, ``fisher_root``, ``logdet``,
+    ``posterior_term``, ``detection_score``).
+
+    ``shared`` holds each exposure's own block of the shared basis, not one block
+    tiled: in fractional units the blocks differ by the held model scale of each
+    exposure.
+
+    The ``(E n) x (G K_c + E K_e)`` basis is never formed. The whitened Gram matrix is
+    built once from per-exposure Grams (summed within a group), and the Woodbury
+    identity and matrix determinant lemma run on that ``(G K_c + E K_e)`` square
+    system. Each method streams the per-exposure blocks with ``lax.map``; the working
+    memory is the stored blocks (``E n (K_c + K_e)``), the rank-squared factors and
+    one exposure's whitened blocks, and the reverse pass recomputes the whitened
+    blocks instead of saving them. The blocks are stored as delivered and the mask is
+    applied at use.
+
+    Construct outside JAX tracing: the Gram is built and factored on the host in
+    double precision and stored at the working precision.
+
+    Attributes:
+        shared: Shared blocks, shape ``(E, n, K_c)``.
+        own: Per-exposure blocks, shape ``(E, n, K_e)``, ``K_e`` zero when absent.
+        group_of: Group index of each exposure, shape ``(E,)``.
+        n_groups: Number of groups (static).
+    """
+
+    shared: jax.Array = eqx.field(converter=_OBSERVATIONS)
+    own: jax.Array = eqx.field(converter=_OBSERVATIONS)
+    group_of: jax.Array = eqx.field(converter=as_leaf)
+    n_groups: int = eqx.field(static=True)
+
+    def __init__(self, data, sigma, shared, groups, own=None, mask=None):
+        """Prepare the stacked covariance from per-exposure blocks.
+
+        Args:
+            data: Stacked images of shape ``(E, ...)``.
+            sigma: Diagonal noise standard deviation, broadcastable to ``data``;
+                finite and positive on the mask.
+            shared: Array of shape ``(E, n, K_c)`` with ``n`` the pixels of one
+                exposure, in flattened image order and data units.
+            groups: Integer labels of length ``E``, by default the instrument
+                configuration; the shared coefficients are shared within a label.
+            own: Optional array of shape ``(E, n, K_e)``, the per-exposure part;
+                its coefficients are independent for each exposure.
+            mask: Optional boolean array broadcastable to ``data``.
+
+        Raises:
+            ValueError: If the shapes or the grouping do not match the data, or the
+                used data, sigma or blocks are not finite.
+        """
+        data, groups = np.asarray(data), np.asarray(groups)
+        n_exposures = data.shape[0] if data.ndim else 0
+        if n_exposures == 0:
+            raise ValueError("data must hold at least one exposure")
+        n_pixels = data[0].size
+        sigma = np.asarray(sigma)
+        if sigma.ndim > data.ndim or any(
+            a not in (1, b)
+            for a, b in zip(sigma.shape[::-1], data.shape[::-1], strict=False)
+        ):
+            raise ValueError("sigma must be broadcastable to data")
+        if np.ndim(shared) != 3 or np.shape(shared)[:2] != (n_exposures, n_pixels):
+            raise ValueError("shared must have shape (E, n_pixels, K_c)")
+        if np.shape(shared)[2] == 0:
+            raise ValueError("shared must have at least one column (K_c > 0)")
+        if groups.shape != (n_exposures,) or groups.dtype.kind not in "iu":
+            raise ValueError("groups must be E integer labels")
+        dtypes = [data.dtype, sigma.dtype, np.asarray(shared[:1]).dtype]
+        if own is None:
+            own = np.zeros((n_exposures, n_pixels, 0), dtypes[-1])
+        elif np.ndim(own) != 3 or np.shape(own)[:2] != (n_exposures, n_pixels):
+            raise ValueError("own must have shape (E, n_pixels, K_e)")
+        dtypes.append(np.asarray(own[:1]).dtype)
+        dtype = jnp.result_type(*dtypes, 0.0)
+        mask = np.asarray(True if mask is None else mask, dtype=bool)
+        data, sigma, mask = np.broadcast_arrays(data, sigma, mask)
+        if not np.all(np.isfinite(sigma[mask]) & (sigma[mask] > 0)):
+            raise ValueError("sigma must be finite and positive on the mask")
+        used = mask.reshape(n_exposures, n_pixels)
+        for e in range(n_exposures):
+            blocks = (np.asarray(shared[e])[used[e]], np.asarray(own[e])[used[e]])
+            if not all(np.all(np.isfinite(b)) for b in blocks):
+                raise ValueError("data and basis must be finite on the mask")
+        if not np.all(np.isfinite(data[mask])):
+            raise ValueError("data and basis must be finite on the mask")
+        _, group_of = np.unique(groups, return_inverse=True)
+        n_groups = int(group_of.max()) + 1
+        sigma = np.where(mask, sigma, 1).astype(np.float64)
+        gram = _stacked_gram(
+            shared, own, sigma.reshape(n_exposures, n_pixels), used, group_of, n_groups
+        )
+        chol = np.linalg.cholesky(np.eye(len(gram)) + gram)
+        eigenvalues, eigenvectors = np.linalg.eigh(gram)
+        norm = (
+            mask.sum() * -_LOG_SQRT_2PI
+            - np.log(sigma).sum()
+            - np.log(np.diag(chol)).sum()
+        )
+        self.data = jnp.asarray(np.where(mask, data, 0), dtype)
+        self.sigma = jnp.asarray(sigma, dtype)
+        self.mask = jnp.asarray(mask)
+        self.shared = shared
+        self.own = own
+        self.group_of = group_of
+        self.n_groups = n_groups
+        self._factors = tuple(
+            as_float_leaf(f)
+            for f in (chol, np.maximum(eigenvalues, 0.0), eigenvectors, norm)
+        )
+
+    @property
+    def cholesky(self):
+        """Cholesky factor of the identity plus the whitened Gram matrix."""
+        return self._factors[0]
+
+    def _rows(self, x):
+        return x.reshape(self.shared.shape[:2])
+
+    def _whiten(self, image):
+        """Return ``image / sigma`` at the used pixels, shape ``(E, n)``."""
+        z = jnp.where(self.mask, image, 0) / self._like(self.sigma)
+        return self._rows(z)
+
+    def _project(self, z):
+        """Return ``V^T z`` for the whitened ``z`` of shape ``(E, n)``."""
+        dtype = z.dtype
+        scale = self._rows(self._like(self.sigma))
+
+        def one(x):
+            s, o, used, sg, ze = x
+            s, o = _scaled_blocks(s, o, used, sg, dtype)
+            return s.T @ ze, o.T @ ze
+
+        args = (self.shared, self.own, self._rows(self.mask), scale, z)
+        shared, own = jax.lax.map(jax.checkpoint(one), args)
+        shared = jax.ops.segment_sum(shared, self.group_of, self.n_groups)
+        return jnp.concatenate([shared.ravel(), own.ravel()])
+
+    def _lift(self, a, whitened):
+        """Return ``V a`` (or ``U a`` when not ``whitened``), shape ``(E, n)``."""
+        n_shared = self.n_groups * self.shared.shape[2]
+        a_shared = a[:n_shared].reshape(self.n_groups, self.shared.shape[2])
+        a_own = a[n_shared:].reshape(self.own.shape[0], self.own.shape[2])
+        scale = self._rows(self._like(self.sigma))
+        scale = scale if whitened else jnp.ones_like(scale)
+
+        def one(x):
+            s, o, used, sg, g, ae = x
+            s, o = _scaled_blocks(s, o, used, sg, a.dtype)
+            return s @ a_shared[g] + o @ ae
+
+        args = (self.shared, self.own, self._rows(self.mask), scale)
+        return jax.lax.map(jax.checkpoint(one), (*args, self.group_of, a_own))
+
+    def _coefficients(self, z):
+        return jsp.linalg.cho_solve((self.cholesky, True), self._project(z))
+
+    def solve(self, image):
+        """Apply the masked inverse covariance; return an image shaped like data.
+
+        ``image`` is broadcastable to ``data``. Excluded pixels return zero,
+        including where the input is NaN.
+
+        Args:
+            image: Image to apply the inverse covariance to, broadcastable to ``data``.
+
+        Returns:
+            Image with the shape of ``data``, zero at excluded pixels.
+        """
+        z = self._whiten(self._like(image))
+        z = z - self._lift(self._coefficients(z), True)
+        return z.reshape(self.data.shape) / self._like(self.sigma)
+
+    def fisher_root(self, predicted):
+        """Return ``W @ predicted`` with ``W^T W`` the inverse covariance.
+
+        The symmetric root of :meth:`LowRankGaussianLogLikelihood.fisher_root` with
+        the eigenpairs of the stacked Gram matrix: ``W = M D**-1/2`` with
+        ``M = I - V Q diag(f(g)) Q^T V^T``. The cost is ``O(E n (K_c + K_e) + R^2)``
+        per application and the root is linear in ``predicted``.
+
+        Args:
+            predicted: Model prediction, broadcastable to ``data``.
+
+        Returns:
+            Flat vector of shape ``(data.size,)``, zero at excluded elements.
+        """
+        z = self._whiten(predicted)
+        _, g, q = self._factors[:3]
+        v = q @ (_root_gain(g) * (q.T @ self._project(z)))
+        return (z - self._lift(v, True)).ravel()
+
+    def logdet(self):
+        """Return ``log det (D + U U^T)`` over the used elements.
+
+        Returns:
+            Scalar in the precision of the factors; excluded elements add zero.
+        """
+        mask_sigma = jnp.where(self.mask, self._like(self.sigma), 1.0)
+        return 2.0 * jnp.sum(jnp.log(mask_sigma)) + jnp.sum(jnp.log1p(self._factors[1]))
+
+    def posterior_term(self, predicted):
+        """Return ``U E[a | data, predicted]`` for the unit Gaussian coefficients.
+
+        Args:
+            predicted: Model prediction, broadcastable to ``data``.
+
+        Returns:
+            Image with the shape of ``data``, zero outside the mask.
+        """
+        data = self._like(self.data)
+        z = self._whiten(data - jnp.where(self.mask, self._like(predicted), 0))
+        return self._lift(self._coefficients(z), False).reshape(data.shape)
+
+    def __call__(self, predicted):
+        """Return the normalized log density; ``predicted`` broadcasts to data.
+
+        Args:
+            predicted: Model prediction, broadcastable to ``data``.
+
+        Returns:
+            Scalar normalized log density of ``data`` given ``predicted``.
+
+        Raises:
+            PrecisionError: When float64 is unavailable or the factors are narrower.
+        """
+        require_float64("stacked low-rank Gaussian log density", self._factors)
+        predicted = _as_wide(jnp.where(self.mask, predicted, 0))
+        z = (predicted - _as_wide(self.data)) / _as_wide(self.sigma)
+        return self._score(self._rows(z))
+
+    def detection_score(self, predicted):
+        """Evaluate the profile-detection objective in the precision of the factors.
+
+        Args:
+            predicted: Model prediction, broadcastable to the observations.
+
+        Returns:
+            Scalar objective over the unmasked elements.
+        """
+        predicted = jnp.where(self.mask, self._like(predicted), 0)
+        return self._score(self._whiten(predicted - self._like(self.data)))
+
+    def _score(self, z):
+        a = self._coefficients(z)
+        # Avoid subtracting two large quadratic forms for strongly aligned images.
+        resid = z - self._lift(a, True)
+        return self.log_norm - 0.5 * (jnp.sum(resid**2) + jnp.sum(a**2))
 
 
 def residual_basis(residuals, rank, mask=None):

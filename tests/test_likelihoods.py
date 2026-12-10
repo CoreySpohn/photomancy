@@ -1,6 +1,9 @@
 """Masked, normalized likelihood builders against closed forms."""
 
+import json
 import math
+import subprocess
+import sys
 
 import equinox as eqx
 import ineedvalidation as vv
@@ -22,10 +25,11 @@ from jax.test_util import check_grads
 from priorities import Normal
 from scipy import integrate, stats
 
-from photomancy.infer import MAP, Fit, run
+from photomancy.infer import MAP, Fit, likelihoods, run
 from photomancy.infer.likelihoods import (
     LowRankGaussianLogLikelihood,
     MaskedLogLikelihood,
+    StackedLowRankGaussianLogLikelihood,
     gaussian_loglike,
     huber_loglike,
     laplace_loglike,
@@ -929,6 +933,45 @@ def _dense_stacked_covariance(sigma, shared, own, groups, mask):
     return cov[np.ix_(keep, keep)]
 
 
+def _dense_reference(data, sigma, shared, own, groups, mask):
+    """The dense route: the explicit stacked basis in the plain class."""
+    n_exposures, n, k_c = shared.shape
+    k_e = 0 if own is None else own.shape[2]
+    _, group_of = np.unique(groups, return_inverse=True)
+    exposure = np.arange(n_exposures)
+    columns = np.zeros((n_exposures, n, group_of.max() + 1, k_c))
+    columns[exposure, :, group_of, :] = shared
+    blocks = [columns.reshape(n_exposures * n, -1)]
+    if k_e:
+        diagonal = np.zeros((n_exposures, n, n_exposures, k_e))
+        diagonal[exposure, :, exposure, :] = own
+        blocks.append(diagonal.reshape(n_exposures * n, -1))
+    return LowRankGaussianLogLikelihood(
+        data, sigma, np.concatenate(blocks, axis=1), mask
+    )
+
+
+def _assert_matches_dense_reference(like, data, sigma, shared, own, groups, mask):
+    """Assert the structured likelihood equals the dense one in every method.
+
+    The log determinant is checked first: it needs only the Gram matrix, so a wrong
+    Gram fails before any streamed method runs.
+    """
+    ref = _dense_reference(data, sigma, shared, own, groups, mask)
+    predicted = np.random.default_rng(6).normal(size=data.shape)
+
+    def close(a, b, n):
+        a, b = np.asarray(a), np.asarray(b)
+        np.testing.assert_allclose(a, b, rtol=0, atol=float(ulps(n, np.max(np.abs(b)))))
+
+    close(like.logdet(), ref.logdet(), 200)
+    close(like(predicted), ref(predicted), 2000)
+    close(jax.grad(like)(predicted), jax.grad(ref)(predicted), 2000)
+    close(like.fisher_root(predicted), ref.fisher_root(predicted), 400)
+    close(like.solve(predicted), ref.solve(predicted), 400)
+    close(like.posterior_term(predicted), ref.posterior_term(predicted), 400)
+
+
 @pytest.mark.float64_only(reason="inference log density")
 @pytest.mark.parametrize(
     "groups", [(0, 0, 1, 1), (5, 5, 2), (0, 1, 1, 2, 2, 2), (3, 1, 3, 1, 3)]
@@ -942,13 +985,14 @@ def test_stacked_loglike_equals_dense_multivariate_normal(groups):
     or a lost own block shows up in the cross-exposure entries.
     """
     data, sigma, shared, own, groups, mask = _stacked_problem(groups=groups)
-    like = LowRankGaussianLogLikelihood.from_stacked(
+    like = StackedLowRankGaussianLogLikelihood(
         data, sigma, shared, groups, own=own, mask=mask
     )
     rank = 2 * len(np.unique(groups)) + len(groups)
-    assert like.basis.shape == (data.size, rank)
+    assert like.cholesky.shape == (rank, rank)
     cov = _dense_stacked_covariance(sigma, shared, own, groups, mask)
     predicted = np.random.default_rng(5).normal(size=data.shape)
+    _assert_matches_dense_reference(like, data, sigma, shared, own, groups, mask)
     expected = stats.multivariate_normal.logpdf(
         data[mask], mean=predicted[mask], cov=cov
     )
@@ -976,7 +1020,7 @@ def test_stacked_mutant_with_flipped_signs_fails_the_dense_test():
     """Fails if the dense test cannot tell sign-flipped shared blocks from real ones."""
     data, sigma, shared, own, groups, mask = _stacked_problem()
     flipped = shared * np.array([1.0, -1.0, 1.0, -1.0])[:, None, None]
-    like = LowRankGaussianLogLikelihood.from_stacked(
+    like = StackedLowRankGaussianLogLikelihood(
         data, sigma, flipped, groups, own=own, mask=mask
     )
     cov = _dense_stacked_covariance(sigma, shared, own, groups, mask)
@@ -984,6 +1028,92 @@ def test_stacked_mutant_with_flipped_signs_fails_the_dense_test():
         data[mask], mean=0 * data[mask], cov=cov
     )
     assert abs(float(like(np.zeros(data.shape))) - expected) > 1e-3
+
+
+@pytest.mark.float64_only(reason="inference log density")
+def test_stacked_without_own_block_matches_dense_reference():
+    """Fails if a stack with no own columns (K_e = 0) differs from the dense basis."""
+    data, sigma, shared, _, groups, mask = _stacked_problem(groups=(4, 4, 4, 1, 1))
+    like = StackedLowRankGaussianLogLikelihood(
+        data, sigma, shared, groups, own=None, mask=mask
+    )
+    _assert_matches_dense_reference(like, data, sigma, shared, None, groups, mask)
+
+
+@pytest.mark.float64_only(reason="inference log density")
+@pytest.mark.parametrize("mutant", ["gram_across_groups", "missing_own_block"])
+def test_stacked_gram_mutants_fail_the_dense_agreement(monkeypatch, mutant):
+    """Fails if a Gram summed across groups or without the own block still matches.
+
+    The first mutant adds every exposure's shared Gram into every group's block; the
+    second leaves the own columns out of the Gram while the blocks stay stored.
+    """
+    data, sigma, shared, own, groups, mask = _stacked_problem(groups=(0, 1, 1, 2, 2, 2))
+    gram = likelihoods._stacked_gram
+    if mutant == "gram_across_groups":
+        monkeypatch.setattr(
+            likelihoods,
+            "_sum_by_group",
+            lambda rows, group_of, n: np.repeat(rows.sum(0, keepdims=True), n, 0),
+        )
+    else:
+        monkeypatch.setattr(
+            likelihoods,
+            "_stacked_gram",
+            lambda sh, ow, *rest: gram(sh, np.zeros_like(ow), *rest),
+        )
+    like = StackedLowRankGaussianLogLikelihood(
+        data, sigma, shared, groups, own=own, mask=mask
+    )
+    with pytest.raises(AssertionError):
+        _assert_matches_dense_reference(like, data, sigma, shared, own, groups, mask)
+
+
+_MEMORY_SCRIPT = """
+import json, resource, sys
+import jax
+import numpy as np
+jax.config.update("jax_enable_x64", True)
+from photomancy.infer.likelihoods import StackedLowRankGaussianLogLikelihood as Like
+
+e, n, k_c, k_e = (int(a) for a in sys.argv[1:5])
+rng = np.random.default_rng(0)
+shared = rng.standard_normal((e, n, k_c))
+own = rng.standard_normal((e, n, k_e))
+data = rng.standard_normal((e, n))
+sigma = np.ones((e, n))
+groups = np.arange(e) % 2
+unit = 1 if sys.platform == "darwin" else 1024
+peak0 = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit
+like = Like(data, sigma, shared, groups, own=own)
+value = float(like(np.zeros((e, n))))
+peak1 = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit
+print(json.dumps({"peak0": peak0, "peak1": peak1, "value": value}))
+"""
+
+
+@pytest.mark.medium(reason="one subprocess imports JAX and scores a 1 GB stack, 4 s")
+def test_stacked_memory_stays_below_the_dense_basis():
+    """Fails if building or scoring the stack allocates a dense basis-sized array.
+
+    At E = 8, n = 3e5, K_c = 2, K_e = 8 and two groups the dense basis is 1.3 GB, over
+    the 1 GiB the dense reference refused, and the dense class holds about five copies.
+    The structured route must stay within half of one copy above the generated
+    blocks, measured as the peak resident set of a subprocess.
+    """
+    e, n, k_c, k_e = 8, 300_000, 2, 8
+    dense = e * n * (2 * k_c + e * k_e) * 8
+    assert dense > 2**30
+    out = subprocess.run(
+        [sys.executable, "-c", _MEMORY_SCRIPT, *map(str, (e, n, k_c, k_e))],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=120,
+    )
+    peaks = json.loads(out.stdout.strip().splitlines()[-1])
+    assert np.isfinite(peaks["value"])
+    assert peaks["peak1"] - peaks["peak0"] < 0.5 * dense
 
 
 @pytest.mark.parametrize(
@@ -1004,7 +1134,7 @@ def test_stacked_constructor_refuses_mismatched_inputs(bad, match):
     args = {"data": data, "sigma": sigma, "shared": shared, "groups": groups}
     args = args | {"own": own} | bad
     with pytest.raises(ValueError, match=match):
-        LowRankGaussianLogLikelihood.from_stacked(
+        StackedLowRankGaussianLogLikelihood(
             args["data"],
             args["sigma"],
             args["shared"],
@@ -1014,19 +1144,15 @@ def test_stacked_constructor_refuses_mismatched_inputs(bad, match):
         )
 
 
-def test_stacked_constructor_refuses_an_oversized_basis_and_keeps_float32(monkeypatch):
-    """Fails if the dense basis ignores its size limit or widens float32 inputs."""
+def test_stacked_keeps_float32_blocks():
+    """Fails if the stacked likelihood widens float32 blocks into a second copy."""
     data, sigma, shared, own, groups, mask = _stacked_problem()
     f32 = [np.asarray(x, np.float32) for x in (data, sigma, shared, own)]
-    like = LowRankGaussianLogLikelihood.from_stacked(
+    like = StackedLowRankGaussianLogLikelihood(
         f32[0], f32[1], f32[2], groups, own=f32[3], mask=mask
     )
-    assert like.basis.dtype == np.float32
-    monkeypatch.setattr("photomancy.infer.likelihoods._STACKED_BASIS_MAX_BYTES", 100)
-    with pytest.raises(ValueError, match="GiB"):
-        LowRankGaussianLogLikelihood.from_stacked(
-            data, sigma, shared, groups, own=own, mask=mask
-        )
+    assert like.shared.dtype == np.float32
+    assert like.own.dtype == np.float32
 
 
 def _width_ratio_problem(exposures=5, n=24, sigma=0.8, s=1.7):
@@ -1047,7 +1173,7 @@ def test_shared_marginalization_width_is_the_closed_form_ratio():
     """
     exposures = 5
     t, data, sig, shared, sigma, s = _width_ratio_problem(exposures)
-    stacked = LowRankGaussianLogLikelihood.from_stacked(
+    stacked = StackedLowRankGaussianLogLikelihood(
         data, sig, shared, np.zeros(exposures, dtype=int)
     )
     separate = [
@@ -1076,7 +1202,7 @@ def test_independent_marginalization_mutant_fails_the_width_ratio():
     exposures = 5
     t, data, sig, shared, sigma, s = _width_ratio_problem(exposures)
     # Mutant: every exposure is its own group, so the pattern is counted per exposure.
-    mutant = LowRankGaussianLogLikelihood.from_stacked(
+    mutant = StackedLowRankGaussianLogLikelihood(
         data, sig, shared, np.arange(exposures)
     )
     signal = np.broadcast_to(t, data.shape)

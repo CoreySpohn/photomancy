@@ -16,11 +16,16 @@ from photomancy.infer.fit import AbstractTerm
 from photomancy.infer.likelihoods import (
     LowRankGaussianLogLikelihood,
     MaskedLogLikelihood,
+    StackedLowRankGaussianLogLikelihood,
 )
 
 __all__ = ["ForwardTerm"]
 
-_BUILTIN_LIKELIHOODS = (MaskedLogLikelihood, LowRankGaussianLogLikelihood)
+_BUILTIN_LIKELIHOODS = (
+    MaskedLogLikelihood,
+    LowRankGaussianLogLikelihood,
+    StackedLowRankGaussianLogLikelihood,
+)
 
 
 def _wide_leaf(x):
