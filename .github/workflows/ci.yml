@@ -32,6 +32,7 @@ env:
   XLA_FLAGS: --xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1
   JAX_COMPILATION_CACHE_DIR: ${{ github.workspace }}/.jax_cache
   JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS: "1"
+  JAX_DEBUG_LOG_MODULES: jax._src.compilation_cache,jax._src.compiler
   PYTHONHASHSEED: "0"
 
 jobs:
@@ -86,6 +87,13 @@ jobs:
         continue-on-error: true
         run: ty check src/photomancy
 
+      - name: Cache probe (before)
+        run: |
+          grep -m1 "model name" /proc/cpuinfo
+          grep -m1 "^flags" /proc/cpuinfo | md5sum
+          grep -m1 "^flags" /proc/cpuinfo | tr ' ' '\n' | grep -E "avx512|amx|avx_vnni" | tr '\n' ' '; echo
+          echo "entries=$(ls .jax_cache 2>/dev/null | wc -l) size=$(du -sk .jax_cache 2>/dev/null | cut -f1)KB"
+
       - name: Quick tier
         run: |
           # skyscapes creates a config file in the home directory on its first import.
@@ -96,6 +104,12 @@ jobs:
             --timeout=300 --fail-slow=30s \
             --durations=15 --durations-min=1.0 \
             --junitxml=junit-quick.xml
+
+      - name: Cache probe (after)
+        if: always()
+        run: |
+          echo "entries=$(ls .jax_cache | wc -l) size=$(du -sk .jax_cache | cut -f1)KB"
+          grep -c . /dev/null; true
 
       - name: Save the JAX compile cache
         if: always() && steps.jax-quick-cache.outputs.cache-hit != 'true'
