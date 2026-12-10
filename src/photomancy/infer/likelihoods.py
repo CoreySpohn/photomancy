@@ -134,6 +134,10 @@ def _root_gain(g):
 # widens float32 observations (exactly) at construction.
 _OBSERVATIONS = as_bulk_leaf
 
+# Largest dense stacked basis ``from_stacked`` builds; the class holds about five
+# copies of it (basis, whitened basis, host copies).
+_STACKED_BASIS_MAX_BYTES = 2**30  # tol: algorithm, 1 GiB of basis at its dtype
+
 
 def _noise_factors(sigma, mask, basis, log_const):
     """Build the fixed-noise normalization and any low-rank factors once.
@@ -558,6 +562,92 @@ class LowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
         """
         values, sigma, used = _law_inputs(data, mask)
         return low_rank_gaussian_loglike(values, sigma, basis, used)
+
+    @classmethod
+    def from_stacked(
+        cls, data, sigma, shared, groups, *, own=None, mask=None
+    ) -> "LowRankGaussianLogLikelihood":
+        """Build the stacked likelihood of exposures that share a low-rank pattern.
+
+        The ``E`` exposures are stacked into one data array of shape ``(E, ...)``.
+        The covariance is ``diag(sigma**2) + U U^T`` with
+        ``U = [U_c | blockdiag(U_e)]``, rank ``G K_c + E K_e`` for ``G`` groups,
+        and unit Gaussian coefficients (``Lambda = I``: the scale lives in the
+        basis). Exposures of one group share the coefficients of their ``K_c``
+        shared columns, so a pattern common to the group is counted once, not
+        once per exposure. Exposures of different groups are independent.
+
+        ``shared`` holds each exposure's own block of the shared basis, not one
+        block tiled: in fractional units the blocks differ by the held model
+        scale of each exposure. The stacked class is the existing one at stacked
+        shape; the engine keeps the rows independent and the stacked form is the
+        dense reference and the check on widths. Construct outside JAX tracing.
+
+        This builds the dense ``(E n) x (G K_c + E K_e)`` basis, and the class holds
+        about five copies of it. It is the dense reference for tests and small
+        problems, not a path for full-scale data; a basis over one GiB is refused.
+
+        Args:
+            data: Stacked images of shape ``(E, ...)``.
+            sigma: Diagonal noise standard deviation, broadcastable to ``data``.
+            shared: Array of shape ``(E, n, K_c)`` with ``n`` the pixels of one
+                exposure, in flattened image order and data units.
+            groups: Integer labels of length ``E``, by default the instrument
+                configuration; the shared coefficients are shared within a label.
+            own: Optional array of shape ``(E, n, K_e)``, the per-exposure part;
+                its coefficients are independent for each exposure.
+            mask: Optional boolean array broadcastable to ``data``.
+
+        Returns:
+            The likelihood at stacked shape; its basis has ``E n`` rows.
+
+        Raises:
+            ValueError: If the shapes or the grouping do not match the data.
+        """
+        data = np.asarray(data)
+        shared = np.asarray(shared)
+        groups = np.asarray(groups)
+        n_exposures = data.shape[0] if data.ndim else 0
+        if n_exposures == 0:
+            raise ValueError("data must hold at least one exposure")
+        n_pixels = data[0].size
+        sigma = np.asarray(sigma)
+        if sigma.ndim > data.ndim or any(
+            a not in (1, b)
+            for a, b in zip(sigma.shape[::-1], data.shape[::-1], strict=False)
+        ):
+            raise ValueError("sigma must be broadcastable to data")
+        if shared.ndim != 3 or shared.shape[:2] != (n_exposures, n_pixels):
+            raise ValueError("shared must have shape (E, n_pixels, K_c)")
+        if shared.shape[2] == 0:
+            raise ValueError("shared must have at least one column (K_c > 0)")
+        if groups.shape != (n_exposures,) or groups.dtype.kind not in "iu":
+            raise ValueError("groups must be E integer labels")
+        labels, group_of = np.unique(groups, return_inverse=True)
+        dtype = np.result_type(shared.dtype, data.dtype, np.float32)
+        k_own = 0
+        if own is not None:
+            own = np.asarray(own)
+            if own.ndim != 3 or own.shape[:2] != (n_exposures, n_pixels):
+                raise ValueError("own must have shape (E, n_pixels, K_e)")
+            k_own = own.shape[2]
+            dtype = np.result_type(dtype, own.dtype)
+        rank = len(labels) * shared.shape[2] + n_exposures * k_own
+        size = n_exposures * n_pixels * rank * dtype.itemsize
+        if size > _STACKED_BASIS_MAX_BYTES:
+            raise ValueError(
+                f"the stacked basis would take {size / 2**30:.1f} GiB, over the "
+                f"{_STACKED_BASIS_MAX_BYTES / 2**30:.0f} GiB limit of the dense "
+                "reference constructor"
+            )
+        columns = np.zeros((n_exposures, n_pixels, len(labels), shared.shape[2]), dtype)
+        columns[np.arange(n_exposures), :, group_of, :] = shared
+        blocks = [columns.reshape(n_exposures * n_pixels, -1)]
+        if own is not None:
+            diagonal = np.zeros((n_exposures, n_pixels, n_exposures, k_own), dtype)
+            diagonal[np.arange(n_exposures), :, np.arange(n_exposures), :] = own
+            blocks.append(diagonal.reshape(n_exposures * n_pixels, -1))
+        return cls(data, sigma, np.concatenate(blocks, axis=1), mask)
 
     def _whiten(self, image):
         return (jnp.where(self.mask, image, 0) / self._like(self.sigma)).ravel()
