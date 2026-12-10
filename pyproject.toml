@@ -179,10 +179,11 @@ markers = [
 
 [tool.testbudget]
 library = "photomancy"
-mode = "report"
+mode = "enforce"
 unit_s = 5
 medium_s = 30
 slow_s = 300
+exclude_compile_time = true
 
 [tool.deptry]
 known_first_party = ["photomancy"]

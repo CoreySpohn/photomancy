@@ -153,6 +153,9 @@ def test_plot_corner_overlay_names_and_ranges():
     assert len(result.artists["hist"]) == 6
 
 
+@pytest.mark.medium(
+    reason="measured 6 s of setup and call on the CI runner, compile excluded"
+)
 @pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_classical_elements_refuses_a_planet_outside_the_orbit_rows(orbit_posterior):
     """Planet 1 of a one-row orbit block raises instead of clamping to row 0.

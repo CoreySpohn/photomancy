@@ -243,6 +243,9 @@ def test_from_cloud_unwraps_the_cell_edge_and_skips_dead_draws():
         np.testing.assert_allclose(got, want, rtol=1e-12, atol=1e-12)
 
 
+@pytest.mark.medium(
+    reason="measured 4.5 s of setup and call on the CI runner, compile excluded"
+)
 def test_a_defensive_proposal_is_the_prior_mixture_of_its_base():
     """The log density is ``log(f prior + (1 - f) base)`` and matches ``sample``.
 
