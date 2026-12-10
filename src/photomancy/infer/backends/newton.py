@@ -57,6 +57,9 @@ from photomancy.infer.affine import (
     AffineLeaves,
     RankDeficientError,
     Triangle,
+    _names,
+    _read,
+    _write,
     rank_report,
 )
 from photomancy.infer.backends.base import AbstractBackend, BackendDraws
@@ -1004,15 +1007,13 @@ class Newton(AbstractBackend):
         """Return the nonlinear leaf paths of ``fit`` after the checks."""
         term_of(fit)
         leaves = AffineLeaves(tuple(self.affine))
-        leaves.prior(fit)  # Normal laws, scalar, free
+        leaves.prior(fit)  # Normal laws, free
         theta = []
         for path in sorted(fit.free):
             if isinstance(fit.free[path], AbstractBlock):
                 raise ValueError(f"free entry {path!r} is a block; Newton takes leaves")
             if path in leaves.paths:
                 continue
-            if jnp.shape(resolve(fit.model, path)) != ():
-                raise ValueError(f"nonlinear leaf {path!r} must be a scalar")
             theta.append(path)
         if not theta:
             raise ValueError("Newton needs at least one nonlinear free leaf")
@@ -1033,7 +1034,7 @@ class Newton(AbstractBackend):
                 )
             fit = eqx.tree_at(lambda f: f.model, fit, model)
         skey = StepKey(theta_paths, leaves.paths, self.spec)
-        theta = jnp.stack([jnp.asarray(resolve(fit.model, p)) for p in theta_paths])
+        theta = _read(fit.model, theta_paths)
         radius = jnp.asarray(self.spec.radius0)
         scale, stale = jnp.ones(theta.size), True
         records = {name: [] for name in _STEP_FIELDS}
@@ -1072,8 +1073,8 @@ class Newton(AbstractBackend):
         gap = 0.0 if exact is None else float(exact - term(model))
         certificate = judge(
             out,
-            theta_paths=theta_paths,
-            affine_paths=leaves.paths,
+            theta_paths=_names(fit.model, theta_paths),
+            affine_paths=leaves.names(fit.model),
             refresh_count=len(changes),
             refresh_change=changes[-1] if changes else (np.inf if held else 0.0),
             refresh_tol=self.refresh_tol,
@@ -1109,6 +1110,4 @@ class Newton(AbstractBackend):
 
 
 def _theta_model(model, paths, theta):
-    for path, value in zip(paths, theta, strict=True):
-        model = assign(model, path, value)
-    return model
+    return _write(model, paths, theta)

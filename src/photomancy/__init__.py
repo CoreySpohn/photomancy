@@ -20,6 +20,7 @@ from photomancy.field import (
     bound_vs_background,
 )
 from photomancy.image import ImageForward, ImageTerm
+from photomancy.keyed_affine import KeyedAffineTerm
 from photomancy.measurements import (
     AbstractReportPredictor,
     CountRateTable,
@@ -57,6 +58,7 @@ __all__ = [
     "FieldSourceBlock",
     "ImageForward",
     "ImageTerm",
+    "KeyedAffineTerm",
     "PhotometryTerm",
     "PrecomputedReportPredictor",
     "ProperMotionAnomalyTerm",

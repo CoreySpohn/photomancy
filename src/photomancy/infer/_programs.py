@@ -22,6 +22,8 @@ from typing import NamedTuple
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
+from hwoutils.model_paths import resolve
 from hwoutils.precision import require_float64
 from priorities import Normal
 
@@ -91,7 +93,8 @@ class StepKey:
     """The static key of a Newton program.
 
     Attributes:
-        theta_paths: Nonlinear scalar leaves, in vector order.
+        theta_paths: Nonlinear free leaves (scalars or arrays, flattened row-major),
+            in vector order.
         affine_paths: Eliminated affine leaves, in column order.
         spec: The numerical settings.
     """
@@ -162,10 +165,23 @@ def term_of(fit) -> AbstractAffineTerm:
 
 
 def _neg_log_prior(law, x):
-    """Negative log prior of one leaf, constants dropped for a ``Normal``."""
+    """Negative log prior of one entry, constants dropped for a ``Normal``."""
     if isinstance(law, Normal):
-        return 0.5 * ((x - law.loc) / law.scale) ** 2
-    return -law.log_prob(x)
+        return 0.5 * jnp.sum(((x - law.loc) / law.scale) ** 2)
+    return -jnp.sum(law.log_prob(x))
+
+
+def _entry_curvature(law, x):
+    """Prior curvature of one entry, one value per element.
+
+    A ``Normal`` is constant. Another law of a scalar leaf is the Hessian of its own
+    density at the point; an array leaf needs a ``Normal``.
+    """
+    if isinstance(law, Normal):
+        return jnp.ravel(jnp.broadcast_to(1.0 / jnp.asarray(law.scale) ** 2, x.shape))
+    if x.shape != ():
+        raise ValueError(f"an array leaf needs a Normal law, got {type(law).__name__}")
+    return jax.hessian(lambda v: _neg_log_prior(law, v))(x)[None]
 
 
 def _normal_inverse(r):
@@ -203,8 +219,15 @@ class _Lin:
         laws = [fit.free[p] for p in key.theta_paths]
         chunk = key.spec.chunk
 
+        shapes = [jnp.shape(resolve(base, p)) for p in key.theta_paths]
+        sizes = [int(np.prod(sh, dtype=int)) for sh in shapes]
+        starts = np.concatenate([[0], np.cumsum(sizes)]).astype(int)
+
+        def entry(t, i):
+            return t[starts[i] : starts[i + 1]].reshape(shapes[i])
+
         def neg_prior(t):
-            return sum(_neg_log_prior(law, t[i]) for i, law in enumerate(laws))
+            return sum(_neg_log_prior(law, entry(t, i)) for i, law in enumerate(laws))
 
         def objective(t):
             model = _write(base, key.theta_paths, t)
@@ -221,11 +244,8 @@ class _Lin:
         self.c, self.tri, self.phi, self.z = c, tri, phi, z
         self.mean, self.cprec = mean, cprec
         self.theta = theta
-        self.prior_curv = jnp.stack(
-            [
-                jax.hessian(lambda x, law=law: _neg_log_prior(law, x))(theta[i])
-                for i, law in enumerate(laws)
-            ]
+        self.prior_curv = jnp.concatenate(
+            [_entry_curvature(law, entry(theta, i)) for i, law in enumerate(laws)]
         )
         self.ninv, self.rank, self.cond = _normal_inverse(tri.r)
         at_c = leaves.write(base, c)

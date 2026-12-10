@@ -49,6 +49,7 @@ from hwoutils.precision import require_float64
 from photomancy.infer.affine import (
     AffineLeaves,
     AffineSystem,
+    _names,
     _read,
     _write,
     affine_widths,
@@ -125,20 +126,21 @@ class ProbeResult(NamedTuple):
 def _joint(term, likelihood, leaves, fit, theta_paths, model):
     """Return ``(paths, x0, whitened, precision)`` of the joint forward at ``model``."""
     require_float64("degeneracy", model)
-    paths = tuple(theta_paths) + leaves.paths
-    if len(set(paths)) != len(paths):
+    entries = tuple(theta_paths) + leaves.paths
+    if len(set(entries)) != len(entries):
         raise ValueError("theta_paths and the affine leaves must be disjoint")
-    x0 = _read(model, paths)
-    n = len(theta_paths)
+    x0 = _read(model, entries)
+    paths = _names(model, entries)
+    n = len(_names(model, tuple(theta_paths)))
     precision = jnp.concatenate(
         [
-            prior_precision(fit, paths[:n], x0[:n], "probed"),
-            normal_laws(fit, paths[n:], "probed")[1],
+            prior_precision(fit, tuple(theta_paths), x0[:n], "probed"),
+            normal_laws(fit, leaves.paths, "probed")[1],
         ]
     )
 
     def whitened(x):
-        return likelihood.fisher_root(term.predict(_write(model, paths, x)))
+        return likelihood.fisher_root(term.predict(_write(model, entries, x)))
 
     return paths, x0, whitened, precision
 
