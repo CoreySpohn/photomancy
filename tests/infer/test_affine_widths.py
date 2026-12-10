@@ -164,6 +164,12 @@ def system(setup):
     return build(setup, "fisher")
 
 
+@pytest.fixture(scope="module")
+def system_at_truth(setup):
+    """Fisher system at the true nonlinear leaves, shared by the elasticity checks."""
+    return build(setup, "fisher", make_model(CLASS_TRUTH_THETA))
+
+
 @pytest.fixture(scope="module", params=["fisher", "observed"])
 def both(request, setup):
     """System of each curvature at the displaced start (for the products)."""
@@ -467,7 +473,7 @@ def test_power_iterations_sharpen_a_small_sketch_toward_the_dense_trace(
     assert best < want  # the sketch is thin: the dense trace has more modes
 
 
-def test_a_prior_sd_factor_moves_the_planet_sd_by_eta_ln_f(scene, setup):
+def test_a_prior_sd_factor_moves_the_planet_sd_by_eta_ln_f(scene, system_at_truth):
     """Fails if ``eta`` is not the elasticity to the prior sd, ``d ln sd = eta d ln f``.
 
     Refits the toy with the group's prior sd multiplied by ``f`` (precision divided by
@@ -475,7 +481,7 @@ def test_a_prior_sd_factor_moves_the_planet_sd_by_eta_ln_f(scene, setup):
     planet sd change with the linear prediction ``eta ln f``. ``eta* = eps / ln f``
     follows from it; a factor ``2`` (``f`` on the precision) would fail.
     """
-    system = build(setup, "fisher", make_model(CLASS_TRUTH_THETA))
+    system = system_at_truth
     _, _, h = dense_at(scene, system)
     k = NAMES.index("planet")
     res = affine_widths(system, ["planet"], rtol=SOLVE)
@@ -566,14 +572,16 @@ def test_flat_priors_are_refused_by_the_whitened_products_and_not_nan(
         )
 
 
-def test_sensitivity_uses_the_stated_tolerance_and_labels_each_group(scene, setup):
+def test_sensitivity_uses_the_stated_tolerance_and_labels_each_group(
+    scene, system_at_truth
+):
     """Fails if a marginal or fixed planet sd, or a label, is wrong.
 
     The default tolerance is 0.10, with ``eta* = 0.10 / ln 3`` (a factor 3 on the
     prior sd); a looser tolerance changes the label of the psf group, so the
     threshold is a parameter.
     """
-    system = build(setup, "fisher", make_model(CLASS_TRUTH_THETA))
+    system = system_at_truth
     x, cov, _ = dense_at(scene, system)
     a = np.zeros(len(NAMES))
     a[NAMES.index("planet")] = 1.0
@@ -646,9 +654,8 @@ def test_mutant_wrong_prior_scaling_fails(scene, setup, monkeypatch):
     assert shares_deviation(scene, mutant) > 1e-3
 
 
-def test_mutant_dropped_leaf_group_fails(scene, setup, monkeypatch):
+def test_mutant_dropped_leaf_group_fails(scene, system, monkeypatch):
     """Zero prior precision on one group's leaves drops its share and the identity."""
-    system = build(setup, "fisher")
     zero = jnp.array([0.0 if n in GROUPS["screens"] else 1.0 for n in system.paths])
     monkeypatch.setattr(
         AffineSystem,
@@ -662,9 +669,10 @@ def test_mutant_dropped_leaf_group_fails(scene, setup, monkeypatch):
     assert shares_deviation(scene, system) > 1e-3
 
 
-def test_mutant_conditional_width_reported_as_marginal_fails(scene, setup, monkeypatch):
+def test_mutant_conditional_width_reported_as_marginal_fails(
+    scene, system, monkeypatch
+):
     """Using ``H_tt^-1`` for ``S^-1`` reports a conditional width as marginal."""
-    system = build(setup, "fisher")
     assert check_widths(scene, system)[0] < RTOL
     monkeypatch.setattr(
         AffineSystem,
@@ -679,9 +687,8 @@ def test_mutant_conditional_width_reported_as_marginal_fails(scene, setup, monke
     assert check_widths(scene, system)[0] > 1e-3
 
 
-def test_mutant_flipped_cross_covariance_fails(scene, setup, monkeypatch):
+def test_mutant_flipped_cross_covariance_fails(scene, system, monkeypatch):
     """A flipped sign of ``Sigma_{c theta}`` is caught by the column comparison."""
-    system = build(setup, "fisher")
     real = AffineSystem._solve_checked
 
     def flipped(self, *args):

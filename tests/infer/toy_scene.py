@@ -25,6 +25,7 @@ is built from a fixed seed.
 
 from dataclasses import dataclass
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -159,6 +160,22 @@ def _blob(width, x0, y0):
     return jnp.exp(-0.5 * ((_X - x0) ** 2 + (_Y - y0) ** 2) / width**2)
 
 
+@jax.jit
+def _class_design(theta):
+    """The class design as one program; eager, each ``.at`` update compiled alone."""
+    width, radius, point, tilt = theta
+    phi = jnp.zeros((2 * N_PIX, len(CLASS_C_NAMES)))
+    sci = slice(0, N_PIX)
+    screen = _blob(1.3 * width, 1.2, 0.3)
+    phi = phi.at[sci, 0].set(psf(width, point + tilt, 0.0))
+    phi = phi.at[sci, 1].set(psf(width, radius, 0.0))
+    phi = phi.at[sci, 2].set(1.0)
+    phi = phi.at[sci, 3].set(screen)
+    phi = phi.at[sci, 4].set(screen + CLASS_EPS * (_X - _Y) / 3.0)
+    phi = phi.at[sci, 5].set(0.8 * _blob(1.5 * width, 1.4, -0.3))
+    return phi.at[N_PIX:, 6].set(1.0 + 0.3 * _X)
+
+
 @dataclass(frozen=True, eq=False)
 class ClassScene:
     """Data, held noise and priors of the class scene; see the section comment."""
@@ -172,17 +189,7 @@ class ClassScene:
 
     def design(self, theta):
         """Design matrix ``Phi(theta)`` of shape ``(32, 7)``: ``m = Phi @ c``."""
-        width, radius, point, tilt = theta
-        phi = jnp.zeros((2 * N_PIX, len(CLASS_C_NAMES)))
-        sci = slice(0, N_PIX)
-        screen = _blob(1.3 * width, 1.2, 0.3)
-        phi = phi.at[sci, 0].set(psf(width, point + tilt, 0.0))
-        phi = phi.at[sci, 1].set(psf(width, radius, 0.0))
-        phi = phi.at[sci, 2].set(1.0)
-        phi = phi.at[sci, 3].set(screen)
-        phi = phi.at[sci, 4].set(screen + CLASS_EPS * (_X - _Y) / 3.0)
-        phi = phi.at[sci, 5].set(0.8 * _blob(1.5 * width, 1.4, -0.3))
-        return phi.at[N_PIX:, 6].set(1.0 + 0.3 * _X)
+        return _class_design(jnp.asarray(theta))
 
     def variance(self, model):
         """Constant diagonal variance."""

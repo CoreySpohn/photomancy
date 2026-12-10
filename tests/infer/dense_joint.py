@@ -186,11 +186,21 @@ def equilibrated_cond(scene, theta, cov):
 # ----- class quantities of the class scene -------------------------------------------
 
 
-def joint_jacobian(scene, x, cov):
-    """Whitened Jacobian ``L^-1 d(Phi c)/dx`` over the joint vector ``[theta, c]``."""
+def _joint_jacobian(scene, x, cov):
     k = n_theta(scene)
-    jac = jax.jacfwd(lambda z: scene.design(z[:k]) @ z[k:])(jnp.asarray(x))
+    jac = jax.jacfwd(lambda z: scene.design(z[:k]) @ z[k:])(x)
     return jnp.linalg.solve(jnp.linalg.cholesky(cov), jac)
+
+
+_JACOBIAN = jax.jit(_joint_jacobian, static_argnums=0)
+
+
+def joint_jacobian(scene, x, cov):
+    """Whitened Jacobian ``L^-1 d(Phi c)/dx`` over the joint vector ``[theta, c]``.
+
+    One compiled program per scene; the eager form compiled one per operation.
+    """
+    return _JACOBIAN(scene, jnp.asarray(x), cov)
 
 
 def joint_prior_precision(scene):
@@ -240,7 +250,7 @@ def block_modes(scene, x, cov, directions):
 def curvature(scene, x, cov, kind="fisher"):
     """Joint ``H``: ``G + P`` (Fisher) or the ``jax.hessian`` (observed)."""
     if kind == "observed":
-        return jax.hessian(joint_value, argnums=1)(scene, jnp.asarray(x), cov)
+        return _HESS(scene, jnp.asarray(x), cov)
     return joint_fisher(scene, x, cov) + jnp.diag(
         jnp.asarray(joint_prior_precision(scene))
     )
