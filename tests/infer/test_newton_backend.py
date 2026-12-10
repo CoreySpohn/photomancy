@@ -38,7 +38,14 @@ from test_affine import THETA0, ToyAffineTerm, make_model
 from toy_scene import C_NAMES, THETA_NAMES, TRUTH_C, make_scene
 
 from photomancy.infer import Newton, run
-from photomancy.infer._programs import StepKey, cg_record, lanczos, newton_step
+from photomancy.infer._programs import (
+    StepKey,
+    cg_record,
+    lanczos,
+    newton_step,
+    noise_ratio,
+    steihaug,
+)
 from photomancy.infer.affine import RankDeficientError
 from photomancy.infer.backends import newton as newton_mod
 from photomancy.infer.backends.newton import (
@@ -157,9 +164,9 @@ def test_toy_reaches_the_dense_optimum_at_the_refresh_fixed_point(
     deviation, stationarity, mismatch = fixed_point_deviation(
         scene, result, dense_fixed_point
     )
-    assert deviation < 1e3 * REFRESH_TOL
-    assert stationarity < 1e-6
-    assert mismatch < 1e3 * REFRESH_TOL
+    assert deviation < 1e3 * REFRESH_TOL  # tol: algorithm, 1e3 refresh tolerances
+    assert stationarity < 1e-6  # tol: algorithm, polished by a quadratic step
+    assert mismatch < 1e3 * REFRESH_TOL  # tol: algorithm, 1e3 refresh tolerances
     cert = result.info.certificate
     assert cert.verdict == "converged" and cert.reasons == ()
     assert cert.refresh_count >= 2 and cert.refresh_change <= REFRESH_TOL
@@ -172,7 +179,9 @@ def test_mutant_skipped_refresh_fails_the_fixed_point(
     monkeypatch.setattr(newton_mod, "_refresh", lambda term, model: (term, 0.0))
     skipped = run(toy_fit(scene), Newton(affine=tuple(C_NAMES)), jax.random.key(0))
     deviation, _, mismatch = fixed_point_deviation(scene, skipped, dense_fixed_point)
-    assert deviation > 1e-3 and mismatch > 1e-3
+    assert (
+        deviation > 1e-3 and mismatch > 1e-3
+    )  # tol: algorithm, a skipped refresh is visible
 
 
 def test_a_far_start_reaches_the_same_optimum(scene, result):
@@ -182,7 +191,10 @@ def test_a_far_start_reaches_the_same_optimum(scene, result):
     run_far = run(fit, Newton(affine=tuple(C_NAMES)), jax.random.key(0))
     assert run_far.info.certificate.verdict == "converged"
     np.testing.assert_allclose(
-        x_of(run_far), x_of(result), rtol=1e3 * REFRESH_TOL, atol=0
+        x_of(run_far),
+        x_of(result),
+        rtol=1e3 * REFRESH_TOL,
+        atol=0,  # tol: algorithm, 1e3 refresh tolerances
     )
 
 
@@ -348,7 +360,9 @@ def test_a_settled_stop_is_converged():
     cert = case_converged()
     assert cert.verdict == "converged" and cert.reasons == ()
     assert cert.cg_settled and cert.ritz_settled and not cert.negative_curvature
-    assert cert.lambda_min == pytest.approx(0.5, rel=1e-10)
+    assert cert.lambda_min == pytest.approx(
+        0.5, rel=1e-10
+    )  # tol: algorithm, exact Lanczos on a diagonal
     assert cert.decrement_upper is None  # no proper prior: no rigorous bound
 
 
@@ -417,6 +431,89 @@ def test_a_rigorous_bound_exists_with_proper_priors_and_holds():
     assert cert.decrement_lower <= exact <= cert.decrement_upper
 
 
+def test_the_bound_floor_is_the_smallest_prior_curvature():
+    """Fails if the floor uses a larger prior curvature than the smallest one."""
+    eigs = np.array([0.2, 0.8, 1.2, 2.0])
+    g = 1e-5 * np.ones(4)
+    prior = np.array([0.1, 0.5, 0.5, 0.5])
+    cert = verdict(constructed(eigs, g, max_cg=1, prior_curv=prior))
+    exact = 0.5 * np.sum(g**2 / eigs)
+    assert cert.decrement_upper >= exact
+
+
+def test_steihaug_exits_on_negative_curvature_at_the_boundary():
+    """Fails if an indefinite matrix does not end on the trust-region boundary."""
+    matrix = jnp.diag(jnp.array([-1.0, 2.0]))
+    g = jnp.array([1.0, 0.0])
+    w, _, _, boundary, negative, predicted = steihaug(
+        lambda v: matrix @ v, g, 0.5, 1e-12, 10
+    )
+    assert bool(negative) and bool(boundary)
+    np.testing.assert_allclose(float(jnp.linalg.norm(w)), 0.5, rtol=1e-12)
+    np.testing.assert_allclose(float(predicted), 0.5 + 0.125, rtol=1e-12)
+
+
+def test_steihaug_interior_solution_is_the_newton_step():
+    """Fails if a positive definite model inside the radius is not solved exactly."""
+    matrix = jnp.diag(jnp.array([1.0, 2.0]))
+    g = jnp.array([0.1, -0.2])
+    w, _, _, boundary, negative, _ = steihaug(lambda v: matrix @ v, g, 10.0, 1e-12, 10)
+    assert not bool(boundary) and not bool(negative)
+    np.testing.assert_allclose(np.asarray(w), -np.asarray(g) / np.array([1.0, 2.0]))
+
+
+def test_the_ratio_is_defined_at_the_noise_floor():
+    """Fails without the noise term: a zero decrease against zero is 0 / 0."""
+    eps = 1e-9
+    assert float(noise_ratio(0.0, 0.0, eps)) == 1.0
+    assert float(noise_ratio(-1e-12, 1e-12, eps)) == pytest.approx(
+        1.0, abs=1e-2
+    )  # tol: statistical, a step at the noise floor is neither accepted nor refused
+
+
+def test_no_refresh_with_held_noise_is_unverified(scene):
+    """Fails if a held covariance that never refreshed is reported as settled."""
+    run_held = run(
+        toy_fit(scene), Newton(affine=tuple(C_NAMES), max_refresh=0), jax.random.key(0)
+    )
+    cert = run_held.info.certificate
+    assert cert.refresh_count == 0 and cert.refresh_change == np.inf
+    assert cert.verdict == "unverified"
+
+
+def test_a_term_that_cannot_refresh_is_unverified():
+    """Fails if a no-op ``refreshed`` reads as a settled covariance."""
+
+    class Frozen(eqx.Module):
+        values: jax.Array
+
+        def refreshed(self, model):
+            return self
+
+        def held_noise(self):
+            return (self.values,)
+
+    _, change = newton_mod._refresh(Frozen(jnp.ones(3)), None)
+    assert change == np.inf
+
+
+def test_a_faint_pixel_change_is_seen_by_the_refresh():
+    """Fails if the change is measured against the largest element of the array."""
+
+    class Held(eqx.Module):
+        values: jax.Array
+
+        def refreshed(self, model):
+            return Held(self.values.at[1].mul(1.0 + 1e-6))
+
+        def held_noise(self):
+            return (self.values,)
+
+    held = Held(jnp.array([1.0e6, 1.0e-6]))
+    _, change = newton_mod._refresh(held, None)
+    assert change == pytest.approx(1e-6, rel=1e-3)  # tol: statistical, float64 ratio
+
+
 @pytest.mark.parametrize(
     ("patch", "case", "expected"),
     [
@@ -466,7 +563,9 @@ def test_elimination_and_flux_directions_are_reported(scene, result, record_prop
     first = float(jnp.linalg.norm(grad(ridge, start, cov)))
     for _ in range(200):
         g, h = grad(ridge, z, cov), hess(ridge, z, cov)
-        if float(jnp.linalg.norm(g)) <= 1e-8 * first:
+        if (
+            float(jnp.linalg.norm(g)) <= 1e-8 * first
+        ):  # tol: algorithm, joint Newton stop
             break
         step = jnp.linalg.solve(h + damping * jnp.diag(jnp.diag(h)), -g)
         better = value_of(ridge, z + step, cov) < value_of(ridge, z, cov)
