@@ -22,20 +22,58 @@ The stage passes its fixed-base product as the extra argument
 ``curvature_product``. A direct caller may supply a differentiable Fisher root
 and prior instead, through ``root_fn`` and ``prior_fn``.
 The per-step statistics land in ``StageTrace.metrics``.
+
+The :class:`Newton` backend at the end of the module is the engine of the
+variable-projection fit: a trust-region Newton step on the reduced objective, a held
+covariance refreshed between outer iterations, and a :class:`Certificate` that says
+whether the stop can be trusted.
 """
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import NamedTuple
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 import optax
+from hwoutils.model_paths import assign, resolve
+from hwoutils.precision import require_float64
 from jax.flatten_util import ravel_pytree
+from scipy.linalg import eigvalsh_tridiagonal
 
 from photomancy.infer._curvature import check_curvature
+from photomancy.infer._programs import (
+    NewtonSpec,
+    ProbeOut,
+    StepKey,
+    inner_solution,
+    newton_step,
+    probe,
+    term_of,
+)
+from photomancy.infer.affine import (
+    AffineLeaves,
+    RankDeficientError,
+    Triangle,
+    rank_report,
+)
+from photomancy.infer.backends.base import AbstractBackend, BackendDraws
+from photomancy.infer.fit import AbstractBlock
+from photomancy.infer.widths import CG_RTOL, MAX_DECREMENT
 
-__all__ = ["NewtonState", "SolverCapability", "newton_cg"]
+__all__ = [
+    "Certificate",
+    "Newton",
+    "NewtonInfo",
+    "NewtonSpec",
+    "NewtonState",
+    "SolverCapability",
+    "UnconvergedNewtonError",
+    "judge",
+    "newton_cg",
+]
 
 
 class SolverCapability(eqx.Module):
@@ -540,3 +578,524 @@ def newton_cg(
         curvature=curvature, takes_product=True, stat_names=STAT_NAMES, stats=_stats
     )
     return optax.GradientTransformationExtraArgs(init, update)
+
+
+# ----- the Newton backend of the variable-projection engine --------------------------
+
+GRAD_GATE = 1e-3  # tol: algorithm, scaled gradient norm (a decrement near 5e-7 nat)
+INNER_TOL = 1e-9  # tol: algorithm, normalized stationarity of the inner solve
+RITZ_TOL = 1e-6  # tol: algorithm, relative change of the smallest Ritz value
+RITZ_WINDOW = 3  # tol: algorithm, Lanczos steps over which the Ritz value must hold
+SINGULAR_TOL = 1e-8  # tol: algorithm, dimensionless scaled eigenvalue and data diagonal
+NEGATIVE_TOL = 1e-8  # tol: algorithm, dimensionless scaled eigenvalue
+RIDGE_COND = 1e6  # tol: algorithm, scaled condition number flagged as a ridge
+REFRESH_TOL = 1e-9  # tol: algorithm, relative change of the held covariance
+EXACT_GATE = MAX_DECREMENT  # tol: statistical, exact minus linear-range nats
+
+_RELATIVE_FLOOR = 1e-12  # tol: algorithm, floor of a Ritz value in a relative change
+_COLLAPSED = 1e-12  # tol: algorithm, a trust radius below this is collapsed
+_TINY = float(np.finfo(float).tiny)  # smallest normal float, a divisor guard
+
+VERDICTS = ("converged", "unverified", "failed")
+
+
+class UnconvergedNewtonError(RuntimeError):
+    """A Newton run required to converge ended with another verdict.
+
+    Attributes:
+        certificate: The :class:`Certificate` of the stop.
+    """
+
+    def __init__(self, message, certificate):
+        """Store the certificate beside the message."""
+        super().__init__(message)
+        self.certificate = certificate
+
+
+@dataclass(frozen=True)
+class Certificate:
+    """The record that decides whether a stop is trusted.
+
+    Every field is a number or a name read at the stop. The scaled quantities use the
+    Jacobi scale ``1 / sqrt(diag S)``, so ``lambda_min`` is dimensionless with a unit
+    diagonal.
+
+    Attributes:
+        inner_residual: Per affine leaf, ``|psi_j^T r| / (|psi_j| |zeta|)`` of the
+            stacked inner problem (prior rows included) at ``c*``.
+        rank: Rank of the equilibrated triangle of the inner problem.
+        cond: Its condition number.
+        null_combinations: The dropped directions of the affine leaves, by name.
+        grad_norm: Scaled gradient norm at the stop.
+        decrement_lower: ``(1/2) g^T x_m``, the conjugate-gradient lower bound of
+            ``(1/2) g^T S^-1 g`` (nats).
+        decrement_estimate: ``decrement_lower + |r_m|^2 / (2 lambda_min)`` with the
+            smallest Ritz value, which never lies below the true one, so this is an
+            estimate and not a bound.
+        decrement_upper: The same with a lower bound of the spectrum: rigorous where
+            every nonlinear leaf has a proper prior, else ``None``.
+        lambda_min: Smallest Ritz value of the scaled ``S``.
+        lambda_max: Largest Ritz value.
+        ritz_settled: Whether the smallest Ritz value held over the last Lanczos steps
+            (or the Krylov space was exhausted).
+        cg_residual: Relative residual of the conjugate-gradient solve.
+        cg_settled: Whether that residual reached its tolerance.
+        negative_curvature: Whether a direction of non-positive curvature was met.
+        singular_leaves: Nonlinear leaves with no data curvature, by name (a leaf at
+            zero amplitude), or a singular Ritz direction.
+        ridge: Whether the scaled condition number is above ``RIDGE_COND``; the
+            verdict stays ``converged`` and the widths of the ridge are large.
+        refresh_count: Refreshes of the held covariance.
+        refresh_change: Relative change of its leaves at the last refresh.
+        refresh_settled: Whether that change is within the refresh tolerance.
+        exact_gap: Exact log density minus the linear-range value at the stop.
+        reasons: Why the verdict is not ``converged``, one phrase each.
+        verdict: ``"converged"``, ``"unverified"`` or ``"failed"``.
+    """
+
+    inner_residual: tuple[float, ...]
+    rank: int
+    cond: float
+    null_combinations: tuple[tuple[tuple[str, float], ...], ...]
+    grad_norm: float
+    decrement_lower: float
+    decrement_estimate: float
+    decrement_upper: float | None
+    lambda_min: float
+    lambda_max: float
+    ritz_settled: bool
+    cg_residual: float
+    cg_settled: bool
+    negative_curvature: bool
+    singular_leaves: tuple[str, ...]
+    ridge: bool
+    refresh_count: int
+    refresh_change: float
+    refresh_settled: bool
+    exact_gap: float
+    reasons: tuple[str, ...]
+    verdict: str
+
+    def __post_init__(self):
+        """Refuse a verdict outside the three names."""
+        if self.verdict not in VERDICTS:
+            raise ValueError(f"verdict must be one of {VERDICTS}, got {self.verdict!r}")
+
+    @property
+    def converged(self) -> bool:
+        """Whether the verdict is ``"converged"``."""
+        return self.verdict == "converged"
+
+
+def _cg_settled(relative, negative, rtol=CG_RTOL):
+    """Whether the conjugate-gradient residual reached its tolerance."""
+    return bool(relative <= rtol) and not negative
+
+
+def _ritz_settled(ritz, size, steps, n):
+    """Whether the smallest Ritz value has stopped moving between Lanczos steps.
+
+    Args:
+        ritz: Smallest Ritz value after each Lanczos step.
+        size: Live Lanczos steps.
+        steps: Lanczos steps requested.
+        n: Dimension of the operator.
+    """
+    if size >= n or size < steps:
+        return True  # the Krylov space is exhausted: the Ritz values are exact
+    if size <= RITZ_WINDOW:
+        return False
+    now, before = ritz[size - 1], ritz[size - 1 - RITZ_WINDOW]
+    return bool(abs(now - before) <= RITZ_TOL * max(abs(now), _RELATIVE_FLOOR))
+
+
+def _singular_leaves(names, data_diag, lanczos_vector, lambda_min):
+    """Names of the nonlinear leaves the data cannot identify.
+
+    A leaf whose data curvature is zero relative to the largest is unidentified (a
+    planet position at zero flux): its row of ``S`` holds the prior only. A singular
+    Ritz direction names the leaves that carry it.
+    """
+    out = []
+    top = float(np.max(data_diag)) if data_diag.size else 0.0
+    for i, name in enumerate(names):
+        if data_diag[i] <= SINGULAR_TOL * max(top, _TINY):
+            out.append(name)
+    if lambda_min <= SINGULAR_TOL and lanczos_vector is not None:
+        weight = np.abs(lanczos_vector)
+        out.extend(
+            names[i]
+            for i in np.flatnonzero(weight >= 0.5 * weight.max())
+            if names[i] not in out
+        )
+    return tuple(out)
+
+
+def _ritz_history(alpha, beta, size):
+    """Smallest Ritz value after each of the first ``size`` Lanczos steps."""
+    history = np.empty(size)
+    for m in range(1, size + 1):
+        if m == 1:
+            history[0] = alpha[0]
+        else:
+            history[m - 1] = eigvalsh_tridiagonal(
+                alpha[:m], beta[: m - 1], select="i", select_range=(0, 0)
+            )[0]
+    return history
+
+
+def judge(
+    out: ProbeOut,
+    *,
+    theta_paths,
+    affine_paths,
+    refresh_count=0,
+    refresh_change=0.0,
+    refresh_tol=REFRESH_TOL,
+    exact_gap=0.0,
+    on_rank_loss="refuse",
+    grad_gate=GRAD_GATE,
+) -> Certificate:
+    """Turn the quantities read at a stop into a :class:`Certificate`.
+
+    The verdict is ``"failed"`` for a stop that is not a minimum (the gradient above
+    its gate, the inner problem not stationary, a direction of negative curvature) and
+    ``"unverified"`` for one that may be: a conjugate-gradient residual or a Ritz value
+    not settled, a leaf the data cannot identify, a held covariance still changing, an
+    exact gap over its gate, a rigorous bound over ``MAX_DECREMENT``, a rank loss the
+    caller asked to be reported. Only a stop with none of these is ``"converged"``.
+
+    Args:
+        out: The probe at the stop (numbers read back to the host).
+        theta_paths: Nonlinear leaf names, in vector order.
+        affine_paths: Affine leaf names, in column order.
+        refresh_count: Refreshes of the held covariance so far.
+        refresh_change: Relative change at the last one.
+        refresh_tol: Change under which the covariance counts as at its fixed point.
+        exact_gap: Exact minus linear-range log density at the stop.
+        on_rank_loss: ``"refuse"`` raises on a rank loss; ``"report"`` records it.
+        grad_gate: Scaled gradient norm under which the stop is stationary.
+
+    Returns:
+        The :class:`Certificate`.
+
+    Raises:
+        RankDeficientError: A rank loss with ``on_rank_loss="refuse"``.
+    """
+    host = ProbeOut(*(np.asarray(a) for a in out))
+    names = tuple(theta_paths)
+    n = len(names)
+    report = rank_report(Triangle(host.tri_r, host.tri_q, host.tri_rho), affine_paths)
+    if report.rank < len(affine_paths) and on_rank_loss == "refuse":
+        raise RankDeficientError(
+            f"affine leaves lost rank ({report.rank} of {len(affine_paths)}, "
+            f"cond {report.cond:.3g}); null combinations {report.null_combinations}"
+        )
+    size = int(host.size)
+    steps = host.alpha.size
+    ritz = _ritz_history(host.alpha, host.beta, size)
+    lam_min = float(ritz[size - 1])
+    top = float(
+        eigvalsh_tridiagonal(host.alpha[:size], host.beta[: size - 1])[-1]
+        if size > 1
+        else host.alpha[0]
+    )
+    g_scaled = host.scale * host.gradient
+    lower = 0.5 * float(g_scaled @ host.x)
+    cg_abs = float(host.cg_absolute)
+    negative = bool(host.cg_negative) or lam_min < -NEGATIVE_TOL
+    positive = host.prior_curv > 0
+    floor = float(np.min(host.prior_curv * host.scale**2)) if np.all(positive) else None
+    estimate = lower + (cg_abs**2 / (2.0 * lam_min) if lam_min > 0 else np.inf)
+    upper = None if floor is None else lower + cg_abs**2 / (2.0 * floor)
+    cg_ok = _cg_settled(float(host.cg_relative), bool(host.cg_negative))
+    ritz_ok = _ritz_settled(ritz, size, steps, n)
+    vector = None
+    if lam_min <= SINGULAR_TOL and size:
+        t = np.diag(host.alpha[:size]) + np.diag(host.beta[: size - 1], 1)
+        t = t + np.diag(host.beta[: size - 1], -1)
+        _, vectors = np.linalg.eigh(t)
+        vector = host.basis[:size].T @ vectors[:, 0]
+    singular = _singular_leaves(names, host.data_diag, vector, lam_min)
+    settled = refresh_change <= refresh_tol
+    failed, unverified = [], []
+    if not np.isfinite(host.value) or not np.isfinite(host.grad_norm):
+        failed.append("the objective or its gradient is not finite")
+    if float(host.grad_norm) > grad_gate:
+        failed.append(
+            f"scaled gradient norm {float(host.grad_norm):.3g} over {grad_gate}"
+        )
+    if float(np.max(host.inner_residual)) > INNER_TOL:
+        failed.append("the inner problem is not stationary at c*")
+    if negative:
+        failed.append("a direction of non-positive curvature")
+    if report.rank < len(affine_paths):
+        unverified.append(f"rank loss {report.rank} of {len(affine_paths)} reported")
+    if not cg_ok:
+        unverified.append("conjugate-gradient residual not settled (lower bound only)")
+    if not ritz_ok:
+        unverified.append("smallest Ritz value not settled")
+    if singular:
+        unverified.append(f"unidentified leaves {list(singular)}")
+    if not settled:
+        unverified.append(
+            f"held covariance still changing ({refresh_change:.3g} > {refresh_tol:.3g})"
+        )
+    if abs(exact_gap) > EXACT_GATE:
+        unverified.append(f"exact gap {exact_gap:.3g} nat over its gate")
+    if upper is not None and upper > MAX_DECREMENT:
+        unverified.append("rigorous decrement bound over MAX_DECREMENT")
+    if np.isfinite(estimate) and estimate > MAX_DECREMENT:
+        unverified.append("decrement estimate over MAX_DECREMENT")
+    verdict = "failed" if failed else "unverified" if unverified else "converged"
+    return Certificate(
+        inner_residual=tuple(float(v) for v in host.inner_residual),
+        rank=int(report.rank),
+        cond=float(report.cond),
+        null_combinations=tuple(tuple(d.items()) for d in report.null_combinations),
+        grad_norm=float(host.grad_norm),
+        decrement_lower=lower,
+        decrement_estimate=float(estimate),
+        decrement_upper=None if upper is None else float(upper),
+        lambda_min=lam_min,
+        lambda_max=top,
+        ritz_settled=ritz_ok,
+        cg_residual=float(host.cg_relative),
+        cg_settled=cg_ok,
+        negative_curvature=negative,
+        singular_leaves=singular,
+        ridge=bool(top / max(lam_min, _TINY) > RIDGE_COND),
+        refresh_count=int(refresh_count),
+        refresh_change=float(refresh_change),
+        refresh_settled=bool(settled),
+        exact_gap=float(exact_gap),
+        reasons=tuple(failed + unverified),
+        verdict=verdict,
+    )
+
+
+def _refresh(term, model):
+    """Return the term with its covariance refreshed at ``model`` and the change.
+
+    The change is the largest relative difference of the arrays in
+    :meth:`~photomancy.infer.affine.AbstractAffineTerm.held_noise`.
+    """
+    new = term.refreshed(model)
+    change = 0.0
+    for old, now in zip(term.held_noise(), new.held_noise(), strict=True):
+        old, now = np.asarray(old, np.float64), np.asarray(now, np.float64)
+        scale = max(float(np.max(np.abs(old))), _TINY)
+        change = max(change, float(np.max(np.abs(now - old))) / scale)
+    return new, change
+
+
+class NewtonInfo(eqx.Module):
+    """The record of a :class:`Newton` run.
+
+    Attributes:
+        certificate: The :class:`Certificate` of the stop.
+        held_fit: The fit with the covariance held at the stop. Widths, scores and any
+            ratio taken at this stop use it, so every number shares one covariance.
+        theta_paths: Nonlinear leaves, in vector order.
+        affine_paths: Eliminated leaves, in column order.
+        c: The inner minimizer at the stop.
+        objective: Reduced objective plus the prior of the nonlinear leaves at the
+            stop (the negative log density without the constants of the laws and
+            the likelihood).
+        steps: Per step, arrays ``value``, ``grad_norm``, ``rho``, ``radius``,
+            ``n_cg``, ``n_try`` and ``accepted``.
+        round_steps: Newton steps of each outer iteration (one per held covariance).
+        refresh_changes: Relative change of the held covariance at each refresh.
+    """
+
+    certificate: Certificate = eqx.field(static=True)
+    held_fit: object
+    theta_paths: tuple[str, ...] = eqx.field(static=True)
+    affine_paths: tuple[str, ...] = eqx.field(static=True)
+    c: jax.Array
+    objective: jax.Array
+    steps: dict
+    round_steps: tuple[int, ...] = eqx.field(static=True)
+    refresh_changes: tuple[float, ...] = eqx.field(static=True)
+
+    @property
+    def n_steps(self) -> int:
+        """Newton steps over all outer iterations."""
+        return int(sum(self.round_steps))
+
+    @property
+    def converged(self) -> bool:
+        """Whether the certificate says ``converged``."""
+        return self.certificate.converged
+
+
+_STEP_FIELDS = ("value", "grad_norm", "rho", "radius", "n_cg", "n_try", "accepted")
+
+
+class Newton(AbstractBackend):
+    """Trust-region Newton on the variable-projection reduced objective.
+
+    The affine leaves ``affine`` are eliminated at every iterate by the QR solve of
+    :mod:`photomancy.infer.affine`; the rest of the free leaves (scalars) are the
+    nonlinear ``theta``. One step is a single compiled program (keyed on the leaf
+    names and ``spec`` alone): the gradient without a derivative through the solve,
+    Steihaug conjugate gradients on the Fisher Schur complement ``S`` with a Jacobi
+    preconditioner, trial points scored by the reduced objective and a noise-aware
+    ratio, all in a ``lax.while_loop``; the host only reads one record per step.
+
+    The covariance is held within an outer iteration. After a held-covariance solve
+    stops, ``term.refreshed`` refreshes the variance, the clipped-pixel mask and the
+    scaled basis at the optimum; the solve repeats until the relative change of those
+    arrays is at most ``refresh_tol`` (the held covariance is then at its fixed point)
+    or ``max_refresh`` refreshes were done. The refreshed term enters the step program
+    as an argument, so a refresh compiles nothing. The result is one draw at the
+    stop, with a :class:`Certificate` in ``info.certificate``; ``require_converged``
+    turns any other verdict into :class:`UnconvergedNewtonError`.
+
+    The fit holds exactly one term, an
+    :class:`~photomancy.infer.affine.AbstractAffineTerm` with a ``likelihood`` field
+    that has ``fisher_root``; every free leaf is a scalar. Steps are in the stored
+    (natural) coordinates and need an iterate inside the support of every law.
+
+    Attributes:
+        affine: Paths of the eliminated leaves: free scalars with ``Normal`` laws.
+        spec: The numerical settings of the compiled programs.
+        init: Optional starting values by path, replacing those of ``fit.model``.
+        max_steps: Most Newton steps per outer iteration.
+        max_refresh: Most refreshes of the held covariance.
+        refresh_tol: Relative change of the held covariance at which it has settled.
+        grad_gate: Scaled gradient norm at which an outer iteration stops.
+        on_rank_loss: ``"refuse"`` or ``"report"``; see :func:`judge`.
+        require_converged: Whether any verdict but ``"converged"`` raises.
+    """
+
+    affine: tuple[str, ...] = eqx.field(static=True, default=())
+    spec: NewtonSpec = eqx.field(static=True, default=NewtonSpec())
+    init: dict | None = None
+    max_steps: int = eqx.field(static=True, default=60)
+    max_refresh: int = eqx.field(static=True, default=30)
+    refresh_tol: float = eqx.field(static=True, default=REFRESH_TOL)
+    grad_gate: float = eqx.field(static=True, default=GRAD_GATE)
+    on_rank_loss: str = eqx.field(static=True, default="refuse")
+    require_converged: bool = eqx.field(static=True, default=False)
+
+    def __check_init__(self):
+        """Refuse an empty affine set or an unknown rank policy."""
+        if not self.affine:
+            raise ValueError(
+                "Newton needs the paths of the affine leaves it eliminates"
+            )
+        if self.on_rank_loss not in ("refuse", "report"):
+            raise ValueError("on_rank_loss must be 'refuse' or 'report'")
+
+    def _paths(self, fit):
+        """Return the nonlinear leaf paths of ``fit`` after the checks."""
+        term_of(fit)
+        leaves = AffineLeaves(tuple(self.affine))
+        leaves.prior(fit)  # Normal laws, scalar, free
+        theta = []
+        for path in sorted(fit.free):
+            if isinstance(fit.free[path], AbstractBlock):
+                raise ValueError(f"free entry {path!r} is a block; Newton takes leaves")
+            if path in leaves.paths:
+                continue
+            if jnp.shape(resolve(fit.model, path)) != ():
+                raise ValueError(f"nonlinear leaf {path!r} must be a scalar")
+            theta.append(path)
+        if not theta:
+            raise ValueError("Newton needs at least one nonlinear free leaf")
+        return tuple(theta)
+
+    def _run(self, fit, key, *, batch_size=None):
+        """Solve, refresh and certify; return the stop as a one-draw cloud."""
+        require_float64("Newton")
+        theta_paths = self._paths(fit)
+        leaves = AffineLeaves(tuple(self.affine))
+        if self.init:
+            model = fit.model
+            for path, value in self.init.items():
+                model = assign(
+                    model,
+                    path,
+                    jnp.asarray(value, jnp.result_type(resolve(model, path))),
+                )
+            fit = eqx.tree_at(lambda f: f.model, fit, model)
+        skey = StepKey(theta_paths, leaves.paths, self.spec)
+        theta = jnp.stack([jnp.asarray(resolve(fit.model, p)) for p in theta_paths])
+        radius = jnp.asarray(self.spec.radius0)
+        scale, stale = jnp.ones(theta.size), True
+        records = {name: [] for name in _STEP_FIELDS}
+        round_steps, changes = [], []
+        refreshed = self.max_refresh > 0 and bool(term_of(fit).held_noise())
+        for round_ in range(self.max_refresh + 1):
+            count = 0
+            for _ in range(self.max_steps):
+                out = newton_step(skey, fit, theta, radius, scale, jnp.asarray(stale))
+                theta, radius, scale = out.theta, out.radius, out.scale
+                host = jax.device_get(out)
+                for name in _STEP_FIELDS:
+                    records[name].append(float(getattr(host, name)))
+                count += 1
+                stale = bool(host.accepted)
+                if host.grad_norm <= self.grad_gate:
+                    break
+                if not host.accepted and float(host.radius) < _COLLAPSED:
+                    break
+            round_steps.append(count)
+            if not refreshed or round_ == self.max_refresh:
+                break
+            c, _ = inner_solution(skey, fit, theta)
+            model = leaves.write(_theta_model(fit.model, theta_paths, theta), c)
+            term, change = _refresh(term_of(fit), model)
+            changes.append(change)
+            if change <= self.refresh_tol:
+                break
+            fit = eqx.tree_at(lambda f: f.terms, fit, (term,))
+        out = probe(skey, fit, theta, jnp.asarray(CG_RTOL))
+        c = out.c
+        model = leaves.write(_theta_model(fit.model, theta_paths, theta), c)
+        term = term_of(fit)
+        exact = term.exact_call(model)
+        gap = 0.0 if exact is None else float(exact - term(model))
+        certificate = judge(
+            out,
+            theta_paths=theta_paths,
+            affine_paths=leaves.paths,
+            refresh_count=len(changes),
+            refresh_change=changes[-1] if changes else 0.0,
+            refresh_tol=self.refresh_tol,
+            exact_gap=gap,
+            on_rank_loss=self.on_rank_loss,
+            grad_gate=self.grad_gate,
+        )
+        if self.require_converged and not certificate.converged:
+            raise UnconvergedNewtonError(
+                f"Newton ended {certificate.verdict}: {'; '.join(certificate.reasons)}",
+                certificate,
+            )
+        draws = jax.tree.map(lambda a: jnp.asarray(a)[None], fit.entries_at(model))
+        info = NewtonInfo(
+            certificate=certificate,
+            held_fit=fit,
+            theta_paths=theta_paths,
+            affine_paths=leaves.paths,
+            c=c,
+            objective=out.value,
+            steps={k: jnp.asarray(v) for k, v in records.items()},
+            round_steps=tuple(round_steps),
+            refresh_changes=tuple(changes),
+        )
+        return BackendDraws(
+            samples=draws,
+            log_weights=jnp.zeros(1),
+            log_evidence=jnp.asarray(jnp.nan),
+            log_evidence_se=jnp.asarray(jnp.nan),
+            info=info,
+            kind="monte_carlo",
+        )
+
+
+def _theta_model(model, paths, theta):
+    for path, value in zip(paths, theta, strict=True):
+        model = assign(model, path, value)
+    return model

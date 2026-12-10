@@ -273,6 +273,38 @@ class AbstractAffineTerm(AbstractTerm):
             Path to a zero-argument callable returning that column.
         """
 
+    def refreshed(self, model) -> "AbstractAffineTerm":
+        """Return the term with its held covariance refreshed at ``model``.
+
+        A noise law that depends on the model (a Poisson term on the expected rate,
+        a clipped-pixel mask, a fractional low-rank basis scaled by the model) is
+        held within an outer iteration and refreshed between them. The refreshed term
+        must keep the structure and dtypes of the arrays it holds, so the compiled
+        programs, which take it as an argument, are reused. The default returns the
+        term unchanged: the covariance does not depend on the model.
+
+        Args:
+            model: The model at the iterate, affine leaves at their inner minimizer.
+
+        Returns:
+            The term holding the refreshed noise.
+        """
+        return self
+
+    def held_noise(self) -> tuple[jax.Array, ...]:
+        """Return the arrays the refresh changes, to measure its relative change.
+
+        The default reads ``sigma``, ``mask`` and ``basis`` of a ``likelihood`` field
+        that has them (the diagonal scale, the clipped-pixel mask and the scaled
+        low-rank basis).
+
+        Returns:
+            The arrays, in a fixed order; empty when the term has no held noise.
+        """
+        like = getattr(self, "likelihood", None)
+        names = ("sigma", "mask", "basis")
+        return tuple(getattr(like, n) for n in names if hasattr(like, n))
+
     def affine(self, model, leaves: AffineLeaves) -> Affine:
         """Return ``Affine(offset, design)`` for the declared leaves.
 
