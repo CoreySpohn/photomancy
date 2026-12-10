@@ -72,9 +72,10 @@ class RankDeficientError(ValueError):
 class AffineLeaves(eqx.Module):
     """The model paths the engine eliminates, as a static record.
 
-    Each path is a scalar free leaf of the ``Fit`` with a signed ``Normal`` law. The
-    record holds no values: leaf values stay in the model, and a column is derived
-    from the term.
+    Each path is a free leaf of the ``Fit`` with a signed ``Normal`` law, a scalar or
+    an array of any shape; every element is one column, in the order of the leaves and
+    row-major within a leaf. The record holds no values: leaf values stay in the model,
+    shapes are read from it, and a column is derived from the term.
 
     Attributes:
         paths: Model paths, in column order.
@@ -90,12 +91,34 @@ class AffineLeaves(eqx.Module):
             raise ValueError(f"duplicate affine paths in {self.paths}")
 
     def __len__(self):
-        """Number of eliminated leaves.
+        """Number of declared leaves (paths), not columns; see :meth:`size`.
 
         Returns:
             The number of paths.
         """
         return len(self.paths)
+
+    def size(self, model) -> int:
+        """Number of columns, one per element of every leaf.
+
+        Args:
+            model: The model holding the leaves.
+
+        Returns:
+            Total element count.
+        """
+        return int(sum(_sizes(model, self.paths)))
+
+    def names(self, model) -> tuple[str, ...]:
+        """Column names: the path for a scalar leaf, ``path[i]`` per array element.
+
+        Args:
+            model: The model holding the leaves.
+
+        Returns:
+            One name per column.
+        """
+        return _names(model, self.paths)
 
     def values(self, model) -> jax.Array:
         """Return the leaf values of ``model`` as a vector in column order.
@@ -106,7 +129,7 @@ class AffineLeaves(eqx.Module):
         Returns:
             Vector of shape ``(P,)``.
         """
-        return jnp.stack([jnp.asarray(resolve(model, p)) for p in self.paths])
+        return _read(model, self.paths)
 
     def write(self, model, c):
         """Return ``model`` with the leaves set to the entries of ``c``.
@@ -118,9 +141,7 @@ class AffineLeaves(eqx.Module):
         Returns:
             A copy of ``model`` holding ``c`` in the leaves.
         """
-        for path, value in zip(self.paths, c, strict=True):
-            model = assign(model, path, value)
-        return model
+        return _write(model, self.paths, c)
 
     def prior(self, fit: Fit) -> tuple[jax.Array, jax.Array]:
         """Return the prior mean and precision of the leaves from the ``Fit`` laws.
@@ -133,29 +154,55 @@ class AffineLeaves(eqx.Module):
             scale is flat and has zero precision.
 
         Raises:
-            ValueError: A path is not a free leaf, is not scalar, or has a law other
-                than ``Normal`` (a bounded or positive law would break the signed
-                null and the quadratic).
+            ValueError: A path is not a free leaf or has a law other than ``Normal``
+                (a bounded or positive law would break the signed null and the
+                quadratic).
         """
         return normal_laws(fit, self.paths, "affine")
 
 
+def _shape(model, path):
+    return jnp.shape(resolve(model, path))
+
+
+def _sizes(model, paths):
+    return tuple(int(np.prod(_shape(model, p), dtype=int)) for p in paths)
+
+
+def _entry_of(model, paths):
+    """The path each column belongs to, one per column."""
+    return tuple(
+        p for p, k in zip(paths, _sizes(model, paths), strict=True) for _ in range(k)
+    )
+
+
+def _names(model, paths):
+    """Column names: the path of a scalar leaf, ``path[i]`` per array element."""
+    out = []
+    for path in paths:
+        shape = _shape(model, path)
+        if shape == ():
+            out.append(path)
+        else:
+            out += [f"{path}[{i}]" for i in range(int(np.prod(shape, dtype=int)))]
+    return tuple(out)
+
+
 def normal_laws(fit: Fit, paths: Sequence[str], what: str):
-    """Return the prior mean and precision of scalar free leaves with ``Normal`` laws.
+    """Return the prior mean and precision of free leaves with ``Normal`` laws.
 
     Args:
         fit: The fit whose ``free`` laws carry the priors.
-        paths: Leaf paths.
+        paths: Leaf paths; an array leaf contributes one entry per element.
         what: Word for the leaves in an error message.
 
     Returns:
-        ``(mean, precision)``, each of shape ``(len(paths),)``. A ``Normal`` with
-        infinite scale is flat and has zero precision.
+        ``(mean, precision)``, each of shape ``(P,)``. A ``Normal`` with infinite
+        scale is flat and has zero precision.
 
     Raises:
-        ValueError: A path is not a free leaf, is not scalar, or has a law other
-            than ``Normal`` (a bounded or positive law would break the signed null
-            and the quadratic).
+        ValueError: A path is not a free leaf, or has a law other than ``Normal`` (a
+            bounded or positive law would break the signed null and the quadratic).
     """
     mean, precision = [], []
     for path in paths:
@@ -165,11 +212,12 @@ def normal_laws(fit: Fit, paths: Sequence[str], what: str):
                 f"{what} path {path!r} must be a free leaf with a Normal law "
                 f"(signed, natural units); got {type(law).__name__}"
             )
-        if jnp.shape(resolve(fit.model, path)) != ():
-            raise ValueError(f"{what} path {path!r} must be a scalar leaf")
-        mean.append(law.loc)
-        precision.append(1.0 / law.scale**2)
-    return jnp.stack(mean), jnp.stack(precision)
+        shape = _shape(fit.model, path)
+        mean.append(jnp.ravel(jnp.broadcast_to(law.loc, shape)))
+        precision.append(
+            jnp.ravel(jnp.broadcast_to(1.0 / jnp.asarray(law.scale) ** 2, shape))
+        )
+    return jnp.concatenate(mean), jnp.concatenate(precision)
 
 
 @eqx.filter_jit
@@ -183,51 +231,61 @@ def _law_curvature(law, value):
 
 
 def prior_precision(fit: Fit, paths: Sequence[str], values, what: str):
-    """Return the prior curvature ``-d2 log p / dx2`` of scalar free leaves at a point.
+    """Return the prior curvature ``-d2 log p / dx2`` of free leaves at a point.
 
-    A ``Normal`` has the constant ``1 / scale^2`` (zero for an infinite scale). Any
-    other law gives the Hessian of its own ``log_prob`` at the leaf value, so bounded
-    and positive leaves work; the curvature is then the one at the point and is read
-    again when the point moves.
+    A ``Normal`` has the constant ``1 / scale^2`` (zero for an infinite scale), per
+    element for an array leaf. Any other law of a scalar leaf gives the Hessian of its
+    own ``log_prob`` at the leaf value, so bounded and positive leaves work; the
+    curvature is then the one at the point and is read again when the point moves. An
+    array leaf with another law is refused (a coupled law needs the product form).
 
     Args:
         fit: The fit whose ``free`` laws carry the priors.
         paths: Leaf paths.
-        values: The leaf values, shape ``(len(paths),)``.
+        values: The leaf values as one vector in path order (``_read``).
         what: Word for the leaves in an error message.
 
     Returns:
-        Precision of shape ``(len(paths),)``.
+        Precision of shape ``(P,)``, one entry per element.
 
     Raises:
-        ValueError: A path is not a free leaf or not scalar, or a law has no finite,
-            twice-differentiable density at the value.
+        ValueError: A path is not a free leaf, an array leaf has a non-``Normal`` law,
+            or a law has no finite, twice-differentiable density at the value.
     """
-    out = []
-    for path, value in zip(paths, values, strict=True):
+    out, at = [], 0
+    for path in paths:
         law = fit.free.get(path)
         if law is None:
             raise ValueError(f"{what} path {path!r} is not a free leaf of the fit")
-        if jnp.shape(resolve(fit.model, path)) != ():
-            raise ValueError(f"{what} path {path!r} must be a scalar leaf")
+        shape = _shape(fit.model, path)
+        size = int(np.prod(shape, dtype=int))
+        value = jnp.asarray(values)[at : at + size].reshape(shape)
+        at += size
         if isinstance(law, Normal):
-            out.append(1.0 / law.scale**2)
+            out.append(
+                jnp.ravel(jnp.broadcast_to(1.0 / jnp.asarray(law.scale) ** 2, shape))
+            )
             continue
+        if shape != ():
+            raise ValueError(
+                f"{what} path {path!r}: an array leaf needs a Normal law here "
+                f"(got {type(law).__name__}); a coupled law needs the product form"
+            )
         try:
-            curvature, finite = _law_curvature(law, jnp.asarray(value))
+            curvature, finite = _law_curvature(law, value)
         except Exception as error:  # a law with no twice-differentiable density
             raise ValueError(
                 f"{what} path {path!r}: {type(law).__name__} has no "
                 f"twice-differentiable log_prob ({error})"
             ) from error
-        if not finite:
+        if not bool(jnp.all(finite)):
             raise ValueError(
                 f"{what} path {path!r}: the {type(law).__name__} density or its "
-                f"curvature is not finite at {float(value):.6g}, outside its support "
+                f"curvature is not finite at {np.asarray(value)}, outside its support "
                 "or at a kink"
             )
         out.append(curvature)
-    return jnp.stack([jnp.asarray(o) for o in out])
+    return jnp.concatenate([jnp.atleast_1d(o) for o in out])
 
 
 class Affine(eqx.Module):
@@ -270,7 +328,9 @@ class AbstractAffineTerm(AbstractTerm):
             model: The model at one draw.
 
         Returns:
-            Path to a zero-argument callable returning that column.
+            Path to a zero-argument callable returning that column: shape ``(m,)`` for
+            a scalar leaf and ``(m, k)``, one column per element in row-major order,
+            for an array leaf of ``k`` elements.
         """
 
     def refreshed(self, model) -> "AbstractAffineTerm":
@@ -319,13 +379,17 @@ class AbstractAffineTerm(AbstractTerm):
             ValueError: ``leaves`` names a path the term builds no column for.
         """
         builders = self.column_builders(model)
+        offset = self.offset(model)
         for path in leaves.paths:
             if path not in builders:
                 raise ValueError(
                     f"{type(self).__name__} builds no affine column for path {path!r}"
                 )
-        design = jnp.stack([builders[p]() for p in leaves.paths], axis=-1)
-        return Affine(self.offset(model), design)
+        design = jnp.concatenate(
+            [jnp.reshape(builders[p](), (offset.shape[0], -1)) for p in leaves.paths],
+            axis=-1,
+        )
+        return Affine(offset, design)
 
 
 def check_affine_contract(term, model, leaves: AffineLeaves, c0, c1) -> jax.Array:
@@ -345,7 +409,7 @@ def check_affine_contract(term, model, leaves: AffineLeaves, c0, c1) -> jax.Arra
         The largest absolute deviation over both points.
     """
     aff = term.affine(model, leaves)
-    zero = term.predict(leaves.write(model, jnp.zeros(len(leaves))))
+    zero = term.predict(leaves.write(model, jnp.zeros(leaves.size(model))))
     worst = jnp.max(jnp.abs(zero - aff.offset))
     for c in (c0, c1):
         got = term.predict(leaves.write(model, c))
@@ -612,22 +676,28 @@ def reduced_value_and_grad(
     mean, precision = leaves.prior(fit)
     objective = _reduced_objective(term, likelihood, leaves, mean, precision, chunk)
     (value, (c, tri)), grad = eqx.filter_value_and_grad(objective, has_aux=True)(model)
-    report = rank_report(tri, leaves.paths, rcond)
-    if report.rank < len(leaves) and on_rank_loss == "refuse":
+    report = rank_report(tri, leaves.names(model), rcond)
+    if report.rank < leaves.size(model) and on_rank_loss == "refuse":
         raise RankDeficientError(
-            f"affine leaves lost rank ({report.rank} of {len(leaves)}, "
+            f"affine leaves lost rank ({report.rank} of {leaves.size(model)}, "
             f"cond {report.cond:.3g}); null combinations {report.null_combinations}"
         )
     return Reduced(value, grad, leaves.write(model, c), c, tri, report)
 
 
 def _read(model, paths):
-    return jnp.stack([jnp.asarray(resolve(model, p)) for p in paths])
+    """The leaves at ``paths`` as one flat vector, row-major within a leaf."""
+    return jnp.concatenate([jnp.ravel(jnp.asarray(resolve(model, p))) for p in paths])
 
 
 def _write(model, paths, values):
-    for path, value in zip(paths, values, strict=True):
-        model = assign(model, path, value)
+    """``model`` with the flat vector ``values`` written into the leaves."""
+    at = 0
+    for path in paths:
+        shape = _shape(model, path)
+        size = int(np.prod(shape, dtype=int))
+        model = assign(model, path, values[at : at + size].reshape(shape))
+        at += size
     return model
 
 
@@ -700,22 +770,26 @@ class AffineSystem:
         self.curvature = curvature
         self.theta_paths = theta_paths
         self.c_paths = leaves.paths
-        self.paths = theta_paths + leaves.paths
+        self.theta_names = _names(model, theta_paths)
+        self._theta_entry = _entry_of(model, theta_paths)
+        self._c_entry = _entry_of(model, leaves.paths)
+        self.c_names = leaves.names(model)
+        self.paths = self.theta_names + self.c_names
         mean, self.c_precision = leaves.prior(fit)
         self.theta_precision = prior_precision(
             fit, theta_paths, _read(model, theta_paths), "nonlinear"
         )
         phi, z = _system(term, likelihood, leaves, model)
         self.c, self.triangle = _inner_minimizer(phi, z, mean, self.c_precision, chunk)
-        self.rank = rank_report(self.triangle, leaves.paths, rcond)
-        if self.rank.rank < len(leaves):
+        self.rank = rank_report(self.triangle, self.c_names, rcond)
+        if self.rank.rank < leaves.size(model):
             raise RankDeficientError(
-                f"affine leaves lost rank ({self.rank.rank} of {len(leaves)}, "
+                f"affine leaves lost rank ({self.rank.rank} of {leaves.size(model)}, "
                 f"cond {self.rank.cond:.3g}); null combinations "
                 f"{self.rank.null_combinations}"
             )
         self.phi = phi
-        self.n, self.p = len(theta_paths), len(leaves)
+        self.n, self.p = len(self.theta_names), len(self.c_names)
         self.theta = _read(model, theta_paths)
         self.normal = self.triangle.r.T @ self.triangle.r
         self._free_cache = {}
@@ -765,11 +839,27 @@ class AffineSystem:
         Raises:
             ValueError: A path is in neither set.
         """
-        unknown = set(fixed) - set(self.paths)
+        fixed = set(fixed)
+        names = set(self.paths) | set(self.theta_paths) | set(self.c_paths)
+        unknown = fixed - names
         if unknown:
             raise ValueError(f"cannot fix unknown paths {sorted(unknown)}")
-        mt = jnp.array([0.0 if p in fixed else 1.0 for p in self.theta_paths])
-        mc = jnp.array([0.0 if p in fixed else 1.0 for p in self.c_paths])
+
+        def held(name, entry):
+            return name in fixed or entry in fixed
+
+        mt = jnp.array(
+            [
+                0.0 if held(n, e) else 1.0
+                for n, e in zip(self.theta_names, self._theta_entry, strict=True)
+            ]
+        )
+        mc = jnp.array(
+            [
+                0.0 if held(n, e) else 1.0
+                for n, e in zip(self.c_names, self._c_entry, strict=True)
+            ]
+        )
         return mt, mc
 
     def htt(self, v):
