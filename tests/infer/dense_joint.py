@@ -15,6 +15,11 @@ from toy_scene import TRUTH_THETA, ToyScene
 N_THETA = len(TRUTH_THETA)
 
 
+def n_theta(scene):
+    """Number of nonlinear leaves of a scene (the class scene carries its own)."""
+    return getattr(scene, "n_theta", N_THETA)
+
+
 def covariance(scene: ToyScene, variance):
     """Dense ``C = diag(variance) + B B^T``."""
     return jnp.diag(variance) + scene.pattern @ scene.pattern.T
@@ -25,7 +30,11 @@ def objective(scene, theta, c, cov):
     resid = scene.data - scene.design(theta) @ c
     chol = jnp.linalg.cholesky(cov)
     white = jax.scipy.linalg.solve_triangular(chol, resid, lower=True)
-    return 0.5 * white @ white + 0.5 * c @ (scene.prior_precision * c)
+    prior = 0.5 * c @ (scene.prior_precision * c)
+    prior_theta = getattr(scene, "theta_precision", None)
+    if prior_theta is not None:
+        prior = prior + 0.5 * theta @ (prior_theta * theta)
+    return 0.5 * white @ white + prior
 
 
 def normal_blocks(scene, theta, cov):
@@ -93,7 +102,8 @@ def reduced_grad_fd(scene, theta, cov, step=1e-5):
 
 def joint_value(scene, x, cov):
     """``F`` on the joint vector ``x = [theta, c]``."""
-    return objective(scene, x[:N_THETA], x[N_THETA:], cov)
+    k = n_theta(scene)
+    return objective(scene, x[:k], x[k:], cov)
 
 
 _GRAD = jax.jit(jax.grad(joint_value, argnums=1), static_argnums=0)
@@ -171,3 +181,99 @@ def equilibrated_cond(scene, theta, cov):
     stack = np.vstack([white_phi, prior[scene.prior_precision > 0]])
     s = np.linalg.svd(stack / np.linalg.norm(stack, axis=0), compute_uv=False)
     return float(s[0] / s[-1])
+
+
+# ----- class quantities of the class scene -------------------------------------------
+
+
+def joint_jacobian(scene, x, cov):
+    """Whitened Jacobian ``L^-1 d(Phi c)/dx`` over the joint vector ``[theta, c]``."""
+    k = n_theta(scene)
+    jac = jax.jacfwd(lambda z: scene.design(z[:k]) @ z[k:])(jnp.asarray(x))
+    return jnp.linalg.solve(jnp.linalg.cholesky(cov), jac)
+
+
+def joint_prior_precision(scene):
+    """Diagonal of ``P``: the prior precision of ``[theta, c]``."""
+    return np.concatenate([np.asarray(scene.theta_precision), scene.prior_precision])
+
+
+def joint_fisher(scene, x, cov):
+    """``G = J^T C^-1 J`` on the joint vector."""
+    jac = joint_jacobian(scene, x, cov)
+    return jac.T @ jac
+
+
+def whitened_modes(scene, x, cov):
+    """Generalized problem ``G u = mu P u`` with ``u^T P u = 1``, ascending ``mu``.
+
+    Returns:
+        ``(mu, u)``; ``prior_share = 1 / (1 + mu)``.
+    """
+    root = 1.0 / np.sqrt(joint_prior_precision(scene))
+    g = np.asarray(joint_fisher(scene, x, cov))
+    mu, w = np.linalg.eigh(root[:, None] * g * root[None, :])
+    return mu, root[:, None] * w
+
+
+def block_modes(scene, x, cov, directions):
+    """Generalized eigenvalues of a named block in the ``P`` metric.
+
+    Args:
+        scene: The class scene.
+        x: Joint state.
+        cov: Held covariance.
+        directions: Matrix ``(n+P, k)`` whose columns span the block.
+
+    Returns:
+        ``(mu, u)`` ascending, ``u`` in block coordinates with ``u^T (V^T P V) u = 1``.
+    """
+    v = np.asarray(directions)
+    g = v.T @ np.asarray(joint_fisher(scene, x, cov)) @ v
+    p = v.T @ (joint_prior_precision(scene)[:, None] * v)
+    chol = np.linalg.cholesky(p)
+    inv = np.linalg.inv(chol)
+    mu, w = np.linalg.eigh(inv @ g @ inv.T)
+    return mu, inv.T @ w
+
+
+def curvature(scene, x, cov, kind="fisher"):
+    """Joint ``H``: ``G + P`` (Fisher) or the ``jax.hessian`` (observed)."""
+    if kind == "observed":
+        return jax.hessian(joint_value, argnums=1)(scene, jnp.asarray(x), cov)
+    return joint_fisher(scene, x, cov) + jnp.diag(
+        jnp.asarray(joint_prior_precision(scene))
+    )
+
+
+def planet_adjoint(scene, x, cov, a, groups, kind="fisher"):
+    """Exact planet variance and its prior share by leaf group.
+
+    Args:
+        scene: The class scene.
+        x: Joint state.
+        cov: Held covariance.
+        a: Planet functional on the joint vector, shape ``(n+P,)``.
+        groups: Group name to tuple of joint indices.
+        kind: ``"fisher"`` or ``"observed"``.
+
+    Returns:
+        ``(var, shares, z)`` with ``shares[g] = z^T P_g z / var`` and ``z = H^-1 a``.
+    """
+    h = np.asarray(curvature(scene, x, cov, kind))
+    z = np.linalg.solve(h, np.asarray(a, float))
+    var = float(a @ z)
+    prec = joint_prior_precision(scene)
+    shares = {
+        g: float(np.sum(prec[list(i)] * z[list(i)] ** 2) / var)
+        for g, i in groups.items()
+    }
+    return var, shares, z
+
+
+def planet_sd_fixed(scene, x, cov, a, fixed, kind="fisher"):
+    """Planet sd with the joint indices ``fixed`` held at their values."""
+    h = np.asarray(curvature(scene, x, cov, kind))
+    keep = [i for i in range(h.shape[0]) if i not in set(fixed)]
+    a = np.asarray(a, float)[keep]
+    return float(np.sqrt(a @ np.linalg.solve(h[np.ix_(keep, keep)], a)))

@@ -114,3 +114,92 @@ def make_scene(condition=1.0, prior=0.0, seed=7):
     cov = np.diag(np.asarray(scene.variance(model))) + pattern @ pattern.T
     noise = np.linalg.cholesky(cov) @ rng.normal(size=cov.shape[0])
     return ToyScene(model + noise, pattern, scene.prior_precision, scene.disk_eps)
+
+
+# ----- class scene: one example of each degenerate-direction class ------------------
+#
+# Two 4 by 4 rows: row 0 is the science image (star, planet, screens, background) and
+# row 1 a calibration image that only the ``cal_gain`` leaf touches. Noise is diagonal,
+# so the covariance is ``sigma^2 I`` and the Fisher information is ``J^T J / sigma^2``.
+# Every leaf has a proper zero-mean Gaussian prior, so the prior precision ``P`` is
+# positive definite and the prior-whitened problem ``G u = mu P u`` is well posed.
+#
+# The four classes, by construction:
+#
+# - exact gauge: ``star_point`` and ``screen_tilt`` enter only as their sum, so the
+#   direction ``(+1, -1)`` has ``J v = 0`` at every state (``mu = 0``);
+# - near-sum: ``screen_a`` and ``screen_b`` have columns that differ by ``CLASS_EPS``
+#   times a gradient, with separate priors, so only their sum is measured;
+# - weak physics: ``weak`` has a small column overlapping the planet and a strong
+#   prior, so its curvature is measurable but below its prior (``mu < 1``);
+# - orthogonal to the planet: ``cal_gain`` lives on the calibration row alone, so it
+#   shares no information with any other leaf (``eta = 0`` and no widening).
+
+CLASS_THETA_NAMES = ("psf_width", "planet_radius", "star_point", "screen_tilt")
+CLASS_C_NAMES = ("star", "planet", "bg", "screen_a", "screen_b", "weak", "cal_gain")
+CLASS_TRUTH_THETA = np.array([0.7, 1.4, 0.08, 0.04])
+CLASS_TRUTH_C = np.array([40.0, 60.0, 0.5, 2.0, 2.0, 1.5, 5.0])
+CLASS_THETA_PRECISION = np.array([100.0, 0.01, 1.0, 4.0])
+CLASS_C_PRECISION = np.array([1e-4, 1e-4, 1e-2, 1.0, 4.0, 25.0, 1e-2])
+CLASS_SIGMA = 0.4
+CLASS_EPS = 0.15
+CLASS_GROUPS = {
+    "psf": ("psf_width",),
+    "pointing": ("star_point",),
+    "screens": ("screen_tilt", "screen_a", "screen_b"),
+    "weak": ("weak",),
+    "calibration": ("cal_gain",),
+    "flux": ("star", "planet", "bg"),
+    "position": ("planet_radius",),
+}
+
+
+def _blob(width, x0, y0):
+    """Unit-peak circular Gaussian on the pixel grid."""
+    return jnp.exp(-0.5 * ((_X - x0) ** 2 + (_Y - y0) ** 2) / width**2)
+
+
+@dataclass(frozen=True, eq=False)
+class ClassScene:
+    """Data, held noise and priors of the class scene; see the section comment."""
+
+    data: np.ndarray
+    pattern: np.ndarray
+    prior_precision: np.ndarray
+    theta_precision: np.ndarray
+
+    n_theta = len(CLASS_THETA_NAMES)
+
+    def design(self, theta):
+        """Design matrix ``Phi(theta)`` of shape ``(32, 7)``: ``m = Phi @ c``."""
+        width, radius, point, tilt = theta
+        phi = jnp.zeros((2 * N_PIX, len(CLASS_C_NAMES)))
+        sci = slice(0, N_PIX)
+        screen = _blob(1.3 * width, 1.2, 0.3)
+        phi = phi.at[sci, 0].set(psf(width, point + tilt, 0.0))
+        phi = phi.at[sci, 1].set(psf(width, radius, 0.0))
+        phi = phi.at[sci, 2].set(1.0)
+        phi = phi.at[sci, 3].set(screen)
+        phi = phi.at[sci, 4].set(screen + CLASS_EPS * (_X - _Y) / 3.0)
+        phi = phi.at[sci, 5].set(0.8 * _blob(1.5 * width, 1.4, -0.3))
+        return phi.at[N_PIX:, 6].set(1.0 + 0.3 * _X)
+
+    def variance(self, model):
+        """Constant diagonal variance."""
+        return CLASS_SIGMA**2 * jnp.ones_like(model)
+
+
+def make_class_scene(seed=11):
+    """Build the class scene with noise drawn at the truth."""
+    rng = np.random.default_rng(seed)
+    scene = ClassScene(
+        np.zeros(2 * N_PIX),
+        np.zeros((2 * N_PIX, 1)),
+        CLASS_C_PRECISION.copy(),
+        CLASS_THETA_PRECISION.copy(),
+    )
+    model = np.asarray(scene.design(CLASS_TRUTH_THETA) @ CLASS_TRUTH_C)
+    noise = CLASS_SIGMA * rng.normal(size=model.size)
+    return ClassScene(
+        model + noise, scene.pattern, scene.prior_precision, scene.theta_precision
+    )
