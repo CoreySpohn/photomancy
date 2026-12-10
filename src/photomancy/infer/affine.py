@@ -260,23 +260,43 @@ class Triangle(NamedTuple):
 
     @property
     def c(self) -> jax.Array:
-        """The inner minimizer ``c* = R^-1 q``."""
-        return jax.scipy.linalg.solve_triangular(self.r, self.q)
+        """The inner minimizer ``c*``, by the equilibrated pseudo-inverse of ``R``.
+
+        Columns are scaled to unit norm, singular values below ``1e-10`` of the
+        largest are dropped, and a zero column gets a zero coefficient. A full-rank
+        triangle gives ``R^-1 q``; a rank-deficient one gives the least-norm
+        solution in the equilibrated coordinates, never NaN or infinity.
+        """
+        return _pinv_solve(self.r, self.q, _DEFAULT_RCOND)
 
 
-def tsqr(phi, z, mean, precision, *, chunk: int = 256) -> Triangle:
+_DEFAULT_RCOND = 1e-10
+
+
+def _pinv_solve(r, q, rcond):
+    norm = _column_scale(r)
+    scale = jnp.where(norm > 0, norm, 1.0)
+    u, s, vt = jnp.linalg.svd(r / scale, full_matrices=False)
+    keep = s > rcond * s[0]
+    inv = jnp.where(keep, 1.0 / jnp.where(keep, s, 1.0), 0.0)
+    return jnp.where(norm > 0, (vt.T @ (inv * (u.T @ q))) / scale, 0.0)
+
+
+def tsqr(phi, z, mean, precision, *, chunk: int | None = None) -> Triangle:
     """Solve the stacked least squares by a chunked QR carrying one triangle.
 
     The prior enters as rows ``[sqrt(lambda) | sqrt(lambda) mu]`` of the initial
-    triangle. Data rows are folded in ``chunk`` at a time with ``lax.scan``; a final
-    short chunk is zero padded, and a zero row changes nothing.
+    triangle. Data rows are folded in ``chunk`` at a time with ``lax.scan``. Each
+    step gathers its own rows from ``phi`` and ``z`` and zeroes those past the end,
+    so no padded or concatenated copy of ``phi`` is made; a zero row changes nothing.
 
     Args:
         phi: Whitened design, shape ``(m, P)``.
         z: Whitened residual at ``c = 0``, shape ``(m,)``.
         mean: Prior mean of ``c``, shape ``(P,)``.
         precision: Prior precision of ``c`` (zero is flat), shape ``(P,)``.
-        chunk: Rows per QR.
+        chunk: Rows per QR; default ``max(256, 4 P)``, so each QR is at least four
+            times taller than wide.
 
     Returns:
         The :class:`Triangle`; ``rho**2`` is twice the minimum of
@@ -284,17 +304,19 @@ def tsqr(phi, z, mean, precision, *, chunk: int = 256) -> Triangle:
     """
     require_float64("tsqr", phi, z)
     m, p = phi.shape
+    chunk = max(256, 4 * p) if chunk is None else chunk
     root = jnp.sqrt(precision)
     init = jnp.zeros((p + 1, p + 1)).at[:p, :p].set(jnp.diag(root))
     init = init.at[:p, p].set(root * mean)
-    pad = (-m) % chunk
-    block = jnp.concatenate([phi, z[:, None]], axis=1)
-    block = jnp.pad(block, ((0, pad), (0, 0))).reshape(-1, chunk, p + 1)
 
-    def fold(tri, rows):
+    def fold(tri, k):
+        idx = k * chunk + jnp.arange(chunk)
+        used = (idx < m)[:, None]
+        at = jnp.minimum(idx, m - 1)
+        rows = jnp.where(used, jnp.concatenate([phi[at], z[at][:, None]], 1), 0.0)
         return jnp.linalg.qr(jnp.concatenate([tri, rows]), mode="r"), None
 
-    tri, _ = jax.lax.scan(fold, init, block)
+    tri, _ = jax.lax.scan(fold, init, jnp.arange(-(-m // chunk)))
     return Triangle(tri[:p, :p], tri[:p, p], tri[p, p])
 
 
@@ -303,12 +325,13 @@ class RankReport(NamedTuple):
 
     Attributes:
         singular_values: Of the triangle with unit-norm columns, descending.
-        rank: Number of singular values above ``rcond * singular_values[0]``.
+        rank: Number of singular values above ``rcond * singular_values[0]``;
+            zero-norm columns add no singular value.
         cond: Ratio of largest to smallest singular value.
         rcond: The relative cutoff used.
         null_combinations: One dict per dropped direction, path to coefficient in
             natural units, scaled so the largest magnitude is one.
-        scale: The column norms removed by the equilibration.
+        scale: Column norms of the triangle; the live ones were divided out.
     """
 
     singular_values: jax.Array
@@ -324,14 +347,15 @@ def _column_scale(r):
     return jnp.linalg.norm(r, axis=0)
 
 
-def rank_report(tri: Triangle, paths: Sequence[str], rcond: float = 1e-10):
+def rank_report(tri: Triangle, paths: Sequence[str], rcond: float = _DEFAULT_RCOND):
     """Report the rank of the stacked design on unit-norm columns.
 
     Fluxes, backgrounds and disk weights differ by orders of magnitude in natural
     units, so the cutoff is applied after scaling every column to unit norm. The
     default cutoff is far above float64 round-off of the QR and far below the
     ``1e8`` conditioning the toy exercises. A forward computed in float32 would need
-    a cutoff near ``1e-6``.
+    a cutoff near ``1e-6``. A column of zero norm cannot be scaled: it is reported
+    as its own null combination and left out of the singular values.
 
     Args:
         tri: The solved triangle.
@@ -341,17 +365,23 @@ def rank_report(tri: Triangle, paths: Sequence[str], rcond: float = 1e-10):
     Returns:
         A :class:`RankReport`. Eager only: the rank is a Python integer.
     """
-    scale = _column_scale(tri.r)
-    _, s, vt = jnp.linalg.svd(tri.r / scale, full_matrices=False)
+    norm = _column_scale(tri.r)
+    live = jnp.flatnonzero(norm > 0)
+    nulls = [{paths[j]: 1.0} for j in range(len(paths)) if not norm[j] > 0]
+    scale = norm[live]
+    _, s, vt = jnp.linalg.svd(tri.r[:, live] / scale, full_matrices=False)
     rank = int(jnp.sum(s > rcond * s[0]))
-    nulls = []
     for row in vt[rank:]:
         natural = row / scale
         natural = natural / jnp.max(jnp.abs(natural))
         nulls.append(
-            {p: float(v) for p, v in zip(paths, natural, strict=True) if abs(v) > 1e-3}
+            {
+                paths[j]: float(v)
+                for j, v in zip(live.tolist(), natural, strict=True)
+                if abs(v) > 1e-3
+            }
         )
-    return RankReport(s, rank, float(s[0] / s[-1]), rcond, tuple(nulls), scale)
+    return RankReport(s, rank, float(s[0] / s[-1]), rcond, tuple(nulls), norm)
 
 
 class Reduced(NamedTuple):
@@ -377,53 +407,27 @@ class Reduced(NamedTuple):
 
 
 def _inner_minimizer(phi, z, mean, precision, chunk):
-    """``c*`` held constant for differentiation, and the triangle it came from."""
-    tri = tsqr(phi, z, mean, precision, chunk=chunk)
-    return jax.lax.stop_gradient(tri.c), tri
+    """Solve at stopped inputs: the solve never sees a tangent, so ``c*`` is constant.
+
+    Returns:
+        ``(c, triangle)``, neither differentiable in ``phi`` or ``z``.
+    """
+    tri = tsqr(
+        jax.lax.stop_gradient(phi),
+        jax.lax.stop_gradient(z),
+        mean,
+        precision,
+        chunk=chunk,
+    )
+    return tri.c, tri
 
 
 def _system(term, likelihood, leaves, model):
     return whiten(term.affine(model, leaves), likelihood)
 
 
-def reduced_value_and_grad(
-    term: AbstractAffineTerm,
-    likelihood,
-    leaves: AffineLeaves,
-    mean,
-    precision,
-    model,
-    *,
-    chunk: int = 256,
-    rcond: float = 1e-10,
-    on_rank_loss: str = "refuse",
-) -> Reduced:
-    """Return the reduced value and gradient in the oracle form.
-
-    One forward builds the whitened columns with a tape. ``c*`` comes from the TSQR
-    solve under ``stop_gradient``, the residual is scored at ``c*``, and the reverse
-    pass reuses the tape: ``grad r = d_theta F`` at ``c = c*``. Memory grows with the
-    rows; the row-recompute path is a later addition. Eager only, for the rank check.
-
-    Args:
-        term: The affine term.
-        likelihood: Whitening and data of the term, covariance held.
-        leaves: The eliminated paths.
-        mean: Prior mean of the leaves.
-        precision: Prior precision of the leaves.
-        model: The model at ``theta``; its affine leaves are ignored.
-        chunk: Rows per QR in the solve.
-        rcond: Relative cutoff of the rank report.
-        on_rank_loss: ``"refuse"`` raises :class:`RankDeficientError` naming the null
-            combination; ``"report"`` returns the report and carries on.
-
-    Returns:
-        A :class:`Reduced`.
-
-    Raises:
-        RankDeficientError: Rank loss with ``on_rank_loss="refuse"``.
-    """
-    require_float64("reduced_value_and_grad", model)
+def _reduced_objective(term, likelihood, leaves, mean, precision, chunk):
+    """Return ``m -> (value, (c, triangle))``, the oracle form of the objective."""
 
     def objective(m):
         phi, z = _system(term, likelihood, leaves, m)
@@ -432,6 +436,52 @@ def reduced_value_and_grad(
         value = 0.5 * resid @ resid + 0.5 * (c - mean) @ (precision * (c - mean))
         return value, (c, tri)
 
+    return objective
+
+
+def reduced_value_and_grad(
+    term: AbstractAffineTerm,
+    likelihood,
+    leaves: AffineLeaves,
+    fit: Fit,
+    model,
+    *,
+    chunk: int | None = None,
+    rcond: float = _DEFAULT_RCOND,
+    on_rank_loss: str = "refuse",
+) -> Reduced:
+    """Return the reduced value and gradient in the oracle form.
+
+    One forward builds the whitened columns with a tape. ``c*`` comes from the TSQR
+    solve on stopped inputs, the residual is scored at ``c*``, and the reverse pass
+    reuses the tape: ``grad r = d_theta F`` at ``c = c*``. The prior comes from the
+    fit's laws through ``leaves.prior(fit)``, so there is one source of truth.
+
+    V1 limits: the whitened design ``(m, P)`` is built whole and kept for the
+    reverse pass, so memory grows with the rows (streaming it per chunk needs the
+    term to build columns for a row range, which is a later change of the term API).
+    Eager only, for the rank check.
+
+    Args:
+        term: The affine term.
+        likelihood: Whitening and data of the term, covariance held.
+        leaves: The eliminated paths.
+        fit: The fit whose laws carry the prior of the leaves.
+        model: The model at ``theta``; its affine leaves are ignored.
+        chunk: Rows per QR in the solve; default ``max(256, 4 P)``.
+        rcond: Relative cutoff of the rank report.
+        on_rank_loss: ``"refuse"`` raises :class:`RankDeficientError` naming the null
+            combination; ``"report"`` returns the report and the least-norm ``c``.
+
+    Returns:
+        A :class:`Reduced`.
+
+    Raises:
+        RankDeficientError: Rank loss with ``on_rank_loss="refuse"``.
+    """
+    require_float64("reduced_value_and_grad", model)
+    mean, precision = leaves.prior(fit)
+    objective = _reduced_objective(term, likelihood, leaves, mean, precision, chunk)
     (value, (c, tri)), grad = eqx.filter_value_and_grad(objective, has_aux=True)(model)
     report = rank_report(tri, leaves.paths, rcond)
     if report.rank < len(leaves) and on_rank_loss == "refuse":

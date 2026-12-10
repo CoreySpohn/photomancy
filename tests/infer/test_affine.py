@@ -18,11 +18,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+import toy_scene
 from dense_joint import (
     N_THETA,
     covariance,
+    equilibrated_cond,
     joint_newton,
-    objective,
+    normal_blocks,
     reduced,
     reduced_grad_fd,
     reduced_grad_through_solve,
@@ -40,7 +42,6 @@ from photomancy.infer.affine import (
     RankDeficientError,
     check_affine_contract,
     reduced_value_and_grad,
-    tsqr,
 )
 from photomancy.infer.fit import Fit
 from photomancy.infer.likelihoods import LowRankGaussianLogLikelihood
@@ -94,9 +95,26 @@ class ToyAffineTerm(AbstractAffineTerm):
         raise NotImplementedError
 
     def predict(self, model):
-        """Prediction ``design @ c`` at the model."""
-        c = jnp.stack([getattr(model, n) for n in C_NAMES])
-        return self.scene.design(theta_of(model)) @ c
+        """Prediction written out component by component, apart from the design."""
+        get = {n: getattr(model, n) for n in (*THETA_NAMES, *C_NAMES)}
+        shape = (toy_scene._X + toy_scene._Y) / 3.0
+        rows = []
+        for row, key in enumerate(toy_scene.ROW_KEYS):
+            sci = key == "sci"
+            image = get["star_sci" if sci else "star_ref"] * toy_scene.psf(
+                get["psf_width"], get["star_offset"], 0.0
+            )
+            image = image + get[f"bg_{row}"]
+            if sci:
+                angle = toy_scene.ROLL[row]
+                image = image + get["planet"] * toy_scene.psf(
+                    get["psf_width"],
+                    get["planet_radius"] * np.cos(angle),
+                    get["planet_radius"] * np.sin(angle),
+                )
+                image = image + get["disk"] * (1.0 + self.scene.disk_eps * shape)
+            rows.append(image)
+        return jnp.concatenate(rows)
 
     def offset(self, model):
         """Zero: the toy has no constant part."""
@@ -109,13 +127,27 @@ class ToyAffineTerm(AbstractAffineTerm):
 
 
 class RescaledPlanetTerm(ToyAffineTerm):
-    """Same scene with the planet leaf in other units: its column scaled by 1e-12."""
+    """Same scene with the planet column in other units: scaled by 1e-12.
+
+    Its ``predict`` no longer matches its columns, so it violates the contract; the
+    unit-invariance test of the rank report uses it on purpose.
+    """
 
     def column_builders(self, model):
-        """One column of the scene design per leaf."""
+        """One column of the scene design per leaf, the planet column rescaled."""
         builders = dict(super().column_builders(model))
         planet = builders["planet"]
         builders["planet"] = lambda: 1e-12 * planet()
+        return builders
+
+
+class ZeroPlanetTerm(ToyAffineTerm):
+    """A term whose planet column is identically zero (no planet in the footprint)."""
+
+    def column_builders(self, model):
+        """One column of the scene design per leaf, the planet column zero."""
+        builders = dict(super().column_builders(model))
+        builders["planet"] = lambda: jnp.zeros(self.scene.data.size)
         return builders
 
 
@@ -130,7 +162,7 @@ class ZeroFillTerm(ToyAffineTerm):
         return aff_mod.Affine(self.offset(model), jnp.stack(cols, axis=-1))
 
 
-IMPLEMENTERS = [ToyAffineTerm, RescaledPlanetTerm]
+IMPLEMENTERS = [ToyAffineTerm]
 
 
 def held(scene):
@@ -142,19 +174,21 @@ def held(scene):
     return cov, like
 
 
+def toy_fit(model, prior):
+    """Fit whose laws are the toy's: Uniform on theta, Normal (flat if 0) on c."""
+    free = {n: Uniform(0.1, 3.0) for n in THETA_NAMES}
+    scale = jnp.inf if prior == 0.0 else prior**-0.5
+    free.update({n: Normal(0.0, scale) for n in C_NAMES})
+    return Fit(model, free)
+
+
 def engine(scene, theta, *, prior=0.0, term=None, **kwargs):
     """Run the reduced value and gradient on the toy; return it with the dense cov."""
     cov, like = held(scene)
     term = ToyAffineTerm(scene) if term is None else term
-    p = len(C_NAMES)
+    model = make_model(theta)
     return reduced_value_and_grad(
-        term,
-        like,
-        LEAVES,
-        jnp.zeros(p),
-        jnp.full(p, prior),
-        make_model(theta),
-        **kwargs,
+        term, like, LEAVES, toy_fit(model, prior), model, **kwargs
     ), cov
 
 
@@ -186,21 +220,30 @@ def optimum(scene):
 # ----- declaration and refusal -----------------------------------------------------
 
 
+C_PROBE = (np.asarray(TRUTH_C), -0.7 * np.asarray(TRUTH_C)[::-1])
+
+
 @pytest.mark.parametrize("term_cls", IMPLEMENTERS)
 def test_affine_contract_over_every_implementer(scene, term_cls):
     """Fails if an implementer's prediction is not offset + design @ c.
 
     The numerical probe of the structural declaration, run over every implementer.
+    The toy's ``predict`` is written component by component, apart from its columns,
+    so the probe compares two code paths.
     """
     term = term_cls(scene)
     model = make_model(THETA0)
-    c0, c1 = np.asarray(TRUTH_C), np.asarray(TRUTH_C)[::-1] * -0.7
-    worst = check_affine_contract(term, model, LEAVES, c0, c1)
-    # Probe from the leaves of the toy; the rescaled term differs in the design only.
-    if term_cls is ToyAffineTerm:
-        assert worst <= ulps(200, jnp.max(jnp.abs(term.predict(model))))
-    else:
-        assert worst > 1.0  # the rescaled column breaks the contract and is seen
+    worst = check_affine_contract(term, model, LEAVES, *C_PROBE)
+    full = term.predict(LEAVES.write(model, C_PROBE[0]))
+    assert worst <= ulps(200, jnp.max(jnp.abs(full)))
+
+
+def test_contract_probe_sees_a_column_in_other_units(scene):
+    """Fails if the probe passes a term whose planet column is not its prediction's."""
+    worst = check_affine_contract(
+        RescaledPlanetTerm(scene), make_model(THETA0), LEAVES, *C_PROBE
+    )
+    assert worst > 1.0
 
 
 def refuses_missing_column(term):
@@ -251,38 +294,47 @@ def test_c_star_written_into_model_leaves(base):
 # ----- the solve -------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("chunk", [7, 16, 256])
-def test_tsqr_chunking_does_not_change_the_solution(scene, base, chunk):
+@pytest.fixture(scope="module")
+def base_cond(scene, base):
+    """Equilibrated condition of the toy's stack, from the dense reference."""
+    return equilibrated_cond(scene, THETA0, base[1])
+
+
+@pytest.mark.parametrize("chunk", [7, 16, None])
+def test_tsqr_chunking_does_not_change_the_solution(scene, base, base_cond, chunk):
     """Fails if the chunked QR differs from the dense solve or depends on the chunk."""
-    result, cov = base
+    _, cov = base
     whole = np.asarray(solve_c(scene, THETA0, cov))
     other, _ = engine(scene, THETA0, chunk=chunk)
-    cond = result.rank.cond
     np.testing.assert_allclose(
-        other.c, whole, rtol=0, atol=float(ulps(1e3 * cond, np.max(np.abs(whole))))
+        other.c,
+        whole,
+        rtol=0,
+        atol=float(ulps(1e3 * base_cond, np.max(np.abs(whole)))),
     )
 
 
-def test_reduced_value_and_gradient_equal_dense(scene, base):
+def test_reduced_value_and_gradient_equal_dense(scene, base, base_cond):
     """Fails if value or gradient differ from the dense reduced objective.
 
     Reference: differentiation through the dense normal-equations solve and finite
     differences, so the envelope formula is not compared with itself.
     """
     result, cov = base
-    cond = result.rank.cond
     value = float(reduced(scene, THETA0, cov))
-    assert float(result.value) == pytest.approx(
-        value, rel=0, abs=float(ulps(1e3 * cond, value))
-    )
+    tol_value = float(ulps(1e3 * base_cond, value))
+    assert float(result.value) == pytest.approx(value, rel=0, abs=tol_value)
     assert float(result.triangle.rho**2 / 2) == pytest.approx(
-        value, rel=0, abs=float(ulps(1e3 * cond, value))
+        value, rel=0, abs=tol_value
     )
     through = np.asarray(reduced_grad_through_solve(scene, THETA0, cov))
     scale = np.max(np.abs(through))
     assert scale > 1.0
     np.testing.assert_allclose(
-        grad_theta(result), through, rtol=0, atol=float(ulps(1e3 * cond, scale))
+        grad_theta(result),
+        through,
+        rtol=0,
+        atol=float(ulps(1e3 * base_cond, scale)),
     )
     fd = reduced_grad_fd(scene, THETA0, cov)
     np.testing.assert_allclose(grad_theta(result), fd, rtol=0, atol=1e-7 * scale)
@@ -297,28 +349,37 @@ def test_reduced_gradient_vanishes_at_the_dense_optimum(scene, optimum):
     the gradient there is compared with its size at the displaced start.
     """
     theta_star, c_star = optimum
+    cov, _ = held(scene)
+    cond = equilibrated_cond(scene, theta_star, cov)
     start, _ = engine(scene, THETA0)
     at_opt, _ = engine(scene, theta_star)
     scale = np.max(np.abs(grad_theta(start)))
-    tol = float(ulps(1e3 * at_opt.rank.cond, scale))
-    np.testing.assert_allclose(grad_theta(at_opt), 0.0, rtol=0, atol=tol)
+    np.testing.assert_allclose(
+        grad_theta(at_opt), 0.0, rtol=0, atol=float(ulps(1e3 * cond, scale))
+    )
     np.testing.assert_allclose(
         at_opt.c,
         c_star,
         rtol=0,
-        atol=float(ulps(1e3 * at_opt.rank.cond, np.max(np.abs(c_star)))),
+        atol=float(ulps(1e3 * cond, np.max(np.abs(c_star)))),
     )
     assert np.max(np.abs(grad_theta(at_opt))) < 1e-6 * scale  # not merely under tol
 
 
-def test_mutant_stale_c_star_fails_the_gradient(scene, base):
+def test_mutant_stale_c_star_fails_the_gradient(scene, base, monkeypatch):
     """Fails if the gradient check cannot see c* held from a previous iterate."""
     result, cov = base
     stale = solve_c(scene, TRUTH_THETA, cov)
-    wrong = jax.grad(lambda t: objective(scene, t, stale, cov))(jnp.asarray(THETA0))
+    real = aff_mod._inner_minimizer
+
+    def stale_minimizer(phi, z, mean, precision, chunk):
+        return stale, real(phi, z, mean, precision, chunk)[1]
+
+    monkeypatch.setattr(aff_mod, "_inner_minimizer", stale_minimizer)
+    wrong, _ = engine(scene, THETA0)
     through = np.asarray(reduced_grad_through_solve(scene, THETA0, cov))
     scale = np.max(np.abs(through))
-    assert np.max(np.abs(np.asarray(wrong) - through)) > 1e-3 * scale
+    assert np.max(np.abs(grad_theta(wrong) - through)) > 1e-3 * scale
     assert np.max(np.abs(grad_theta(result) - through)) < 1e-6 * scale
 
 
@@ -342,11 +403,11 @@ def test_mutant_unwhitened_columns_fail_stationarity(scene, optimum, monkeypatch
 # ----- rank report and the collinear case ------------------------------------------
 
 
-def test_rank_report_full_rank_and_equilibrated(base):
-    """Fails if the distinct toy is reported rank deficient."""
+def test_rank_report_full_rank_and_equilibrated(scene, base, base_cond):
+    """Fails if the distinct toy is reported rank deficient or at another condition."""
     report = base[0].rank
     assert report.rank == len(C_NAMES) and not report.null_combinations
-    assert report.cond < 1e4
+    assert report.cond == pytest.approx(base_cond, rel=1e-6)
 
 
 def test_rank_report_flags_exact_collinearity_and_names_it():
@@ -363,19 +424,62 @@ def test_rank_report_flags_exact_collinearity_and_names_it():
     assert abs(null["bg_0"]) == pytest.approx(abs(null["disk"]), rel=1e-6)
 
 
+def test_report_policy_returns_the_least_norm_solution_not_nan():
+    """Fails if rank loss with the report policy gives a non-finite or wrong fit.
+
+    With the disk equal to the sum of two backgrounds the minimum of the objective
+    is still defined; ``c`` must solve the (singular, consistent) normal equations
+    and reach the least-squares residual of the dense pseudo-inverse.
+    """
+    scene = make_scene(condition=np.inf, prior=0.0)
+    result, cov = engine(scene, TRUTH_THETA, on_rank_loss="report")
+    assert np.all(np.isfinite(np.asarray(result.c)))
+    n, rhs = normal_blocks(scene, TRUTH_THETA, cov)
+    c = np.asarray(result.c)
+    assert np.max(np.abs(np.asarray(n) @ c - np.asarray(rhs))) < 1e-8 * np.max(
+        np.abs(np.asarray(rhs))
+    )
+    chol = np.linalg.cholesky(np.asarray(cov))
+    phi = np.linalg.solve(chol, np.asarray(scene.design(TRUTH_THETA)))
+    y = np.linalg.solve(chol, scene.data)
+    best = np.linalg.lstsq(phi, y, rcond=1e-10)[0]
+    want = 0.5 * np.sum((y - phi @ best) ** 2)
+    assert float(result.value) == pytest.approx(want, rel=1e-9)
+
+
+def test_zero_norm_column_is_a_named_null_not_nan():
+    """Fails if a leaf with an all-zero column produces NaN or goes unnamed."""
+    scene = make_scene(condition=1.0, prior=0.0)
+    term = ZeroPlanetTerm(scene)
+    with pytest.raises(RankDeficientError, match="planet"):
+        engine(scene, THETA0, term=term)
+    result, _ = engine(scene, THETA0, term=term, on_rank_loss="report")
+    assert {"planet": 1.0} in result.rank.null_combinations
+    assert np.all(np.isfinite(np.asarray(result.c)))
+    assert float(result.c[C_NAMES.index("planet")]) == 0.0
+    assert np.isfinite(result.rank.cond) and np.isfinite(float(result.value))
+
+
 @pytest.mark.parametrize("condition", [1e2, 1e5, 1e8])
 def test_collinear_knob_sets_the_equilibrated_condition(condition):
-    """Fails if the rank report misses the knob's condition number, or solution drifts.
+    """Fails if the rank report misses the dense condition, or the solution drifts.
 
-    Reference: SVD of the stacked whitened design with the prior rows (dense_joint).
-    The default cutoff sits below ``1e-8``, so the stack reads as full rank and the
-    solution matches the SVD one to ``1e3 * cond`` operations.
+    Reference: SVD of the stacked whitened design (``dense_joint``). The knob sets
+    the stack's condition to within one decade (the column norms of the toy differ
+    by a factor of order ten), so the dense equilibrated condition lies in
+    ``[condition / 10, 10 condition]``, and the report must equal it. The default
+    cutoff sits below ``1e-8``, so the stack reads as full rank and the solution
+    matches the SVD one to ``1e3 * cond`` operations.
     """
     scene = make_scene(condition=condition, prior=0.0)
     result, cov = engine(scene, TRUTH_THETA)
-    assert condition / 30 < result.rank.cond < condition * 1e3
+    dense = equilibrated_cond(scene, TRUTH_THETA, cov)
+    assert condition / 10 < dense < 10 * condition
+    assert result.rank.cond == pytest.approx(
+        dense, rel=1e-3 if condition < 1e8 else 0.5
+    )
     c_svd, _ = svd_solve_c(scene, TRUTH_THETA, cov)
-    tol = float(ulps(1e3 * result.rank.cond, np.max(np.abs(c_svd))))
+    tol = float(ulps(1e3 * dense, np.max(np.abs(c_svd))))
     np.testing.assert_allclose(result.c, c_svd, rtol=0, atol=tol)
 
 
@@ -417,36 +521,73 @@ def test_mutant_wrong_equilibration_fails_the_rank_report(monkeypatch):
         engine(scene, TRUTH_THETA, term=RescaledPlanetTerm(scene))
 
 
-# ----- stop_gradient mutant --------------------------------------------------------
+# ----- the solve never sees a tangent ----------------------------------------------
 
 
-def test_mutant_dropping_stop_gradient_fails_the_collinear_gradient(monkeypatch):
-    """Fails if differentiating through the QR solve passes the held-c* gradient check.
+def _guarded_tsqr(real):
+    """``tsqr`` wrapped in a ``custom_jvp`` whose rule raises on any tangent."""
 
-    The two forms are equal in exact arithmetic, since ``dF/dc = 0`` at ``c*``. They
-    differ by round-off that the QR derivative amplifies with the condition number
-    (about ``1e-6`` of a gradient of 58 at condition ``1e8``, the size of the QR's own
-    error against any other solver, so no solver-to-solver reference can tell them
-    apart). The check therefore holds the engine's own ``c*`` fixed in the dense
-    objective and differentiates there: the oracle form ``d_theta F`` at ``c = c*``.
-    With ``c*`` held the only error left is the cancellation in the residual
-    ``z - Phi c*``, which scales with ``|c*|`` (here 3e4 times the truth, along the
-    collinear combination). The basis is ``500`` operations at the gradient's
-    magnitude times ``max|c*| / max|c_truth|``.
+    def guarded(phi, z, mean, precision, *, chunk=None):
+        @jax.custom_jvp
+        def solve(phi, z, mean, precision):
+            return real(phi, z, mean, precision, chunk=chunk)
+
+        @solve.defjvp
+        def rule(primals, tangents):
+            raise AssertionError("the solve was differentiated")
+
+        return solve(phi, z, mean, precision)
+
+    return guarded
+
+
+def test_solve_runs_on_stopped_inputs_and_mutant_is_caught(scene, monkeypatch):
+    """Fails if the solve is differentiated, or the guard cannot see it.
+
+    The engine must run with a ``tsqr`` that raises on any JVP; the mutant that
+    stops ``c*`` instead of the solver inputs hands the solve tangents and raises.
     """
-    scene = make_scene(condition=1e8, prior=0.0)
-    right, cov = engine(scene, THETA0)
-    ref = np.asarray(
-        jax.grad(lambda t: objective(scene, t, right.c, cov))(jnp.asarray(THETA0))
+    monkeypatch.setattr(aff_mod, "tsqr", _guarded_tsqr(aff_mod.tsqr))
+    result, _ = engine(scene, THETA0)
+    assert np.all(np.isfinite(grad_theta(result)))
+
+    def stop_c_only(phi, z, mean, precision, chunk):
+        tri = aff_mod.tsqr(phi, z, mean, precision, chunk=chunk)
+        return jax.lax.stop_gradient(tri.c), tri
+
+    monkeypatch.setattr(aff_mod, "_inner_minimizer", stop_c_only)
+    with pytest.raises(AssertionError, match="differentiated"):
+        engine(scene, THETA0)
+
+
+def _primitive_counts(jaxpr, counts=None):
+    counts = {} if counts is None else counts
+    for eqn in jaxpr.eqns:
+        counts[eqn.primitive.name] = counts.get(eqn.primitive.name, 0) + 1
+        for value in eqn.params.values():
+            for sub in value if isinstance(value, tuple | list) else (value,):
+                inner = getattr(sub, "jaxpr", sub)
+                if hasattr(inner, "eqns"):
+                    _primitive_counts(inner, counts)
+    return counts
+
+
+def test_gradient_jaxpr_has_no_tangent_of_the_solve(scene):
+    """Fails if the gradient program carries a derivative of the QR or the SVD.
+
+    The forward holds one QR and one SVD; their derivatives would add a
+    triangular solve and more factorizations.
+    """
+    _, like = held(scene)
+    model = make_model(THETA0)
+    mean, precision = LEAVES.prior(toy_fit(model, 0.0))
+    objective = aff_mod._reduced_objective(
+        ToyAffineTerm(scene), like, LEAVES, mean, precision, None
     )
-    blowup = np.max(np.abs(right.c)) / np.max(np.abs(TRUTH_C))
-    tol = float(ulps(500, blowup * np.max(np.abs(ref))))
-    assert np.max(np.abs(grad_theta(right) - ref)) < tol
-
-    def unstopped(phi, z, mean, precision, chunk):
-        tri = tsqr(phi, z, mean, precision, chunk=chunk)
-        return tri.c, tri
-
-    monkeypatch.setattr(aff_mod, "_inner_minimizer", unstopped)
-    wrong, _ = engine(scene, THETA0)
-    assert np.max(np.abs(grad_theta(wrong) - ref)) > 3 * tol
+    forward = _primitive_counts(jax.make_jaxpr(objective)(model).jaxpr)
+    grad = _primitive_counts(
+        jax.make_jaxpr(eqx.filter_value_and_grad(objective, has_aux=True))(model).jaxpr
+    )
+    assert forward.get("qr", 0) == 1 and forward.get("svd", 0) == 1
+    assert grad.get("qr", 0) == 1 and grad.get("svd", 0) == 1
+    assert grad.get("triangular_solve", 0) == 0
