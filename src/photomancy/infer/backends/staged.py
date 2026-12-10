@@ -20,7 +20,6 @@ hold for it, and a stage that does not free a group can leave its state alone.
 """
 
 import dataclasses
-import functools
 import warnings
 from collections.abc import Callable
 from typing import Any
@@ -34,6 +33,7 @@ from hwoutils.leaves import as_float_leaf, canonical
 from hwoutils.numerics import roundoff
 from hwoutils.precision import require_float64
 
+from photomancy.infer._programs import Layout, StepKey
 from photomancy.infer._scale import _map_scale
 from photomancy.infer.backends.base import AbstractBackend, BackendDraws
 from photomancy.infer.backends.newton import _FIRST_ORDER, _capability_of, newton_cg
@@ -154,47 +154,53 @@ def rescaled_transform(transform, scale):
         too, and the solver's declared ``capability``
         (:class:`~photomancy.infer.backends.newton.SolverCapability`) is kept.
     """
-
-    def init(params):
-        return transform.init(_scaled(params, scale, lambda x, s: x / s))
-
-    def update(updates, state, params=None, **extra_args):
-        scaled_params = (
-            None if params is None else _scaled(params, scale, lambda x, s: x / s)
-        )
-        extra = dict(extra_args)
-        if extra.get("grad") is not None:
-            extra["grad"] = _scaled(extra["grad"], scale, lambda x, s: x * s)
-        for name in ("value_fn", "root_fn", "prior_fn"):
-            if extra.get(name) is not None:
-                extra[name] = _in_scaled(extra[name], scale)
-        if extra.get("curvature_product") is not None:
-            product = extra["curvature_product"]
-
-            def scaled_product(tangent):
-                physical = _scaled(tangent, scale, jnp.multiply)
-                return _scaled(product(physical), scale, jnp.multiply)
-
-            extra["curvature_product"] = scaled_product
-        out, state = transform.update(
-            _scaled(updates, scale, lambda x, s: x * s),
-            state,
-            scaled_params,
-            **extra,
-        )
-        return _scaled(out, scale, lambda x, s: x * s), state
-
+    init = jax.tree_util.Partial(_rescaled_init, transform.init, scale)
+    update = jax.tree_util.Partial(_rescaled_update, transform.update, scale)
     update.capability = _capability_of(transform)
     # a gradient the solver stored in the scaled variable, back in the leaf units
     inner_unscale = getattr(transform.update, "unscale_grad", None)
-
-    def unscale_grad(grad):
-        if inner_unscale is not None:
-            grad = inner_unscale(grad)
-        return _scaled(grad, scale, lambda x, s: x / s)
-
-    update.unscale_grad = unscale_grad
+    update.unscale_grad = jax.tree_util.Partial(_unscale_grad, inner_unscale, scale)
     return optax.GradientTransformationExtraArgs(init, update)
+
+
+def _rescaled_init(init, scale, params):
+    """Initialize ``init`` on the scaled variable."""
+    return init(_scaled(params, scale, lambda x, s: x / s))
+
+
+def _rescaled_update(update, scale, updates, state, params=None, **extra_args):
+    """The update of :func:`rescaled_transform`; ``scale`` is an argument."""
+    scaled_params = (
+        None if params is None else _scaled(params, scale, lambda x, s: x / s)
+    )
+    extra = dict(extra_args)
+    if extra.get("grad") is not None:
+        extra["grad"] = _scaled(extra["grad"], scale, lambda x, s: x * s)
+    for name in ("value_fn", "root_fn", "prior_fn"):
+        if extra.get(name) is not None:
+            extra[name] = _in_scaled(extra[name], scale)
+    if extra.get("curvature_product") is not None:
+        product = extra["curvature_product"]
+
+        def scaled_product(tangent):
+            physical = _scaled(tangent, scale, jnp.multiply)
+            return _scaled(product(physical), scale, jnp.multiply)
+
+        extra["curvature_product"] = scaled_product
+    out, state = update(
+        _scaled(updates, scale, lambda x, s: x * s),
+        state,
+        scaled_params,
+        **extra,
+    )
+    return _scaled(out, scale, lambda x, s: x * s), state
+
+
+def _unscale_grad(inner, scale, grad):
+    """A gradient stored in the scaled variable, in the leaf units."""
+    if inner is not None:
+        grad = inner(grad)
+    return _scaled(grad, scale, lambda x, s: x / s)
 
 
 def _in_scaled(fn, scale):
@@ -889,7 +895,7 @@ def _carried_gradient_map(solver):
     if unscale is not None:
         return unscale
     if getattr(update, "__module__", "").split(".")[0] == "optax":
-        return lambda grad: grad
+        return _identity
     return None
 
 
@@ -1052,6 +1058,396 @@ def _check_update(density, params, update, propose, loss, scale, trust):
     return delta, boundary, record, trust, refused
 
 
+def _identity(grad):
+    """The map from the line search's gradient to leaf units for an unwrapped optax."""
+    return grad
+
+
+@eqx.filter_jit
+def _final_objective(key, static_args, arrays):
+    # The objective at the returned point and its gradient over the stage's free
+    # groups only (a group never freed is not differentiated): one program per
+    # density and free set.
+    ld, scale, _ = static_args
+    layout, free = key.layout, key.free
+
+    def objective(fit):
+        full = layout.with_groups(arrays, free, fit)
+        return -scale * _value_and_aux(ld, layout.rebuild(full), aux=False)[0]
+
+    return jax.value_and_grad(objective)(layout.slices(arrays, free))
+
+
+@eqx.filter_jit
+def _final_exact(key, static_args, arrays):
+    # The exact log density at the returned point and the gradient of the stage
+    # objective built on it, over the free groups: the convergence gate of a
+    # stage with a linear range.
+    ld, scale, _ = static_args
+    layout, free = key.layout, key.free
+
+    def objective(fit):
+        full = layout.with_groups(arrays, free, fit)
+        value = ld._exact(layout.rebuild(full))
+        return -scale * value, value
+
+    (_, value), grads = jax.value_and_grad(objective, has_aux=True)(
+        layout.slices(arrays, free)
+    )
+    return value, grads
+
+
+@eqx.filter_jit(donate="all-except-first")
+def _first_order_step(static_args, key, arrays, states, bufs, count, pending=None):
+    """One step of every active group with its own transform.
+
+    ``static_args`` is the only argument that is not donated: the density, the
+    objective scale and the gradient scale.
+    """
+    ld, scale, grad_scale = static_args
+    layout, free, freeze = key.layout, key.free, key.freeze
+    table, metrics, closed_form = dict(key.table), dict(key.metrics), key.closed_form
+    reported_aux, with_aux = key.reported_aux, key.with_aux
+    active = free if freeze == "hold" else tuple(table)
+    fit = layout.slices(arrays, active)
+    index = dict(layout.members)
+
+    def objective(fit):
+        full = layout.with_groups(arrays, active, fit)
+        value, aux = _value_and_aux(ld, layout.rebuild(full), aux=with_aux)
+        return -scale * value, aux
+
+    (loss, aux), grads = jax.value_and_grad(objective, has_aux=True)(fit)
+    new_states = dict(states)
+
+    def group_updates():
+        for g in active:
+            grad = grads[g]
+            if freeze == "zero_gradient" and g not in free:
+                grad = jax.tree.map(jnp.zeros_like, grad)
+            update, new_states[g] = table[g].update(grad, states[g], fit[g])
+            if g in free or freeze != "drop_update":
+                yield g, update
+
+    def apply(items):
+        new_arrays = list(arrays)
+        for g, update in items:
+            for k, v in zip(index[g], optax.apply_updates(fit[g], update), strict=True):
+                new_arrays[k] = v
+        if closed_form is not None:
+            updated = closed_form(layout.rebuild(new_arrays), aux)
+            flat = jax.tree.leaves(updated)
+            new_arrays = [
+                jnp.asarray(flat[k], old.dtype) if arr else None
+                for k, (arr, old) in enumerate(zip(layout.is_arr, arrays, strict=True))
+            ]
+        return tuple(new_arrays)
+
+    record = {"loss": loss}
+    if isinstance(ld, _ValidityDensity):
+        flag, trust, refused = pending
+        updates, boundary, stats, trust, word = _check_update(
+            ld,
+            layout.rebuild(arrays),
+            dict(group_updates()),
+            lambda d: layout.rebuild(apply(d.items())),
+            loss,
+            scale,
+            trust,
+        )
+        record.update(stats)
+        boundary |= flag
+        refused |= word
+        if ld.unverified == "reject":
+            # Only a pure range word is retried; any other bit fails at once.
+            boundary |= (refused & ~OUT_OF_LINEAR_RANGE) != 0
+        new_arrays = jax.lax.cond(
+            boundary, lambda: arrays, lambda: apply(updates.items())
+        )
+    else:
+        new_arrays = apply(group_updates())
+    if grad_scale is not None:
+        record["grad_norm"] = _scaled_norm(
+            {g: grads[g] for g in free}, grad_scale, jnp.multiply
+        )
+    if metrics:
+        pre = layout.rebuild(arrays)
+        record.update({name: fn(pre, aux) for name, fn in metrics.items()})
+    bufs = {
+        name: (
+            bufs[name].at[count].set(jnp.asarray(record[name], bufs[name].dtype))
+            if name in record
+            else bufs[name]
+        )
+        for name in bufs
+    }
+    moved = _scaled_norm(
+        {g: tuple(new_arrays[k] - arrays[k] for k in index[g]) for g in free},
+        grad_scale,
+        jnp.divide,
+    )
+    return (
+        tuple(new_arrays),
+        new_states,
+        bufs,
+        count + 1,
+        aux if reported_aux else None,
+        (moved, (boundary, trust, refused))
+        if isinstance(ld, _ValidityDensity)
+        else moved,
+    )
+
+
+@eqx.filter_jit(donate="all-except-first")
+def _solver_step(fixed, key, arrays, state, bufs, count, pending=None, last=None):
+    """One step of a joint solver over the free groups.
+
+    ``fixed`` is the only argument that is not donated: the stage's static
+    arguments, the solver and the map that reads the line search's gradient in the
+    leaf units (both pytrees, so a scale they carry is an array argument, not a
+    constant of the program).
+    """
+    (ld, scale, grad_scale), solver, carried_map = fixed
+    layout, free, capability = key.layout, key.free, key.capability
+    stage_kind, keep_previous = key.stage_kind, key.keep_previous
+    restore_last, reuse = key.restore_last, key.reuse
+    with_aux, reported_aux, metrics = key.with_aux, key.reported_aux, dict(key.metrics)
+    curvature = capability.needs_curvature
+    solver_stats = capability.stats
+    weighting = "irls" if stage_kind == "irls" else "fisher"
+    dtype = jnp.zeros(()).dtype
+    index = dict(layout.members)
+
+    def with_free(fit):
+        return tuple(layout.with_groups(arrays, free, fit))
+
+    def objective(fit):
+        full = with_free(fit)
+        value, aux = _value_and_aux(ld, layout.rebuild(full), aux=with_aux)
+        return -scale * value, aux
+
+    fit = layout.slices(arrays, free)
+    validity = isinstance(ld, _ValidityDensity)
+    held = _zoom_state(state) if reuse and not validity else None
+    if held is None:
+        (loss, aux), grads = jax.value_and_grad(objective, has_aux=True)(fit)
+    else:
+        # The search that accepted the last step evaluated the objective and
+        # gradient at the point it applied (in the solver's variable, which
+        # ``carried_map`` maps back); a stage's first step, a step that ran
+        # no trial and a non-finite value evaluate afresh.
+        aux = None
+        known = (
+            (held.info.num_linesearch_steps > 0)
+            & jnp.isfinite(held.value)
+            & _all_finite(held.grad)
+        )
+
+        def carried():
+            grad = carried_map(held.grad)
+            return jnp.asarray(held.value, dtype), grad
+
+        def fresh():
+            return jax.value_and_grad(lambda f: objective(f)[0])(fit)
+
+        loss, grads = jax.lax.cond(known, carried, fresh)
+    extra = {}
+    if curvature:
+
+        def rebuilt(f):
+            return layout.rebuild(with_free(f))
+
+        if isinstance(ld, _RealLogProb) and capability.takes_product:
+            if stage_kind == "observed":
+                _, product = jax.linearize(jax.grad(lambda f: objective(f)[0]), fit)
+            else:
+
+                def model_at(f):
+                    x, _ = ld._coordinates(rebuilt(f))
+                    return ld.fit.model_at(x)
+
+                likelihood = ld.fit._information_action(model_at, fit, weighting)
+                _, prior = jax.linearize(
+                    jax.grad(lambda f: ld.real_log_prior(rebuilt(f))), fit
+                )
+
+                def product(v):
+                    return jax.tree.map(
+                        lambda a, b: scale * (a - b), likelihood(v), prior(v)
+                    )
+
+            extra = dict(curvature_product=product)
+        elif (
+            stage_kind in ("fisher", "irls")
+            and hasattr(ld, "fisher_root")
+            and hasattr(ld, "real_log_prior")
+        ):
+            extra = dict(
+                root_fn=lambda f: (
+                    jnp.sqrt(scale) * ld.fisher_root(rebuilt(f), curvature=weighting)
+                ),
+                prior_fn=lambda f: scale * ld.real_log_prior(rebuilt(f)),
+            )
+        else:
+            raise TypeError("a solver that needs curvature takes a Fit density")
+    enforce_range = validity and ld.unverified == "reject"
+    if validity:
+        # Zoom may return an earlier safe point, and Newton may return a
+        # zero update. Keep the words of the trials seen inside their
+        # searches: every bit when the stage enforces the range, the bits
+        # other than the linear bits when exact scores replace them.
+        outside = jax.new_ref(jnp.int32(0))
+
+    def value_fn(f):
+        value = objective(f)[0]
+        if validity:
+            word = ld._status(layout.rebuild(with_free(f)))
+            if not enforce_range:
+                word = word & ~LINEAR_BITS
+                # The search sees a refused trial as the stage does.
+                value = jnp.where(word == 0, value, jnp.inf)
+            outside[...] |= word
+        return value
+
+    update, state = solver.update(
+        grads,
+        state,
+        fit,
+        value=loss,
+        grad=grads,
+        value_fn=value_fn,
+        **extra,
+    )
+    record = {"loss": loss}
+    if validity:
+
+        def proposal(delta):
+            return layout.rebuild(with_free(optax.apply_updates(fit, delta)))
+
+        flag, trust, refused = pending
+        update, boundary, stats, trust, word = _check_update(
+            ld, layout.rebuild(arrays), update, proposal, loss, scale, trust
+        )
+        record.update(stats)
+        boundary |= flag
+        refused |= word
+        if enforce_range:
+            # Only a pure range word is retried, in the stage's check and in
+            # the solver's search; any other bit fails at once.
+            refused |= outside[...]
+            boundary |= (refused & ~OUT_OF_LINEAR_RANGE) != 0
+        update = jax.tree.map(lambda d: jnp.where(boundary, 0, d), update)
+        zoom = _zoom_state(state)
+        if zoom is not None:
+            stalled = _zoom_stalled(zoom)
+        else:
+            # Other searches can signal a stall with a zero update.
+            stalled = jnp.all(
+                jnp.stack([jnp.all(d == 0) for d in jax.tree.leaves(update)])
+            )
+        # Checking exact scores, only a broken trial ends a stalled search.
+        blocked = outside[...] != 0
+        if enforce_range:
+            blocked |= stats["rejected_trials"] > 0
+        searched = stalled & blocked
+        boundary |= searched
+        refused |= jnp.where(searched, outside[...], 0)
+    if restore_last and not validity:
+        # A stage without a rule runs all its steps and returns the last
+        # iterate: undo the final step when its search applied an uphill
+        # one, so the stage never ends above the point it began that step at.
+        undo = _step_rose(state, loss) & (count == last)
+        update = jax.tree.map(lambda d: jnp.where(undo, 0, d), update)
+    new_arrays = with_free(optax.apply_updates(fit, update))
+    if grad_scale is not None:
+        record["grad_norm"] = _scaled_norm(grads, grad_scale, jnp.multiply)
+    if metrics:
+        pre = layout.rebuild(arrays)
+        record.update({name: fn(pre, aux) for name, fn in metrics.items()})
+    if solver_stats is not None:
+        record.update(solver_stats(state))
+    bufs = {
+        name: (
+            bufs[name].at[count].set(jnp.asarray(record[name], bufs[name].dtype))
+            if name in record
+            else bufs[name]
+        )
+        for name in bufs
+    }
+    moved = _scaled_norm(
+        {g: tuple(new_arrays[k] - arrays[k] for k in index[g]) for g in free},
+        grad_scale,
+        jnp.divide,
+    )
+    next_count = count + 1
+    if keep_previous:
+        # The search judged a step the stage may have scaled or halved.
+        rose = jnp.asarray(False) if validity else _step_rose(state, loss)
+        moved = (moved, rose, tuple(fit[g] for g in free))
+    return (
+        tuple(new_arrays),
+        state,
+        bufs,
+        next_count,
+        aux if reported_aux else None,
+        (moved, (boundary, trust, refused)) if validity else moved,
+    )
+
+
+def _first_order_key(layout, free, freeze, table, closed_form, metrics, with_aux):
+    """The :class:`StepKey` of a transform step.
+
+    The predictions are evaluated only for a step that reads them, and returned only
+    for a step that reports them: an unreported aux is dead code the compiler drops.
+    """
+    return StepKey(
+        layout=layout,
+        free=free,
+        freeze=freeze,
+        table=tuple(table.items()),
+        closed_form=closed_form,
+        metrics=tuple(metrics.items()),
+        with_aux=with_aux or closed_form is not None or bool(metrics),
+        reported_aux=with_aux,
+    )
+
+
+def _solver_key(layout, solver, stage_kind, free, flags, metrics, with_aux):
+    """The :class:`StepKey` of a solver step and the map of its carried gradient.
+
+    A step reads the predictions only for a callback or a metric; any other step may
+    take its objective and gradient from the previous line search.
+
+    Args:
+        layout: The parameter layout.
+        solver: The stage solver.
+        stage_kind: The stage curvature kind.
+        free: The free groups.
+        flags: ``(keep_previous, restore_last)``.
+        metrics: The metrics of the run.
+        with_aux: Whether the step feeds a callback that reads the predictions.
+
+    Returns:
+        ``(key, carried_map)``, the map being ``None`` for a solver whose gradient
+        mapping is unknown.
+    """
+    carried_map = _carried_gradient_map(solver)
+    keep_previous, restore_last = flags
+    key = StepKey(
+        layout=layout,
+        free=free,
+        metrics=tuple(metrics.items()),
+        with_aux=with_aux or bool(metrics),
+        reported_aux=with_aux,
+        stage_kind=stage_kind,
+        keep_previous=keep_previous,
+        restore_last=restore_last,
+        reuse=carried_map is not None and not (with_aux or bool(metrics)),
+        capability=_capability_of(solver),
+    )
+    return key, carried_map
+
+
 def map_fit(
     logdensity,
     init,
@@ -1088,13 +1484,17 @@ def map_fit(
     first hook, explicit stage densities remain local to their stage, preserving
     fits without hooks. Hooks do not reset optimizer states.
 
-    Compilation: one ``filter_jit`` step per distinct stage configuration (the set of
-    free groups, the transform table and the closed form, or the solver object of a
-    solver stage, compared by identity: reuse one solver object across stages that
-    should share a program), with the parameters,
-    optimizer states and trace buffers donated. Stage length and objective scale are
-    runtime values, so stages that repeat a configuration do not recompile. A stage
-    whose ``fit`` has a different PyTree structure compiles its own program.
+    Compilation: the step programs are module-level functions keyed on a static
+    :class:`~photomancy.infer._programs.StepKey` (the free groups, the freeze policy,
+    the transform table and the closed form by identity, the metrics and the solver's
+    declared capability), with the parameters, optimizer states and trace buffers
+    donated. A second identical run compiles nothing. A solver enters as an argument:
+    :func:`rescaled_transform` carries its scale as an array, so runs that differ only
+    in the scale share a program, while two solver objects built apart (two
+    ``optax.lbfgs()`` calls) are different programs, so reuse one solver object (the
+    default stage does). Stage length and objective scale are runtime values, so
+    stages that repeat a configuration do not recompile. A stage whose ``fit`` has a
+    different PyTree structure compiles its own program.
     Densities returned by ``prepare`` reuse the same step when their static values,
     PyTree structure, array shapes and dtypes match; changing array values does not
     recompile. The objective at a stage's returned point is one more program per
@@ -1285,386 +1685,13 @@ def _run_stages(
     want_aux = callback is not None
     needs_aux = bool(getattr(callback, "needs_aux", False))
 
-    def rebuild(arrays):
-        full = [
-            a if arr else s
-            for a, arr, s in zip(arrays, is_arr, static_leaves, strict=True)
-        ]
-        return jax.tree.unflatten(treedef, full)
-
-    def group_slices(arrays, groups):
-        return {g: tuple(arrays[k] for k in members[g]) for g in groups}
-
-    steps, keep_alive = {}, []
-
-    @eqx.filter_jit
-    def final_objective(static_args, free, arrays):
-        # The objective at the returned point and its gradient over the stage's free
-        # groups only (a group never freed is not differentiated): one program per
-        # density and free set.
-        ld, scale, _ = static_args
-
-        def objective(fit):
-            full = list(arrays)
-            for g in free:
-                for k, v in zip(members[g], fit[g], strict=True):
-                    full[k] = v
-            return -scale * _value_and_aux(ld, rebuild(full), aux=False)[0]
-
-        return jax.value_and_grad(objective)(group_slices(arrays, free))
-
-    @eqx.filter_jit
-    def final_exact(static_args, free, arrays):
-        # The exact log density at the returned point and the gradient of the stage
-        # objective built on it, over the free groups: the convergence gate of a
-        # stage with a linear range.
-        ld, scale, _ = static_args
-
-        def objective(fit):
-            full = list(arrays)
-            for g in free:
-                for k, v in zip(members[g], fit[g], strict=True):
-                    full[k] = v
-            value = ld._exact(rebuild(full))
-            return -scale * value, value
-
-        (_, value), grads = jax.value_and_grad(objective, has_aux=True)(
-            group_slices(arrays, free)
-        )
-        return value, grads
-
-    def get_step(table, free, closed_form, with_aux):
-        # the predictions are evaluated only for a step that reads them, and
-        # returned only for a step that reports them: an unreported aux is dead
-        # code the compiler drops
-        reported_aux = with_aux
-        with_aux = with_aux or closed_form is not None or bool(metrics)
-        key = (id(table), free, id(closed_form), with_aux, reported_aux)
-        if key in steps:
-            return steps[key]
-        keep_alive.append((table, closed_form))
-        active = free if freeze == "hold" else tuple(table)
-
-        @eqx.filter_jit(donate="all-except-first")
-        def step(static_args, arrays, states, bufs, count, pending=None):
-            ld, scale, grad_scale = static_args
-            fit = group_slices(arrays, active)
-
-            def objective(fit):
-                full = list(arrays)
-                for g in active:
-                    for k, v in zip(members[g], fit[g], strict=True):
-                        full[k] = v
-                value, aux = _value_and_aux(ld, rebuild(full), aux=with_aux)
-                return -scale * value, aux
-
-            (loss, aux), grads = jax.value_and_grad(objective, has_aux=True)(fit)
-            new_states = dict(states)
-
-            def group_updates():
-                for g in active:
-                    grad = grads[g]
-                    if freeze == "zero_gradient" and g not in free:
-                        grad = jax.tree.map(jnp.zeros_like, grad)
-                    update, new_states[g] = table[g].update(grad, states[g], fit[g])
-                    if g in free or freeze != "drop_update":
-                        yield g, update
-
-            def apply(items):
-                new_arrays = list(arrays)
-                for g, update in items:
-                    for k, v in zip(
-                        members[g], optax.apply_updates(fit[g], update), strict=True
-                    ):
-                        new_arrays[k] = v
-                if closed_form is not None:
-                    updated = closed_form(rebuild(new_arrays), aux)
-                    flat = jax.tree.leaves(updated)
-                    new_arrays = [
-                        jnp.asarray(flat[k], old.dtype) if arr else None
-                        for k, (arr, old) in enumerate(zip(is_arr, arrays, strict=True))
-                    ]
-                return tuple(new_arrays)
-
-            record = {"loss": loss}
-            if isinstance(ld, _ValidityDensity):
-                flag, trust, refused = pending
-                updates, boundary, stats, trust, word = _check_update(
-                    ld,
-                    rebuild(arrays),
-                    dict(group_updates()),
-                    lambda d: rebuild(apply(d.items())),
-                    loss,
-                    scale,
-                    trust,
-                )
-                record.update(stats)
-                boundary |= flag
-                refused |= word
-                if ld.unverified == "reject":
-                    # Only a pure range word is retried; any other bit fails at once.
-                    boundary |= (refused & ~OUT_OF_LINEAR_RANGE) != 0
-                new_arrays = jax.lax.cond(
-                    boundary, lambda: arrays, lambda: apply(updates.items())
-                )
-            else:
-                new_arrays = apply(group_updates())
-            if grad_scale is not None:
-                record["grad_norm"] = _scaled_norm(
-                    {g: grads[g] for g in free}, grad_scale, jnp.multiply
-                )
-            if metrics:
-                pre = rebuild(arrays)
-                record.update({name: fn(pre, aux) for name, fn in metrics.items()})
-            bufs = {
-                name: (
-                    bufs[name]
-                    .at[count]
-                    .set(jnp.asarray(record[name], bufs[name].dtype))
-                    if name in record
-                    else bufs[name]
-                )
-                for name in bufs
-            }
-            moved = _scaled_norm(
-                {g: tuple(new_arrays[k] - arrays[k] for k in members[g]) for g in free},
-                grad_scale,
-                jnp.divide,
-            )
-            return (
-                tuple(new_arrays),
-                new_states,
-                bufs,
-                count + 1,
-                aux if reported_aux else None,
-                (moved, (boundary, trust, refused))
-                if isinstance(ld, _ValidityDensity)
-                else moved,
-            )
-
-        steps[key] = step
-        return step
-
-    def get_solver_step(
-        solver, stage_kind, free, keep_previous, restore_last, with_aux
-    ):
-        # a step reads the predictions only for a callback or a metric; any other
-        # step may take its objective and gradient from the previous line search
-        reported_aux = with_aux
-        with_aux = with_aux or bool(metrics)
-        carried_map = _carried_gradient_map(solver)
-        reuse = carried_map is not None and not with_aux
-        key = (
-            "solver",
-            id(solver),
-            stage_kind,
-            free,
-            keep_previous,
-            restore_last,
-            with_aux,
-            reuse,
-            reported_aux,
-        )
-        if key in steps:
-            return steps[key]
-        keep_alive.append(solver)
-        capability = _capability_of(solver)
-        curvature = capability.needs_curvature
-        solver_stats = capability.stats
-        weighting = "irls" if stage_kind == "irls" else "fisher"
-
-        @eqx.filter_jit(donate="all-except-first")
-        def step(static_args, arrays, state, bufs, count, pending=None, last=None):
-            ld, scale, grad_scale = static_args
-
-            def with_free(fit):
-                full = list(arrays)
-                for g in free:
-                    for k, v in zip(members[g], fit[g], strict=True):
-                        full[k] = v
-                return tuple(full)
-
-            def objective(fit):
-                full = with_free(fit)
-                value, aux = _value_and_aux(ld, rebuild(full), aux=with_aux)
-                return -scale * value, aux
-
-            fit = group_slices(arrays, free)
-            validity = isinstance(ld, _ValidityDensity)
-            held = _zoom_state(state) if reuse and not validity else None
-            if held is None:
-                (loss, aux), grads = jax.value_and_grad(objective, has_aux=True)(fit)
-            else:
-                # The search that accepted the last step evaluated the objective and
-                # gradient at the point it applied (in the solver's variable, which
-                # ``carried_map`` maps back); a stage's first step, a step that ran
-                # no trial and a non-finite value evaluate afresh.
-                aux = None
-                known = (
-                    (held.info.num_linesearch_steps > 0)
-                    & jnp.isfinite(held.value)
-                    & _all_finite(held.grad)
-                )
-
-                def carried():
-                    grad = carried_map(held.grad)
-                    return jnp.asarray(held.value, dtype), grad
-
-                def fresh():
-                    return jax.value_and_grad(lambda f: objective(f)[0])(fit)
-
-                loss, grads = jax.lax.cond(known, carried, fresh)
-            extra = {}
-            if curvature:
-
-                def rebuilt(f):
-                    return rebuild(with_free(f))
-
-                if isinstance(ld, _RealLogProb) and capability.takes_product:
-                    if stage_kind == "observed":
-                        _, product = jax.linearize(
-                            jax.grad(lambda f: objective(f)[0]), fit
-                        )
-                    else:
-
-                        def model_at(f):
-                            x, _ = ld._coordinates(rebuilt(f))
-                            return ld.fit.model_at(x)
-
-                        likelihood = ld.fit._information_action(
-                            model_at, fit, weighting
-                        )
-                        _, prior = jax.linearize(
-                            jax.grad(lambda f: ld.real_log_prior(rebuilt(f))), fit
-                        )
-
-                        def product(v):
-                            return jax.tree.map(
-                                lambda a, b: scale * (a - b), likelihood(v), prior(v)
-                            )
-
-                    extra = dict(curvature_product=product)
-                elif (
-                    stage_kind in ("fisher", "irls")
-                    and hasattr(ld, "fisher_root")
-                    and hasattr(ld, "real_log_prior")
-                ):
-                    extra = dict(
-                        root_fn=lambda f: (
-                            jnp.sqrt(scale)
-                            * ld.fisher_root(rebuilt(f), curvature=weighting)
-                        ),
-                        prior_fn=lambda f: scale * ld.real_log_prior(rebuilt(f)),
-                    )
-                else:
-                    raise TypeError("a solver that needs curvature takes a Fit density")
-            enforce_range = validity and ld.unverified == "reject"
-            if validity:
-                # Zoom may return an earlier safe point, and Newton may return a
-                # zero update. Keep the words of the trials seen inside their
-                # searches: every bit when the stage enforces the range, the bits
-                # other than the linear bits when exact scores replace them.
-                outside = jax.new_ref(jnp.int32(0))
-
-            def value_fn(f):
-                value = objective(f)[0]
-                if validity:
-                    word = ld._status(rebuild(with_free(f)))
-                    if not enforce_range:
-                        word = word & ~LINEAR_BITS
-                        # The search sees a refused trial as the stage does.
-                        value = jnp.where(word == 0, value, jnp.inf)
-                    outside[...] |= word
-                return value
-
-            update, state = solver.update(
-                grads,
-                state,
-                fit,
-                value=loss,
-                grad=grads,
-                value_fn=value_fn,
-                **extra,
-            )
-            record = {"loss": loss}
-            if validity:
-
-                def proposal(delta):
-                    return rebuild(with_free(optax.apply_updates(fit, delta)))
-
-                flag, trust, refused = pending
-                update, boundary, stats, trust, word = _check_update(
-                    ld, rebuild(arrays), update, proposal, loss, scale, trust
-                )
-                record.update(stats)
-                boundary |= flag
-                refused |= word
-                if enforce_range:
-                    # Only a pure range word is retried, in the stage's check and in
-                    # the solver's search; any other bit fails at once.
-                    refused |= outside[...]
-                    boundary |= (refused & ~OUT_OF_LINEAR_RANGE) != 0
-                update = jax.tree.map(lambda d: jnp.where(boundary, 0, d), update)
-                zoom = _zoom_state(state)
-                if zoom is not None:
-                    stalled = _zoom_stalled(zoom)
-                else:
-                    # Other searches can signal a stall with a zero update.
-                    stalled = jnp.all(
-                        jnp.stack([jnp.all(d == 0) for d in jax.tree.leaves(update)])
-                    )
-                # Checking exact scores, only a broken trial ends a stalled search.
-                blocked = outside[...] != 0
-                if enforce_range:
-                    blocked |= stats["rejected_trials"] > 0
-                searched = stalled & blocked
-                boundary |= searched
-                refused |= jnp.where(searched, outside[...], 0)
-            if restore_last and not validity:
-                # A stage without a rule runs all its steps and returns the last
-                # iterate: undo the final step when its search applied an uphill
-                # one, so the stage never ends above the point it began that step at.
-                undo = _step_rose(state, loss) & (count == last)
-                update = jax.tree.map(lambda d: jnp.where(undo, 0, d), update)
-            new_arrays = with_free(optax.apply_updates(fit, update))
-            if grad_scale is not None:
-                record["grad_norm"] = _scaled_norm(grads, grad_scale, jnp.multiply)
-            if metrics:
-                pre = rebuild(arrays)
-                record.update({name: fn(pre, aux) for name, fn in metrics.items()})
-            if solver_stats is not None:
-                record.update(solver_stats(state))
-            bufs = {
-                name: (
-                    bufs[name]
-                    .at[count]
-                    .set(jnp.asarray(record[name], bufs[name].dtype))
-                    if name in record
-                    else bufs[name]
-                )
-                for name in bufs
-            }
-            moved = _scaled_norm(
-                {g: tuple(new_arrays[k] - arrays[k] for k in members[g]) for g in free},
-                grad_scale,
-                jnp.divide,
-            )
-            next_count = count + 1
-            if keep_previous:
-                # The search judged a step the stage may have scaled or halved.
-                rose = jnp.asarray(False) if validity else _step_rose(state, loss)
-                moved = (moved, rose, tuple(fit[g] for g in free))
-            return (
-                tuple(new_arrays),
-                state,
-                bufs,
-                next_count,
-                aux if reported_aux else None,
-                (moved, (boundary, trust, refused)) if validity else moved,
-            )
-
-        steps[key] = step
-        return step
+    layout = Layout(
+        treedef,
+        tuple(is_arr),
+        tuple(static_leaves),
+        tuple((g, tuple(ix)) for g, ix in members.items()),
+    )
+    rebuild, group_slices = layout.rebuild, layout.slices
 
     def init_states(table, arrays):
         return {g: table[g].init(group_slices(arrays, [g])[g]) for g in table}
@@ -1728,19 +1755,27 @@ def _run_stages(
             # a stage with a rule keeps the pre-step point, so a step taken by a
             # line search that failed can be undone when the stage ends on it
             keep_previous = stage.early_stopping is not None
-            solver_step = functools.partial(
-                get_solver_step,
-                stage.solver,
-                stage.kind,
-                free,
-                keep_previous,
-                stage.early_stopping is None,
-            )
+            flags = (keep_previous, stage.early_stopping is None)
+            keys = {
+                w: _solver_key(
+                    layout, stage.solver, stage.kind, free, flags, metrics, w
+                )
+                for w in (False, True)
+            }
             solver_state = init_solver(stage, dyn)
         else:
-            plain_step = functools.partial(
-                get_step, table, tuple(stage.groups), stage.closed_form
-            )
+            keys = {
+                w: _first_order_key(
+                    layout,
+                    tuple(stage.groups),
+                    freeze,
+                    table,
+                    stage.closed_form,
+                    metrics,
+                    w,
+                )
+                for w in (False, True)
+            }
         stopping = stage.early_stopping
         static_args = (
             stage_density,
@@ -1770,12 +1805,14 @@ def _run_stages(
                 pre = _device_copy(rebuild(dyn)) if reported else None
                 with_aux = reported and needs_aux
                 if solver_state is None:
-                    dyn, states, bufs, count, aux, moved = plain_step(with_aux)(
-                        static_args, dyn, states, bufs, count, boundary
+                    dyn, states, bufs, count, aux, moved = _first_order_step(
+                        static_args, keys[with_aux], dyn, states, bufs, count, boundary
                     )
                 else:
-                    dyn, solver_state, bufs, count, aux, moved = solver_step(with_aux)(
-                        static_args,
+                    key, carried_map = keys[with_aux]
+                    dyn, solver_state, bufs, count, aux, moved = _solver_step(
+                        (static_args, stage.solver, carried_map),
+                        key,
                         dyn,
                         solver_state,
                         bufs,
@@ -1886,7 +1923,9 @@ def _run_stages(
             final, grad_norm, step_norm, change, regressed = nan, nan, nan, nan, False
             excess = nan
             if n_run:
-                final, grads = final_objective(static_args, tuple(stage.groups), dyn)
+                final, grads = _final_objective(
+                    StepKey(layout=layout, free=tuple(stage.groups)), static_args, dyn
+                )
                 grad_norm = _scaled_norm(grads, static_args[2], jnp.multiply)
                 final, grad_norm, step_norm = (
                     float(final),
@@ -1952,8 +1991,8 @@ def _run_stages(
                 # The stationary point of a linear model is not the exact one: the
                 # stage converges only where the exact objective passes the same
                 # gradient gate, and otherwise rebuilds there while it can.
-                exact_value, exact_grads = final_exact(
-                    static_args, tuple(stage.groups), dyn
+                exact_value, exact_grads = _final_exact(
+                    StepKey(layout=layout, free=tuple(stage.groups)), static_args, dyn
                 )
                 exact_grad_norm = _scaled_norm(
                     exact_grads, static_args[2], jnp.multiply
@@ -2067,6 +2106,10 @@ STOP_REL_DELTA = 1e-10  # tol: algorithm, 1e-10 of the objective scale (dimensio
 
 STOP_CHECK_EVERY = 5
 """Steps between the stopping checks of a default stage."""
+
+
+_LBFGS = optax.lbfgs()
+"""The solver of the default stages, built once so every run shares its programs."""
 
 
 def default_stage(n_steps, solver, scale, require_converged=True):
@@ -2419,9 +2462,7 @@ class MAP(AbstractBackend):
                     else "A term has no expected information (Fisher root or product)."
                 )
             stages = (
-                default_stage(
-                    self.n_steps, optax.lbfgs(), scale, self.require_converged
-                ),
+                default_stage(self.n_steps, _LBFGS, scale, self.require_converged),
             )
         stages = tuple(_real_stage(stage, fit) for stage in stages)
         restartable = self.stages is None and unscaled is None
@@ -2526,7 +2567,7 @@ class MAP(AbstractBackend):
                 )
             return result, False
         again = dataclasses.replace(
-            default_stage(remaining, optax.lbfgs(), scale, self.require_converged),
+            default_stage(remaining, _LBFGS, scale, self.require_converged),
             name="lbfgs_rescaled",
         )
 

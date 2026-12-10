@@ -6,8 +6,11 @@ static argument is a frozen :class:`StepKey`. JAX then caches each program on th
 the pytree structure and the array shapes, so a repeated fit, a refreshed covariance
 and a moved iterate compile nothing.
 
-Two programs exist. :func:`newton_step` is one trust-region iteration of the reduced
-objective: the inner solve, the gradient (no derivative through the solve), the
+The staged first-order programs of ``MAP`` (``infer/backends/staged.py``) are keyed
+on the same :class:`StepKey`, which holds their static fields beside the Newton ones.
+
+Two Newton programs exist. :func:`newton_step` is one trust-region iteration of the
+reduced objective: the inner solve, the gradient (no derivative through the solve), the
 Steihaug conjugate-gradient solve of the Schur complement with a Jacobi
 preconditioner, the trial points and the noise-aware ratio, all in one
 ``lax.while_loop`` nest. :func:`probe` runs the pieces a certificate reads at a stop:
@@ -17,7 +20,7 @@ run for the smallest Ritz value, and the residual of the inner problem.
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import equinox as eqx
 import jax
@@ -36,6 +39,7 @@ from photomancy.infer.affine import (
 )
 
 __all__ = [
+    "Layout",
     "NewtonSpec",
     "ProbeOut",
     "StepKey",
@@ -87,18 +91,91 @@ class NewtonSpec:
 
 
 @dataclass(frozen=True)
+class Layout:
+    """How a staged fit flattens its parameter tree, hashable by value.
+
+    The arrays of a fit travel through a program as a flat tuple; this record is the
+    static half that turns that tuple back into the tree and picks the leaves of a
+    group.
+
+    Attributes:
+        treedef: Structure of the parameter tree.
+        is_arr: Per leaf, whether it is an array (a dynamic argument of a program).
+        static_leaves: Per leaf, ``None`` for an array and the leaf itself otherwise.
+        members: ``(group, leaf indices)`` for each labeled group.
+    """
+
+    treedef: jax.tree_util.PyTreeDef
+    is_arr: tuple[bool, ...]
+    static_leaves: tuple
+    members: tuple[tuple[str, tuple[int, ...]], ...]
+
+    def rebuild(self, arrays):
+        """The parameter tree of the flat ``arrays``."""
+        full = [
+            a if arr else s
+            for a, arr, s in zip(arrays, self.is_arr, self.static_leaves, strict=True)
+        ]
+        return jax.tree.unflatten(self.treedef, full)
+
+    def slices(self, arrays, groups):
+        """``{group: tuple of its leaves}`` for ``groups``."""
+        index = dict(self.members)
+        return {g: tuple(arrays[k] for k in index[g]) for g in groups}
+
+    def with_groups(self, arrays, groups, values):
+        """The flat arrays with the leaves of ``groups`` replaced from ``values``."""
+        index = dict(self.members)
+        full = list(arrays)
+        for g in groups:
+            for k, v in zip(index[g], values[g], strict=True):
+                full[k] = v
+        return full
+
+
+@dataclass(frozen=True)
 class StepKey:
-    """The static key of a Newton program.
+    """The static key of a compiled program.
+
+    A Newton program reads the first three fields. A staged first-order program
+    (MAP) reads the rest; the arrays, the optimizer states, the solver and the carries
+    are arguments, so the key holds only what changes the traced computation.
 
     Attributes:
         theta_paths: Nonlinear scalar leaves, in vector order.
         affine_paths: Eliminated affine leaves, in column order.
         spec: The numerical settings.
+        layout: The flattening of the parameter tree.
+        free: The groups the stage optimizes.
+        freeze: How a group that is not free is treated.
+        table: ``(group, transform)`` pairs of the transform table.
+        closed_form: Update applied after each step, or ``None``.
+        metrics: ``(name, function)`` pairs recorded each step.
+        with_aux: Whether the step evaluates the predictions.
+        reported_aux: Whether the step returns them.
+        stage_kind: The curvature kind of a solver stage, ``None`` for transforms.
+        keep_previous: Whether a solver step returns the pre-step point.
+        restore_last: Whether a solver step may undo an uphill last step.
+        reuse: Whether a solver step takes the line search's gradient.
+        capability: What the solver declares of its stage.
     """
 
-    theta_paths: tuple[str, ...]
-    affine_paths: tuple[str, ...]
+    theta_paths: tuple[str, ...] = ()
+    affine_paths: tuple[str, ...] = ()
     spec: NewtonSpec = NewtonSpec()
+    layout: Layout | None = None
+    free: tuple[str, ...] = ()
+    freeze: str = "hold"
+    table: tuple = ()
+    closed_form: Callable | None = None
+    metrics: tuple = ()
+    with_aux: bool = False
+    reported_aux: bool = False
+    stage_kind: str | None = None
+    keep_previous: bool = False
+    restore_last: bool = False
+    reuse: bool = False
+    capability: Any = None
 
 
 class StepOut(NamedTuple):
