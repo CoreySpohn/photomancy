@@ -552,6 +552,7 @@ def test_a_fixed_state_read_fails_the_perturbation_test(monkeypatch):
         return (*record[:3], model.states[0], model.states[0], *record[5:])
 
     monkeypatch.setattr(ObservationForward, "_row", state_zero)
+    monkeypatch.setattr(image, "_calibration_key", lambda table, row: 0)
     getter, bump, _ = PERTURBATIONS["states[1].edge_offset_m"]
     before = _images(model, measured)
     after = _images(eqx.tree_at(getter, model, bump(getter(model))), measured)
@@ -673,6 +674,72 @@ def test_the_calibration_state_divides_the_throughput_out_once_at_its_own_state(
         )
         flat = np.asarray(forward(other))
     assert np.max(np.abs(flat[0] - want)) > 1e-3 * np.max(np.abs(want))
+
+
+def _two_calibration_states():
+    """The fixture model with rows 2 and 3 on different calibration states."""
+    model, measured = fx.build()
+    moved = {**_raw(model.table), "calibration_state": (0, 0, 0, 1)}
+    return _with(model, table=ObservationTable(**moved)), measured
+
+
+@vv.case("scene-fits", "code-verification", basis="floating-point")
+def test_rows_that_share_a_calibration_state_share_one_reference_evaluation(
+    monkeypatch,
+):
+    """The reference node fractions are evaluated once per calibration state of a group.
+
+    Truth source: the per-row closed form (``_expected_star_row`` evaluates the
+    optics' fractions at the calibration state of its own row), which the forward must
+    reproduce when the group's rows name different states, and the call count of the
+    optics' ``reference_node_fractions``: one per distinct state, not one per row.
+    Tolerance basis: floating-point, 64 ulp of the peak.
+    Fails if: rows with different states share one value (the key is made constant)
+    or the fractions are evaluated again for every row.
+    """
+    model, measured = _two_calibration_states()
+    forward = fx.forwards(model, measured)[1]
+    optics_type = type(model.optics[0])
+    original = optics_type.reference_node_fractions
+    calls = []
+
+    def counted(self, *, nodes_nm, state):
+        calls.append(state)
+        return original(self, nodes_nm=nodes_nm, state=state)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(optics_type, "reference_node_fractions", counted)
+        got = np.asarray(forward(model))
+    assert len(calls) == 2  # rows 2 and 3 name states 0 and 1
+    for place, row in enumerate((2, 3)):
+        want = np.asarray(_expected_star_row(model, row))
+        np.testing.assert_allclose(
+            got[place, 0], want, rtol=0, atol=ulps(64, np.max(np.abs(want)))
+        )
+    shared = _with(
+        model,
+        table=ObservationTable(**{**_raw(model.table), "calibration_state": (0,) * 4}),
+    )
+    with monkeypatch.context() as patch:
+        calls.clear()
+        patch.setattr(optics_type, "reference_node_fractions", counted)
+        forward(shared)
+    assert len(calls) == 1  # two rows, one state
+
+
+@vv.case("scene-fits", "code-verification", basis="floating-point")
+def test_a_forward_that_shares_one_value_across_different_states_fails(monkeypatch):
+    """The mutant that keys the shared value on the group, not the state, is caught.
+
+    Fails if: the shared-value test accepts rows 2 and 3 reading one fraction vector
+    while their calibration states differ.
+    """
+    model, measured = _two_calibration_states()
+    forward = fx.forwards(model, measured)[1]
+    monkeypatch.setattr(image, "_calibration_key", lambda table, row: 0)
+    got = np.asarray(forward(model))
+    want = np.asarray(_expected_star_row(model, 3))
+    assert np.max(np.abs(got[1, 0] - want)) > 1e-3 * np.max(np.abs(want))
 
 
 @pytest.mark.float64_only(reason="an epoch shift is added in binary64")
