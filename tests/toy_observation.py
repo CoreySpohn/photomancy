@@ -136,6 +136,7 @@ class ToyOptics(AbstractObservationOptics):
     )
     ote_weight_digest: str = eqx.field(static=True, default_factory=weight_stamp)
     n_si_coeffs: int = eqx.field(static=True, default=2)
+    n_si_drift_coeffs: int = eqx.field(static=True, default=0)
     oversample: int = eqx.field(static=True, default=1)
     footprint: str | None = eqx.field(static=True, default=None)
 
@@ -157,6 +158,7 @@ class ToyOptics(AbstractObservationOptics):
         margin_px,
         opd_nm,
         si_coeffs,
+        si_drift_coeffs,
         state,
     ):
         """Gaussian node images, an Image over (source, node) on the fine grid."""
