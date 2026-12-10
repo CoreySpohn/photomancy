@@ -686,7 +686,9 @@ def test_prepare_uses_current_host_parameters_and_reuses_the_step(
         callback=callbacks.append,
         metrics={"x0": lambda p, aux: aux[0]},
     )
-    assert len(traces) == 1 + 1  # the step programs, and the final evaluation
+    # at most the step program and the final evaluation: the programs are shared
+    # across runs, so an earlier fit of this structure may already have traced them
+    assert 1 <= len(traces) <= 1 + 1
     np.testing.assert_array_equal(seen[0].x, [4.0, -2.0])
     np.testing.assert_array_equal(seen[1].x, [5.5, -0.5])
     np.testing.assert_array_equal(result.params.x, [1.625, 0.125])
