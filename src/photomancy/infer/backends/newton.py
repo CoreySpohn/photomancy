@@ -60,6 +60,7 @@ from photomancy.infer.affine import (
     rank_report,
 )
 from photomancy.infer.backends.base import AbstractBackend, BackendDraws
+from photomancy.infer.fit import _wide_coordinates
 from photomancy.infer.widths import CG_RTOL, MAX_DECREMENT
 
 __all__ = [
@@ -769,8 +770,9 @@ def judge(
     its gate, the inner problem not stationary, a direction of negative curvature) and
     ``"unverified"`` for one that may be: a conjugate-gradient residual or a Ritz value
     not settled, a leaf the data cannot identify, a held covariance still changing, an
-    exact gap over its gate, a rigorous bound over ``MAX_DECREMENT``, a rank loss the
-    caller asked to be reported. Only a stop with none of these is ``"converged"``.
+    exact gap over its gate, no rigorous bound (a nonlinear leaf without prior
+    curvature) or one over ``MAX_DECREMENT``, a rank loss the caller asked to be
+    reported. Only a stop with none of these is ``"converged"``.
 
     Args:
         out: The probe at the stop (numbers read back to the host).
@@ -850,7 +852,11 @@ def judge(
         )
     if abs(exact_gap) > EXACT_GATE:
         unverified.append(f"exact gap {exact_gap:.3g} nat over its gate")
-    if upper is not None and upper > MAX_DECREMENT:
+    if upper is None:
+        unverified.append(
+            "no rigorous decrement bound (a nonlinear leaf has no prior curvature)"
+        )
+    elif upper > MAX_DECREMENT:
         unverified.append("rigorous decrement bound over MAX_DECREMENT")
     if np.isfinite(estimate) and estimate > MAX_DECREMENT:
         unverified.append("decrement estimate over MAX_DECREMENT")
@@ -1034,8 +1040,12 @@ class Newton(AbstractBackend):
             fit = eqx.tree_at(lambda f: f.model, fit, model)
         skey = StepKey(theta_paths, leaves.paths, self.spec)
         theta = jnp.stack([jnp.asarray(resolve(fit.model, p)) for p in theta_paths])
-        radius = jnp.asarray(self.spec.radius0)
-        scale, stale = jnp.ones(theta.size), True
+        dtype = theta.dtype
+        theta = theta.astype(dtype)
+        # strongly typed from the start: a weak radius becomes strong after the first
+        # step, and the step program would compile a second time
+        radius = jnp.asarray(self.spec.radius0, dtype)
+        scale, stale = jnp.ones(theta.size, dtype), True
         records = {name: [] for name in _STEP_FIELDS}
         round_steps, changes = [], []
         held = bool(term_of(fit).held_noise())
@@ -1101,6 +1111,7 @@ class Newton(AbstractBackend):
         return BackendDraws(
             samples=draws,
             log_weights=jnp.zeros(1),
+            log_target=fit.log_density(_wide_coordinates(draws), batch_size=batch_size),
             log_evidence=jnp.asarray(jnp.nan),
             log_evidence_se=jnp.asarray(jnp.nan),
             info=info,
