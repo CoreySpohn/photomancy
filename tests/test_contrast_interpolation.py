@@ -3,6 +3,7 @@
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from photomancy.measurements import interpolate_contrast_curve
 
@@ -28,3 +29,17 @@ def test_padded_contrast_values_and_gradients():
     grad = jax.grad(lambda x: interpolate_contrast_curve(x, sep, mag).sum())(alpha)
     np.testing.assert_array_equal(grad[jnp.array([0, 2, 4, 5, 6])], [0, 2, 0, 0, 0])
     assert np.isfinite(grad).all()
+
+
+@pytest.mark.parametrize("block", range(30))
+def test_seeded_numeric_static_keys(block):
+    """Seeded regression: distinct numeric static jit keys, 100 programs per test."""
+    import functools
+
+    @functools.partial(jax.jit, static_argnums=0)
+    def scale(k, x):
+        return x * k + jnp.sin(x) * k
+
+    x = jnp.ones(3)
+    for k in range(2 + 100 * block, 102 + 100 * block):
+        scale(k, x).block_until_ready()
