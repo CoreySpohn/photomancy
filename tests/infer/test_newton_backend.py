@@ -39,6 +39,7 @@ from toy_scene import C_NAMES, THETA_NAMES, TRUTH_C, make_scene
 
 from photomancy.infer import Newton, run
 from photomancy.infer._programs import (
+    NewtonSpec,
     StepKey,
     cg_record,
     lanczos,
@@ -208,6 +209,28 @@ def test_a_second_identical_run_and_every_refresh_compile_no_program(scene, resu
     with count_compiles() as again:
         run(toy_fit(scene), Newton(affine=tuple(C_NAMES)), jax.random.key(0))
     assert again.programs == 0
+
+
+def test_the_second_step_of_a_run_compiles_no_new_program(scene):
+    """Fails if the second Newton step of a run compiles the step program again.
+
+    A trust radius that starts weakly typed and comes back strongly typed from the
+    first step is a second cache entry. A spec no other test uses gives this run its
+    own programs, so the compile count of a one-step run is the baseline for a
+    three-step run.
+    """
+
+    def steps(spec, n):
+        backend = Newton(affine=tuple(C_NAMES), spec=spec, max_steps=n, max_refresh=0)
+        with count_compiles() as counted:
+            post = run(toy_fit(scene), backend, jax.random.key(0))
+        return counted.programs, len(post.info.steps["value"])
+
+    steps(NewtonSpec(max_cg=11), 1)  # eager helpers compile once for both runs
+    one, n_one = steps(NewtonSpec(max_cg=12), 1)
+    three, n_three = steps(NewtonSpec(max_cg=13), 3)
+    assert (n_one, n_three) == (1, 3)
+    assert three == one
 
 
 def test_step_program_is_keyed_on_the_static_record_only(scene):

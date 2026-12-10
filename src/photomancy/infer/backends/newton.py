@@ -1034,8 +1034,12 @@ class Newton(AbstractBackend):
             fit = eqx.tree_at(lambda f: f.model, fit, model)
         skey = StepKey(theta_paths, leaves.paths, self.spec)
         theta = jnp.stack([jnp.asarray(resolve(fit.model, p)) for p in theta_paths])
-        radius = jnp.asarray(self.spec.radius0)
-        scale, stale = jnp.ones(theta.size), True
+        dtype = theta.dtype
+        theta = theta.astype(dtype)
+        # strongly typed from the start: a weak radius becomes strong after the first
+        # step, and the step program would compile a second time
+        radius = jnp.asarray(self.spec.radius0, dtype)
+        scale, stale = jnp.ones(theta.size, dtype), True
         records = {name: [] for name in _STEP_FIELDS}
         round_steps, changes = [], []
         held = bool(term_of(fit).held_noise())
