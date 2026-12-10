@@ -7,6 +7,8 @@ split into nonlinear ``theta`` and linear ``c``. Everything here is dense and us
 envelope or Schur shortcuts except where a function says so.
 """
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -149,6 +151,12 @@ def marginal_by_covariance(scene, theta, cov):
     )
 
 
+@functools.partial(jax.jit, static_argnums=0)
+def model_at(scene, x):
+    """The toy prediction ``Phi(theta) c`` at the joint vector, one program."""
+    return scene.design(x[:N_THETA]) @ x[N_THETA:]
+
+
 def refresh_fixed_point(scene, x0, iters=30, tol=1e-12):
     """Held-covariance iteration: refresh the variance from the model, re-solve.
 
@@ -156,11 +164,11 @@ def refresh_fixed_point(scene, x0, iters=30, tol=1e-12):
     """
     x = jnp.asarray(x0)
     steps = []
-    model = scene.design(x[:N_THETA]) @ x[N_THETA:]
+    model = model_at(scene, x)
     for _ in range(iters):
         cov = covariance(scene, scene.variance(model))
         x = joint_newton(scene, x, cov, iters=4)
-        new = scene.design(x[:N_THETA]) @ x[N_THETA:]
+        new = model_at(scene, x)
         steps.append(float(jnp.max(jnp.abs(new - model))))
         model = new
         if steps[-1] < tol:
