@@ -222,6 +222,16 @@ def _case_si_coefficient_count(model):
     return {"instrument_epochs": epochs}, "holds 3 coefficients"
 
 
+def _case_si_drift_count(model):
+    epochs = tuple(
+        InstrumentEpoch(
+            e.si_coeffs, si_drift_coeffs=jnp.zeros(4), instrument=NAME, name=e.name
+        )
+        for e in model.instrument_epochs
+    )
+    return {"instrument_epochs": epochs}, "4 drift coordinates"
+
+
 def _case_another_nominal_weight(model):
     other = ToyOptics(ote_weight_digest="0" * 64)
     return {"optics": (other,)}, "nominal pupil weight"
@@ -261,6 +271,7 @@ REFUSALS = [
     _case_other_pupil_weight,
     _case_surface_off_the_pupil_grid,
     _case_si_coefficient_count,
+    _case_si_drift_count,
     _case_another_nominal_weight,
 ]
 
@@ -360,7 +371,7 @@ def _epoch_zero(self, model, row):
 def _si_by_the_epoch_key(self, model, row):
     record = _ORIGINAL_ROW(self, model, row)
     si = model.instrument_epochs[model.table.epoch[row]].si_coeffs
-    return (*record[:5], si)
+    return (*record[:5], si, *record[6:])
 
 
 _ORIGINAL_ROW = ObservationForward._row
@@ -453,7 +464,7 @@ def test_a_fixed_state_read_fails_the_perturbation_test(monkeypatch):
 
     def state_zero(self, model, row):
         record = original(self, model, row)
-        return (*record[:3], model.states[0], model.states[0], record[5])
+        return (*record[:3], model.states[0], model.states[0], *record[5:])
 
     monkeypatch.setattr(ObservationForward, "_row", state_zero)
     getter, bump, _ = PERTURBATIONS["states[1].edge_offset_m"]
@@ -504,6 +515,7 @@ def _expected_image(model, row, sources, calibration_state=None, grid=None):
         margin_px=0,
         opd_nm=opd,
         si_coeffs=model.instrument_epochs[table.si_epoch[row]].si_coeffs,
+        si_drift_coeffs=model.instrument_epochs[table.si_epoch[row]].si_drift_coeffs,
         state=state,
         registration_arcsec=mas_to_arcsec(
             jnp.zeros(2)

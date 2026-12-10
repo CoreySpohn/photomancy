@@ -1253,7 +1253,8 @@ def _check_wavefront_binding(model):
     (:class:`optixstuff.AbstractStampedOpdSurface`) on a grid in meters whose
     coordinates are the optics' ``pupil_xy_m``, made on the optics' nominal pupil
     weight (``ote_weight_digest``; a same-shaped, different pupil is refused), and
-    each instrument epoch holds ``n_si_coeffs`` coefficients.
+    each instrument epoch holds ``n_si_coeffs`` coefficients and
+    ``n_si_drift_coeffs`` drift coordinates.
 
     Raises:
         TypeError: For a surface the forward cannot read.
@@ -1291,12 +1292,15 @@ def _check_wavefront_binding(model):
                 f"but the surfaces were made on {sorted(set(stamps.values()))}"
             )
         for epoch in model.instrument_epochs:
-            if epoch.instrument == optics.name and epoch.si_coeffs.shape != (
-                optics.n_si_coeffs,
-            ):
+            if epoch.instrument != optics.name:
+                continue
+            held = (epoch.si_coeffs.shape[0], epoch.si_drift_coeffs.shape[0])
+            want = (optics.n_si_coeffs, optics.n_si_drift_coeffs)
+            if held != want:
                 raise ValueError(
-                    f"instrument epoch {epoch.name!r} holds {epoch.si_coeffs.shape[0]} "
-                    f"coefficients but optics {optics.name!r} has {optics.n_si_coeffs}"
+                    f"instrument epoch {epoch.name!r} holds {held[0]} coefficients and "
+                    f"{held[1]} drift coordinates but optics {optics.name!r} has "
+                    f"{want[0]} and {want[1]}"
                 )
 
 
@@ -2433,7 +2437,7 @@ def _row_image(
     rate into the charge rate of the crop (``detector.native_rate``), and the zero
     point converts it to the data unit.
     """
-    scene, exposure, surface, state, reference, si_coeffs = row
+    scene, exposure, surface, state, reference, si_coeffs, si_drift_coeffs = row
     exposure = exposure.on_epoch(scene.epoch)
     quadrature = sampling.quadrature
     flux, offsets = _row_sources(scene, sampling, exposure, optics, observer, sky_grid)
@@ -2459,6 +2463,7 @@ def _row_image(
             margin_px=margin,
             opd_nm=opd,
             si_coeffs=si_coeffs,
+            si_drift_coeffs=si_drift_coeffs,
             state=state,
         )
         check_node_images(
@@ -2749,6 +2754,7 @@ class ObservationForward(eqx.Module):
             _unnamed(model.states[table.state[row]]),
             _unnamed(model.states[table.calibration_state[row]]),
             model.instrument_epochs[table.si_epoch[row]].si_coeffs,
+            model.instrument_epochs[table.si_epoch[row]].si_drift_coeffs,
         )
 
     def _groups(self, model):
