@@ -951,6 +951,28 @@ def _dense_reference(data, sigma, shared, own, groups, mask):
     )
 
 
+@eqx.filter_jit
+def _scored(like, predicted):
+    """Density, gradient and the three streamed methods in one program per shape.
+
+    Calling each method eagerly compiles one program per operation; the comparison is
+    the same values, so it runs as one jitted call per likelihood class and shape.
+    """
+    return (
+        like(predicted),
+        jax.grad(like)(predicted),
+        like.fisher_root(predicted),
+        like.solve(predicted),
+        like.posterior_term(predicted),
+    )
+
+
+@eqx.filter_jit
+def _density(like, predicted):
+    """The log density as one program per shape."""
+    return like(predicted)
+
+
 def _kappa(like):
     """Condition number of ``I + G``, the matrix every stacked method solves with."""
     return float(np.linalg.cond(np.asarray(like.cholesky, np.float64)) ** 2)
@@ -977,11 +999,9 @@ def _assert_matches_dense_reference(like, data, sigma, shared, own, groups, mask
         np.testing.assert_allclose(a, b, rtol=0, atol=atol)
 
     close(like.logdet(), ref.logdet(), 3)
-    close(like(predicted), ref(predicted), 30)
-    close(jax.grad(like)(predicted), jax.grad(ref)(predicted), 30)
-    close(like.fisher_root(predicted), ref.fisher_root(predicted), 6)
-    close(like.solve(predicted), ref.solve(predicted), 6)
-    close(like.posterior_term(predicted), ref.posterior_term(predicted), 6)
+    got, want = _scored(like, predicted), _scored(ref, predicted)
+    for a, b, c in zip(got, want, (30, 30, 6, 6, 6), strict=True):
+        close(a, b, c)
 
 
 @pytest.mark.float64_only(reason="finite-difference gradient check")
@@ -1002,7 +1022,13 @@ def test_stacked_constructed_in_a_trace_matches_host_and_differentiates(groups):
         )
         return like(predicted)
 
-    host = float(density(sigma, shared, own))
+    def host_density(sigma, shared, own):
+        like = StackedLowRankGaussianLogLikelihood(
+            data, sigma, shared, groups, own=own, mask=mask
+        )
+        return float(_density(like, predicted))
+
+    host = host_density(sigma, shared, own)
     traced = float(jax.jit(density)(sigma, shared, own))
     kappa = _kappa(
         StackedLowRankGaussianLogLikelihood(
@@ -1012,7 +1038,7 @@ def test_stacked_constructed_in_a_trace_matches_host_and_differentiates(groups):
     np.testing.assert_allclose(
         traced, host, rtol=0, atol=float(ulps(30 * kappa, abs(host)))
     )
-    grads = jax.grad(density, argnums=(0, 1, 2))(sigma, shared, own)
+    grads = jax.jit(jax.grad(density, argnums=(0, 1, 2)))(sigma, shared, own)
     rng = np.random.default_rng(9)
     for which, grad in enumerate(grads):
         args = [sigma, shared, own]
@@ -1022,7 +1048,7 @@ def test_stacked_constructed_in_a_trace_matches_host_and_differentiates(groups):
         def shifted(sign, args=args, which=which, direction=direction, step=step):
             moved = list(args)
             moved[which] = args[which] + sign * step * direction
-            return float(density(*moved))
+            return host_density(*moved)
 
         finite = (shifted(1) - shifted(-1)) / (2 * step)
         exact = float(np.sum(np.asarray(grad) * direction))
