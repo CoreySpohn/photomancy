@@ -10,6 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.constants import arcsec2rad
 from hwoutils.epoch import Epoch
 from hwoutils.leaves import canonical
 from hwoutils.model_paths import resolve
@@ -41,14 +42,20 @@ from optixstuff.exposure import FramePlan
 from optixstuff.grids import Image, Measure, PixelGrid, SkyOrientation
 from optixstuff.sampling import SpectralSampling
 from optixstuff.speckle import SpeckleRealization
-from optixstuff.spectral import Band, Quadrature
+from optixstuff.spectral import Band, Quadrature, Resolution
 from priorities import LogUniform, Normal
 from scipy import stats
 from skyscapes.physical_model import LambertianPhysicalModel
 from skyscapes.scene import FlatStar
 
 from photomancy import detection
-from photomancy.image import ImageForward, ImageModel, ImageTerm, _ImageScore
+from photomancy.image import (
+    ImageForward,
+    ImageModel,
+    ImageTerm,
+    _ImageScore,
+    disk_node_flux_density,
+)
 from photomancy.infer import MAP, Fit, run
 from photomancy.infer.likelihoods import MaskedLogLikelihood, gaussian_loglike
 from photomancy.infer.terms import ForwardTerm
@@ -1990,3 +1997,100 @@ def test_every_construction_path_blames_the_callers_line_for_an_unverified_event
     with pytest.warns(UnverifiedWarning, match="spectral sampling") as seen:
         builds[entry]()
     assert seen[0].filename == __file__
+
+
+def _feature_star():
+    """A tabulated star with a narrow emission line between the band's nodes."""
+    from skyscapes.scene import Star
+
+    wavelengths = np.linspace(400.0, 700.0, 61)
+    flux = 1.0 + 3.0 * np.exp(-0.5 * ((wavelengths - 530.0) / 4.0) ** 2)
+    return Star(
+        wavelengths_nm=wavelengths,
+        times_d=jnp.zeros(1),
+        flux_density_jy=jnp.asarray(flux[:, None] * 1e6),
+        flux_scale=1.7,
+        interpolation_method="linear",
+    )
+
+
+@pytest.mark.parametrize("step_arcsec", [0.1, 0.3])
+def test_disk_node_flux_density_matches_an_equal_flux_point_source(step_arcsec):
+    """Fails if the disk flux uses a detector pixel area, or omits the cell solid angle.
+
+    Truth: a uniform patch of radiance ``level`` times the star, on a sky grid of
+    12 by 12 cells of 0.1 arcsec or 4 by 4 of 0.3 arcsec (both cover 1.2 arcsec and
+    differ from any detector pixel), carries the flux of a point source of strength
+    ``level * Omega * S_k`` at every node, with ``Omega`` the patch solid angle from
+    its side and ``S_k`` the node-effective star with its scale 1.7 and a 530 nm
+    emission line (4 nm sigma) that lies between nodes, so the node-effective value
+    differs from the point sample.
+    The cell centres lie 0.05 arcsec or more inside the patch edge, so the cell count
+    carries no rounding. The tolerance is 1e-5 relative in float32 (a few ulps of
+    the summed cells) and 1e-12 in float64.
+    """
+    from skyscapes.disk import AbstractDisk
+    from skyscapes.scene import Scene
+
+    half_side, level = 0.6, 3.0e-3
+
+    class Patch(AbstractDisk):
+        flux_scale: jax.Array = eqx.field(default_factory=lambda: jnp.asarray(1.0))
+
+        def _photon_radiance_at(self, wavelength_nm, time_d, east, north, *, star, **_):
+            inside = (jnp.abs(east) < half_side) & (jnp.abs(north) < half_side)
+            flux = star.photon_flux_density(wavelength_nm, time_d, dist_pc=10.0)
+            return level * flux[..., None, None] * inside
+
+    scene = Scene.from_classical(
+        star=_feature_star(),
+        planets=(),
+        disk=Patch(),
+        star_mass_Msun=1.0,
+        planet_mass_Msun=jnp.empty(0),
+        dist_pc=10.0,
+        a_AU=jnp.empty(0),
+        e=jnp.empty(0),
+        i_rad=jnp.empty(0),
+        W_rad=jnp.empty(0),
+        w_rad=jnp.empty(0),
+        M0_rad=jnp.empty(0),
+        epoch=EPOCH,
+    )
+    rule = Quadrature.build(BANDS, order=3)
+    sampling = SpectralSampling(
+        rule, Resolution.build((rule,), *scene.spectral_tables())
+    )
+    n = round(1.2 / step_arcsec)
+    grid = PixelGrid.regular(
+        (n, n), step_arcsec, "arcsec", orientation=SkyOrientation(0.0)
+    )
+    nodes = disk_node_flux_density(scene, sampling, grid, 0.0)
+    point = (
+        level
+        * (2 * half_side * arcsec2rad) ** 2
+        * scene.sources(rule, sampling.resolution, 0.0).star[..., 0]
+    )
+    assert nodes.shape == rule.nodes_nm.shape + grid.shape
+    rtol = 1e-12 if jax.config.jax_enable_x64 else 1e-5
+    np.testing.assert_allclose(nodes.sum((-2, -1)), point, rtol=rtol)
+
+
+def test_the_disk_node_flux_fails_when_the_node_star_is_dropped(monkeypatch):
+    """The feature-star oracle separates the node-effective star from a point sample.
+
+    Truth: with ``star=`` removed from the disk read, the radiance follows the star
+    sampled at the node wavelength; the 530 nm line between nodes makes that differ
+    from the node-effective star by far more than the 1e-5 relative bound of the
+    oracle test, so the oracle fails.
+    """
+    from skyscapes.scene import Scene
+
+    original = Scene.photon_radiance
+
+    def point_sampled(self, wavelength, time_d, *, grid, star=None, **kwargs):
+        return original(self, wavelength, time_d, grid=grid, **kwargs)
+
+    monkeypatch.setattr(Scene, "photon_radiance", point_sampled)
+    with pytest.raises(AssertionError):
+        test_disk_node_flux_density_matches_an_equal_flux_point_source(0.1)

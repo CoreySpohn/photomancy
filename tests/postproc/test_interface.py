@@ -307,5 +307,5 @@ def test_exposure_data_sky_position_recovers_the_planet_pixel_at_a_roll(roll):
     data = make_data(observatory, exposure, jnp.zeros((1, *planet.shape)))
     pa = math.radians(40.0)
     east, north = 0.05 * math.sin(pa), 0.05 * math.cos(pa)
-    got = np.asarray(sky_offset_to_position(data, east, north))
+    got = np.asarray(sky_offset_to_position(data, east, north, parity=-1))
     np.testing.assert_allclose(got, [row, column], atol=1.0, rtol=0)
