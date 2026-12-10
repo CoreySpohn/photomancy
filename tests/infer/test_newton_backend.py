@@ -34,7 +34,7 @@ from dense_joint import (
     solve_c,
 )
 from hwoutils.testing import ulps
-from priorities import Normal
+from priorities import Normal, Uniform
 from test_affine import THETA0, ToyAffineTerm, make_model
 from toy_scene import C_NAMES, THETA_NAMES, TRUTH_C, make_scene
 
@@ -89,15 +89,18 @@ class RefreshingToyTerm(ToyAffineTerm):
 
 
 def toy_fit(scene, theta0=THETA0, c0=START_C, laws=None):
-    """A fit of the toy with flat laws, the held covariance taken at the start model.
+    """A fit of the toy, the held covariance taken at the start model.
 
+    The nonlinear leaves carry a very wide proper law (curvature 1e-10, a shift of the
+    optimum far below the dense comparison), so the certificate has a rigorous bound;
     ``laws`` replaces the law of named leaves.
     """
     model = make_model(theta0, c0)
     term = RefreshingToyTerm(scene)
     term = term.refreshed(model)
     flat = Normal(0.0, jnp.inf)
-    free = {name: flat for name in (*THETA_NAMES, *C_NAMES)}
+    free = {name: Normal(0.0, 1e5) for name in THETA_NAMES}
+    free.update({name: flat for name in C_NAMES})
     free.update(laws or {})
     return Fit(model, free, (term,))
 
@@ -320,7 +323,7 @@ def constructed(
     max_cg=100,
     steps=None,
     data_diag=None,
-    prior_curv=None,
+    prior_curv=0.01,
     inner=1e-14,
     tri_r=None,
     value=1.0,
@@ -348,9 +351,7 @@ def constructed(
         basis=basis,
         size=size,
         data_diag=jnp.ones(n) if data_diag is None else jnp.asarray(data_diag, float),
-        prior_curv=jnp.zeros(n)
-        if prior_curv is None
-        else jnp.asarray(prior_curv, float),
+        prior_curv=jnp.broadcast_to(jnp.asarray(prior_curv, float), (n,)),
         inner_residual=jnp.full(2, inner),
         c=jnp.zeros(2),
         tri_r=tri_r,
@@ -413,7 +414,32 @@ def test_a_settled_stop_is_converged():
     assert cert.lambda_min == pytest.approx(
         0.5, rel=1e-10
     )  # tol: algorithm, exact Lanczos on a diagonal
-    assert cert.decrement_upper is None  # no proper prior: no rigorous bound
+    assert cert.decrement_upper is not None  # a proper prior: a rigorous bound
+
+
+def test_a_stop_without_a_rigorous_bound_is_unverified():
+    """Fails if a settled stop with no prior curvature is called converged.
+
+    Every other gate is met (the same stop as ``case_converged``); the decrement is
+    known only as an estimate because a nonlinear leaf has no prior curvature.
+    """
+    cert = verdict(constructed(GOOD_EIGS, SMALL_G, prior_curv=0.0))
+    assert cert.decrement_upper is None
+    assert cert.verdict == "unverified" and not cert.converged
+    assert any("rigorous decrement bound" in r for r in cert.reasons)
+
+
+def test_a_uniform_law_on_a_nonlinear_leaf_is_unverified(scene):
+    """Fails if a fit with a zero-curvature law on a nonlinear leaf is converged.
+
+    A Uniform law has no curvature inside its support, so no Gauss-Radau floor exists
+    and the run cannot certify its decrement.
+    """
+    fit = toy_fit(scene, laws={THETA_NAMES[0]: Uniform(-5.0, 5.0)})
+    post = run(fit, Newton(affine=tuple(C_NAMES)), jax.random.key(0))
+    cert = post.info.certificate
+    assert cert.decrement_upper is None and cert.verdict == "unverified"
+    assert any("rigorous decrement bound" in r for r in cert.reasons)
 
 
 def test_a_cg_lower_bound_alone_is_unverified():
