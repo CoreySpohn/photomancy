@@ -12,7 +12,7 @@ repos:
       - id: name-tests-test
         args: [--pytest-test-first]
         # Reference implementations and toy renders are helpers, not collected tests.
-        exclude: ^tests/(kinematics|nmc_reference|orbit_fit|sky_reference|system_helpers|term_utils|toy_coronagraph|toy_observation|observation_fixture|image_scene|postproc/golden_reference|measurements/golden_systems)\.py$
+        exclude: ^tests/(kinematics|nmc_reference|orbit_fit|sky_reference|system_helpers|term_utils|toy_coronagraph|toy_observation|observation_fixture|image_scene|infer/(toy_scene|dense_joint)|postproc/golden_reference|measurements/golden_systems)\.py$
       - id: end-of-file-fixer
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.17.3
