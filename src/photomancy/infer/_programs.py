@@ -506,6 +506,9 @@ def cg_record(apply: Callable, b, rtol, max_iterations):
     )
 
 
+_INVARIANT = 1e-10  # tol: algorithm, invariant subspace
+
+
 def lanczos(apply: Callable, v0, steps):
     """Lanczos with full reorthogonalization from ``v0``; ``steps`` is static.
 
@@ -529,9 +532,7 @@ def lanczos(apply: Callable, v0, steps):
             mask = (jnp.arange(steps) <= j)[:, None]
             w = w - (basis * mask).T @ ((basis * mask) @ w)
         b = jnp.linalg.norm(w)
-        dead = b <= 1e-10 * jnp.maximum(
-            jnp.abs(a), 1.0
-        )  # tol: algorithm, invariant subspace
+        dead = b <= _INVARIANT * jnp.maximum(jnp.abs(a), 1.0)
         nxt = jnp.where(dead, 0.0, 1.0) * (w / jnp.where(b > 0, b, 1.0))
         basis = basis.at[j + 1].set(nxt)  # past the end the update is dropped
         alpha = alpha.at[j].set(jnp.where(live, a, 0.0))
@@ -542,7 +543,7 @@ def lanczos(apply: Callable, v0, steps):
     carry = (basis, jnp.zeros(steps), jnp.zeros(steps), jnp.asarray(True))
     basis, alpha, beta, _ = jax.lax.fori_loop(0, steps, body, carry)
     size = jnp.sum(
-        jnp.cumprod(jnp.concatenate([jnp.ones(1), (beta[:-1] > 0).astype(jnp.float64)]))
+        jnp.cumprod(jnp.concatenate([jnp.ones(1), (beta[:-1] > 0).astype(beta.dtype)]))
     ).astype(jnp.int32)
     return alpha, beta, basis, size
 
