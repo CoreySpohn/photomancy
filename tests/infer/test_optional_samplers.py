@@ -71,6 +71,9 @@ def test_import_photomancy_loads_no_sampler_library():
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.medium(
+    reason="measured 8 s of setup and call on the CI runner, compile excluded"
+)
 @pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_backend_without_its_sampler_names_the_extra(tmp_path, precision, pytestconfig):
     """Each sampler backend raises an ImportError naming its extra when it runs.
