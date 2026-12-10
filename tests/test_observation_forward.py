@@ -307,6 +307,91 @@ def test_a_finite_aperture_zero_point_is_refused_by_the_live_reference_fraction(
         fx.forwards(finite, measured)[0](finite)
 
 
+def _batched(forward, size):
+    return dataclasses.replace(forward, batch_size=size)
+
+
+def _epoch_coeffs(m):
+    return m.telescope_epochs[0].surface.basis.coeffs
+
+
+def _value_and_grad(model, forward):
+    """Sum of squared images and its gradient in the epoch-0 wavefront coefficients."""
+
+    def loss(coeffs):
+        return jnp.sum(forward(eqx.tree_at(_epoch_coeffs, model, coeffs)) ** 2)
+
+    return jax.value_and_grad(loss)(jnp.array([3.0, -2.0]))
+
+
+@pytest.mark.parametrize("size", [1, 2], ids=["one-row", "whole-group"])
+@vv.case("scene-fits", "code-verification", basis="floating-point")
+def test_a_batched_forward_has_the_value_and_gradient_of_the_unbatched(size):
+    """Rows evaluated in batches give the same loss and gradient as one vmap.
+
+    Truth source: the same forward with ``batch_size=None`` on rows (0, 1), which
+    form one group.
+    Tolerance basis: floating-point, 64 ulp of the peak (the batch reorders no sum
+    over rows; remat recomputes the same operations, and the gradient sums a few
+    hundred pixel terms per row).
+    Fails if: a batch drops, repeats or reorders rows, or the rematerialized
+    reverse pass differs from the stored one.
+    """
+    model, measured = fx.build()
+    forward = fx.forwards(model, measured)[0]
+    want_v, want_g = _value_and_grad(model, forward)
+    got_v, got_g = _value_and_grad(model, _batched(forward, size))
+    np.testing.assert_allclose(got_v, want_v, rtol=0, atol=ulps(64, want_v))
+    np.testing.assert_allclose(
+        got_g, want_g, rtol=0, atol=ulps(64, jnp.max(jnp.abs(want_g)))
+    )
+    assert float(jnp.max(jnp.abs(want_g))) > 0.0
+
+
+def test_the_compiled_gradient_of_a_one_row_batch_needs_less_scratch_than_the_group():
+    """The scratch of the compiled value and gradient scales with the batch.
+
+    Truth source: XLA's compiled ``temp_size_in_bytes`` of the same loss on the two
+    rows of one group, evaluated together and one at a time (measured 0.23 of the
+    group in float32 on CPU; the bound is 0.5, the ideal for two rows).
+    Fails if: the batched path keeps every row's intermediates alive, as a map
+    without remat does for the reverse pass.
+    """
+    model, measured = fx.build()
+    forward = fx.forwards(model, measured)[0]
+
+    def scratch(fw):
+        def loss(coeffs):
+            return jnp.sum(fw(eqx.tree_at(_epoch_coeffs, model, coeffs)) ** 2)
+
+        compiled = jax.jit(jax.value_and_grad(loss)).lower(jnp.zeros(2)).compile()
+        return compiled.memory_analysis().temp_size_in_bytes
+
+    assert scratch(_batched(forward, 1)) < 0.5 * scratch(forward)
+
+
+def test_a_batch_that_reorders_rows_fails_the_batched_test(monkeypatch):
+    """Mutant: a batched map that returns the rows reversed changes the value."""
+    model, measured = fx.build()
+    forward = fx.forwards(model, measured)[0]
+    want = np.asarray(forward(model))
+    real = jax.lax.map
+
+    def reversed_map(f, xs, **kwargs):
+        return real(f, xs, **kwargs)[::-1]
+
+    monkeypatch.setattr(jax.lax, "map", reversed_map)
+    got = np.asarray(_batched(forward, 1)(model))
+    assert not np.allclose(got, want, rtol=0, atol=ulps(64, _peak(want)))
+
+
+def test_a_nonpositive_batch_size_is_refused_when_the_forward_is_built():
+    """Fails if: a zero batch size reaches ``lax.map`` and fails far from the call."""
+    model, measured = fx.build()
+    with pytest.raises(ValueError, match="batch_size"):
+        ObservationForward.from_exposure_data(model, (0, 1), measured[:2], batch_size=0)
+
+
 def test_a_valid_model_builds_and_names_its_groups():
     """The fixture model passes every check; rows of one grid share one group."""
     model, measured = fx.build()

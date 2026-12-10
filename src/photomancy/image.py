@@ -2480,14 +2480,21 @@ def _row_image(
     return jnp.stack(images)
 
 
-def _group_images(records, fixed):
-    """Images of rows that share optics, sampling and record structure, ``(R, ...)``."""
+def _group_images(records, fixed, batch_size):
+    """Images of rows that share optics, sampling and record structure, ``(R, ...)``.
+
+    With a ``batch_size`` the rows go through ``lax.map`` in batches of that many
+    under ``vmap``, and each row is rematerialized in the reverse pass, so the peak
+    holds one batch of rows (forward and gradient) instead of the group.
+    """
     stacked, static = _stack_arrays(records)
 
     def render(arrays):
         return _row_image(eqx.combine(arrays, static), **fixed)
 
-    return eqx.filter_vmap(render)(stacked)
+    if batch_size is None:
+        return eqx.filter_vmap(render)(stacked)
+    return jax.lax.map(jax.checkpoint(render), stacked, batch_size=batch_size)
 
 
 class ObservationForward(eqx.Module):
@@ -2538,6 +2545,11 @@ class ObservationForward(eqx.Module):
             together.
         sky_grid: Sky grid, in arcsec with a sky orientation, on which a scene's
             disk is sampled; ``None`` when no scene has a disk.
+        batch_size: Rows of a group evaluated at once. ``None`` evaluates the whole
+            group under one ``vmap``; a number evaluates that many rows at a time
+            (``lax.map`` over batches) and rematerializes each row in the reverse
+            pass, so the peak memory of a value and gradient scales with the batch
+            and not with the row count. The values and gradients are the same.
     """
 
     rows: tuple[int, ...] = eqx.field(static=True)
@@ -2545,6 +2557,14 @@ class ObservationForward(eqx.Module):
     layouts: tuple[ObservationLayout, ...] = eqx.field(static=True)
     identities: tuple = eqx.field(static=True)
     sky_grid: PixelGrid | None = eqx.field(static=True, default=None)
+    batch_size: int | None = eqx.field(static=True, default=None)
+
+    def __check_init__(self):
+        """Require a positive batch size (invariant: not expressible in the type)."""
+        if self.batch_size is not None and self.batch_size < 1:
+            raise ValueError(
+                f"batch_size must be a positive integer, got {self.batch_size}"
+            )
 
     @classmethod
     def from_exposure_data(
@@ -2554,6 +2574,7 @@ class ObservationForward(eqx.Module):
         data: Sequence[ExposureData],
         *,
         sky_grid: PixelGrid | None = None,
+        batch_size: int | None = None,
     ) -> Self:
         """Build the forward of measured exposures that share a grid.
 
@@ -2564,6 +2585,7 @@ class ObservationForward(eqx.Module):
                 in the data unit of the zero point with an integral-free surface
                 brightness measure and a crop-local grid shared by every row.
             sky_grid: See the class; required when a scene of a row has a disk.
+            batch_size: See the class; ``None`` evaluates each group at once.
 
         Returns:
             The forward.
@@ -2590,6 +2612,7 @@ class ObservationForward(eqx.Module):
             layouts=tuple(ObservationLayout.of(model.exposures[r]) for r in rows),
             identities=identities,
             sky_grid=sky_grid,
+            batch_size=batch_size,
         )
 
     def term(
@@ -2800,7 +2823,7 @@ class ObservationForward(eqx.Module):
                 else mas_to_arcsec(registration),
             )
             records = [self._row(model, self.rows[p]) for p in group]
-            images = _group_images(records, fixed)
+            images = _group_images(records, fixed, self.batch_size)
             for place, position in enumerate(group):
                 out[position] = images[place]
         return jnp.stack(out)
