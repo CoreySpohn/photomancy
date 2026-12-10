@@ -156,3 +156,18 @@ def refresh_fixed_point(scene, x0, iters=30, tol=1e-12):
         if steps[-1] < tol:
             break
     return x, steps
+
+
+def equilibrated_cond(scene, theta, cov):
+    """Condition number of the whitened stack with unit-norm columns.
+
+    The stack is ``[L^-1 Phi; sqrt(Lambda)]`` as in :func:`svd_solve_c`; scaling the
+    columns to unit norm is the equilibration the rank report applies, computed here
+    from the dense design alone.
+    """
+    chol = np.linalg.cholesky(np.asarray(cov))
+    white_phi = np.linalg.solve(chol, np.asarray(scene.design(theta)))
+    prior = np.diag(np.sqrt(scene.prior_precision))
+    stack = np.vstack([white_phi, prior[scene.prior_precision > 0]])
+    s = np.linalg.svd(stack / np.linalg.norm(stack, axis=0), compute_uv=False)
+    return float(s[0] / s[-1])
