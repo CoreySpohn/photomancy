@@ -33,6 +33,7 @@ from dense_joint import (
     refresh_fixed_point,
     solve_c,
 )
+from hwoutils.testing import ulps
 from priorities import Normal
 from test_affine import THETA0, ToyAffineTerm, make_model
 from toy_scene import C_NAMES, THETA_NAMES, TRUTH_C, make_scene
@@ -87,13 +88,17 @@ class RefreshingToyTerm(ToyAffineTerm):
         return eqx.tree_at(lambda t: t.likelihood, self, like)
 
 
-def toy_fit(scene, theta0=THETA0, c0=START_C):
-    """A fit of the toy with flat laws, the held covariance taken at the start model."""
+def toy_fit(scene, theta0=THETA0, c0=START_C, laws=None):
+    """A fit of the toy with flat laws, the held covariance taken at the start model.
+
+    ``laws`` replaces the law of named leaves.
+    """
     model = make_model(theta0, c0)
     term = RefreshingToyTerm(scene)
     term = term.refreshed(model)
     flat = Normal(0.0, jnp.inf)
     free = {name: flat for name in (*THETA_NAMES, *C_NAMES)}
+    free.update(laws or {})
     return Fit(model, free, (term,))
 
 
@@ -231,6 +236,28 @@ def test_the_second_step_of_a_run_compiles_no_new_program(scene):
     three, n_three = steps(NewtonSpec(max_cg=13), 3)
     assert (n_one, n_three) == (1, 3)
     assert three == one
+
+
+def test_the_log_target_is_evaluated_at_the_refreshed_fit(scene):
+    """Fails if ``log_target`` uses the starting fit's covariance after a refresh.
+
+    The held covariance moves with the refresh (a change of order one nat in the log
+    density of the toy), so the starting fit and the refreshed fit disagree and the
+    reported value must equal the refreshed fit's direct evaluation.
+    """
+    proper = {name: Normal(0.0, 1e5) for name in C_NAMES}  # a flat law has no density
+    fit = toy_fit(scene, laws=proper)
+    result = run(fit, Newton(affine=tuple(C_NAMES)), jax.random.key(0))
+    assert result.info.certificate.refresh_count >= 2
+    direct = result.info.held_fit.log_density(result.samples)
+    start = fit.log_density(result.samples)
+    assert abs(float(direct[0] - start[0])) > 1e-3
+    np.testing.assert_allclose(
+        result.log_target,
+        direct,
+        rtol=0,
+        atol=float(ulps(64, direct[0])),  # tol: algorithm, same density in two programs
+    )
 
 
 def test_step_program_is_keyed_on_the_static_record_only(scene):

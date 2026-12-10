@@ -60,6 +60,7 @@ from photomancy.infer.affine import (
     rank_report,
 )
 from photomancy.infer.backends.base import AbstractBackend, BackendDraws
+from photomancy.infer.fit import _wide_coordinates
 from photomancy.infer.widths import CG_RTOL, MAX_DECREMENT
 
 __all__ = [
@@ -1105,6 +1106,7 @@ class Newton(AbstractBackend):
         return BackendDraws(
             samples=draws,
             log_weights=jnp.zeros(1),
+            log_target=fit.log_density(_wide_coordinates(draws), batch_size=batch_size),
             log_evidence=jnp.asarray(jnp.nan),
             log_evidence_se=jnp.asarray(jnp.nan),
             info=info,
