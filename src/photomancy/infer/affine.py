@@ -38,17 +38,18 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.model_paths import assign, resolve
 from hwoutils.precision import require_float64
+from jax.tree_util import Partial
 from priorities import Normal
 
+from photomancy.infer._scale import _scale_of
 from photomancy.infer.fit import AbstractTerm, Fit
-from photomancy.infer.widths import CG_RTOL, UnconvergedSolveError
+from photomancy.infer.widths import CG_RTOL, UnconvergedSolveError, Widths, _cg_loop
 
 __all__ = [
     "AbstractAffineTerm",
     "Affine",
     "AffineLeaves",
     "AffineSystem",
-    "AffineWidths",
     "RankDeficientError",
     "RankReport",
     "Reduced",
@@ -56,6 +57,7 @@ __all__ = [
     "affine_widths",
     "check_affine_contract",
     "normal_laws",
+    "prior_precision",
     "rank_report",
     "reduced_value_and_grad",
     "tsqr",
@@ -168,6 +170,54 @@ def normal_laws(fit: Fit, paths: Sequence[str], what: str):
         mean.append(law.loc)
         precision.append(1.0 / law.scale**2)
     return jnp.stack(mean), jnp.stack(precision)
+
+
+def prior_precision(fit: Fit, paths: Sequence[str], values, what: str):
+    """Return the prior curvature ``-d2 log p / dx2`` of scalar free leaves at a point.
+
+    A ``Normal`` has the constant ``1 / scale^2`` (zero for an infinite scale). Any
+    other law gives the Hessian of its own ``log_prob`` at the leaf value, so bounded
+    and positive leaves work; the curvature is then the one at the point and is read
+    again when the point moves.
+
+    Args:
+        fit: The fit whose ``free`` laws carry the priors.
+        paths: Leaf paths.
+        values: The leaf values, shape ``(len(paths),)``.
+        what: Word for the leaves in an error message.
+
+    Returns:
+        Precision of shape ``(len(paths),)``.
+
+    Raises:
+        ValueError: A path is not a free leaf or not scalar, or a law has no finite,
+            twice-differentiable density at the value.
+    """
+    out = []
+    for path, value in zip(paths, values, strict=True):
+        law = fit.free.get(path)
+        if law is None:
+            raise ValueError(f"{what} path {path!r} is not a free leaf of the fit")
+        if jnp.shape(resolve(fit.model, path)) != ():
+            raise ValueError(f"{what} path {path!r} must be a scalar leaf")
+        if isinstance(law, Normal):
+            out.append(1.0 / law.scale**2)
+            continue
+        try:
+            curvature = -jax.hessian(law.log_prob)(value)
+        except Exception as error:  # a law with no twice-differentiable density
+            raise ValueError(
+                f"{what} path {path!r}: {type(law).__name__} has no "
+                f"twice-differentiable log_prob ({error})"
+            ) from error
+        if not (jnp.isfinite(curvature) and jnp.isfinite(law.log_prob(value))):
+            raise ValueError(
+                f"{what} path {path!r}: the {type(law).__name__} density or its "
+                f"curvature is not finite at {float(value):.6g}, outside its support "
+                "or at a kink"
+            )
+        out.append(curvature)
+    return jnp.stack([jnp.asarray(o) for o in out])
 
 
 class Affine(eqx.Module):
@@ -551,10 +601,13 @@ class AffineSystem:
 
     ``curvature="fisher"`` is Gauss-Newton: ``H_tt = J^T W^T W J + Pi''`` and
     ``B = J^T W^T Phi``. ``"observed"`` is the exact Hessian of the objective at
-    ``(theta, c*)``, from jvps of the two gradients. The priors of ``theta`` and ``c``
-    are the ``Normal`` laws of the ``Fit``.
+    ``(theta, c*)``, from jvps of the two gradients. The prior of ``c`` is the
+    ``Normal`` law of the ``Fit``; the prior of ``theta`` is the curvature of each
+    leaf's own law at the point (:func:`prior_precision`), so bounded and positive
+    laws work.
 
-    Eager only: the solve checks rank, as :func:`reduced_value_and_grad` does.
+    Construction is eager (the solve checks rank, as :func:`reduced_value_and_grad`
+    does); :meth:`solve_adjoint` and :meth:`schur` run under ``jax.jit``.
     """
 
     def __init__(
@@ -584,8 +637,9 @@ class AffineSystem:
             rcond: Relative cutoff of the rank report.
 
         Raises:
-            ValueError: An unknown curvature, a path in both sets, or a prior that is
-                not ``Normal``.
+            ValueError: An unknown curvature, a path in both sets, an affine prior that
+                is not ``Normal``, or a nonlinear prior with no twice-differentiable
+                density at the point.
             RankDeficientError: The equilibrated design has lost rank.
         """
         require_float64("AffineSystem", model)
@@ -601,7 +655,9 @@ class AffineSystem:
         self.c_paths = leaves.paths
         self.paths = theta_paths + leaves.paths
         mean, self.c_precision = leaves.prior(fit)
-        _, self.theta_precision = normal_laws(fit, theta_paths, "nonlinear")
+        self.theta_precision = prior_precision(
+            fit, theta_paths, _read(model, theta_paths), "nonlinear"
+        )
         phi, z = _system(term, likelihood, leaves, model)
         self.c, self.triangle = _inner_minimizer(phi, z, mean, self.c_precision, chunk)
         self.rank = rank_report(self.triangle, leaves.paths, rcond)
@@ -615,6 +671,7 @@ class AffineSystem:
         self.n, self.p = len(theta_paths), len(leaves)
         self.theta = _read(model, theta_paths)
         self.normal = self.triangle.r.T @ self.triangle.r
+        self._free_cache = {}
         self._build(term, likelihood, leaves, leaves.write(model, self.c))
 
     def _build(self, term, likelihood, leaves, base):
@@ -634,9 +691,9 @@ class AffineSystem:
         if self.curvature == "fisher":
             _, jvp = jax.linearize(whitened, self.theta)
             _, vjp = jax.vjp(whitened, self.theta)
-            self._htt = lambda v: vjp(jvp(v))[0]
-            self._b = lambda w: vjp(self.phi @ w)[0]
-            self._bt = lambda v: self.phi.T @ jvp(v)
+            self._htt = Partial(_htt_fisher, vjp, jvp)
+            self._b = Partial(_b_fisher, vjp, self.phi)
+            self._bt = Partial(_bt_fisher, self.phi, jvp)
         else:
             grad_t = jax.grad(objective, 0)
             grad_c = jax.grad(objective, 1)
@@ -644,6 +701,10 @@ class AffineSystem:
             _, jvp_ct = jax.linearize(lambda t: grad_c(t, self.c), self.theta)
             _, jvp_tc = jax.linearize(lambda c: grad_t(self.theta, c), self.c)
             self._htt, self._bt, self._b = jvp_tt, jvp_ct, jvp_tc
+        # Linearization residuals can hold NumPy constants; keep device arrays.
+        self._htt, self._b, self._bt = jax.tree.map(
+            jnp.asarray, (self._htt, self._b, self._bt)
+        )
 
     def masks(self, fixed: Sequence[str] = ()):
         """Return the free-entry masks ``(theta, c)`` with the ``fixed`` paths zeroed.
@@ -697,22 +758,36 @@ class AffineSystem:
         """
         return self._bt(v)
 
-    def normal_inverse(self, mc=None):
+    def normal_inverse(self, fixed: Sequence[str] = ()):
         """Dense ``N^-1`` on the free affine leaves, zero on the fixed ones.
 
         Args:
-            mc: Free mask of the affine leaves; default all free.
+            fixed: Paths held at their values.
 
         Returns:
             Matrix ``(P, P)``.
         """
-        mc = jnp.ones(self.p) if mc is None else mc
-        free = np.flatnonzero(np.asarray(mc) > 0)
+        self.masks(fixed)
+        free = np.flatnonzero([p not in fixed for p in self.c_paths])
         inv = jnp.zeros((self.p, self.p))
         if free.size:
             block = jnp.linalg.inv(self.normal[np.ix_(free, free)])
             inv = inv.at[np.ix_(free, free)].set(block)
         return inv
+
+    def _ops(self):
+        return _Operators(self._htt, self._b, self._bt, self.theta_precision)
+
+    def _free(self, fixed):
+        """Masks, ``N^-1`` and the Jacobi scale for one ``fixed`` set, built once."""
+        key = tuple(sorted(fixed))
+        if key not in self._free_cache:
+            with jax.ensure_compile_time_eval():
+                mt, mc = self.masks(key)
+                ninv = self.normal_inverse(key)
+                scale = _schur_scale(self._ops(), ninv, mt)
+            self._free_cache[key] = (mt, mc, ninv, scale)
+        return self._free_cache[key]
 
     def schur(self, v, fixed: Sequence[str] = ()):
         """Schur product ``S v`` on the free ``theta`` entries (zero on fixed ones).
@@ -725,10 +800,43 @@ class AffineSystem:
         Returns:
             ``S v``, shape ``(n,)``.
         """
-        mt, mc = self.masks(fixed)
-        ninv = self.normal_inverse(mc)
-        v = mt * v
-        return mt * (self.htt(v) - self.cross(ninv @ self.cross_t(v)))
+        mt, _, ninv, _ = self._free(fixed)
+        return _schur_apply(self._ops(), ninv, mt, v)
+
+    def solve_adjoint(
+        self,
+        a,
+        *,
+        fixed: Sequence[str] = (),
+        rtol: float = CG_RTOL,
+        max_iterations: int | None = None,
+    ):
+        """Solve ``z = H^-1 a`` by one jitted conjugate-gradient loop; no host checks.
+
+        Traceable: it runs under ``jax.jit`` and ``vmap`` of ``a`` (the loop is a
+        ``lax.while_loop`` of the widths module, Jacobi preconditioned, ending on
+        non-positive curvature). The caller reads the residual.
+
+        Args:
+            a: Functional over ``[theta, c]``, shape ``(n + P,)``.
+            fixed: Paths held at their values (their entries of ``z`` are zero).
+            rtol: Relative residual at which the solve stops.
+            max_iterations: Iteration cap; default ``4 n + 10``.
+
+        Returns:
+            ``(z, iterations, residual)``; ``z`` has shape ``(n + P,)``.
+        """
+        mt, mc, ninv, scale = self._free(fixed)
+        return _adjoint_solve(
+            self._ops(),
+            ninv,
+            mt,
+            mc,
+            scale,
+            jnp.asarray(a),
+            jnp.asarray(rtol, jnp.asarray(a).dtype),
+            jnp.asarray(max_iterations or 4 * self.n + 10),
+        )
 
     def adjoint(
         self,
@@ -738,7 +846,7 @@ class AffineSystem:
         rtol: float = CG_RTOL,
         max_iterations: int | None = None,
     ):
-        """Solve ``z = H^-1 a`` on the joint vector by one conjugate-gradient solve.
+        """Solve ``z = H^-1 a`` on the joint vector and check the residual.
 
         Args:
             a: Functional over ``[theta, c]``, shape ``(n + P,)``.
@@ -753,25 +861,27 @@ class AffineSystem:
             UnconvergedSolveError: The residual is above ``rtol`` at the cap; the
                 bound is the lower bound ``a . z`` reached.
         """
+        return self._solve_checked(a, fixed, rtol, max_iterations)[0]
+
+    def _solve_checked(self, a, fixed, rtol, max_iterations):
+        """Return ``(z, iterations, residual)`` after the residual check."""
         a = jnp.asarray(a)
-        mt, mc = self.masks(fixed)
-        ninv = self.normal_inverse(mc)
-        a_t, a_c = mt * a[: self.n], mc * a[self.n :]
-        rhs = mt * (a_t - self.cross(ninv @ a_c))
-        z_t, iterations, residual = _cg(
-            lambda v: self.schur(v, fixed), rhs, rtol, max_iterations or 4 * self.n + 10
+        z, iterations, residual = self.solve_adjoint(
+            a, fixed=fixed, rtol=rtol, max_iterations=max_iterations
         )
+        residual = float(residual)
         if residual > rtol:
-            bound = float(a_t @ z_t + a_c @ (ninv @ a_c))
+            mt, mc, ninv, _ = self._free(fixed)
+            a_c = mc * a[self.n :]
+            bound = float(mt * a[: self.n] @ z[: self.n] + a_c @ (ninv @ a_c))
             raise UnconvergedSolveError(
                 f"conjugate gradient stopped at relative residual {residual:.3g} "
-                f"after {iterations} iterations; variance is at least {bound:.6g}",
+                f"after {int(iterations)} iterations; variance is at least {bound:.6g}",
                 sigma_bound=jnp.sqrt(max(bound, 0.0)),
                 residual=residual,
-                n_iterations=iterations,
+                n_iterations=int(iterations),
             )
-        z_c = ninv @ (a_c - self.cross_t(z_t))
-        return jnp.concatenate([z_t, z_c])
+        return z, iterations, residual
 
     def product(self, z):
         """Product of the data part ``G`` of the joint curvature with ``z``.
@@ -793,65 +903,64 @@ class AffineSystem:
         return jnp.concatenate([self.theta_precision, self.c_precision])
 
 
-def _cg(matvec, b, rtol, max_iterations):
-    """Plain conjugate gradient on the host; returns ``(x, iterations, residual)``.
-
-    Rounding makes the residual of a badly conditioned system stagnate before it
-    reaches a tight ``rtol`` and then diverge, so the best iterate is returned and an
-    iterate with non-positive curvature along its direction ends the loop.
-    """
-    x = jnp.zeros_like(b)
-    norm_b = float(jnp.linalg.norm(b))
-    if norm_b == 0.0:
-        return x, 0, 0.0
-    r, d = b, b
-    rs = float(r @ r)
-    best = (x, 1.0)
-    for i in range(1, max_iterations + 1):
-        ad = matvec(d)
-        curvature = float(d @ ad)
-        if not curvature > 0.0:
-            return best[0], i, best[1]
-        x = x + (rs / curvature) * d
-        r = r - (rs / curvature) * ad
-        new = float(r @ r)
-        relative = new**0.5 / norm_b
-        if relative < best[1]:
-            best = (x, relative)
-        if relative <= rtol:
-            return x, i, relative
-        d = r + (new / rs) * d
-        rs = new
-    return best[0], max_iterations, best[1]
+def _htt_fisher(vjp, jvp, v):
+    return vjp(jvp(v))[0]
 
 
-class AffineWidths(NamedTuple):
-    """Widths of some leaves from the joint curvature, labelled by what they hold.
+def _b_fisher(vjp, phi, w):
+    return vjp(phi @ w)[0]
+
+
+def _bt_fisher(phi, jvp, v):
+    return phi.T @ jvp(v)
+
+
+class _Operators(eqx.Module):
+    """The linearized products of an :class:`AffineSystem`, as one pytree.
+
+    Held as arrays (the linearization residuals) rather than closed over, so the
+    jitted solves compile once per structure and not once per system.
 
     Attributes:
-        interest: Reported leaf paths.
-        paths: Columns of :attr:`columns`: the ``theta`` paths then the affine paths.
-        sd: Marginal standard deviation of each interest leaf over every leaf not in
-            ``fixed`` (``sqrt`` of the Schur-complement variance; for the affine
-            leaves the analytic ``N^-1`` plus the optics ridge).
-        sd_conditional: Standard deviation with every other leaf held at its value,
-            ``1 / sqrt(H_kk)``. Too narrow wherever the leaf correlates with another.
-        prior_share: Fraction of each variance carried by the priors,
-            ``z^T P z / Var``.
-        columns: ``Sigma[:, k]`` for each interest leaf over :attr:`paths`, shape
-            ``(K, n + P)``; the affine rows of a ``theta`` leaf are ``Sigma_{c theta}``.
-        fixed: The paths held at their values (empty: fully marginal).
-        curvature: ``"fisher"`` or ``"observed"``.
+        htt: Product of the data part of ``H_tt`` with a ``theta`` vector.
+        b: Product of ``B`` with an affine vector.
+        bt: Product of ``B^T`` with a ``theta`` vector.
+        theta_precision: Diagonal prior precision of ``theta``.
     """
 
-    interest: tuple[str, ...]
-    paths: tuple[str, ...]
-    sd: jax.Array
-    sd_conditional: jax.Array
-    prior_share: jax.Array
-    columns: jax.Array
-    fixed: tuple[str, ...]
-    curvature: str
+    htt: Callable
+    b: Callable
+    bt: Callable
+    theta_precision: jax.Array
+
+
+def _schur_apply(ops, ninv, mt, v):
+    """``S v``; ``ninv`` is zero on fixed leaves and ``mt`` on fixed ``theta``."""
+    v = mt * v
+    return mt * (ops.htt(v) + ops.theta_precision * v - ops.b(ninv @ ops.bt(v)))
+
+
+@eqx.filter_jit
+def _schur_scale(ops, ninv, mt):
+    """Jacobi scale ``1 / sqrt(diag S)`` of the free ``theta`` (ones if fixed)."""
+    index = jnp.arange(mt.size)
+    diagonal = jax.lax.map(
+        lambda i: _schur_apply(ops, ninv, mt, jnp.zeros_like(mt).at[i].set(1.0))[i],
+        index,
+    )
+    return jnp.where(mt > 0, _scale_of(diagonal), 1.0)
+
+
+@eqx.filter_jit
+def _adjoint_solve(ops, ninv, mt, mc, scale, a, rtol, max_iterations):
+    n = mt.size
+    a_t, a_c = mt * a[:n], mc * a[n:]
+    rhs = mt * (a_t - ops.b(ninv @ a_c))
+    z_t, iterations, residual, _ = _cg_loop(
+        lambda v: _schur_apply(ops, ninv, mt, v), scale, rhs, rtol, max_iterations
+    )
+    z_c = ninv @ (a_c - ops.bt(z_t))
+    return jnp.concatenate([z_t, z_c]), iterations, residual
 
 
 def affine_widths(
@@ -861,11 +970,16 @@ def affine_widths(
     fixed: Sequence[str] = (),
     rtol: float = CG_RTOL,
     max_iterations: int | None = None,
-) -> AffineWidths:
+) -> Widths:
     """Return the marginal and conditional widths of ``interest`` leaves.
 
     One solve per interest leaf, run in sequence (vmapping an iterative solver would
-    compile the loop times the batch).
+    compile the loop times the batch). The result is the one :class:`Widths` record:
+    ``names`` are the interest leaves in the given order, ``cov`` their block of the
+    joint covariance, ``columns`` the full columns ``Sigma[:, k]`` over ``paths`` (for
+    the affine leaves the analytic ``N^-1`` plus the optics ridge), ``prior_share`` the
+    prior fraction of each variance and ``sd_conditional`` the width with every other
+    leaf held. Fields of the entry-dictionary path with no meaning here are NaN.
 
     Args:
         system: The joint curvature.
@@ -876,7 +990,7 @@ def affine_widths(
         max_iterations: Iteration cap of each solve.
 
     Returns:
-        An :class:`AffineWidths`.
+        A :class:`Widths`.
 
     Raises:
         ValueError: An interest leaf is fixed or unknown.
@@ -885,25 +999,46 @@ def affine_widths(
     bad = [p for p in interest if p not in system.paths or p in fixed]
     if bad:
         raise ValueError(f"interest leaves {bad} are unknown or fixed")
-    columns, sd, cond, share = [], [], [], []
+    columns, cond, share, steps, residuals = [], [], [], [], []
     for path in interest:
         k = system.paths.index(path)
         e = jnp.zeros(system.n + system.p).at[k].set(1.0)
-        z = system.adjoint(e, fixed=fixed, rtol=rtol, max_iterations=max_iterations)
+        z, iterations, residual = system._solve_checked(e, fixed, rtol, max_iterations)
         columns.append(z)
-        sd.append(jnp.sqrt(z[k]))
-        h = system.normal[k - system.n, k - system.n] if k >= system.n else None
-        if h is None:
+        steps.append(iterations)
+        residuals.append(residual)
+        if k >= system.n:
+            h = system.normal[k - system.n, k - system.n]
+        else:
             h = system.htt(e[: system.n])[k]
         cond.append(1.0 / jnp.sqrt(h))
         share.append(jnp.sum(system.precision * z**2) / z[k])
-    return AffineWidths(
-        interest,
-        system.paths,
-        jnp.stack(sd),
-        jnp.stack(cond),
-        jnp.stack(share),
-        jnp.stack(columns),
-        tuple(fixed),
-        system.curvature,
+    columns = jnp.stack(columns)
+    index = [system.paths.index(p) for p in interest]
+    values = jnp.concatenate([system.theta, system.c])
+    dtype = columns.dtype
+    return Widths(
+        names=interest,
+        value={p: values[i] for p, i in zip(interest, index, strict=True)},
+        cov=columns[:, index],
+        prior_pull=jnp.full(len(interest), jnp.nan, dtype),
+        newton_decrement=jnp.asarray(jnp.nan, dtype),
+        min_eigenvalue=jnp.asarray(jnp.nan, dtype),
+        n_iterations=jnp.stack(steps).astype(jnp.int32),
+        residual=jnp.asarray(max(residuals), dtype),
+        kind="conditional" if fixed else "marginal",
+        marginal_over=tuple(
+            p for p in system.paths if p not in fixed and p not in interest
+        ),
+        conditional_on=tuple(fixed),
+        held=(),
+        curvature=system.curvature,
+        prior="all",
+        prior_on=system.paths,
+        method="cg",
+        lower_bound=False,
+        prior_share=jnp.stack(share),
+        sd_conditional=jnp.stack(cond),
+        columns=columns,
+        column_paths=system.paths,
     )

@@ -11,6 +11,8 @@ to a relative residual of ``1e-12``; each check allows ``1e3 * cond`` ulps of th
 magnitude compared, written as the ``RTOL`` below (``hwoutils.testing.ulps``).
 """
 
+import math
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -28,7 +30,8 @@ from dense_joint import (
     solve_c,
     whitened_modes,
 )
-from priorities import Normal
+from jax.tree_util import Partial
+from priorities import LogNormal, Normal
 from toy_scene import (
     CLASS_C_NAMES,
     CLASS_GROUPS,
@@ -45,7 +48,9 @@ from photomancy.infer.affine import (
     AffineLeaves,
     AffineSystem,
     UnconvergedSolveError,
+    _Operators,
     affine_widths,
+    prior_precision,
 )
 from photomancy.infer.degeneracy import (
     Probe,
@@ -226,10 +231,11 @@ def check_widths(scene, system, **kwargs):
     sigma = np.linalg.inv(h)
     res = affine_widths(system, ["planet_radius", "planet"], rtol=SOLVE, **kwargs)
     worst = 0.0
-    for i, path in enumerate(res.interest):
+    for i, path in enumerate(res.names):
         k = NAMES.index(path)
         worst = max(
-            worst, abs(float(res.sd[i]) - np.sqrt(sigma[k, k])) / np.sqrt(sigma[k, k])
+            worst,
+            abs(float(res.sigma[i]) - np.sqrt(sigma[k, k])) / np.sqrt(sigma[k, k]),
         )
         col = np.asarray(res.columns[i])
         worst = max(
@@ -248,13 +254,13 @@ def test_marginal_widths_and_cross_covariance_equal_the_dense_inverse(
     assert worst < RTOL
     # The conditional width is H_kk^-1/2, and a leaf correlated with others is wider
     # once they are marginalized.
-    for i, path in enumerate(res.interest):
+    for i, path in enumerate(res.names):
         k = NAMES.index(path)
         assert (
             abs(float(res.sd_conditional[i]) - h[k, k] ** -0.5) < RTOL * h[k, k] ** -0.5
         )
-        assert float(res.sd[i]) > 1.05 * float(res.sd_conditional[i])
-    assert res.fixed == () and res.curvature == system.curvature
+        assert float(res.sigma[i]) > 1.05 * float(res.sd_conditional[i])
+    assert res.conditional_on == () and res.curvature == system.curvature
 
 
 def test_widths_with_leaves_fixed_are_labelled_and_match_the_dense_rows_deleted(
@@ -270,11 +276,27 @@ def test_widths_with_leaves_fixed_are_labelled_and_match_the_dense_rows_deleted(
     want = np.sqrt(
         sub[keep.index(NAMES.index("planet"))][keep.index(NAMES.index("planet"))]
     )
-    assert abs(float(res.sd[0]) - want) < RTOL * want
-    assert res.fixed == fixed
+    assert abs(float(res.sigma[0]) - want) < RTOL * want
+    assert res.conditional_on == fixed and res.kind == "conditional"
     free = affine_widths(system, ["planet"], rtol=SOLVE)
-    assert float(res.sd[0]) < float(free.sd[0])
+    assert float(res.sigma[0]) < float(free.sigma[0])
     assert np.all(np.asarray(res.columns[0])[idx] == 0.0)
+
+
+def test_adjoint_solve_runs_under_jit_and_matches_the_eager_solve(scene, system):
+    """Fails if the solve needs a host sync: a host loop cannot be traced."""
+    fixed = ("screen_a",)
+    e = jnp.zeros(system.n + system.p).at[NAMES.index("planet")].set(1.0)
+    traced = jax.jit(lambda a: system.solve_adjoint(a, fixed=fixed, rtol=SOLVE))
+    z, iterations, residual = traced(e)
+    want = system.adjoint(e, fixed=fixed, rtol=SOLVE)
+    assert float(residual) <= SOLVE and int(iterations) > 0
+    np.testing.assert_allclose(z, want, rtol=1e-9, atol=1e-14)
+    _, _, h = dense_at(scene, system)
+    keep = [i for i in range(len(NAMES)) if NAMES[i] not in fixed]
+    dense = np.linalg.solve(h[np.ix_(keep, keep)], np.asarray(e)[keep])
+    np.testing.assert_allclose(np.asarray(z)[keep], dense, rtol=1e-6, atol=1e-12)
+    assert np.asarray(z)[NAMES.index("screen_a")] == 0.0
 
 
 def test_unconverged_solve_refuses_with_a_lower_bound(system):
@@ -411,11 +433,145 @@ def test_effective_dimension_equals_the_dense_trace(scene, setup, system):
     assert part.sketch == 9 and abs(part.p_eff - want) < 0.1
 
 
+def test_power_iterations_sharpen_a_small_sketch_toward_the_dense_trace(
+    scene, setup, system
+):
+    """Fails if the power iterations are not applied or do not help a thin sketch."""
+    term, like, fit, _ = setup
+    model = make_model(THETA0, np.asarray(system.c))
+    x = jnp.concatenate([system.theta, system.c])
+    cov = covariance(scene, scene.variance(scene.data))
+    mu, _ = whitened_modes(scene, x, cov)
+    want = float(np.sum(mu / (1 + mu)))
+
+    top = np.sort(mu)[::-1][:7]
+    best = float(np.sum(top / (1 + top)))  # what a perfect rank-7 range finder holds
+
+    def p_eff(q, key):
+        return effective_dimension(
+            term,
+            like,
+            LEAVES,
+            fit,
+            CLASS_THETA_NAMES,
+            model,
+            rank=7,
+            key=jax.random.key(key),
+            oversample=0,
+            power_iterations=q,
+        ).p_eff
+
+    plain = [abs(p_eff(0, k) - best) for k in range(4)]
+    powered = [abs(p_eff(2, k) - best) for k in range(4)]
+    assert max(powered) < 1e-3 and max(powered) < 0.5 * np.mean(plain)
+    assert best < want  # the sketch is thin: the dense trace has more modes
+
+
+def test_a_prior_sd_factor_moves_the_planet_sd_by_eta_ln_f(scene, setup):
+    """Fails if ``eta`` is not the elasticity to the prior sd, ``d ln sd = eta d ln f``.
+
+    Refits the toy with the group's prior sd multiplied by ``f`` (precision divided by
+    ``f**2``) at the same state, so the data curvature is unchanged, and compares the
+    planet sd change with the linear prediction ``eta ln f``. ``eta* = eps / ln f``
+    follows from it; a factor ``2`` (``f`` on the precision) would fail.
+    """
+    system = build(setup, "fisher", make_model(CLASS_TRUTH_THETA))
+    _, _, h = dense_at(scene, system)
+    k = NAMES.index("planet")
+    res = affine_widths(system, ["planet"], rtol=SOLVE)
+    (adj,) = adjoint_report(system, res, GROUPS)
+    base = np.sqrt(np.linalg.inv(h)[k, k])
+    assert abs(adj.sd - base) < RTOL * base
+    precision = np.asarray(system.precision)
+    checked = 0
+    for group, paths in GROUPS.items():
+        if "planet" in paths or adj.prior_share[group] < 0.01:
+            continue
+        idx = [NAMES.index(n) for n in paths]
+        for f in (1.01, 3.0):
+            refit = precision.copy()
+            refit[idx] /= f**2
+            sd = np.sqrt(np.linalg.inv(h + np.diag(refit - precision))[k, k])
+            if f < 1.1:
+                predicted = adj.prior_share[group] * math.log(f)
+                assert abs((sd / base - 1.0) - predicted) < 0.05 * predicted
+            else:
+                assert sd / base - 1.0 > 0.0
+        checked += 1
+    assert checked >= 1
+
+
+def test_nonlinear_leaf_priors_use_the_law_curvature_at_the_point(scene, setup):
+    """Fails if a non-``Normal`` nonlinear prior is refused or mis-curved."""
+    term, like, fit, _ = setup
+    model = make_model(CLASS_TRUTH_THETA)
+    law = LogNormal(0.2, 0.3)
+    free = dict(fit.free) | {"psf_width": law}
+    system = AffineSystem(
+        term, like, LEAVES, Fit(model, free), model, CLASS_THETA_NAMES
+    )
+    k = CLASS_THETA_NAMES.index("psf_width")
+    value = float(CLASS_TRUTH_THETA[k])
+    # log p = -ln x - (ln x - mu)^2 / (2 sd^2) + const
+    mu, sd, x = 0.2, 0.3, value
+    want = -1.0 / x**2 + (1.0 - (np.log(x) - mu)) / (sd**2 * x**2)
+    assert abs(float(system.theta_precision[k]) - want) < 1e-10 * abs(want)
+    others = [i for i in range(len(CLASS_THETA_NAMES)) if i != k]
+    np.testing.assert_allclose(
+        np.asarray(system.theta_precision)[others],
+        [free[CLASS_THETA_NAMES[i]].scale ** -2 for i in others],
+    )
+    res = affine_widths(system, ["psf_width", "planet"], rtol=SOLVE)
+    assert np.all(np.isfinite(np.asarray(res.sigma)))
+
+
+def test_a_law_without_a_finite_density_at_the_point_is_refused(setup):
+    """Fails if a leaf outside its law's support is accepted silently."""
+    _, _, fit, _ = setup
+    law = fit.free["psf_width"]
+    bent = Fit(fit.model, dict(fit.free) | {"psf_width": LogNormal(0.2, 0.3)})
+    with pytest.raises(ValueError, match="psf_width"):
+        prior_precision(bent, ["psf_width"], jnp.asarray([-1.0]), "nonlinear")
+    assert law is not None
+
+
+def test_flat_priors_are_refused_by_the_whitened_products_and_not_nan(
+    scene, setup, system
+):
+    """Fails if a flat (zero precision) leaf turns ``p_eff`` or a probe into NaN."""
+    term, like, fit, _ = setup
+    model = make_model(THETA0, np.asarray(system.c))
+    free = dict(fit.free) | {"cal_gain": Normal(0.0, jnp.inf)}
+    flat = Fit(make_model(THETA0), free)
+    with pytest.raises(ValueError, match="cal_gain"):
+        effective_dimension(
+            term,
+            like,
+            LEAVES,
+            flat,
+            CLASS_THETA_NAMES,
+            model,
+            rank=3,
+            key=jax.random.key(0),
+        )
+    with pytest.raises(ValueError, match="cal_gain"):
+        probe_candidates(
+            term,
+            like,
+            LEAVES,
+            flat,
+            CLASS_THETA_NAMES,
+            [model],
+            [Probe("flat", ({"cal_gain": 1.0},))],
+        )
+
+
 def test_sensitivity_uses_the_stated_tolerance_and_labels_each_group(scene, setup):
     """Fails if a marginal or fixed planet sd, or a label, is wrong.
 
-    The default tolerance is 0.10, with ``eta* = 2 * 0.10 / ln 3``; a looser
-    tolerance changes the label of the psf group, so the threshold is a parameter.
+    The default tolerance is 0.10, with ``eta* = 0.10 / ln 3`` (a factor 3 on the
+    prior sd); a looser tolerance changes the label of the psf group, so the
+    threshold is a parameter.
     """
     system = build(setup, "fisher", make_model(CLASS_TRUTH_THETA))
     x, cov, _ = dense_at(scene, system)
@@ -512,9 +668,12 @@ def test_mutant_conditional_width_reported_as_marginal_fails(scene, setup, monke
     assert check_widths(scene, system)[0] < RTOL
     monkeypatch.setattr(
         AffineSystem,
-        "schur",
-        lambda self, v, fixed=(): (
-            self.masks(fixed)[0] * self.htt(self.masks(fixed)[0] * v)
+        "_ops",
+        lambda self: _Operators(
+            self._htt,
+            Partial(lambda w, n=self.n: jnp.zeros(n)),
+            self._bt,
+            self.theta_precision,
         ),
     )
     assert check_widths(scene, system)[0] > 1e-3
@@ -523,11 +682,11 @@ def test_mutant_conditional_width_reported_as_marginal_fails(scene, setup, monke
 def test_mutant_flipped_cross_covariance_fails(scene, setup, monkeypatch):
     """A flipped sign of ``Sigma_{c theta}`` is caught by the column comparison."""
     system = build(setup, "fisher")
-    real = AffineSystem.adjoint
+    real = AffineSystem._solve_checked
 
-    def flipped(self, a, **kwargs):
-        z = real(self, a, **kwargs)
-        return jnp.concatenate([z[: self.n], -z[self.n :]])
+    def flipped(self, *args):
+        z, iterations, residual = real(self, *args)
+        return jnp.concatenate([z[: self.n], -z[self.n :]]), iterations, residual
 
-    monkeypatch.setattr(AffineSystem, "adjoint", flipped)
+    monkeypatch.setattr(AffineSystem, "_solve_checked", flipped)
     assert check_widths(scene, system)[0] > 1e-3

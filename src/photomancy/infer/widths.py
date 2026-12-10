@@ -228,6 +228,17 @@ class Widths(eqx.Module):
         lower_bound: True when an unconverged conjugate-gradient solve of a reported
             scalar was accepted (``accept_bound=True``): the widths are then lower
             bounds.
+        prior_share: ``z^T P z / Var`` for each reported scalar, the fraction of its
+            variance the priors carry (``z`` the adjoint ``H^-1 e_k`` and ``P`` the
+            diagonal prior precision), shape ``(D,)``. ``None`` where the engine does
+            not attribute (the entry-dictionary path); set by the affine path.
+        sd_conditional: ``1 / sqrt(H_kk)`` of each reported scalar with every other
+            leaf held at its value, shape ``(D,)``, or ``None``. Too narrow wherever
+            the leaf correlates with another.
+        columns: ``Sigma[:, k]`` of each reported scalar over :attr:`column_paths`,
+            shape ``(D, len(column_paths))``, or ``None``; the cross covariance of the
+            affine path.
+        column_paths: The leaf paths labelling the columns of :attr:`columns`.
     """
 
     names: tuple[str, ...] = eqx.field(static=True)
@@ -247,6 +258,10 @@ class Widths(eqx.Module):
     prior_on: tuple[str, ...] = eqx.field(static=True)
     method: str = eqx.field(static=True)
     lower_bound: bool = eqx.field(static=True)
+    prior_share: jax.Array | None = None
+    sd_conditional: jax.Array | None = None
+    columns: jax.Array | None = None
+    column_paths: tuple[str, ...] = eqx.field(static=True, default=())
 
     @property
     def sigma(self) -> jax.Array:

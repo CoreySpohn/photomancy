@@ -26,8 +26,14 @@ The classification is on the Fisher ``G`` and says so. The widths follow the cur
 of the :class:`~photomancy.infer.affine.AffineSystem`, reported on the result.
 :func:`prior_sensitivity` applies one stated tolerance: a group is *widening* when
 freeing it instead of fixing it changes the planet sd by more than ``tolerance``, and
-*prior-sensitive* when ``eta_g`` exceeds ``2 * tolerance / ln(prior_factor)``, the
-first-order change of the sd for a factor ``prior_factor`` in that prior.
+*prior-sensitive* when ``eta_g`` exceeds ``tolerance / ln(prior_factor)``. The prior
+factor ``f`` multiplies the prior standard deviation of the group, so its precision
+scales by ``f**-2``, the variance by ``1 + 2 eta ln f`` and the sd by ``1 + eta ln f``
+to first order; ``eta*`` is the share at which that change reaches the tolerance.
+
+Flat priors (a ``Normal`` of infinite scale, zero precision) carry no prior share, so
+the adjoint report is exact for them. The probes and the range finder whiten by the
+prior precision, which does not exist for a flat leaf, and refuse it by name.
 """
 
 import math
@@ -42,13 +48,14 @@ from hwoutils.precision import require_float64
 from photomancy.infer.affine import (
     AffineLeaves,
     AffineSystem,
-    AffineWidths,
     _read,
     _write,
     affine_widths,
     normal_laws,
+    prior_precision,
 )
 from photomancy.infer.fit import Fit
+from photomancy.infer.widths import Widths
 
 __all__ = [
     "DegeneracyReport",
@@ -120,12 +127,29 @@ def _joint(term, likelihood, leaves, fit, theta_paths, model):
     paths = tuple(theta_paths) + leaves.paths
     if len(set(paths)) != len(paths):
         raise ValueError("theta_paths and the affine leaves must be disjoint")
-    _, precision = normal_laws(fit, paths, "probed")
+    x0 = _read(model, paths)
+    n = len(theta_paths)
+    precision = jnp.concatenate(
+        [
+            prior_precision(fit, paths[:n], x0[:n], "probed"),
+            normal_laws(fit, paths[n:], "probed")[1],
+        ]
+    )
 
     def whitened(x):
         return likelihood.fisher_root(term.predict(_write(model, paths, x)))
 
-    return paths, _read(model, paths), whitened, precision
+    return paths, x0, whitened, precision
+
+
+def _refuse_flat(paths, precision, what):
+    """Raise on leaves with zero (or non-finite) prior precision."""
+    flat = [p for p, pi in zip(paths, np.asarray(precision), strict=True) if not pi > 0]
+    if flat:
+        raise ValueError(
+            f"{what} whitens by the prior precision, which a flat prior does not have; "
+            f"flat leaves {flat}. Give them a finite Normal scale or hold them out."
+        )
 
 
 def probe_candidates(
@@ -159,7 +183,8 @@ def probe_candidates(
         One :class:`ProbeResult` per state and probe, states outermost.
 
     Raises:
-        ValueError: A probe names a leaf that is not in the joint set.
+        ValueError: A probe names a leaf that is not in the joint set, or a direction
+            touches a leaf with a flat prior (zero precision).
     """
     out = []
     for index, model in enumerate(states):
@@ -183,6 +208,11 @@ def probe_candidates(
                     raise ValueError(
                         f"probe {probe.name!r} names unknown {sorted(unknown)}"
                     )
+                _refuse_flat(
+                    list(direction),
+                    [precision[paths.index(q)] for q in direction],
+                    f"probe {probe.name!r}",
+                )
                 v = jnp.zeros(len(paths))
                 for path, coef in direction.items():
                     v = v.at[paths.index(path)].set(coef)
@@ -261,7 +291,7 @@ def _check_groups(system, groups):
 
 def adjoint_report(
     system: AffineSystem,
-    widths: AffineWidths,
+    widths: Widths,
     groups: Mapping[str, Sequence[str]],
 ) -> tuple[PlanetAdjoint, ...]:
     """Prior share of each interest leaf's variance by leaf group.
@@ -278,7 +308,7 @@ def adjoint_report(
     """
     seen = _check_groups(system, groups)
     out = []
-    for path, z in zip(widths.interest, widths.columns, strict=True):
+    for path, z in zip(widths.names, widths.columns, strict=True):
         k = system.paths.index(path)
         var = float(z[k])
         prior = np.asarray(system.precision * z**2)
@@ -312,7 +342,9 @@ class Sensitivity(NamedTuple):
         change: ``sd_marginal / sd_fixed - 1``.
         widening: ``change > tolerance``.
         eta: The group's prior share of the planet variance.
-        prior_sensitive: ``eta > 2 * tolerance / ln(prior_factor)``.
+        prior_sensitive: ``eta > tolerance / ln(prior_factor)``, the share at which
+            multiplying the group's prior sd by ``prior_factor`` moves the planet sd by
+            ``tolerance``.
         treatment: ``"prior_sensitive"``, ``"widening"`` or ``"orthogonal"``, in that
             order of precedence.
     """
@@ -346,20 +378,21 @@ def prior_sensitivity(
         adjoint: The planet adjoint from :func:`adjoint_report` (marginal over all).
         groups: Group name to leaf paths.
         tolerance: Largest acceptable relative change of the planet sd.
-        prior_factor: Factor in a prior that ``tolerance`` is stated for.
+        prior_factor: Factor on the prior standard deviation that ``tolerance`` is
+            stated for.
         rtol: Relative residual of each solve; default the widths default.
 
     Returns:
         One :class:`Sensitivity` per group not holding the planet.
     """
     kwargs = {} if rtol is None else {"rtol": rtol}
-    eta_star = 2.0 * tolerance / math.log(prior_factor)
+    eta_star = tolerance / math.log(prior_factor)
     out = []
     for name, paths in groups.items():
         if adjoint.planet in paths:
             continue
         fixed = affine_widths(system, [adjoint.planet], fixed=tuple(paths), **kwargs)
-        sd_fixed = float(fixed.sd[0])
+        sd_fixed = float(fixed.sigma[0])
         change = adjoint.sd / sd_fixed - 1.0
         eta = adjoint.prior_share[name]
         widening, sensitive = change > tolerance, eta > eta_star
@@ -400,6 +433,7 @@ def effective_dimension(
     rank: int,
     key,
     oversample: int = 8,
+    power_iterations: int = 2,
 ) -> EffectiveDimension:
     """Estimate ``p_eff = tr(G H^-1)`` with a randomized range finder.
 
@@ -418,24 +452,36 @@ def effective_dimension(
         rank: Number of informative modes to capture.
         key: A ``jax.random`` key for the test matrix.
         oversample: Extra sketch columns.
+        power_iterations: Subspace (power) iterations of the range finder; each is
+            one more pass of the operator over the sketch and sharpens the capture
+            of the leading modes when the spectrum decays slowly.
 
     Returns:
         An :class:`EffectiveDimension`.
+
+    Raises:
+        ValueError: A leaf has a flat prior (zero precision), for which the
+            prior-whitened operator does not exist.
     """
     paths, x0, whitened, precision = _joint(
         term, likelihood, leaves, fit, theta_paths, model
     )
     _, jvp = jax.linearize(whitened, x0)
     _, vjp = jax.vjp(whitened, x0)
+    _refuse_flat(paths, precision, "effective_dimension")
     root = 1.0 / jnp.sqrt(precision)
 
     def op(v):
         return root * vjp(jvp(root * v))[0]
 
+    def apply(columns):
+        return jnp.stack([op(columns[:, j]) for j in range(columns.shape[1])], axis=1)
+
     size = min(rank + oversample, len(paths))
-    test = jax.random.normal(key, (len(paths), size))
-    basis, _ = jnp.linalg.qr(jnp.stack([op(test[:, j]) for j in range(size)], axis=1))
-    small = basis.T @ jnp.stack([op(basis[:, j]) for j in range(size)], axis=1)
+    basis, _ = jnp.linalg.qr(apply(jax.random.normal(key, (len(paths), size))))
+    for _ in range(power_iterations):
+        basis, _ = jnp.linalg.qr(apply(basis))
+    small = basis.T @ apply(basis)
     mu = np.sort(np.maximum(np.linalg.eigvalsh(np.asarray((small + small.T) / 2)), 0))[
         ::-1
     ]
@@ -454,7 +500,7 @@ class DegeneracyReport(NamedTuple):
             ``G = J^T W^T W J``.
         widths_curvature: The curvature of the widths and adjoints.
         tolerance: The planet-sd tolerance used.
-        prior_factor: The prior factor used.
+        prior_factor: The factor on the prior sd used.
     """
 
     adjoints: tuple[PlanetAdjoint, ...]
@@ -501,7 +547,8 @@ def degeneracy_report(
         rank: Range-finder rank; ``None`` skips the range finder.
         key: Random key for the range finder (required with ``rank``).
         tolerance: Largest acceptable relative change of a planet sd.
-        prior_factor: Factor in a prior that ``tolerance`` is stated for.
+        prior_factor: Factor on the prior standard deviation that ``tolerance`` is
+            stated for.
         rtol: Relative residual of the width solves.
 
     Returns:
