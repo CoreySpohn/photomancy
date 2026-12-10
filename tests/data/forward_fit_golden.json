@@ -28,11 +28,11 @@
         "pa": 27.0
       }
     },
-    "note": "Disk legacy densities adjusted for isotropic inclination in degrees, uniform PA over one turn, and sign-conditioned slopes. PA and slope locations are taken from init.",
+    "note": "Disk legacy densities adjusted for isotropic inclination in degrees, uniform PA over one turn, and sign-conditioned slopes. PA and slope locations are taken from init. Re-baselined on the parametric disk: the free leaves are the peak radius, the two surface-density slopes and the e-folding height (priors centered on init in those coordinates), the density level and height radius stay at the truth values, and the truth point moved by 0.03 nats (legacy -1315.6554, init -84249.5236, between -22942.4688).",
     "log_density": {
-      "init": -84249.52362414627,
-      "truth": -1315.6553518121552,
-      "between": -22942.468810623282
+      "init": -79547.99968054179,
+      "truth": -1315.687972296917,
+      "between": -23968.989766248604
     },
     "n_pixels": 2601
   },

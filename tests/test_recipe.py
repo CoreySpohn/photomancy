@@ -42,6 +42,8 @@ from scipy import stats
 from test_disk_fitting import (
     GRID,
     INIT,
+    INNER,
+    OUTER,
     TIME,
     WL,
     _data,
@@ -889,12 +891,12 @@ def test_disk_aliases_after_map_have_equal_likelihood(make_system):
             **x,
             "midplane_inc_deg": jnp.asarray(i),
             "midplane_position_angle_deg": jnp.asarray(pa),
-            "disk.alpha_in": jnp.asarray(a_in),
-            "disk.alpha_out": jnp.asarray(a_out),
+            INNER: jnp.asarray(a_in),
+            OUTER: jnp.asarray(a_out),
         }
 
     i, pa = float(x["midplane_inc_deg"]), float(x["midplane_position_angle_deg"])
-    a_in, a_out = float(x["disk.alpha_in"]), float(x["disk.alpha_out"])
+    a_in, a_out = float(x[INNER]), float(x[OUTER])
     points = {
         "as fitted": x,
         "mirror": alias(180.0 - i, pa + 180.0, a_in, a_out),

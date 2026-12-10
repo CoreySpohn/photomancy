@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 from hwoutils.constants import rad2deg
 from hwoutils.epoch import Epoch
-from hwoutils.model_paths import resolve
+from hwoutils.model_paths import assign, resolve
 from optixstuff.grids import PixelGrid, SkyOrientation
 from orbix.system import IsotropicInclination
 from priorities import Normal
@@ -30,14 +30,21 @@ GOLDEN = json.loads(
     (Path(__file__).parent / "data" / "forward_fit_golden.json").read_text()
 )["disk"]
 # The six free paths of default_disk_prior.
+PEAK = "disk.surface_density.peak_radius_AU"
+INNER = "disk.surface_density.inner_slope"
+OUTER = "disk.surface_density.outer_slope"
+HEIGHT = "disk.vertical.e_folding_height_AU"
 PATHS = (
-    "disk.sma_AU",
-    "disk.alpha_in",
-    "disk.alpha_out",
-    "disk.ksi0_AU",
+    PEAK,
+    INNER,
+    OUTER,
+    HEIGHT,
     "midplane_inc_deg",
     "midplane_position_angle_deg",
 )
+# The truth peak radius: the Augereau reference radius of 50 AU with slopes 5 and -5
+# and flaring index 1 puts the surface-density peak at 50 exp(ln(1.5) / 20) AU.
+TRUE_PEAK = 50.0 * math.exp(math.log(1.5) / 20.0)
 INIT = dict(sma=56.0, alpha_in=4.0, alpha_out=-6.0, ksi0=1.3, incl=48.0, pa=22.0)
 
 
@@ -63,13 +70,13 @@ def _fit(system, data, sigma, forward, prior_system=None):
 @pytest.fixture(scope="module")
 def make_system():
     """Import the scene stack only on the worker that executes these disk tests."""
-    from skyscapes.disk import GraterDisk
+    from skyscapes.disk import from_augereau
     from skyscapes.scene import FlatStar, Scene
     from zodi import DensityDust
 
-    def build(sma=50.0, alpha_in=5.0, alpha_out=-5.0, ksi0=1.0, incl=55.0, pa=30.0):
-        """Star + GraterDisk Scene; orientation held as arrays so it is fittable."""
-        disk = GraterDisk(
+    def construct(sma, alpha_in, alpha_out, ksi0, incl, pa, n_los_nodes):
+        """Star + Augereau disk Scene; orientation held as arrays so it is fittable."""
+        disk = from_augereau(
             sma_AU=jnp.array(sma),
             alpha_in=jnp.array(alpha_in),
             alpha_out=jnp.array(alpha_out),
@@ -82,9 +89,11 @@ def make_system():
             g_HG_grid=jnp.array([0.3, 0.3]),
             Ag_grid=jnp.array([0.5, 0.5]),
             amplitude=DensityDust(
-                level=1.0, profile_id="grater-1999", calibration_id="unit-profile"
+                level=1.0, profile_id="parametric-disk", calibration_id="unit-profile"
             ),
-            n_slices_los=31,
+            taper_width_AU=1.0,
+            reference_wavelength_nm=550.0,
+            n_los_nodes=n_los_nodes,
         )
         star = FlatStar(flux_phot_per_nm_m2=1e9)
         return Scene.from_classical(
@@ -104,6 +113,34 @@ def make_system():
             midplane_inc_deg=jnp.array(incl),
             midplane_position_angle_deg=jnp.array(pa),
         )
+
+    def build(
+        sma=50.0,
+        alpha_in=5.0,
+        alpha_out=-5.0,
+        ksi0=1.0,
+        incl=55.0,
+        pa=30.0,
+        n_los_nodes=31,
+    ):
+        """The truth scene with its six free leaves at the requested Augereau values.
+
+        ``n_los_nodes`` is the line-of-sight quadrature of the disk: 31 nodes
+        resolve the 1 AU truth to 2e-11 of the image peak, but a fit that visits a
+        thick disk (6.65 AU, 3 sigma of the height prior) needs 64 (6e-3; 31 gives
+        0.26); skyscapes' ``test_a_thick_disk_needs_more_than_31_line_of_sight_nodes``
+        pins the node-count requirement.
+
+        ``from_augereau`` derives the density level and the height radius from its
+        arguments, so a fit start built from other arguments would differ from the
+        truth in leaves the fit holds fixed. The start therefore carries the truth's
+        fixed leaves and takes only the six free ones from the requested disk.
+        """
+        system = construct(50.0, 5.0, -5.0, 1.0, 55.0, 30.0, n_los_nodes)
+        requested = construct(sma, alpha_in, alpha_out, ksi0, incl, pa, n_los_nodes)
+        for path in PATHS:
+            system = assign(system, path, resolve(requested, path))
+        return system
 
     return build
 
@@ -146,7 +183,7 @@ def test_disk_fit_is_finite_and_differentiable(make_system):
     assert jnp.isfinite(fit.log_density(x0))
     grad = jax.grad(fit.log_density)(x0)
     assert all(jnp.isfinite(g) for g in grad.values())
-    assert float(fit.model_at(x0).disk.sma_AU) == 50.0
+    assert float(fit.model_at(x0).disk.vertical.height_radius_AU) == 50.0
 
 
 @pytest.mark.float64_only(reason="stored float64 V&V reference values")
@@ -159,6 +196,13 @@ def test_fit_density_matches_the_prior_adjusted_golden(make_system):
 
     The stored values adjust the legacy densities by the change in log prior.
     Subtract the Gaussian normalization from the fit to compare in the same measure.
+    Likelihood and prior parts of the stored values (Gaussian normalization removed):
+    init -79528.40 + -19.60, truth -1296.27 + -19.41, between -23949.57 + -19.42. The
+    prior parts agree within 0.2 nat, so the 4 to 5 percent moves of init and between
+    against the legacy values (-84249.52, -22942.47) are the likelihood: the freed
+    leaves (peak radius, shifted slopes, e-folding height) make the init and between
+    scenes different images from the legacy init and between images, not a
+    regression. The truth moved by 0.03 nats.
     Tolerance basis: floating-point (rtol 1e-12, float64).
     Fails if: a path, a law, a scale or the forward changed in the port.
     """
@@ -194,16 +238,22 @@ def test_map_and_laplace_recover_disk_shape_and_orientation(make_system):
     Fails if the default stage has no stopping rule: converged, it takes steps that
     raise the loss and can end in an alias of the optimum.
     """
-    truth = make_system()  # sma=50, ai=5, ao=-5, ksi0=1, incl=55, pa=30
+    # Augereau sma=50, ai=5, ao=-5, ksi0=1, incl=55, pa=30. The fit reaches disk
+    # heights of several AU on its way, where the default 31-node line-of-sight
+    # quadrature is wrong by a quarter of the image peak and the loss grows
+    # spurious minima (one at 6.65 AU, 860 nats below truth); 64 nodes are converged
+    # to 6e-3 of the peak there, a third of the noise.
+    nodes = 64
+    truth = make_system(n_los_nodes=nodes)
     forward = radiance_forward(WL, TIME, grid=GRID)
     data, sigma = _data(truth, forward)
-    init = make_system(**INIT)
+    init = make_system(**INIT, n_los_nodes=nodes)
     fit = _fit(init, data, sigma, forward)
     x0 = _x(init)
 
     def check(x):
-        assert abs(float(x["disk.sma_AU"]) - 50.0) / 50.0 < 0.15
-        assert abs(float(x["disk.ksi0_AU"]) - 1.0) < 0.4
+        assert abs(float(x[PEAK]) - TRUE_PEAK) / TRUE_PEAK < 0.15
+        assert abs(float(x[HEIGHT]) - 1.0) < 0.4
         assert abs(float(x["midplane_inc_deg"]) - 55.0) < 6.0
         assert abs(float(x["midplane_position_angle_deg"]) - 30.0) < 6.0
 
@@ -232,7 +282,7 @@ def test_map_and_laplace_recover_disk_shape_and_orientation(make_system):
 )
 @pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_disk_aliases_have_equal_likelihood_and_equal_or_zero_prior(make_system):
-    """The forward and physical-coordinate prior respect the Grater symmetries.
+    """The forward and physical-coordinate prior respect the disk symmetries.
 
     The (i, PA) mirrors, full turns in PA and exchanged slopes give the same
     likelihood to rtol 1e-12 (the images agree to about 3e-15 in float64).
@@ -243,16 +293,29 @@ def test_disk_aliases_have_equal_likelihood_and_equal_or_zero_prior(make_system)
     data, sigma = _data(make_system(), forward)
     # Put both mirror labels inside the PA interval, away from its endpoints.
     fit = _fit(make_system(pa=60.0), data, sigma, forward)
+    # Exchanged slopes cannot be built (the constructor requires an interior
+    # peak), so they are the same point with the two slope entries swapped.
+    truth = _x(make_system())
+    exchanged = {**truth, INNER: truth[OUTER], OUTER: truth[INNER]}
+    # Asymmetric slopes (the fit's init values): the exchange also moves the
+    # peak position derived from the slopes, which the symmetric truth hides.
+    skewed = _x(make_system(alpha_in=4.0, alpha_out=-6.0))
+    skewed_exchanged = {**skewed, INNER: skewed[OUTER], OUTER: skewed[INNER]}
     points = [
-        make_system(),
-        make_system(incl=125.0, pa=210.0),
-        make_system(incl=235.0),
-        make_system(pa=390.0),
-        make_system(alpha_in=-5.0, alpha_out=5.0),
+        truth,
+        _x(make_system(incl=125.0, pa=210.0)),
+        _x(make_system(incl=235.0)),
+        _x(make_system(pa=390.0)),
+        exchanged,
+        skewed_exchanged,
     ]
-    values = [float(fit.log_likelihood(_x(p))) for p in points]
+    values = [float(fit.log_likelihood(x)) for x in points[:5]]
     np.testing.assert_allclose(values, values[0], rtol=1e-12)
-    log_priors = [float(fit.log_prior(_x(p))) for p in points]
+    np.testing.assert_allclose(
+        fit.log_likelihood(skewed_exchanged), fit.log_likelihood(skewed), rtol=1e-12
+    )
+    log_priors = [float(fit.log_prior(x)) for x in points]
+    assert math.isfinite(float(fit.log_prior(skewed)))
     assert math.isfinite(log_priors[0])
     assert log_priors[1] == log_priors[0]
     assert all(p == -math.inf for p in log_priors[2:])
@@ -302,7 +365,7 @@ def test_default_disk_prior_support_and_centers(make_system):
     assert tuple(prior) == PATHS
     x = _x(system)
     assert all(jnp.isfinite(law.log_prob(x[path])) for path, law in prior.items())
-    for path in ("disk.sma_AU", "disk.ksi0_AU"):
+    for path in (PEAK, HEIGHT):
         np.testing.assert_array_max_ulp(prior[path].icdf(jnp.asarray(0.5)), x[path], 2)
     inc = prior["midplane_inc_deg"]
     np.testing.assert_array_equal(inc.support(), [0.0, 180.0])
@@ -323,7 +386,7 @@ def test_default_disk_prior_support_and_centers(make_system):
     np.testing.assert_array_equal(
         prior["midplane_position_angle_deg"].support(), [-520.0, -160.0]
     )
-    for path in ("disk.alpha_in", "disk.alpha_out"):
+    for path in (INNER, OUTER):
         law = prior[path]
         assert jnp.isneginf(law.log_prob(-x[path]))
         assert law.log_prob(x[path]) > law.log_prob(2 * x[path])

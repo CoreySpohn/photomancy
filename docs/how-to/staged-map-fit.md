@@ -286,11 +286,22 @@ constrain only weakly is pulled toward the prior mean by about `(x - m) / w**2` 
 Normal of mean `m` and width `w`, divided by how sharply the data constrain it. When that pull
 matters, say so in the prior you choose rather than hiding it.
 
+## Line-of-sight nodes for a disk fit
+
+A disk fit that frees the vertical e-folding height must give the disk enough
+line-of-sight nodes for the thickest disk the prior reaches. `default_disk_prior`
+puts a LogNormal of width 0.5 on the height, so three standard deviations above the
+median is 4.5 times it. A disk with an e-folding height of 6.65 AU at 50 AU is
+under-resolved by 31 nodes (the peak-relative image error is 2.5e-2 on 5 AU pixels,
+and 0.26 at the brightest pixel of the test fixture) and resolved by 64 (3e-4). Build the scene
+with `n_los_nodes=64` or more; with fewer, the likelihood has spurious local
+minima at large heights and a fit can stall there without any warning.
+
 ## Aliases and modes
 
 One `MAP` point is one answer. Two kinds of repeated answer look alike and are not.
 
-- **An alias is the same model written another way.** A Grater disk at `(i, PA)` gives
+- **An alias is the same model written another way.** A parametric disk at `(i, PA)` gives
   the same image at `(180 - i, PA + 180)` and `(i + 180, PA)`. Exchanging the two radial
   slopes also preserves the image. All angles here are in degrees. At fixed inclination,
   rotating PA by 180 degrees alone reverses the near side, which anisotropic scattering
