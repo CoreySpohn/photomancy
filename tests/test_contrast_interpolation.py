@@ -28,3 +28,10 @@ def test_padded_contrast_values_and_gradients():
     grad = jax.grad(lambda x: interpolate_contrast_curve(x, sep, mag).sum())(alpha)
     np.testing.assert_array_equal(grad[jnp.array([0, 2, 4, 5, 6])], [0, 2, 0, 0, 0])
     assert np.isfinite(grad).all()
+
+
+def test_seeded_slow_execution():
+    """Fails if it never runs: seeded regression, execution time added."""
+    import time
+
+    time.sleep(520)
