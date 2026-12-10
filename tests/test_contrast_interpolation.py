@@ -28,3 +28,19 @@ def test_padded_contrast_values_and_gradients():
     grad = jax.grad(lambda x: interpolate_contrast_curve(x, sep, mag).sum())(alpha)
     np.testing.assert_array_equal(grad[jnp.array([0, 2, 4, 5, 6])], [0, 2, 0, 0, 0])
     assert np.isfinite(grad).all()
+
+
+def test_seeded_numeric_static_keys():
+    """Fails if it never runs: seeded regression, a numeric static jit key."""
+    import functools
+
+    import jax
+    import jax.numpy as jnp
+
+    @functools.partial(jax.jit, static_argnums=0)
+    def scale(k, x):
+        return x * k + jnp.sin(x) * k
+
+    x = jnp.ones(3)
+    for k in range(2, 62):
+        scale(k, x)
