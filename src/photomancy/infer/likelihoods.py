@@ -672,6 +672,7 @@ class LowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
             z = z - self.whitened @ self._coefficients(z)
         return z.reshape(self.data.shape) / self._like(self.sigma)
 
+    @eqx.filter_jit
     def fisher_root(self, predicted):
         """Return ``W @ predicted`` with ``W^T W`` the inverse covariance.
 

@@ -40,6 +40,7 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import NamedTuple
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -152,6 +153,28 @@ def _refuse_flat(paths, precision, what):
         )
 
 
+@eqx.filter_jit
+def _apply(operator, v):
+    """``operator(v)`` as one program per structure of the linearization."""
+    return operator(v)
+
+
+@eqx.filter_jit
+def _response_norm(jvp, v):
+    """Norm of the linearized response to ``v``."""
+    return jnp.linalg.norm(jvp(v))
+
+
+@eqx.filter_jit
+def _whitened_columns(vjp, jvp, root, columns):
+    """``root * J^T J root`` applied to each column, in one program."""
+
+    def op(v):
+        return root * vjp(jvp(root * v))[0]
+
+    return jnp.stack([op(columns[:, j]) for j in range(columns.shape[1])], axis=1)
+
+
 def probe_candidates(
     term,
     likelihood,
@@ -196,8 +219,9 @@ def probe_candidates(
 
         def response(path, unit=unit, jvp=jvp, paths=paths):
             if path not in unit:
-                e = jnp.zeros(len(paths)).at[paths.index(path)].set(1.0)
-                unit[path] = jnp.linalg.norm(jvp(e))
+                e = np.zeros(len(paths))
+                e[paths.index(path)] = 1.0
+                unit[path] = _response_norm(jvp, e)
             return unit[path]
 
         for probe in probes:
@@ -213,10 +237,10 @@ def probe_candidates(
                     [precision[paths.index(q)] for q in direction],
                     f"probe {probe.name!r}",
                 )
-                v = jnp.zeros(len(paths))
+                v = np.zeros(len(paths))
                 for path, coef in direction.items():
-                    v = v.at[paths.index(path)].set(coef)
-                jv = jvp(v)
+                    v[paths.index(path)] = coef
+                jv = _apply(jvp, v)
                 scale = max(abs(c) * response(p) for p, c in direction.items())
                 rel.append(float(jnp.linalg.norm(jv) / scale) if scale > 0 else 0.0)
                 vecs.append(v)
@@ -471,11 +495,8 @@ def effective_dimension(
     _refuse_flat(paths, precision, "effective_dimension")
     root = 1.0 / jnp.sqrt(precision)
 
-    def op(v):
-        return root * vjp(jvp(root * v))[0]
-
     def apply(columns):
-        return jnp.stack([op(columns[:, j]) for j in range(columns.shape[1])], axis=1)
+        return _whitened_columns(vjp, jvp, root, columns)
 
     size = min(rank + oversample, len(paths))
     basis, _ = jnp.linalg.qr(apply(jax.random.normal(key, (len(paths), size))))

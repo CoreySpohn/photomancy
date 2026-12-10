@@ -172,6 +172,16 @@ def normal_laws(fit: Fit, paths: Sequence[str], what: str):
     return jnp.stack(mean), jnp.stack(precision)
 
 
+@eqx.filter_jit
+def _law_curvature(law, value):
+    """Curvature of a law's log density at ``value`` and whether it is all finite.
+
+    One program per law type, not one per eager operation of the Hessian.
+    """
+    curvature = -jax.hessian(law.log_prob)(value)
+    return curvature, jnp.isfinite(curvature) & jnp.isfinite(law.log_prob(value))
+
+
 def prior_precision(fit: Fit, paths: Sequence[str], values, what: str):
     """Return the prior curvature ``-d2 log p / dx2`` of scalar free leaves at a point.
 
@@ -204,13 +214,13 @@ def prior_precision(fit: Fit, paths: Sequence[str], values, what: str):
             out.append(1.0 / law.scale**2)
             continue
         try:
-            curvature = -jax.hessian(law.log_prob)(value)
+            curvature, finite = _law_curvature(law, jnp.asarray(value))
         except Exception as error:  # a law with no twice-differentiable density
             raise ValueError(
                 f"{what} path {path!r}: {type(law).__name__} has no "
                 f"twice-differentiable log_prob ({error})"
             ) from error
-        if not (jnp.isfinite(curvature) and jnp.isfinite(law.log_prob(value))):
+        if not finite:
             raise ValueError(
                 f"{what} path {path!r}: the {type(law).__name__} density or its "
                 f"curvature is not finite at {float(value):.6g}, outside its support "
@@ -447,15 +457,18 @@ def rank_report(tri: Triangle, paths: Sequence[str], rcond: float = _DEFAULT_RCO
     Returns:
         A :class:`RankReport`. Eager only: the rank is a Python integer.
     """
-    norm = _column_scale(tri.r)
-    live = jnp.flatnonzero(norm > 0)
+    scale_all = _column_scale(tri.r)
+    # A host diagnostic on a (P, P) triangle: NumPy keeps its small operations out of
+    # the XLA program count, which each new shape would otherwise grow.
+    norm = np.asarray(scale_all)
+    live = np.flatnonzero(norm > 0)
     nulls = [{paths[j]: 1.0} for j in range(len(paths)) if not norm[j] > 0]
     scale = norm[live]
-    _, s, vt = jnp.linalg.svd(tri.r[:, live] / scale, full_matrices=False)
-    rank = int(jnp.sum(s > rcond * s[0]))
+    _, s, vt = np.linalg.svd(np.asarray(tri.r)[:, live] / scale, full_matrices=False)
+    rank = int(np.sum(s > rcond * s[0]))
     for row in vt[rank:]:
         natural = row / scale
-        natural = natural / jnp.max(jnp.abs(natural))
+        natural = natural / np.max(np.abs(natural))
         nulls.append(
             {
                 paths[j]: float(v)
@@ -463,7 +476,9 @@ def rank_report(tri: Triangle, paths: Sequence[str], rcond: float = _DEFAULT_RCO
                 if abs(v) > 1e-3
             }
         )
-    return RankReport(s, rank, float(s[0] / s[-1]), rcond, tuple(nulls), norm)
+    return RankReport(
+        jnp.asarray(s), rank, float(s[0] / s[-1]), rcond, tuple(nulls), scale_all
+    )
 
 
 class Reduced(NamedTuple):
@@ -734,7 +749,7 @@ class AffineSystem:
         Returns:
             ``H_tt v``, shape ``(n,)``.
         """
-        return self._htt(v) + self.theta_precision * v
+        return _htt_apply(self._ops(), v)
 
     def cross(self, w):
         """Product of ``B`` with ``w``.
@@ -745,7 +760,7 @@ class AffineSystem:
         Returns:
             ``B w``, shape ``(n,)``.
         """
-        return self._b(w)
+        return _cross_apply(self._ops(), w)
 
     def cross_t(self, v):
         """Product of ``B^T`` with ``v``.
@@ -756,7 +771,7 @@ class AffineSystem:
         Returns:
             ``B^T v``, shape ``(P,)``.
         """
-        return self._bt(v)
+        return _cross_t_apply(self._ops(), v)
 
     def normal_inverse(self, fixed: Sequence[str] = ()):
         """Dense ``N^-1`` on the free affine leaves, zero on the fixed ones.
@@ -767,13 +782,8 @@ class AffineSystem:
         Returns:
             Matrix ``(P, P)``.
         """
-        self.masks(fixed)
-        free = np.flatnonzero([p not in fixed for p in self.c_paths])
-        inv = jnp.zeros((self.p, self.p))
-        if free.size:
-            block = jnp.linalg.inv(self.normal[np.ix_(free, free)])
-            inv = inv.at[np.ix_(free, free)].set(block)
-        return inv
+        _, mc = self.masks(fixed)
+        return _masked_inverse(self.normal, mc)
 
     def _ops(self):
         return _Operators(self._htt, self._b, self._bt, self.theta_precision)
@@ -801,7 +811,7 @@ class AffineSystem:
             ``S v``, shape ``(n,)``.
         """
         mt, _, ninv, _ = self._free(fixed)
-        return _schur_apply(self._ops(), ninv, mt, v)
+        return _schur_product(self._ops(), ninv, mt, v)
 
     def solve_adjoint(
         self,
@@ -892,10 +902,7 @@ class AffineSystem:
         Returns:
             ``G z`` where ``H = G + P`` and ``P`` is the diagonal prior precision.
         """
-        z_t, z_c = z[: self.n], z[self.n :]
-        gtt = self._htt(z_t) + self.cross(z_c)
-        gc = self.cross_t(z_t) + (self.normal - jnp.diag(self.c_precision)) @ z_c
-        return jnp.concatenate([gtt, gc])
+        return _data_product(self._ops(), self.normal, self.c_precision, z)
 
     @property
     def precision(self):
@@ -934,10 +941,54 @@ class _Operators(eqx.Module):
     theta_precision: jax.Array
 
 
+@eqx.filter_jit
+def _masked_inverse(normal, free):
+    """Inverse of ``normal`` on the entries where ``free`` is one, zero elsewhere.
+
+    The fixed rows and columns are replaced by the identity, so the inverse is block
+    diagonal and its free block is the inverse of the free block of ``normal``. One
+    program for every set of fixed leaves.
+    """
+    outer = free[:, None] * free[None, :]
+    inverse = jnp.linalg.inv(normal * outer + jnp.diag(1.0 - free))
+    return inverse * outer
+
+
+@eqx.filter_jit
+def _data_product(ops, normal, c_precision, z):
+    """``G z`` for the joint vector ``z = [theta, c]``, one program per structure."""
+    n = ops.theta_precision.size
+    z_t, z_c = z[:n], z[n:]
+    gtt = ops.htt(z_t) + ops.b(z_c)
+    gc = ops.bt(z_t) + (normal - jnp.diag(c_precision)) @ z_c
+    return jnp.concatenate([gtt, gc])
+
+
+@eqx.filter_jit
+def _htt_apply(ops, v):
+    """``H_tt v``, one program per structure of the operators."""
+    return ops.htt(v) + ops.theta_precision * v
+
+
+@eqx.filter_jit
+def _cross_apply(ops, w):
+    """``B w``, one program per structure of the operators."""
+    return ops.b(w)
+
+
+@eqx.filter_jit
+def _cross_t_apply(ops, v):
+    """``B^T v``, one program per structure of the operators."""
+    return ops.bt(v)
+
+
 def _schur_apply(ops, ninv, mt, v):
     """``S v``; ``ninv`` is zero on fixed leaves and ``mt`` on fixed ``theta``."""
     v = mt * v
     return mt * (ops.htt(v) + ops.theta_precision * v - ops.b(ninv @ ops.bt(v)))
+
+
+_schur_product = eqx.filter_jit(_schur_apply)
 
 
 @eqx.filter_jit
@@ -1002,8 +1053,11 @@ def affine_widths(
     columns, cond, share, steps, residuals = [], [], [], [], []
     for path in interest:
         k = system.paths.index(path)
-        e = jnp.zeros(system.n + system.p).at[k].set(1.0)
-        z, iterations, residual = system._solve_checked(e, fixed, rtol, max_iterations)
+        e = np.zeros(system.n + system.p)
+        e[k] = 1.0
+        z, iterations, residual = system._solve_checked(
+            jnp.asarray(e), fixed, rtol, max_iterations
+        )
         columns.append(z)
         steps.append(iterations)
         residuals.append(residual)
