@@ -38,10 +38,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
+from hwoutils.blocks import AbstractBlock
 from hwoutils.model_paths import assign, resolve
 from hwoutils.precision import require_float64
 from jax.flatten_util import ravel_pytree
-from scipy.linalg import eigvalsh_tridiagonal
 
 from photomancy.infer._curvature import check_curvature
 from photomancy.infer._programs import (
@@ -60,7 +60,6 @@ from photomancy.infer.affine import (
     rank_report,
 )
 from photomancy.infer.backends.base import AbstractBackend, BackendDraws
-from photomancy.infer.fit import AbstractBlock
 from photomancy.infer.widths import CG_RTOL, MAX_DECREMENT
 
 __all__ = [
@@ -599,6 +598,12 @@ _TINY = float(np.finfo(float).tiny)  # smallest normal float, a divisor guard
 VERDICTS = ("converged", "unverified", "failed")
 
 
+def _tridiagonal_eigenvalues(alpha, beta):
+    """Ascending eigenvalues of the symmetric tridiagonal (diagonal, off-diagonal)."""
+    matrix = np.diag(alpha) + np.diag(beta, 1) + np.diag(beta, -1)
+    return np.linalg.eigvalsh(matrix)
+
+
 class UnconvergedNewtonError(RuntimeError):
     """A Newton run required to converge ended with another verdict.
 
@@ -738,9 +743,7 @@ def _ritz_history(alpha, beta, size):
         if m == 1:
             history[0] = alpha[0]
         else:
-            history[m - 1] = eigvalsh_tridiagonal(
-                alpha[:m], beta[: m - 1], select="i", select_range=(0, 0)
-            )[0]
+            history[m - 1] = _tridiagonal_eigenvalues(alpha[:m], beta[: m - 1])[0]
     return history
 
 
@@ -796,7 +799,7 @@ def judge(
     ritz = _ritz_history(host.alpha, host.beta, size)
     lam_min = float(ritz[size - 1])
     top = float(
-        eigvalsh_tridiagonal(host.alpha[:size], host.beta[: size - 1])[-1]
+        _tridiagonal_eigenvalues(host.alpha[:size], host.beta[: size - 1])[-1]
         if size > 1
         else host.alpha[0]
     )
