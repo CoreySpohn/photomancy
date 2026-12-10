@@ -740,6 +740,47 @@ def _scaled_blocks(s, o, used, scale, dtype):
     )
 
 
+def _dtype_of(x):
+    """Dtype of an array-like, without converting a large array."""
+    return x.dtype if hasattr(x, "dtype") else np.asarray(x[:1]).dtype
+
+
+def _stacked_gram_device(shared, own, sigma, mask, group_of, n_groups, dtype):
+    """Gram matrix ``V^T V`` of the whitened stacked basis, on device at ``dtype``.
+
+    The traced counterpart of :func:`_stacked_gram`: one exposure per ``lax.map``
+    step, rematerialized in the reverse pass, so it is correct under a trace and
+    differentiable with respect to ``sigma`` and the blocks. ``group_of`` is a
+    concrete index array.
+    """
+    n_exposures, _, k_c = shared.shape
+    k_e = own.shape[2]
+
+    def one(x):
+        s, o, used, sg = x
+        s, o = _scaled_blocks(s, o, used, sg, dtype)
+        return s.T @ s, s.T @ o, o.T @ o
+
+    shared_gram, cross, own_gram = jax.lax.map(
+        jax.checkpoint(one), (shared, own, mask, sigma)
+    )
+    within = jax.ops.segment_sum(shared_gram, group_of, n_groups)
+    size = n_groups * k_c + n_exposures * k_e
+    gram = jnp.zeros((size, size), dtype)
+    block = (np.arange(n_groups)[:, None] * k_c + np.arange(k_c))[:, :, None]
+    gram = gram.at[block, block.transpose(0, 2, 1)].set(within)
+    if k_e:
+        # Rows of each exposure's group block and columns of its own block.
+        rows = (group_of[:, None] * k_c + np.arange(k_c))[:, :, None]
+        own = (n_groups * k_c + np.arange(n_exposures)[:, None] * k_e + np.arange(k_e))[
+            :, :, None
+        ]
+        gram = gram.at[rows, own.transpose(0, 2, 1)].set(cross)
+        gram = gram.at[own, rows.transpose(0, 2, 1)].set(cross.transpose(0, 2, 1))
+        gram = gram.at[own, own.transpose(0, 2, 1)].set(own_gram)
+    return gram
+
+
 class StackedLowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
     """Gaussian of exposures that share a low-rank pattern, never forming its basis.
 
@@ -766,8 +807,14 @@ class StackedLowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
     blocks instead of saving them. The blocks are stored as delivered and the mask is
     applied at use.
 
-    Construct outside JAX tracing: the Gram is built and factored on the host in
-    double precision and stored at the working precision.
+    Concrete inputs are factored on the host in double precision and stored at the
+    working precision. Constructed inside a trace (to differentiate a density with
+    respect to ``sigma`` or the blocks, say), the Gram is built on device with
+    ``lax.map`` at the working precision, so the factors follow the inputs and the
+    gradient is that of the density. The factors are fixed at construction: a built
+    object does not follow a later replacement of ``sigma`` or ``shared``, and its
+    gradient with respect to those leaves is not the gradient of the density; rebuild
+    the object to refresh it.
 
     Attributes:
         shared: Shared blocks, shape ``(E, n, K_c)``.
@@ -800,12 +847,14 @@ class StackedLowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
             ValueError: If the shapes or the grouping do not match the data, or the
                 used data, sigma or blocks are not finite.
         """
-        data, groups = np.asarray(data), np.asarray(groups)
+        traced = any(is_traced(x) for x in (data, sigma, shared, own, mask))
+        xp = jnp if traced else np
+        data, groups = xp.asarray(data), np.asarray(groups)
         n_exposures = data.shape[0] if data.ndim else 0
         if n_exposures == 0:
             raise ValueError("data must hold at least one exposure")
         n_pixels = data[0].size
-        sigma = np.asarray(sigma)
+        sigma = xp.asarray(sigma)
         if sigma.ndim > data.ndim or any(
             a not in (1, b)
             for a, b in zip(sigma.shape[::-1], data.shape[::-1], strict=False)
@@ -817,38 +866,57 @@ class StackedLowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
             raise ValueError("shared must have at least one column (K_c > 0)")
         if groups.shape != (n_exposures,) or groups.dtype.kind not in "iu":
             raise ValueError("groups must be E integer labels")
-        dtypes = [data.dtype, sigma.dtype, np.asarray(shared[:1]).dtype]
+        dtypes = [data.dtype, sigma.dtype, _dtype_of(shared)]
         if own is None:
             own = np.zeros((n_exposures, n_pixels, 0), dtypes[-1])
         elif np.ndim(own) != 3 or np.shape(own)[:2] != (n_exposures, n_pixels):
             raise ValueError("own must have shape (E, n_pixels, K_e)")
-        dtypes.append(np.asarray(own[:1]).dtype)
+        dtypes.append(_dtype_of(own))
         dtype = jnp.result_type(*dtypes, 0.0)
-        mask = np.asarray(True if mask is None else mask, dtype=bool)
-        data, sigma, mask = np.broadcast_arrays(data, sigma, mask)
-        if not np.all(np.isfinite(sigma[mask]) & (sigma[mask] > 0)):
-            raise ValueError("sigma must be finite and positive on the mask")
-        used = mask.reshape(n_exposures, n_pixels)
-        for e in range(n_exposures):
-            blocks = (np.asarray(shared[e])[used[e]], np.asarray(own[e])[used[e]])
-            if not all(np.all(np.isfinite(b)) for b in blocks):
-                raise ValueError("data and basis must be finite on the mask")
-        if not np.all(np.isfinite(data[mask])):
-            raise ValueError("data and basis must be finite on the mask")
+        mask = xp.asarray(True if mask is None else mask, dtype=bool)
+        data, sigma, mask = xp.broadcast_arrays(data, sigma, mask)
         _, group_of = np.unique(groups, return_inverse=True)
         n_groups = int(group_of.max()) + 1
-        sigma = np.where(mask, sigma, 1).astype(np.float64)
-        gram = _stacked_gram(
-            shared, own, sigma.reshape(n_exposures, n_pixels), used, group_of, n_groups
-        )
-        chol = np.linalg.cholesky(np.eye(len(gram)) + gram)
-        eigenvalues, eigenvectors = np.linalg.eigh(gram)
+        used = mask.reshape(n_exposures, n_pixels)
+        if not traced:
+            if not np.all(np.isfinite(sigma[mask]) & (sigma[mask] > 0)):
+                raise ValueError("sigma must be finite and positive on the mask")
+            for e in range(n_exposures):
+                blocks = (np.asarray(shared[e])[used[e]], np.asarray(own[e])[used[e]])
+                if not all(np.all(np.isfinite(b)) for b in blocks):
+                    raise ValueError("data and basis must be finite on the mask")
+            if not np.all(np.isfinite(data[mask])):
+                raise ValueError("data and basis must be finite on the mask")
+            sigma = np.where(mask, sigma, 1).astype(np.float64)
+            gram = _stacked_gram(
+                shared,
+                own,
+                sigma.reshape(n_exposures, n_pixels),
+                used,
+                group_of,
+                n_groups,
+            )
+        else:
+            # Inside a trace the factors follow the inputs (finite checks need values).
+            sigma = jnp.where(mask, sigma, 1).astype(float_dtype())
+            gram = _stacked_gram_device(
+                jnp.asarray(shared),
+                jnp.asarray(own),
+                sigma.reshape(n_exposures, n_pixels),
+                used,
+                group_of,
+                n_groups,
+                float_dtype(),
+            )
+        linalg = jnp if traced else np
+        chol = linalg.linalg.cholesky(linalg.eye(len(gram)) + gram)
+        eigenvalues, eigenvectors = linalg.linalg.eigh(gram)
         norm = (
             mask.sum() * -_LOG_SQRT_2PI
-            - np.log(sigma).sum()
-            - np.log(np.diag(chol)).sum()
+            - linalg.log(sigma).sum()
+            - linalg.log(linalg.diag(chol)).sum()
         )
-        self.data = jnp.asarray(np.where(mask, data, 0), dtype)
+        self.data = jnp.asarray(xp.where(mask, data, 0), dtype)
         self.sigma = jnp.asarray(sigma, dtype)
         self.mask = jnp.asarray(mask)
         self.shared = shared
@@ -857,7 +925,7 @@ class StackedLowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
         self.n_groups = n_groups
         self._factors = tuple(
             as_float_leaf(f)
-            for f in (chol, np.maximum(eigenvalues, 0.0), eigenvectors, norm)
+            for f in (chol, linalg.maximum(eigenvalues, 0.0), eigenvectors, norm)
         )
 
     @property

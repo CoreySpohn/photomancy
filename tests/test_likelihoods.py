@@ -951,25 +951,82 @@ def _dense_reference(data, sigma, shared, own, groups, mask):
     )
 
 
+def _kappa(like):
+    """Condition number of ``I + G``, the matrix every stacked method solves with."""
+    return float(np.linalg.cond(np.asarray(like.cholesky, np.float64)) ** 2)
+
+
 def _assert_matches_dense_reference(like, data, sigma, shared, own, groups, mask):
     """Assert the structured likelihood equals the dense one in every method.
+
+    Each tolerance is ``ulps(c * kappa)`` with ``kappa = cond(I + G)``: the error of a
+    Cholesky solve grows with the condition number of the matrix it factors, and the
+    test problems keep ``kappa`` in a known range so the bound cannot drift loose.
 
     The log determinant is checked first: it needs only the Gram matrix, so a wrong
     Gram fails before any streamed method runs.
     """
     ref = _dense_reference(data, sigma, shared, own, groups, mask)
     predicted = np.random.default_rng(6).normal(size=data.shape)
+    kappa = _kappa(like)
+    assert 1.0 < kappa < 100.0
 
-    def close(a, b, n):
+    def close(a, b, c):
         a, b = np.asarray(a), np.asarray(b)
-        np.testing.assert_allclose(a, b, rtol=0, atol=float(ulps(n, np.max(np.abs(b)))))
+        atol = float(ulps(c * kappa, np.max(np.abs(b))))
+        np.testing.assert_allclose(a, b, rtol=0, atol=atol)
 
-    close(like.logdet(), ref.logdet(), 200)
-    close(like(predicted), ref(predicted), 2000)
-    close(jax.grad(like)(predicted), jax.grad(ref)(predicted), 2000)
-    close(like.fisher_root(predicted), ref.fisher_root(predicted), 400)
-    close(like.solve(predicted), ref.solve(predicted), 400)
-    close(like.posterior_term(predicted), ref.posterior_term(predicted), 400)
+    close(like.logdet(), ref.logdet(), 3)
+    close(like(predicted), ref(predicted), 30)
+    close(jax.grad(like)(predicted), jax.grad(ref)(predicted), 30)
+    close(like.fisher_root(predicted), ref.fisher_root(predicted), 6)
+    close(like.solve(predicted), ref.solve(predicted), 6)
+    close(like.posterior_term(predicted), ref.posterior_term(predicted), 6)
+
+
+@pytest.mark.float64_only(reason="finite-difference gradient check")
+@pytest.mark.parametrize("groups", [(0, 0, 1, 1), (5, 5, 2)])
+def test_stacked_constructed_in_a_trace_matches_host_and_differentiates(groups):
+    """Fails if the traced Gram differs from the host one or its gradient is wrong.
+
+    Constructing inside the traced function builds the Gram on device, so the density
+    differentiates with respect to ``sigma`` and the blocks through the factors; the
+    gradient equals a central finite difference of the host-built density.
+    """
+    data, sigma, shared, own, groups, mask = _stacked_problem(groups=groups)
+    predicted = np.random.default_rng(8).normal(size=data.shape)
+
+    def density(sigma, shared, own):
+        like = StackedLowRankGaussianLogLikelihood(
+            data, sigma, shared, groups, own=own, mask=mask
+        )
+        return like(predicted)
+
+    host = float(density(sigma, shared, own))
+    traced = float(jax.jit(density)(sigma, shared, own))
+    kappa = _kappa(
+        StackedLowRankGaussianLogLikelihood(
+            data, sigma, shared, groups, own=own, mask=mask
+        )
+    )
+    np.testing.assert_allclose(
+        traced, host, rtol=0, atol=float(ulps(30 * kappa, abs(host)))
+    )
+    grads = jax.grad(density, argnums=(0, 1, 2))(sigma, shared, own)
+    rng = np.random.default_rng(9)
+    for which, grad in enumerate(grads):
+        args = [sigma, shared, own]
+        direction = rng.normal(size=np.shape(args[which]))
+        step = 1e-6
+
+        def shifted(sign, args=args, which=which, direction=direction, step=step):
+            moved = list(args)
+            moved[which] = args[which] + sign * step * direction
+            return float(density(*moved))
+
+        finite = (shifted(1) - shifted(-1)) / (2 * step)
+        exact = float(np.sum(np.asarray(grad) * direction))
+        assert abs(finite - exact) < 1e-6 * max(1.0, abs(exact))
 
 
 @pytest.mark.float64_only(reason="inference log density")
@@ -996,17 +1053,18 @@ def test_stacked_loglike_equals_dense_multivariate_normal(groups):
     expected = stats.multivariate_normal.logpdf(
         data[mask], mean=predicted[mask], cov=cov
     )
+    kappa = _kappa(like)
     np.testing.assert_allclose(
-        like(predicted), expected, rtol=0, atol=float(ulps(2000, abs(expected)))
+        like(predicted), expected, rtol=0, atol=float(ulps(30 * kappa, abs(expected)))
     )
     _, logdet = np.linalg.slogdet(cov)
     np.testing.assert_allclose(
-        like.logdet(), logdet, rtol=0, atol=float(ulps(200, logdet))
+        like.logdet(), logdet, rtol=0, atol=float(ulps(3 * kappa, logdet))
     )
     precision = np.linalg.inv(cov)
     root = like.fisher_root(predicted)
     used = mask.ravel()
-    atol = float(ulps(400, np.max(np.abs(precision))))
+    atol = float(ulps(6 * kappa, np.max(np.abs(precision))))
     np.testing.assert_allclose(
         np.asarray(root)[used] @ np.asarray(root)[used],
         predicted[mask] @ precision @ predicted[mask],
