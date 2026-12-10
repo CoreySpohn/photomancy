@@ -1672,8 +1672,7 @@ def _run_stages(
     def init_solver(stage, arrays):
         # Donation needs distinct buffers even if init aliases a parameter.
         return jax.tree.map(
-            lambda x: jnp.array(x, copy=True),
-            stage.solver.init(group_slices(arrays, stage.groups)),
+            _strong_copy, stage.solver.init(group_slices(arrays, stage.groups))
         )
 
     table = transforms
