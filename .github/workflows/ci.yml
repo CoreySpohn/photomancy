@@ -115,7 +115,8 @@ jobs:
           # failure flags: they include compile time, so they measure the cache and the runner.
           pytest tests/ -m "not slow" -n 2 --dist loadfile -ra --tb=short \
             --precision="$LANE" \
-            --budget-json "budget-$LANE.json" --budget-probe \
+            --budget-json "budget-$LANE.json" \
+            --timeout=900 \
             --budget-baseline "tests/testbudget-baseline-$LANE.json" $BASELINE_WRITE \
             --durations=15 --durations-min=1.0 \
             --junitxml=junit-quick.xml

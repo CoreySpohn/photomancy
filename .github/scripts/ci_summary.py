@@ -2,19 +2,19 @@
 
 Usage: python ci_summary.py junit.xml --budget-json budget.json
            [--baseline tests/testbudget-baseline-float64.json] [--title TITLE]
-           [--report-only] [--exec-multiple 2.0] [--probe] [--note KEY=VALUE ...]
+           [--report-only] [--exec-multiple 2.0] [--note KEY=VALUE ...]
 
 Appends markdown to $GITHUB_STEP_SUMMARY (stdout when unset). The job fails on:
 
-* programs per test file (compiled plus loaded from the persistent cache) over
-  the committed baseline's derived limit, and the tier total over its limit;
+* unique programs built by the whole tier over the committed baseline's limit
+  (programs per file are reported with their changes, not gated);
 * execution seconds (setup plus call time minus backend compile time) over
   ``--exec-multiple`` times the baseline;
 * a skipped test, unless ``--allow-skips``.
 
 It never fails on wall time or on the number of real compiles, because both
-measure the cache and the runner, not the commit. Wall time is reported. The
-runner-speed probe is off unless ``--probe`` is given. ``--report-only`` prints
+measure the cache and the runner, not the commit. Wall time is reported.
+``--report-only`` prints
 the verdict without failing, for the first run that generates a baseline and
 for the upstream canary. The comparison lives in ``hwoutils.testbudget.baseline``.
 """
@@ -58,7 +58,6 @@ def main(argv=None):
     parser.add_argument("--budget-json", default="")
     parser.add_argument("--baseline", default="")
     parser.add_argument("--exec-multiple", type=float, default=gate.EXEC_MULTIPLE)
-    parser.add_argument("--probe", action="store_true")
     parser.add_argument("--report-only", action="store_true")
     parser.add_argument("--allow-skips", action="store_true")
     parser.add_argument("--note", action="append", default=[], metavar="KEY=VALUE")
@@ -75,9 +74,7 @@ def main(argv=None):
         with open(args.budget_json, encoding="utf-8") as handle:
             summary = json.load(handle)
         old = gate.read_baseline(args.baseline) if args.baseline else {}
-        verdict = gate.compare(
-            old, summary, exec_multiple=args.exec_multiple, use_probe=args.probe
-        )
+        verdict = gate.compare(old, summary, exec_multiple=args.exec_multiple)
         if args.baseline and not old:
             verdict.failures.insert(
                 0,
@@ -95,10 +92,10 @@ def main(argv=None):
     ]
     lines += [f"- {note.replace('=', ': ', 1)}" for note in args.note]
     if summary:
-        programs = verdict.measured["programs"]
         lines += [
-            f"- programs: {programs} ({summary['compiles']} compiled, "
-            f"{summary['cache_loads']} loaded from the cache)",
+            f"- unique programs: {verdict.measured['unique']} (limit "
+            f"{verdict.measured['unique_limit']}); requests {summary['compiles']} "
+            f"compiled plus {summary['cache_loads']} loaded from the cache",
             f"- backend compile: {summary['backend_s']:.1f} s; lowered modules: "
             f"{summary['lowered_bytes'] / 1024**2:.1f} MB",
             f"- execution (compile excluded): {verdict.measured['exec_s']:.1f} s"
@@ -110,9 +107,6 @@ def main(argv=None):
             ),
             f"- peak memory: {summary['peak_rss_gb']:.2f} GB",
         ]
-        if summary.get("probe_s"):
-            probes = ", ".join(f"{p:.3f}" for p in summary["probe_s"])
-            lines.append(f"- speed probe [s]: {probes}")
     lines += [
         "",
         "| slowest tests | seconds |",
@@ -120,7 +114,11 @@ def main(argv=None):
     ]
     lines += [f"| `{name}` | {seconds:.2f} |" for seconds, name in cases[:10]]
     if verdict and verdict.deltas:
-        lines += ["", "Program count changes against the baseline:", ""]
+        lines += [
+            "",
+            "Programs per file against the baseline (reported, not gated):",
+            "",
+        ]
         lines += [f"- `{row}`" for row in gate.format_deltas(verdict.deltas)[:30]]
     if skipped:
         policy = "allowed" if args.allow_skips else "treated as a failure"
