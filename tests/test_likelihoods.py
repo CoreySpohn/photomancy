@@ -894,3 +894,164 @@ def test_fisher_root_gauss_newton_on_a_linear_model():
     np.testing.assert_allclose(
         jac.T @ jac, hessian, rtol=0, atol=float(ulps(500, scale))
     )
+
+
+def _stacked_problem(seed=11, exposures=4, shape=(3, 4), k_shared=2, k_own=1):
+    """Stacked exposures in two groups, with per-exposure scaled shared blocks."""
+    rng = np.random.default_rng(seed)
+    n = int(np.prod(shape))
+    data = rng.normal(size=(exposures, *shape))
+    sigma = rng.uniform(0.5, 2.0, size=(exposures, *shape))
+    pattern = 1.2 * rng.normal(size=(n, k_shared))
+    # Fractional basis scaled by each exposure's held model scale.
+    scale = rng.uniform(0.6, 1.8, size=exposures)
+    shared = scale[:, None, None] * pattern[None]
+    own = 0.7 * rng.normal(size=(exposures, n, k_own))
+    groups = np.array([0, 0, 1, 1])[:exposures]
+    mask = rng.uniform(size=(exposures, *shape)) < 0.85
+    return data, sigma, shared, own, groups, mask
+
+
+def _dense_stacked_covariance(sigma, shared, own, groups, mask):
+    """Dense covariance over the used pixels, assembled block by block."""
+    exposures, n = shared.shape[:2]
+    used = mask.reshape(exposures, n)
+    size = exposures * n
+    cov = np.diag(sigma.reshape(size) ** 2)
+    for i in range(exposures):
+        for j in range(exposures):
+            block = own[i] @ own[i].T if i == j else 0.0
+            if groups[i] == groups[j]:
+                block = block + shared[i] @ shared[j].T
+            cov[i * n : (i + 1) * n, j * n : (j + 1) * n] += block
+    keep = used.ravel()
+    return cov[np.ix_(keep, keep)]
+
+
+@pytest.mark.float64_only(reason="inference log density")
+def test_stacked_loglike_equals_dense_multivariate_normal():
+    """Fails if the stacked density differs from the dense normal over exposures.
+
+    The dense covariance is assembled block by block with a scaled shared block per
+    exposure and no shared coefficients across groups, so a tile, a wrong grouping
+    or a lost own block shows up in the cross-exposure entries.
+    """
+    data, sigma, shared, own, groups, mask = _stacked_problem()
+    like = LowRankGaussianLogLikelihood.from_stacked(
+        data, sigma, shared, groups, own=own, mask=mask
+    )
+    assert like.basis.shape == (data.size, 2 * 2 + 4 * 1)
+    cov = _dense_stacked_covariance(sigma, shared, own, groups, mask)
+    predicted = np.random.default_rng(5).normal(size=data.shape)
+    expected = stats.multivariate_normal.logpdf(
+        data[mask], mean=predicted[mask], cov=cov
+    )
+    np.testing.assert_allclose(
+        like(predicted), expected, rtol=0, atol=float(ulps(2000, abs(expected)))
+    )
+    _, logdet = np.linalg.slogdet(cov)
+    np.testing.assert_allclose(
+        like.logdet(), logdet, rtol=0, atol=float(ulps(200, logdet))
+    )
+    precision = np.linalg.inv(cov)
+    root = like.fisher_root(predicted)
+    used = mask.ravel()
+    atol = float(ulps(400, np.max(np.abs(precision))))
+    np.testing.assert_allclose(
+        np.asarray(root)[used] @ np.asarray(root)[used],
+        predicted[mask] @ precision @ predicted[mask],
+        rtol=0,
+        atol=atol * float(np.sum(predicted[mask] ** 2)),
+    )
+
+
+@pytest.mark.float64_only(reason="inference log density")
+def test_stacked_mutant_with_flipped_signs_fails_the_dense_test():
+    """Fails if the dense test cannot tell sign-flipped shared blocks from real ones."""
+    data, sigma, shared, own, groups, mask = _stacked_problem()
+    flipped = shared * np.array([1.0, -1.0, 1.0, -1.0])[:, None, None]
+    like = LowRankGaussianLogLikelihood.from_stacked(
+        data, sigma, flipped, groups, own=own, mask=mask
+    )
+    cov = _dense_stacked_covariance(sigma, shared, own, groups, mask)
+    expected = stats.multivariate_normal.logpdf(
+        data[mask], mean=0 * data[mask], cov=cov
+    )
+    assert abs(float(like(np.zeros(data.shape))) - expected) > 1e-3
+
+
+@pytest.mark.parametrize(
+    ("bad", "match"),
+    [
+        ({"groups": np.array([0, 0, 1])}, "E integer labels"),
+        ({"groups": np.array([0.0, 0, 1, 1])}, "E integer labels"),
+        ({"shared": np.zeros((4, 5, 2))}, "shape"),
+        ({"own": np.zeros((3, 12, 1))}, "own must"),
+    ],
+)
+def test_stacked_constructor_refuses_mismatched_inputs(bad, match):
+    """Fails if a grouping or block of the wrong shape builds a likelihood."""
+    data, sigma, shared, own, groups, mask = _stacked_problem()
+    args = {"shared": shared, "groups": groups, "own": own} | bad
+    with pytest.raises(ValueError, match=match):
+        LowRankGaussianLogLikelihood.from_stacked(
+            data, sigma, args["shared"], args["groups"], own=args["own"], mask=mask
+        )
+
+
+def _width_ratio_problem(exposures=5, n=24, sigma=0.8, s=1.7):
+    """A unit-norm signal column and a shared pattern along it with scale ``s``."""
+    t = np.ones(n) / np.sqrt(n)
+    data = np.zeros((exposures, n))
+    shared = np.broadcast_to((s * t)[None, :, None], (exposures, n, 1))
+    return t, data, np.full((exposures, n), sigma), shared, sigma, s
+
+
+@pytest.mark.float64_only(reason="inference log density")
+def test_shared_marginalization_width_is_the_closed_form_ratio():
+    """Fails if the shared and independent widths differ from the closed form.
+
+    The ratio of the amplitude width under shared marginalization to the width under
+    independent marginalization is sqrt((sigma^2 + E s^2) / (sigma^2 + s^2)), not
+    sqrt(E).
+    """
+    exposures = 5
+    t, data, sig, shared, sigma, s = _width_ratio_problem(exposures)
+    stacked = LowRankGaussianLogLikelihood.from_stacked(
+        data, sig, shared, np.zeros(exposures, dtype=int)
+    )
+    separate = [
+        LowRankGaussianLogLikelihood(data[e], sig[e], shared[e])
+        for e in range(exposures)
+    ]
+    signal = np.broadcast_to(t, data.shape)
+    shared_info = float(np.sum(signal * np.asarray(stacked.solve(signal))))
+    independent_info = sum(
+        float(np.sum(t * np.asarray(like.solve(t)))) for like in separate
+    )
+    ratio = np.sqrt(independent_info / shared_info)
+    closed = np.sqrt((sigma**2 + exposures * s**2) / (sigma**2 + s**2))
+    assert ratio < np.sqrt(exposures)
+    np.testing.assert_allclose(ratio, closed, rtol=0, atol=float(ulps(100, closed)))
+    # The two widths themselves.
+    np.testing.assert_allclose(1 / shared_info, sigma**2 / exposures + s**2, rtol=1e-12)
+    np.testing.assert_allclose(
+        1 / independent_info, (sigma**2 + s**2) / exposures, rtol=1e-12
+    )
+
+
+@pytest.mark.float64_only(reason="inference log density")
+def test_independent_marginalization_mutant_fails_the_width_ratio():
+    """Fails if marginalizing each exposure alone still passes the width-ratio test."""
+    exposures = 5
+    t, data, sig, shared, sigma, s = _width_ratio_problem(exposures)
+    # Mutant: every exposure is its own group, so the pattern is counted per exposure.
+    mutant = LowRankGaussianLogLikelihood.from_stacked(
+        data, sig, shared, np.arange(exposures)
+    )
+    signal = np.broadcast_to(t, data.shape)
+    info = float(np.sum(signal * np.asarray(mutant.solve(signal))))
+    closed = np.sqrt((sigma**2 + exposures * s**2) / (sigma**2 + s**2))
+    ratio = np.sqrt(exposures * (1 / (sigma**2 + s**2)) / info)
+    assert not np.isclose(ratio, closed, rtol=1e-6)
+    assert np.isclose(ratio, 1.0, rtol=1e-12)
