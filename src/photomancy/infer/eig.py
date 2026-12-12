@@ -94,11 +94,17 @@ def eig_geometric(cov_old, jacobian, obs_variance, qoi_projection=None):
     # has the same Gram matrix, so the triangular factor T of its QR
     # (T^T T = I + W^T W; Golub and Van Loan, Matrix Computations, sec. 5.2)
     # carries the gain as log|diag T| and the posterior root as T^-T L^T.
+    # Householder QR is only row-wise stable when the rows are sorted by
+    # decreasing norm (Cox and Higham 1998, IMA Journal of Numerical Analysis
+    # 18); with the unit rows first, a large W loses the unit diagonal again on
+    # some LAPACK builds. A row permutation leaves T^T T unchanged.
     root = jnp.linalg.cholesky(cov_old)
     whitened = (jacobian @ root) / jnp.sqrt(obs_var)[:, None]
     stacked = jnp.concatenate(
         [jnp.eye(root.shape[0], dtype=root.dtype), whitened], axis=0
     )
+    row_norms = jnp.max(jnp.abs(stacked), axis=1)
+    stacked = stacked[jnp.argsort(-row_norms)]
     triangular = jnp.linalg.qr(stacked, mode="r")
     shrink = solve_triangular(triangular, root.T, trans="T", lower=False)
     cov_new = shrink.T @ shrink
