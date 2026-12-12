@@ -8,45 +8,63 @@ import functools
 
 import jax
 import jax.numpy as jnp
+from hwoutils.leaves import is_traced
 from jax.scipy.signal import convolve2d
 
 
+def _aperture_weights(radius, soft, sharpness, half_size, dtype):
+    axis = jnp.arange(-half_size, half_size + 1, dtype=dtype)
+    dist = jnp.sqrt(axis[:, None] ** 2 + axis[None, :] ** 2)
+    if soft:
+        return jax.nn.sigmoid(sharpness * (radius - dist))
+    return (dist <= radius).astype(dtype)
+
+
 @functools.lru_cache(maxsize=32)
+def _cached_aperture_kernel(radius, soft, sharpness, half_size, dtype):
+    # A cache miss during tracing must not let a tracer escape into the LRU.
+    with jax.ensure_compile_time_eval():
+        return _aperture_weights(radius, soft, sharpness, half_size, dtype)
+
+
 def make_aperture_kernel(
     radius: float,
     soft: bool = False,
     sharpness: float = 10.0,
+    *,
+    half_size: int | None = None,
 ) -> jnp.ndarray:
     """Create a circular aperture kernel for convolution-based photometry.
 
-    This function is cached (up to 32 configurations) to avoid repeated
-    kernel creation overhead when called with the same parameters.
+    Concrete kernels are cached by configuration and working dtype. Traced
+    radii or sharpness values produce uncached weights on a fixed grid.
 
     Args:
         radius: Aperture radius in pixels.
         soft: If True, use sigmoid-based soft edge for differentiability.
               If False, use hard binary mask.
         sharpness: Steepness of sigmoid transition (only used if soft=True).
+        half_size: Static extent on each side of the center pixel. Defaults
+            to the padded radius for concrete radii. Required for traced radii.
 
     Returns:
         2D aperture kernel. Not normalized (sum of counts, not average).
     """
-    # Kernel size with padding
-    size = int(2 * radius + 3)
-    half = size // 2
+    if half_size is None:
+        if is_traced(radius):
+            raise ValueError("a traced aperture radius requires a static half_size")
+        half_size = int(2 * float(radius) + 3) // 2
+    dtype = jnp.result_type(radius, sharpness, 0.0)
+    if is_traced(radius) or is_traced(sharpness):
+        return _aperture_weights(radius, soft, sharpness, half_size, dtype)
+    return _cached_aperture_kernel(
+        float(radius), soft, float(sharpness), half_size, dtype
+    )
 
-    # Create coordinate grid centered on kernel
-    y, x = jnp.ogrid[-half : half + 1, -half : half + 1]
-    dist = jnp.sqrt(x**2 + y**2)
 
-    if soft:
-        # Sigmoid for differentiable edge: 1 / (1 + e^(sharpness*(dist-radius)))
-        kernel = jax.nn.sigmoid(sharpness * (radius - dist))
-    else:
-        # Hard binary mask
-        kernel = (dist <= radius).astype(jnp.float32)
-
-    return kernel
+make_aperture_kernel.cache_clear = _cached_aperture_kernel.cache_clear
+make_aperture_kernel.cache_info = _cached_aperture_kernel.cache_info
+make_aperture_kernel.cache_parameters = _cached_aperture_kernel.cache_parameters
 
 
 @jax.jit

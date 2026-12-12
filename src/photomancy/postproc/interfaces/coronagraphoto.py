@@ -1,7 +1,7 @@
 """Adapters for coronagraphoto electron Images on shared detector grids."""
 
 import jax.numpy as jnp
-from optixstuff import ExposureData
+from optixstuff import ELECTRON_COUNT_QUANTITIES, ExposureData
 from optixstuff.grids import Frame, Image, Measure, PixelGrid
 
 from photomancy.postproc.core.detection.estimator import DetectionEstimator
@@ -23,7 +23,7 @@ def extract_image(detector_readout: Image | ExposureData) -> jnp.ndarray:
         detector_readout = detector_readout.image
     if (
         detector_readout.measure != Measure.integral()
-        or detector_readout.quantity != "electrons"
+        or detector_readout.quantity not in ELECTRON_COUNT_QUANTITIES
     ):
         raise ValueError("expected per-pixel electron counts")
     if detector_readout.data.ndim == 2:
@@ -107,8 +107,8 @@ def analyze_observation(
     """Compute Mawet SNR in the first band of an observed electron Image.
 
     planet_pos is (y, x) in this image's pixel coordinates, as returned by
-    sky_offset_to_position. The grid supplies the reference-aperture center;
-    frame supplies the primary diameter for one lambda/D at wavelength_nm.
+    sky_offset_to_position. ExposureData supplies the band-zero validity
+    mask and pointed target center. A bare Image uses its grid center.
 
     Args:
         image: Observed Image of per-pixel electron counts, or the ExposureData
@@ -121,10 +121,18 @@ def analyze_observation(
     Returns:
         Mawet t-statistic of the planet position.
     """
+    counts = extract_image(image)
+    valid = None
+    center = None
     if isinstance(image, ExposureData):
+        valid = image.valid[0]
+        if image.exposure.pointing.offset_mas is not None:
+            center = image.target_px()[::-1]
         image = image.image
+    if center is None:
+        center = jnp.array([image.grid.center_y, image.grid.center_x])
     fwhm = get_fwhm(image.grid, frame, wavelength_nm)
     estimator = DetectionEstimator.mawet(fwhm, max_apertures=max_apertures)
-    center = jnp.array([image.grid.center_y, image.grid.center_x])
     positions = jnp.asarray(planet_pos)[None, :]
-    return estimator(extract_image(image), positions, center_yx=center).statistic[0]
+    stats = estimator(counts, positions, validity_map=valid, center_yx=center)
+    return stats.statistic[0]

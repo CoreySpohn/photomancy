@@ -19,7 +19,9 @@ from image_scene import (
     make_sampling,
     make_scene,
 )
+from optixstuff import ExposureData
 from optixstuff.grids import Frame, Image, Measure, PixelGrid, SkyOrientation
+from optixstuff.spectral import Band
 
 from photomancy.postproc.interfaces.coronagraphoto import (
     analyze_observation,
@@ -129,36 +131,36 @@ class TestAnalyzeObservation:
     """Tests for analyze_observation convenience function."""
 
     def test_returns_snr(self):
-        """Should return a finite SNR value."""
-        shape = (51, 51)
-        cy, cx = shape[0] / 2.0, shape[1] / 2.0
+        """Fails if band-zero validity or the (x, y) pointing is discarded.
 
-        # Create test image
-        image = jnp.ones(shape) * 100.0
-        planet_y, planet_x = cy + 10, cx
+        A 40 mas horizontal offset centers the star on the candidate, inside
+        the one-FWHM exclusion. Swapping the axes leaves the candidate usable.
+        """
+        grid = PixelGrid.regular((15, 15), 0.02, "arcsec")
+        position = (7, 9)
+        counts = jnp.arange(225.0).reshape(grid.shape).at[position].add(500)
+        image = Image(counts, grid, (), Measure.integral(), "electrons")
+        frame = Frame(550.0, 6.0, "circumscribed")
+        snr = analyze_observation(image, position, 550.0, frame, max_apertures=16)
+        assert jnp.isfinite(snr) and snr > 0
 
-        y, x = jnp.ogrid[: shape[0], : shape[1]]
-        sigma = 2.0
-        planet = 500.0 * jnp.exp(
-            -((y - planet_y) ** 2 + (x - planet_x) ** 2) / (2 * sigma**2)
+        bands = (Band(500, 600), Band(600, 700))
+        cube = Image(
+            jnp.stack([counts, counts]),
+            grid,
+            ("band",),
+            Measure.integral(),
+            "electrons",
         )
-        image = image + planet
-
-        snr = analyze_observation(
-            image=Image(
-                image,
-                PixelGrid.regular(shape, 0.0218, "arcsec"),
-                (),
-                Measure.integral(),
-                "electrons",
-            ),
-            frame=Frame(550.0, 6.0, "circumscribed"),
-            planet_pos=(planet_y, planet_x),
-            wavelength_nm=550.0,
-        )
-
-        assert jnp.isfinite(snr)
-        assert snr > 0
+        pointed = ExposureData(cube, make_exposure(bands=bands, offset_mas=(40.0, 0.0)))
+        assert jnp.isnan(analyze_observation(pointed, position, 550.0, frame, 16))
+        valid = jnp.ones_like(cube.data, dtype=bool).at[0, *position].set(False)
+        exposure = make_exposure(bands=bands)
+        masked = ExposureData(cube, exposure, valid=valid)
+        assert jnp.isnan(analyze_observation(masked, position, 550.0, frame, 16))
+        single = Image(cube.data, grid, ("band",), Measure.integral(), "electron")
+        usable = ExposureData(single, exposure, valid=valid[::-1])
+        assert analyze_observation(usable, position, 550.0, frame, 16) == snr
 
 
 def test_seam_contract_names_resolve_at_top_level():

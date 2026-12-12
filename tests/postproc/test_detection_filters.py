@@ -45,10 +45,34 @@ class TestApertureFilter:
             np.asarray(filt.evaluate(fmap, pos)), np.asarray(expected)
         )
 
-    def test_is_jit_and_vmap_compatible(self):
-        """Filter passes through jit as a pytree and vmaps over positions."""
+    def test_is_jit_and_vmap_compatible(self, precision):
+        """Fails if tracing leaks a kernel or freezes dynamic aperture weights."""
         image = _test_image(2)
-        kernel = make_aperture_kernel(radius=2.0, soft=True, sharpness=10.0)
+
+        def build():
+            return make_aperture_kernel(radius=2.0, soft=True, sharpness=10.0)
+
+        make_aperture_kernel.cache_clear()
+        jax.eval_shape(build)
+        kernel = build()
+        assert kernel[3, 5] == 0.5
+        assert kernel.dtype == precision
+        narrow = make_aperture_kernel(np.float32(2.0), soft=True)
+        assert narrow.dtype == jnp.float32
+        assert build() is kernel
+        jax.eval_shape(lambda: make_aperture_kernel(np.float32(2.0), soft=True))
+        assert narrow[3, 5] == 0.5
+
+        radii = jnp.array([0.5, 1.0], dtype=jnp.float32)
+        weights = jax.vmap(lambda r: make_aperture_kernel(r, soft=True, half_size=2))(
+            radii
+        )
+        assert weights.dtype == radii.dtype
+        assert weights[0, 2, 3] < weights[1, 2, 3] == 0.5
+        edges = jax.vmap(lambda s: make_aperture_kernel(1.0, soft=True, sharpness=s))(
+            radii
+        )
+        assert edges[0, 2, 2] < edges[1, 2, 2]
         filt = ApertureFilter(kernel=kernel, order=1)
 
         @eqx.filter_jit
