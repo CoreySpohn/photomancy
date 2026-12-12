@@ -264,6 +264,91 @@ def test_geometric_eig_near_singular_prior_matches_the_scalar_closed_form(gap, r
     assert bool(jnp.all(jnp.isfinite(cov_new)))
 
 
+def _signal_row(kappa):
+    """Row ``(a, a)`` giving the design ``[I; J]`` singular values ``kappa`` and 1."""
+    return np.sqrt((kappa**2 - 1.0) / 2.0) * np.ones(2)
+
+
+@_posterior_information
+@pytest.mark.parametrize("signal_first", [True, False])
+def test_geometric_eig_keeps_the_gain_and_posterior_at_condition_1e14(
+    signal_first,
+):
+    """A unit-variance prior and one signal row at design condition 1e14.
+
+    The Gram condition is 1e28.
+
+    Truth source: the scalar identities for ``J = (a, a)``, ``P = I``, noise
+    variance ``v = 1`` and ``s = v + 2 a^2``: gain ``0.5 log(s / v)`` (32.23619130191664
+    nats at ``a^2 = (1e14^2 - 1) / 2``), ``P'_11 = (1 + v / s) / 2`` and
+    ``dI/dJ_1 = a / s`` (+7.07107e-15). A zero second observation sits before or after
+    the signal row, since an orthogonal route can change a derivative with row order.
+    Tolerance basis: floating-point. The gain and the derivative along ``(1, 1)`` are
+    exact to 1e-10 relative; the components of the derivative separately carry an
+    in-plane rounding of about 1e-3 of their size (measured), so 2e-2 relative.
+    Fails if ``I + W^T W`` is formed: the unit diagonal is lost, the gain is 44.7099,
+    ``P'_11`` is 7e-12 and the derivative is negative.
+    """
+    row = _signal_row(1e14)
+    s = 1.0 + 2.0 * row[0] ** 2
+
+    def design(j):
+        pair = (j, jnp.zeros(2)) if signal_first else (jnp.zeros(2), j)
+        return jnp.stack(pair)
+
+    eig, cov_new = eig_geometric(jnp.eye(2), design(jnp.asarray(row)), 1.0)
+    grad = jax.grad(lambda j: eig_geometric(jnp.eye(2), design(j), 1.0)[0])(
+        jnp.asarray(row)
+    )
+    np.testing.assert_allclose(float(eig), 32.23619130191664, rtol=1e-10, atol=0)
+    np.testing.assert_allclose(float(cov_new[0, 0]), 0.5 * (1.0 + 1.0 / s), rtol=1e-10)
+    np.testing.assert_allclose(
+        float(grad[0] + grad[1]), 2.0 * row[0] / s, rtol=1e-9, atol=0
+    )
+    np.testing.assert_allclose(np.asarray(grad), row / s, rtol=2e-2, atol=0)
+
+
+@_posterior_information
+def test_eig_linearized_ranks_the_extreme_design_below_the_stronger_candidate():
+    """At design condition 1e14 the true gain 32.24 trails a competing 34.
+
+    Truth source: one mode, scalar observation ``y = c . z`` with ``z ~ N(0, I)`` and
+    unit noise, so the gain is ``0.5 log(1 + c . c)``: 32.23619130191664 for the
+    first row and 34 (``c = (e^34, 0)``, absolute 1e-3 from the log1p) for the second.
+    Tolerance basis: floating-point. Fails if the extreme design scores 44.71 and
+    ranks first.
+    """
+    candidates = jnp.stack(
+        [jnp.asarray(_signal_row(1e14)), jnp.array([np.exp(34.0), 0.0])]
+    )
+    mixture = _mixture(jnp.zeros((1, 2)), jnp.eye(2)[None], jnp.zeros(1))
+    res = eig_linearized(mixture, candidates, lambda z, c: jnp.dot(c, z)[None], 1.0)
+    np.testing.assert_allclose(
+        np.asarray(res.geometric), [32.23619130191664, 34.0], rtol=1e-9
+    )
+    assert int(jnp.argmax(res.total)) == 1
+
+
+@_posterior_information
+def test_geometric_eig_projected_gain_survives_a_huge_nuisance_signal():
+    """A nuisance direction measured at 2^30 does not disturb the goal gain.
+
+    Truth source: with ``P = I``, a nuisance row ``2^30 (1, 1)`` and a goal row
+    ``(1, -1)`` at unit noise, the goal direction ``(1, -1) / sqrt(2)`` has posterior
+    variance 1 / 3, so the marginal gain is ``log(3) / 2``. Tolerance basis:
+    floating-point; the Gram condition is 2^60, beyond ``1 / eps``, so the bound is
+    1e-8 relative (measured 6e-10). Fails if ``I + W_n W_n^T`` is factored for the
+    projected branch (a NaN pivot), or if the gradient is not finite.
+    """
+    jac = jnp.array([[2.0**30, 2.0**30], [1.0, -1.0]])
+    phi = jnp.array([[1.0, -1.0]]) / np.sqrt(2.0)
+    for rows in (jac, jac[::-1]):
+        eig = eig_geometric(jnp.eye(2), rows, 1.0, phi)[0]
+        grad = jax.grad(lambda j: eig_geometric(jnp.eye(2), j, 1.0, phi)[0])(rows)
+        np.testing.assert_allclose(float(eig), 0.5 * np.log(3.0), rtol=1e-8)
+        assert bool(jnp.all(jnp.isfinite(grad)))
+
+
 @_posterior_information
 def test_geometric_eig_correlated_qoi_marginal_gain_positive():
     """A correlated nuisance measurement still informs the QoI marginal."""
@@ -788,6 +873,63 @@ def test_covariance_bound_ignores_zero_mass_components():
         jnp.stack([covs[0], 1.0e-6 * jnp.eye(2), covs[1]]),
     )
     assert jnp.allclose(base, padded, rtol=1e-12)
+
+
+@_posterior_information
+def test_covariance_bound_zero_weight_does_not_read_the_scale_of_the_live_modes():
+    """An absent component is dropped from the gate however extreme the live scales.
+
+    Truth source: one live component is a single Gaussian, so the mode information is
+    exactly zero, with or without an absent partner. Tolerance basis: exact algebra.
+    Fails if the identity stand-in for the absent component is rescaled by the live
+    standard deviations (1e9 here), which makes it look ill-conditioned and returns NaN.
+    """
+    live = jnp.diag(jnp.array([1.0e18, 1.0]))
+    alone = eig_alias_breaking_from_covariances(
+        jnp.ones(1), jnp.zeros((1, 2)), live[None]
+    )
+    padded = eig_alias_breaking_from_covariances(
+        jnp.array([1.0, 0.0]), jnp.zeros((2, 2)), jnp.stack([live, jnp.eye(2)])
+    )
+    assert float(alone) == 0.0
+    assert float(padded) == float(alone)
+
+
+@_posterior_information
+def test_eig_linearized_zero_weight_mode_contributes_nothing_to_value_or_gradient():
+    """A zero-weight mode with a huge sensitivity is absent from the batched score.
+
+    Truth source: the same call without that mode. The live mode sits at the origin
+    with ``f(z) = c 2^29 (z_1 + z_2)^2`` (zero Jacobian there); the absent mode at
+    ``(1, 0)`` has Jacobian ``c 2^30 (1, 1)``. Tolerance basis: exact algebra, since
+    the absent mode is masked rather than summed. Fails if the absent mode's gain is
+    computed on its own Jacobian and multiplied by its zero weight (NaN), and for the
+    gradient with respect to the candidate scale ``c``.
+    """
+
+    def forward(z, c):
+        return (c * 2.0**29 * (z[0] + z[1]) ** 2)[None]
+
+    both = _mixture(
+        jnp.array([[0.0, 0.0], [1.0, 0.0]]),
+        jnp.stack([jnp.eye(2), jnp.eye(2)]),
+        jnp.array([0.0, -jnp.inf]),
+    )
+    live = _mixture(jnp.zeros((1, 2)), jnp.eye(2)[None], jnp.zeros(1))
+
+    def total(c, mixture):
+        return eig_linearized(mixture, c[None], forward, 1.0).total[0]
+
+    c = jnp.asarray(1.0)
+    want = total(c, live)
+    got = total(c, both)
+    assert bool(jnp.isfinite(got))
+    np.testing.assert_allclose(float(got), float(want), rtol=1e-12, atol=0)
+    grad = jax.grad(total)(c, both)
+    assert bool(jnp.isfinite(grad))
+    np.testing.assert_allclose(
+        float(grad), float(jax.grad(total)(c, live)), rtol=1e-12, atol=0
+    )
 
 
 @_posterior_information

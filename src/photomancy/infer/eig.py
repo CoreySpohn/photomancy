@@ -87,22 +87,28 @@ def eig_geometric(cov_old, jacobian, obs_variance, qoi_projection=None):
     obs_var = jnp.broadcast_to(
         jnp.atleast_1d(jnp.asarray(obs_variance)), (jacobian.shape[0],)
     )
-    # Square-root form: with cov_old = L L^T, the update is
-    # cov_new = L (I + L^T F L)^-1 L^T and the gain is 0.5 logdet(I + L^T F L).
-    # The middle matrix has every eigenvalue at least 1, so neither cov_old nor
-    # its precision is inverted however widely the parameter scales spread.
+    # Square-root form: with cov_old = L L^T and whitened sensitivities
+    # W = R^-1/2 J L, the update is cov_new = L (I + W^T W)^-1 L^T and the gain is
+    # 0.5 logdet(I + W^T W). I + W^T W is never formed: its Gram form rounds the
+    # unit diagonal away once ||W||^2 exceeds 1 / eps. The stacked matrix [I; W]
+    # has the same Gram matrix, so the triangular factor T of its QR
+    # (T^T T = I + W^T W; Golub and Van Loan, Matrix Computations, sec. 5.2)
+    # carries the gain as log|diag T| and the posterior root as T^-T L^T.
     root = jnp.linalg.cholesky(cov_old)
     whitened = (jacobian @ root) / jnp.sqrt(obs_var)[:, None]
-    middle = jnp.eye(root.shape[0], dtype=root.dtype) + whitened.T @ whitened
-    middle_root = jnp.linalg.cholesky(middle)
-    shrink = solve_triangular(middle_root, root.T, lower=True)
+    stacked = jnp.concatenate(
+        [jnp.eye(root.shape[0], dtype=root.dtype), whitened], axis=0
+    )
+    triangular = jnp.linalg.qr(stacked, mode="r")
+    shrink = solve_triangular(triangular, root.T, trans="T", lower=False)
     cov_new = shrink.T @ shrink
     if qoi_projection is None:
-        eig = jnp.sum(jnp.log(jnp.diagonal(middle_root)))
+        eig = jnp.sum(jnp.log(jnp.abs(jnp.diagonal(triangular))))
     else:
         phi = jnp.asarray(qoi_projection)
         marg_old = phi @ cov_old @ phi.T
-        marg_new = phi @ cov_new @ phi.T
+        marg_root = shrink @ phi.T
+        marg_new = marg_root.T @ marg_root
         eig = 0.5 * (jnp.linalg.slogdet(marg_old)[1] - jnp.linalg.slogdet(marg_new)[1])
     return eig, cov_new
 
@@ -197,7 +203,14 @@ def eig_alias_breaking_from_covariances(weights, y_preds, predictive_covariances
     scale = jnp.sqrt(jnp.abs(jnp.diagonal(mixture_cov)))
     scale = jnp.where(scale > 0.0, scale, 1.0)
     inv_outer = 1.0 / (scale[:, None] * scale[None, :])
-    comp_logdet, comp_ok = jax.vmap(_logdet_positive_definite)(covs * inv_outer)
+    # An absent component is dropped after scaling: the rescaled identity stand-in
+    # would otherwise read as ill-conditioned when the live scales are extreme.
+    scaled = jnp.where(
+        present[:, None, None],
+        covs * inv_outer,
+        jnp.eye(n_obs, dtype=covs.dtype),
+    )
+    comp_logdet, comp_ok = jax.vmap(_logdet_positive_definite)(scaled)
     mix_logdet, mix_ok = _logdet_positive_definite(mixture_cov * inv_outer)
     bound = 0.5 * (mix_logdet - jnp.sum(weights * comp_logdet))
     # The bound is nonnegative (log det is concave); clip residual rounding.
@@ -479,12 +492,29 @@ def _build_eig_batch_fn(forward, detectable=None):
 
     def _one_candidate(candidate, means, covs, weights, obs_var, detectable_args):
         y_preds, jacobians = jax.vmap(lambda z: _pred_and_jac(z, candidate))(means)
-        geom_eigs = jax.vmap(lambda cov, jac: eig_geometric(cov, jac, obs_var)[0])(
-            covs, jacobians
+        # A mode that never reports contributes exactly nothing: its gain is
+        # computed on a trivial stand-in so no NaN or infinity can reach the sum.
+        active = weights > 0.0
+        if detectable is not None:
+            det_w = jax.vmap(lambda z: detectable(z, candidate, *detectable_args))(
+                means
+            )
+            active = active & (det_w > 0.0)
+        eye = jnp.eye(means.shape[1], dtype=covs.dtype)
+        safe_covs = jnp.where(active[:, None, None], covs, eye)
+        safe_jacs = jnp.where(active[:, None, None], jacobians, 0.0)
+        geom_eigs = jnp.where(
+            active,
+            jax.vmap(lambda cov, jac: eig_geometric(cov, jac, obs_var)[0])(
+                safe_covs, safe_jacs
+            ),
+            0.0,
         )
         # Full per-mode predictive covariance S_k = J_k Sigma_k J_k^T + R.
         noise = jnp.diag(jnp.broadcast_to(obs_var, (y_preds.shape[1],)))
-        pred_cov = jax.vmap(lambda jac, cov: jac @ cov @ jac.T)(jacobians, covs) + noise
+        pred_cov = (
+            jax.vmap(lambda jac, cov: jac @ cov @ jac.T)(safe_jacs, safe_covs) + noise
+        )
         if detectable is None:
             det_w = jnp.ones(means.shape[0])
             weighted_geom = jnp.sum(weights * geom_eigs)
@@ -494,9 +524,6 @@ def _build_eig_batch_fn(forward, detectable=None):
             # I(M; D, Y) = I(M; D) + p_det I(M; Y | D=1), with the reported
             # modes weighted by w_k d_k, and the within-mode gain accruing only
             # to reported records.
-            det_w = jax.vmap(lambda z: detectable(z, candidate, *detectable_args))(
-                means
-            )
             p_det = jnp.sum(weights * det_w)
             reported = p_det > 0.0
             det_weights = jnp.where(
