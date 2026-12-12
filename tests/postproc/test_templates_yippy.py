@@ -2,7 +2,6 @@
 
 import os
 from dataclasses import replace
-from typing import ClassVar
 
 import ineedvalidation as vv
 import jax
@@ -35,7 +34,17 @@ class SyntheticCoronagraph(AbstractTableCoronagraph):
     grid: PixelGrid
 
     bandpass: Band
-    band_averaged: ClassVar[bool] = False
+    band_averaged: bool = False
+
+    def scale_wavelength_nm(self, wavelength_nm, band_center_nm):
+        """The averaged table uses its reference scale at the build center."""
+        if self.band_averaged:
+            return (
+                self.frame.reference_wavelength_nm
+                * band_center_nm
+                / self.bandpass.center_nm
+            )
+        return wavelength_nm
 
     @property
     def sky_trans(self):
@@ -90,14 +99,14 @@ class SyntheticCoronagraph(AbstractTableCoronagraph):
     ("unit", "rotated"), [("lod", False), ("arcsec", False), ("arcsec", True)]
 )
 def test_peak_within_002_pixel_of_stamp_center(size, unit, rotated):
-    """Fails if source offsets, grid center or row/column order change.
+    """Fails if source offsets or sampling ignore the selected model's scale.
 
     Basis: an analytic Gaussian has its centroid at the source. A 0.02 px
     bound covers cubic/linear interpolation on these samples; a half-pixel
     mutant is 25 times larger. Field-dependent widths anchor input axes.
     Two shapes are required to distinguish even and odd center conventions.
     """
-    frame = Frame(550.0, 6.0, "circumscribed")
+    frame = Frame(560.0, 6.0, "circumscribed")
     native = PixelGrid.regular((size, size), 0.25, "lod", frame=frame)
     if rotated:
         native = replace(native, orientation=SkyOrientation(0.0, -1))
@@ -113,9 +122,12 @@ def test_peak_within_002_pixel_of_stamp_center(size, unit, rotated):
         "lod",
         frame=science_frame,
     )
+    # At 705 nm the averaged table's 560 nm reference scale grows to 564 nm.
+    center_nm = 705.0 if size == 41 else None
+    scale_nm = 564.0 if center_nm else 560.0
     if unit == "arcsec":
         science = replace(
-            science.to_arcsec(700.0),
+            science.to_arcsec(scale_nm if rotated else 700.0),
             orientation=SkyOrientation(90.0, 1) if rotated else SkyOrientation(37.0),
         )
     # The other band has its own shape, pitch and diameter. Using reference
@@ -123,12 +135,17 @@ def test_peak_within_002_pixel_of_stamp_center(size, unit, rotated):
     other = PixelGrid.regular((25, 25), 0.45, "lod", frame=science_frame)
     bands = MultiBandCoronagraph(
         (
-            SyntheticCoronagraph(other, Band(490, 510)),
-            SyntheticCoronagraph(native, Band(690, 710)),
+            SyntheticCoronagraph(other, Band(490, 510), rotated),
+            SyntheticCoronagraph(native, Band(690, 710), rotated),
         ),
         reference_wavelength_nm=500.0 if size == 40 else 700.0,
     )
-    provider = YippyTemplateProvider(bands, science, 15, wavelength_nm=700.0)
+    kwargs = {} if center_nm is None else {"band_center_nm": center_nm}
+    provider = YippyTemplateProvider(bands, science, 15, wavelength_nm=700.0, **kwargs)
+    assert provider.wavelength_nm == 700.0
+    np.testing.assert_array_max_ulp(
+        np.asarray(provider._target_grid.basis)[0, 1], 0.2, maxulp=4
+    )
     position = jnp.array([science.center_y - 4.0, science.center_x + 6.0])
     stamp = np.asarray(provider(position))
     y, x = np.indices(stamp.shape)

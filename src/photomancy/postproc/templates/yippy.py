@@ -46,13 +46,14 @@ class YippyTemplateProvider(AbstractTemplateProvider):
         stamp_size: int,
         *,
         wavelength_nm: float,
+        band_center_nm: float | None = None,
         order: int = 3,
     ):
         """Configure stamps for the supplied science grid and wavelength (nm).
 
         The coronagraph's lod grid defines source offsets. Angular science
-        sampling is converted with the native grid's Frame at wavelength_nm;
-        a lod science grid uses its own Frame. No separate scale is accepted.
+        sampling uses the selected model's scale wavelength. A lod science
+        grid uses its own Frame at the physical node wavelength.
         order selects nearest (0), linear (1), or cubic (3) stamp extraction.
         The source Image declares the reconstruction used for resampling.
 
@@ -60,7 +61,9 @@ class YippyTemplateProvider(AbstractTemplateProvider):
             coronagraph: Imaging coronagraph that supplies the off-axis PSFs.
             grid: Science PixelGrid, in arcsec or lod units.
             stamp_size: Side length of the square stamp, in pixels.
-            wavelength_nm: Wavelength in nm.
+            wavelength_nm: Physical node wavelength for PSF selection in nm.
+            band_center_nm: Observing band center in nm for averaged products.
+                Defaults to wavelength_nm for a single-wavelength observation.
             order: Stamp extraction order, one of 0, 1 or 3.
         """
         model = coronagraph.coronagraph_at(wavelength_nm)
@@ -82,7 +85,10 @@ class YippyTemplateProvider(AbstractTemplateProvider):
         self.stamp_size = int(stamp_size)
         self.order = int(order)
         self.wavelength_nm = float(wavelength_nm)
-        native = source_grid.to_arcsec(wavelength_nm)
+        scale_nm = model.scale_wavelength_nm(
+            wavelength_nm, wavelength_nm if band_center_nm is None else band_center_nm
+        )
+        native = source_grid.to_arcsec(scale_nm)
         self._native_arcsec = (
             replace(native, orientation=grid.orientation)
             if native.orientation is None
@@ -91,10 +97,10 @@ class YippyTemplateProvider(AbstractTemplateProvider):
         self._science_arcsec = (
             grid.to_arcsec(wavelength_nm) if grid.unit == "lod" else grid
         )
-        self._arcsec_per_lod = float(source_grid.frame.lod_to_arcsec(wavelength_nm))
+        self._arcsec_per_lod = float(source_grid.frame.lod_to_arcsec(scale_nm))
 
         self._target_grid = replace(
-            self._science_arcsec.to_lod(wavelength_nm, source_grid.frame),
+            self._science_arcsec.to_lod(scale_nm, source_grid.frame),
             orientation=(grid.orientation if native.orientation is not None else None),
         )
 

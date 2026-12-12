@@ -1,8 +1,13 @@
-"""Significance tests: statistic, false positive fraction, degrees of freedom."""
+"""Significance tests: statistic, false positive fraction, degrees of freedom.
+
+A zero reference scale makes the statistic and FPF undefined (NaN). Wrap
+the test in jax.experimental.checkify.checkify to retrieve the reason.
+"""
 
 from typing import ClassVar
 
 import jax.numpy as jnp
+from jax.experimental import checkify
 
 from photomancy.postproc.core.detection.base import AbstractTest
 from photomancy.postproc.core.statistics import (
@@ -15,6 +20,14 @@ from photomancy.postproc.core.statistics import (
     small_sample_penalty,
     student_t_sf,
 )
+
+
+def _standardize(residual, scale, sufficient=True):
+    """Divide by the measured scale only when the test is defined."""
+    zero = scale == 0
+    checkify.debug_check(~(sufficient & zero), "zero reference scale")
+    statistic = residual / jnp.where(zero, jnp.ones_like(scale), scale)
+    return jnp.where(sufficient & ~zero, statistic, jnp.full_like(statistic, jnp.nan))
 
 
 class TwoSampleTTest(AbstractTest):
@@ -54,9 +67,7 @@ class TwoSampleTTest(AbstractTest):
         bg_std = masked_std(samples, mask, mean=bg_mean)
         n_float = jnp.asarray(n_valid, dtype=jnp.result_type(signal, bg_std))
         penalty = small_sample_penalty(n_float)
-        statistic = (signal - bg_mean) / jnp.maximum(bg_std * penalty, 1e-10)
-        nan = jnp.asarray(jnp.nan, dtype=statistic.dtype)
-        statistic = jnp.where(n_valid >= 3, statistic, nan)
+        statistic = _standardize(signal - bg_mean, bg_std * penalty, n_valid >= 3)
         dof = n_float - 1.0
         fpf = student_t_sf(statistic, dof)
         return statistic, fpf, dof
@@ -98,7 +109,7 @@ class AnnulusSigmaTest(AbstractTest):
         bg_std = nanmasked_population_std(samples, mask, mean=bg_mean)
         bg_mean = jnp.nan_to_num(bg_mean, nan=jnp.zeros((), bg_mean.dtype))
         bg_std = jnp.nan_to_num(bg_std, nan=jnp.ones((), bg_std.dtype))
-        statistic = (signal - bg_mean) / jnp.maximum(bg_std, 1e-10)
+        statistic = _standardize(signal - bg_mean, bg_std)
         fpf = normal_sf(statistic)
         dof = jnp.full_like(statistic, jnp.inf)
         return statistic, fpf, dof
@@ -147,9 +158,7 @@ class GrubbsTest(AbstractTest):
         pooled_std = jnp.sqrt(pooled_var)
         excluded = jnp.asarray(-jnp.inf, dtype=jnp.result_type(samples, 0.0))
         pooled_max = jnp.maximum(jnp.max(jnp.where(mask, samples, excluded)), signal)
-        statistic = (pooled_max - pooled_mean) / jnp.maximum(pooled_std, 1e-10)
-        nan = jnp.asarray(jnp.nan, dtype=statistic.dtype)
-        statistic = jnp.where(n_pooled >= 3, statistic, nan)
+        statistic = _standardize(pooled_max - pooled_mean, pooled_std, n_pooled >= 3)
         n_float = jnp.asarray(n_pooled, dtype=statistic.dtype)
         dof = n_float - 2.0
         fpf = grubbs_fpf(statistic, n_float)

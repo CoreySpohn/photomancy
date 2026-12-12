@@ -4,6 +4,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from hwoutils.testing import assert_precision_closed
+from jax.experimental import checkify
 
 from photomancy.postproc.core.detection.significance import (
     AnnulusSigmaTest,
@@ -30,6 +31,28 @@ def test_significance_is_closed_on_float32_responses(test_class):
     samples = jnp.asarray([1.0, 2.0, 3.0, 4.0], dtype=jnp.float32)
     mask = jnp.ones(samples.shape, dtype=bool)
     assert_precision_closed(test_class(), signal, samples, mask)
+
+
+@pytest.mark.parametrize("test_class", [TwoSampleTTest, AnnulusSigmaTest, GrubbsTest])
+def test_significance_is_independent_of_response_units(test_class):
+    """Fails if a noise floor changes the FPF or hides a zero reference scale.
+
+    Allow 32 ULPs for the reduction, standardization and tail evaluation.
+    """
+    test = test_class()
+    samples, mask = _samples([-1.0, 0.0, 1.0], n_pad=4)
+    signal = jnp.asarray(2.0)
+    statistic, fpf, _ = test(signal, samples, mask)
+    assert 0 < fpf < 1
+    scaled, scaled_fpf, _ = test(signal * 1e-12, samples * 1e-12, mask)
+    np.testing.assert_array_max_ulp(scaled_fpf, fpf, maxulp=32)
+    np.testing.assert_array_max_ulp(scaled, statistic, maxulp=32)
+
+    error, (statistic, fpf, _) = checkify.checkify(test)(
+        signal, jnp.full_like(samples, signal), mask
+    )
+    assert jnp.isnan(statistic) and jnp.isnan(fpf)
+    assert "zero reference scale" in error.get()
 
 
 class TestTwoSampleTTest:
