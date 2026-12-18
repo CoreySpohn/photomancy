@@ -567,6 +567,29 @@ def test_mclmc_recovers_the_mean():
     assert abs(ag.mean() - 0.55) < 0.05
 
 
+@pytest.mark.float64_only(reason="float64 prior starts")
+def test_chain_key_is_fresh_after_prior_starts(monkeypatch):
+    """Fails if NUTS or MCLMC sends the prior draw key to the chains.
+
+    Stop at the chain boundary because JAX flags the key selections in
+    BlackJAX's vmapped conditionals even when only one branch draws.
+    """
+
+    class ChainsReached(Exception):
+        pass
+
+    def check_key(fit, key, starts, *args):
+        jax.random.split(key, starts.shape[0])
+        raise ChainsReached
+
+    monkeypatch.setattr("photomancy.infer.backends.nuts._nuts_chains", check_key)
+    monkeypatch.setattr("photomancy.infer.backends.mclmc._mclmc_chains", check_key)
+    fit = _leaf_fit()
+    for backend in (NUTS(), MCLMC()):
+        with jax.debug_key_reuse(True), pytest.raises(ChainsReached):
+            run(fit, backend, jax.random.key(0))
+
+
 @pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 def test_pathfinder_importance_weights_target_the_fit():
     """Pathfinder's mixture proposal is corrected to the fit's density."""
