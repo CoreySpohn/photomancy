@@ -165,13 +165,28 @@ and continues callback numbering from the actual number of steps taken. An
 interrupted stage starts over, so its callbacks can repeat. A completed file
 restores the result without taking another step.
 
-The configuration check covers array values, stage settings and Python closure
-values such as learning rates. Use the same code, libraries and external inputs
-on restart. The check cannot detect changes to globals or files read by a
-function. Choose a fresh path to start over. Checkpointing requires a fixed run
-density. A stage can supply a `fit` as above, but `prepare` hooks and run fits
-that can relinearize are refused because the next stage can inherit a rebuilt
-density.
+The configuration check covers array values and weak typing, stage settings,
+dictionary insertion order and Python closure values such as learning rates.
+Rebuild dictionaries in the same order. Use the same code, libraries and
+external inputs on restart. Changes to globals, class implementations and
+files read by a function can escape the check. Choose a fresh path after such
+changes or to start over. Files from an earlier checkpoint format are refused.
+
+Checkpointable callables include Python functions and lambdas, `functools.partial`
+and callable Equinox modules. The check follows function defaults, captures
+and dataclass fields, including static fields. Use plain scalars, arrays,
+simple NumPy dtypes, dictionaries, lists, tuples or named tuples for their
+data. Opaque objects and arbitrary bound methods raise a `TypeError` identifying
+the field. For a callback that requests predictions, the schedule can also be
+an integer set's `__contains__`, for example `{0, 3}.__contains__`.
+
+Group optimizer state must have a fixed structure of strongly typed JAX arrays
+in dictionaries, lists, tuples or named tuples. Typed random keys are supported.
+Use an explicit dtype for scalar counters. Checkpointing rejects weak arrays
+and custom state nodes with hidden metadata because restoring just their
+leaves can change the next update. It also requires a fixed run density.
+A stage can supply a `fit` as above, but `prepare` hooks and run fits that can
+relinearize are refused because the next stage can inherit a rebuilt density.
 
 ## When a stage has converged
 

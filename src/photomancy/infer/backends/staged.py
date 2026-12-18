@@ -1057,55 +1057,162 @@ def _check_update(density, params, update, propose, loss, scale, trust):
     return delta, boundary, record, trust, refused
 
 
+def _typed_key(value):
+    return isinstance(value, jax.Array) and jax.dtypes.issubdtype(
+        value.dtype, jax.dtypes.prng_key
+    )
+
+
 def _config_hash(config):
-    """Hash concrete inputs, including static stage fields and Optax closures."""
-    digest = hashlib.sha256()
+    """Hash structured inputs before PyTree flattening can erase their meaning."""
 
-    def feed(tree):
-        leaves, structure = jax.tree.flatten(tree)
-        digest.update(str(structure).encode())
-        for leaf in leaves:
-            if eqx.is_array(leaf):
-                array = np.asarray(leaf)
-                digest.update(f"{array.dtype}:{array.shape}".encode())
-                digest.update(np.ascontiguousarray(array))
-            elif isinstance(leaf, types.FunctionType):
-                # A transform's learning rate can be several closures deep.
-                feed(
-                    (
-                        leaf.__module__,
-                        leaf.__qualname__,
-                        leaf.__code__,
-                        leaf.__defaults__,
-                        leaf.__kwdefaults__,
-                        tuple(c.cell_contents for c in leaf.__closure__ or ()),
-                    )
-                )
-            elif isinstance(leaf, types.CodeType):
-                feed((leaf.co_code, leaf.co_names, leaf.co_consts))
-            elif isinstance(leaf, functools.partial):
-                feed((leaf.func, leaf.args, leaf.keywords))
-            elif leaf is Ellipsis or isinstance(
-                leaf, (str, bytes, bool, int, float, complex, type)
+    def encode(value, path):
+        cls = type(value)
+        tag = (cls.__module__, cls.__qualname__)
+        if isinstance(value, type):
+            return "type", value.__module__, value.__qualname__
+        if dataclasses.is_dataclass(value):
+            # Include static fields by value. A printed tree definition can
+            # contain addresses and uses unqualified node names.
+            return tag, [
+                (f.name, encode(getattr(value, f.name), f"{path}.{f.name}"))
+                for f in dataclasses.fields(value)
+            ]
+        if cls is dict:
+            # A closure can iterate over values in insertion order.
+            return tag, [
+                (encode(k, f"{path}.key"), encode(v, f"{path}[{k!r}]"))
+                for k, v in value.items()
+            ]
+        if cls in (tuple, list) or (
+            isinstance(value, tuple) and hasattr(cls, "_fields")
+        ):
+            return tag, [encode(v, f"{path}[{i}]") for i, v in enumerate(value)]
+        if _typed_key(value):
+            return (
+                tag,
+                str(jax.random.key_impl(value)),
+                encode(jax.random.key_data(value), path),
+            )
+        if eqx.is_array(value):
+            array = np.asarray(value)
+            data = np.ascontiguousarray(array)
+            return (
+                tag,
+                encode(array.dtype, path),
+                array.shape,
+                getattr(value, "weak_type", False),
+                hashlib.sha256(data).hexdigest(),
+            )
+        if isinstance(value, np.dtype):
+            if not (
+                value.fields or value.subdtype or value.hasobject or value.metadata
             ):
-                digest.update(repr(leaf).encode())
-            else:
-                raise TypeError(
-                    f"unsupported checkpoint configuration leaf: {type(leaf)}"
+                return "dtype", value.str, value.name
+        elif isinstance(value, types.FunctionType):
+            # A transform's learning rate can be several closures deep.
+            captures = dict(
+                zip(
+                    value.__code__.co_freevars,
+                    (c.cell_contents for c in value.__closure__ or ()),
+                    strict=True,
                 )
-            digest.update(b"\0")
+            )
+            return (
+                tag,
+                value.__module__,
+                value.__qualname__,
+                encode(value.__code__, path),
+                encode(value.__defaults__, f"{path}.defaults"),
+                encode(value.__kwdefaults__, f"{path}.kwdefaults"),
+                encode(captures, f"{path}.closure"),
+            )
+        elif isinstance(value, types.CodeType):
+            return (
+                tag,
+                value.co_code.hex(),
+                value.co_names,
+                value.co_varnames,
+                value.co_freevars,
+                value.co_cellvars,
+                value.co_argcount,
+                value.co_posonlyargcount,
+                value.co_kwonlyargcount,
+                value.co_flags,
+                value.co_exceptiontable.hex(),
+                encode(value.co_consts, path),
+            )
+        elif isinstance(value, functools.partial):
+            return tag, encode((value.func, value.args, value.keywords), path)
+        elif (
+            isinstance(value, types.BuiltinMethodType)
+            and value.__name__ == "__contains__"
+            and type(value.__self__) in (set, frozenset)
+            and all(type(step) is int for step in value.__self__)
+        ):
+            return tag, "step membership", sorted(value.__self__)
+        elif (
+            value is None
+            or value is Ellipsis
+            or cls in (str, bytes, bool, int, float, complex)
+        ):
+            return tag, repr(value)
+        raise TypeError(f"unsupported checkpoint configuration at {path}: {cls}")
 
-    feed(config)
-    return digest.hexdigest()
+    encoded = json.dumps(encode(config, "fit"), separators=(",", ":"))
+    return hashlib.sha256(encoded.encode()).hexdigest()
 
 
-def _save_checkpoint(path, digest, dyn, states, traces):
+def _optimizer_layout(states):
+    """Describe exactly what the fresh optimizer template must reproduce."""
+
+    def leaf(x):
+        # Do not let flattening hide static state in custom PyTree nodes.
+        return not (
+            x is None
+            or type(x) in (tuple, list, dict)
+            or (isinstance(x, tuple) and hasattr(type(x), "_fields"))
+        )
+
+    def describe(path, x):
+        where = f"checkpoint optimizer state{jax.tree_util.keystr(path)}"
+        if not isinstance(x, jax.Array):
+            raise ValueError(
+                f"{where} requires JAX arrays in plain containers or named tuples; "
+                f"static or custom state {type(x)} is unsupported"
+            )
+        if getattr(x, "weak_type", False):
+            raise ValueError(f"{where} is weakly typed; specify an explicit dtype")
+        impl = str(jax.random.key_impl(x)) if _typed_key(x) else None
+        return x.shape, str(x.dtype), impl
+
+    return _config_hash(jax.tree.map_with_path(describe, states, is_leaf=leaf))
+
+
+def _write_leaf(stream, value):
+    if _typed_key(value):
+        value = jax.random.key_data(value)
+    eqx.default_serialise_filter_spec(stream, value)
+
+
+def _read_leaf(stream, like):
+    value = eqx.default_deserialise_filter_spec(stream, like)
+    if _typed_key(like):
+        # The layout check includes the key implementation.
+        return jax.random.wrap_key_data(value, impl=jax.random.key_impl(like))
+    return value
+
+
+def _save_checkpoint(path, digest, layout, dyn, states, traces):
     """Publish a complete boundary in one rename, retaining the last on failure."""
+    if _optimizer_layout(states) != layout:
+        raise ValueError("checkpoint optimizer state changed structure, shape or dtype")
     # Equinox writes leaves only. Keep the static fields and variable trace
     # lengths in the header so an early stop needs no replay.
     header = {
-        "version": 1,
+        "version": 2,
         "config": digest,
+        "optimizer": layout,
         "completed": len(traces),
         "traces": [
             {
@@ -1122,7 +1229,9 @@ def _save_checkpoint(path, digest, dyn, states, traces):
         temporary = Path(directory) / "checkpoint"
         with temporary.open("wb") as stream:
             stream.write((json.dumps(header) + "\n").encode())
-            eqx.tree_serialise_leaves(stream, (dyn, states, traces))
+            eqx.tree_serialise_leaves(
+                stream, (dyn, states, traces), filter_spec=_write_leaf
+            )
         temporary.replace(path)
 
 
@@ -1130,7 +1239,7 @@ def _load_checkpoint(path, digest, stages, dyn, transforms, init_states):
     """Rebuild the Optax and trace templates without running completed stages."""
     with path.open("rb") as stream:
         header = json.loads(stream.readline())
-        if header["version"] != 1 or header["config"] != digest:
+        if header["version"] != 2 or header["config"] != digest:
             raise ValueError("checkpoint configuration does not match this fit")
         completed = header["completed"]
         if not 1 <= completed <= len(stages) or completed != len(header["traces"]):
@@ -1154,8 +1263,12 @@ def _load_checkpoint(path, digest, stages, dyn, transforms, init_states):
                 )
             )
             offset += n
-        like = dyn, init_states(table, dyn), traces
-        dyn, states, traces = eqx.tree_deserialise_leaves(stream, like)
+        states = init_states(table, dyn)
+        if _optimizer_layout(states) != header["optimizer"]:
+            raise ValueError("checkpoint optimizer state does not match this fit")
+        dyn, states, traces = eqx.tree_deserialise_leaves(
+            stream, (dyn, states, traces), filter_spec=_read_leaf
+        )
     return table, dyn, states, traces, offset
 
 
@@ -1250,6 +1363,10 @@ def map_fit(
             exists, resume from it with the same inputs and full stage list.
             Completed stages retain their traces and do not call the callback.
             Use a new path when changing code or external state such as globals.
+            Optimizer states must have a fixed layout of strongly typed JAX
+            arrays in plain dictionaries, lists, tuples or named tuples.
+            Functions, partials and Equinox modules must have checkpointable
+            captures and fields. See the staged MAP guide for details.
             Prepared densities and run fits that can relinearize are unsupported.
 
     A callback that reads ``StepRecord.aux`` (the per-term predictions) declares it by
@@ -1806,7 +1923,16 @@ def _run_stages(
         # changes which steps can reuse a line search gradient.
         aux_every = callback_every if needs_aux else None
         digest = _config_hash(
-            (logdensity, init, labels, transforms, stages, freeze, metrics, aux_every)
+            dict(
+                logdensity=logdensity,
+                init=init,
+                labels=labels,
+                transforms=transforms,
+                stages=stages,
+                freeze=freeze,
+                metrics=metrics,
+                callback_every=aux_every,
+            )
         )
     if checkpoint_path is not None and checkpoint_path.exists():
         table, dyn, states, traces, offset = _load_checkpoint(
@@ -1861,6 +1987,8 @@ def _run_stages(
         if stage.transforms is not None:
             table = stage.transforms
             states = init_states(table, dyn)
+        if checkpoint_path is not None:
+            layout = _optimizer_layout(states)
         solver_state = None
         if stage.solver is not None:
             free = tuple(stage.groups)
@@ -2191,7 +2319,7 @@ def _run_stages(
             )
 
         if checkpoint_path is not None:
-            _save_checkpoint(checkpoint_path, digest, dyn, states, traces)
+            _save_checkpoint(checkpoint_path, digest, layout, dyn, states, traces)
 
     return MAPResult(
         params=rebuild(dyn), stages=tuple(traces), opt_states=states

@@ -875,11 +875,188 @@ def test_map_resumes_at_the_last_completed_stage(tmp_path):
         seen.clear()
         result = fit_once(path, lambda record: seen.append(record.step))
         assert seen == steps
-        assert jax.tree.structure(result) == jax.tree.structure(reference)
-        for got, want in zip(
-            jax.tree.leaves(result), jax.tree.leaves(reference), strict=True
-        ):
-            assert np.asarray(got).tobytes() == np.asarray(want).tobytes()
+        _assert_same_checkpoint(result, reference)
+
+
+def _assert_same_checkpoint(result, reference):
+    assert jax.tree.structure(result) == jax.tree.structure(reference)
+    for got, want in zip(
+        jax.tree.leaves(result), jax.tree.leaves(reference), strict=True
+    ):
+        assert np.shape(got) == np.shape(want)
+        assert getattr(got, "weak_type", None) == getattr(want, "weak_type", None)
+        if isinstance(want, jax.Array):
+            assert got.dtype == want.dtype
+            if jax.dtypes.issubdtype(want.dtype, jax.dtypes.prng_key):
+                got, want = jax.random.key_data(got), jax.random.key_data(want)
+        assert np.asarray(got).dtype == np.asarray(want).dtype
+        assert np.asarray(got).tobytes() == np.asarray(want).tobytes()
+
+
+def _scalar_fit(density, tx, path=None, *, stages=1, **kwargs):
+    return map_fit(
+        density,
+        jnp.asarray(1.0),
+        "x",
+        {"x": tx},
+        (_fixed(1, ("x",)),) * stages,
+        checkpoint_path=path,
+        **kwargs,
+    )
+
+
+@pytest.mark.float64_only(reason="float64 MAP coordinates")
+@pytest.mark.parametrize("kind", ["static", "weak", "changed"])
+def test_checkpoint_refuses_lossy_optimizer_state(tmp_path, kind):
+    """Fails if a counter, weak type or shape can change on reload."""
+
+    class Counter(eqx.Module):
+        n: int = eqx.field(static=True)
+
+    def count(g, state, params):
+        return (-0.1 * g[0] / (1 + state.n),), Counter(state.n + 1)
+
+    def weak(g, state, params):
+        residual = (state - jnp.float32(1)).astype(g[0].dtype)
+        return (-1e7 * residual * g[0],), state
+
+    def reshape(g, state, params):
+        return (-0.1 * g[0],), state.reshape(1)
+
+    if kind == "static":
+        tx = optax.GradientTransformation(lambda p: Counter(0), count)
+    elif kind == "weak":
+        tx = optax.GradientTransformation(lambda p: jnp.asarray(1.00000001), weak)
+    else:
+        tx = optax.GradientTransformation(lambda p: jnp.zeros(()), reshape)
+    path = tmp_path / "state.eqx"
+
+    def check_step(record):
+        if kind != "changed" or record.step != 0:
+            pytest.fail("optimizer ran with an unsupported state")
+
+    with pytest.raises(ValueError, match=f"checkpoint.*optimizer state.*{kind}"):
+        _scalar_fit(
+            lambda x: -(x**2),
+            tx,
+            path,
+            stages=2,
+            callback=check_step,
+        )
+    assert not path.exists()
+
+
+@pytest.mark.float64_only(reason="float64 MAP coordinates")
+@pytest.mark.parametrize("optimizer", ["noisy", "adam"])
+def test_checkpoint_restores_optimizer(tmp_path, optimizer):
+    """Fails if resume changes random keys or Adam moments."""
+
+    def interrupt(record):
+        if record.step == 1:
+            raise InterruptedError
+
+    def fit(path=None, callback=None):
+        if optimizer == "noisy":
+            tx = optax.noisy_sgd(0.1, key=jax.random.key(0))
+        else:
+            tx = optax.adam(0.1, mu_dtype=jnp.float64)
+        return _scalar_fit(lambda x: -(x**2), tx, path, stages=2, callback=callback)
+
+    path = tmp_path / "state.eqx"
+    reference = fit()
+    with pytest.raises(InterruptedError):
+        fit(path, interrupt)
+    for result in (fit(path), fit(path)):
+        _assert_same_checkpoint(result.params, reference.params)
+        _assert_same_checkpoint(result.opt_states, reference.opt_states)
+        _assert_same_checkpoint(result.stages, reference.stages)
+
+
+@pytest.mark.float64_only(reason="float64 MAP coordinates")
+@pytest.mark.parametrize("change", ["order", "scope", "weak_type"])
+def test_checkpoint_distinguishes_objectives(tmp_path, change):
+    """Fails if the same array bytes or flattened leaves hide a different score."""
+
+    def ordered(coefficients):
+        def score(x):
+            a, b = coefficients.values()
+            return -((a * x - b) ** 2)
+
+        return score
+
+    def positive():
+        class Density(eqx.Module):
+            target: float
+
+            def __call__(self, x):
+                return -((x - self.target) ** 2)
+
+        return Density(2.0)
+
+    def negative():
+        class Density(eqx.Module):
+            target: float
+
+            def __call__(self, x):
+                return -((x + self.target) ** 2)
+
+        return Density(2.0)
+
+    def mixed(y):
+        def score(x):
+            residual = (x.astype(jnp.float32) - y).astype(x.dtype)
+            return -((1e4 * residual) ** 2)
+
+        return score
+
+    if change == "order":
+        first, other = ordered(dict(a=1, b=2)), ordered(dict(b=2, a=1))
+    elif change == "scope":
+        first, other = positive(), negative()
+    else:
+        first = mixed(jnp.asarray(1.00000001))
+        other = mixed(jnp.asarray(1.00000001, dtype=jnp.float64))
+    path = tmp_path / "objective.eqx"
+    tx = optax.sgd(0.1)
+    saved = _scalar_fit(first, tx, path)
+    assert saved.params != _scalar_fit(other, tx).params
+    with pytest.raises(ValueError, match="checkpoint configuration"):
+        _scalar_fit(other, tx, path)
+
+
+@pytest.mark.float64_only(reason="float64 MAP coordinates")
+@pytest.mark.parametrize("field", ["static", "schedule", "opaque"])
+def test_checkpoint_rebuilt_callables(tmp_path, field):
+    """Fails if a rebuilt callable changes identity or its inputs go unchecked."""
+
+    class Density(eqx.Module):
+        score: object = eqx.field(static=True)
+
+        def __call__(self, x):
+            return self.score(x)
+
+    if field == "opaque":
+        with pytest.raises(TypeError, match=r"logdensity.*\.score"):
+            _scalar_fit(Density(object()), optax.sgd(0.1), tmp_path / "opaque.eqx")
+        return
+
+    def fit(target=2.0, step=3):
+        density = (
+            Density(lambda x: -((x - target) ** 2))
+            if field == "static"
+            else (lambda x: -(x**2))
+        )
+        return _scalar_fit(
+            density,
+            optax.sgd(0.1),
+            tmp_path / "rebuilt.eqx",
+            callback=_wants_aux(lambda record: None),
+            callback_every={0, step}.__contains__ if field == "schedule" else 1,
+        )
+
+    _assert_same_checkpoint(fit(), fit())
+    with pytest.raises(ValueError, match="checkpoint configuration"):
+        fit(target=3.0, step=4)
 
 
 @pytest.mark.float64_only(reason="float64 Fit coordinates")
