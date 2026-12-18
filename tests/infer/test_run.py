@@ -1349,6 +1349,17 @@ def test_laplace_with_no_surviving_mode_returns_a_nan_slice():
     assert np.isnan(float(post.log_evidence))
 
 
+@pytest.mark.float32_only(reason="the proposal is a float64 inference object")
+def test_mixture_proposal_refuses_float32_instead_of_returning_float32():
+    """Fails if a float32 process builds a mixture whose leaves are silently float32.
+
+    Truth source: contract. The float64 boundary raises ``PrecisionError`` where it
+    previously returned float32 with a truncation warning.
+    """
+    with pytest.raises(PrecisionError, match="float64"):
+        MixtureProposal(jnp.zeros((2, 3)), jnp.eye(3))
+
+
 @pytest.mark.float32_only(reason="posterior sampling requires float64")
 def test_run_refuses_when_float64_is_unavailable():
     """A fit created under x64 refuses to start a backend in a float32 process."""

@@ -16,7 +16,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from hwoutils import PrecisionError
+from hwoutils.testing import ulps
 from jax.flatten_util import ravel_pytree
 from orbix.system import FrameChart
 from priorities import Uniform
@@ -192,9 +192,11 @@ def test_mixture_picks_follow_the_weights_and_skip_zero_weight():
 
 
 def test_the_shared_covariance_path_equals_the_general_path():
-    """One shared covariance gives the density of the same one tiled per component.
+    """Sharing or tiling one covariance gives the same draws and density.
 
-    Tolerance: rtol 1e-9 (the same sum by two evaluation orders).
+    Fails if sampling multiplies by the wrong side of a non-diagonal factor.
+    Allow two length-d dot products' rounding at the draw scale and rtol 1e-9
+    for the density (the same sum by two evaluation orders).
     """
     fit = _orbit_fit()
     d = len(fit.periods())
@@ -202,7 +204,12 @@ def test_the_shared_covariance_path_equals_the_general_path():
     cov = 0.04 * jnp.eye(d) + 0.01
     shared = MixtureProposal(means, cov)
     tiled = MixtureProposal(means, jnp.tile(cov[None], (5, 1, 1)))
-    z, _ = _draw(shared, fit, jax.random.key(3), 40)
+    key = jax.random.key(3)  # Same component picks and noise for both layouts.
+    z, _ = _draw(shared, fit, key, 40)
+    reference, _ = _draw(tiled, fit, key, 40)
+    np.testing.assert_allclose(
+        z, reference, rtol=0, atol=float(ulps(2 * d, jnp.max(jnp.abs(reference))))
+    )
     np.testing.assert_allclose(
         np.asarray(_log_q(shared, z, fit)),
         np.asarray(_log_q(tiled, z, fit)),
@@ -476,14 +483,3 @@ def test_the_evidence_needs_the_proposal_to_report_its_weights_valid(reports):
     else:
         assert np.isnan(float(draws.log_evidence))
         assert np.isnan(float(draws.log_evidence_se))
-
-
-@pytest.mark.float32_only(reason="the proposal is a float64 inference object")
-def test_mixture_proposal_refuses_float32_instead_of_returning_float32():
-    """Fails if a float32 process builds a mixture whose leaves are silently float32.
-
-    Truth source: contract. The float64 boundary raises ``PrecisionError`` where it
-    previously returned float32 with a truncation warning.
-    """
-    with pytest.raises(PrecisionError, match="float64"):
-        MixtureProposal(jnp.zeros((2, 3)), jnp.eye(3))
