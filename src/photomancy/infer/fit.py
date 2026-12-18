@@ -801,8 +801,16 @@ def _gauss_newton(root, flat, n_root, forward, batch_size):
     if n_root == 0:
         return jnp.zeros((flat.size, flat.size), flat.dtype)
     if forward:
-        _, push = jax.linearize(root, flat)
-        columns = _mapped(push, jnp.eye(flat.size, dtype=flat.dtype), batch_size)
+        basis = jnp.eye(flat.size, dtype=flat.dtype)
+        # A single batch already shares the primal. Keep the sequential path
+        # streaming too, so a scan need not save its history for a second pass.
+        if batch_size is None or batch_size == 1 or batch_size >= flat.size:
+            columns = _mapped(
+                lambda v: jax.jvp(root, (flat,), (v,))[1], basis, batch_size
+            )
+        else:
+            _, push = jax.linearize(root, flat)
+            columns = _mapped(push, basis, batch_size)
         return columns @ columns.T
     _, pullback = jax.vjp(root, flat)
     rows = _mapped(
@@ -2016,8 +2024,10 @@ class Fit(eqx.Module):
             kind: ``"observed"`` or ``"fisher"``.
             include_prior: Add the Hessian of the negative log prior.
             batch_size: Columns (or rows, in reverse mode) per batch. ``None`` runs all
-                at once (the fast choice on a GPU), ``1`` one at a time (the choice
-                on a CPU with a large image).
+                at once. For forward Fisher roots, a single batch evaluates the root
+                and tangents together. Use ``1`` to do this one column at a time,
+                recomputing the root for each column. Intermediate sizes reuse one
+                linearization, which can retain the full history of a scan.
             max_bytes: Memory limit of the estimate above, or ``None`` for none.
 
         Returns:
