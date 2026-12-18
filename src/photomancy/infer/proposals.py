@@ -52,7 +52,7 @@ __all__ = [
     "PriorProposal",
 ]
 
-# Elements of the largest intermediate array of a density evaluation (float64).
+# Target 32 MiB for the main row-dependent density arrays in float64.
 _BLOCK_ELEMENTS = 2**22
 
 
@@ -83,12 +83,13 @@ def _image_shifts(periods, n_images):
 def _blockwise(fn, z, per_row):
     """Apply ``fn`` to blocks of rows of ``z`` with ``jax.lax.map``, join the results.
 
-    The block holds ``_BLOCK_ELEMENTS // per_row`` rows (at least one); the last block
-    is padded with copies of the first row and the padding is dropped.
+    Fit at least one row per block, then balance the blocks to minimize padding.
+    Pad the last block with copies of the first row and drop their results.
     """
     n = z.shape[0]
-    size = int(min(n, max(1, _BLOCK_ELEMENTS // per_row)))
-    n_blocks = -(-n // size)
+    capacity = max(1, _BLOCK_ELEMENTS // per_row)
+    n_blocks = max(1, -(-n // capacity))
+    size = -(-n // n_blocks)
     padded = jnp.concatenate(
         [z, jnp.broadcast_to(z[:1], (n_blocks * size - n, z.shape[1]))]
     )
@@ -440,6 +441,8 @@ class MixtureProposal(AbstractDensityProposal):
         log_pi = self.log_pi - logsumexp(self.log_pi)
         k, d = means.shape
         if self.chols.shape[0] == 1:
+            # Per image: whitened point, distances and log densities.
+            per_image = d + 2 * k
             chol = self.chols[0]
             inv = solve_triangular(chol, jnp.eye(d), lower=True)
             const = (
@@ -461,6 +464,8 @@ class MixtureProposal(AbstractDensityProposal):
                 return logsumexp(-0.5 * d2 + const, axis=(1, 2))
 
         else:
+            # Per image: shifted point, differences, whitened vectors and scores.
+            per_image = d + (2 * d + 1) * k
             inv = jax.vmap(lambda c: solve_triangular(c, jnp.eye(d), lower=True))(
                 self.chols
             )
@@ -473,7 +478,7 @@ class MixtureProposal(AbstractDensityProposal):
                 y = jnp.einsum("kij,bskj->bski", inv, diff)
                 return logsumexp(-0.5 * jnp.sum(y**2, axis=-1) + const, axis=(1, 2))
 
-        return _blockwise(block, z, shifts.shape[0] * k)
+        return _blockwise(block, z, shifts.shape[0] * per_image)
 
     def sample(self, key, fit, n):
         """Draw ``n`` points, reduce them to the cell and return the wrapped density.
@@ -498,8 +503,12 @@ class MixtureProposal(AbstractDensityProposal):
         u = jax.random.uniform(k_comp, (n,), dtype=cdf.dtype)
         comp = jnp.minimum(jnp.searchsorted(cdf, u, side="right"), cdf.shape[0] - 1)
         eps = jax.random.normal(k_eps, (n, self.dim), jnp.float64)
-        chol = self.chols[jnp.where(self.chols.shape[0] == 1, 0, comp)]
-        z = self._reduced_means(periods)[comp] + jnp.einsum("nij,nj->ni", chol, eps)
+        if self.chols.shape[0] == 1:
+            # One matrix product avoids gathering n copies of the same factor.
+            offsets = eps @ self.chols[0].T
+        else:
+            offsets = jnp.einsum("nij,nj->ni", self.chols[comp], eps)
+        z = self._reduced_means(periods)[comp] + offsets
         z = _wrap_cell(z, periods)
         return z, self.log_prob(z, fit)
 
