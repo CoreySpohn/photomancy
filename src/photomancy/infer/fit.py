@@ -759,11 +759,10 @@ def _mapped(fn, items, batch_size):
 def observed_hessian(f, x, *, batch_size: int | None = None) -> jax.Array:
     """Symmetrized Hessian of a scalar ``f`` at the flat vector ``x``.
 
-    Column ``j`` is one Hessian-vector product (forward over reverse) along ``e_j``,
-    so only the tangent columns in flight are held: ``batch_size=1`` runs the columns
-    in sequence and holds one gradient's intermediates (on a CPU a wider batch buys at
-    most 20 to 25 percent and costs memory in proportion), ``None`` runs all at once
-    (what :func:`jax.hessian` does, the fast choice on a GPU with the memory for it).
+    Linearize the gradient once at ``x`` and apply it to each unit vector ``e_j``
+    to get column ``j`` (forward over reverse). The residuals of the linearization
+    stay live across batches. ``batch_size=1`` runs the columns in sequence and
+    ``None`` runs all at once.
 
     Args:
         f: ``x -> scalar``.
@@ -773,12 +772,8 @@ def observed_hessian(f, x, *, batch_size: int | None = None) -> jax.Array:
     Returns:
         The ``(n, n)`` matrix ``0.5 (H + H^T)``.
     """
-    grad_fn = jax.grad(f)
-
-    def column(v):
-        return jax.jvp(grad_fn, (x,), (v,))[1]
-
-    hess = _mapped(column, jnp.eye(x.shape[0], dtype=x.dtype), batch_size)
+    _, hvp = jax.linearize(jax.grad(f), x)
+    hess = _mapped(hvp, jnp.eye(x.shape[0], dtype=x.dtype), batch_size)
     return 0.5 * (hess + hess.T)
 
 
@@ -806,11 +801,8 @@ def _gauss_newton(root, flat, n_root, forward, batch_size):
     if n_root == 0:
         return jnp.zeros((flat.size, flat.size), flat.dtype)
     if forward:
-        columns = _mapped(
-            lambda v: jax.jvp(root, (flat,), (v,))[1],
-            jnp.eye(flat.size, dtype=flat.dtype),
-            batch_size,
-        )
+        _, push = jax.linearize(root, flat)
+        columns = _mapped(push, jnp.eye(flat.size, dtype=flat.dtype), batch_size)
         return columns @ columns.T
     _, pullback = jax.vjp(root, flat)
     rows = _mapped(
@@ -2011,8 +2003,8 @@ class Fit(eqx.Module):
         built: the ``P`` by ``P`` result and, for ``"fisher"``, the tangent matrix
         (``P`` times the root length times 8 bytes); a batch adds one tangent of the
         root (or one gradient-sized column of length ``P``) per item. That is a lower
-        bound on the intermediates of the model's own render, which the estimate does
-        not see. A request above ``max_bytes`` raises
+        bound. The estimate excludes render intermediates and the residuals of
+        the linearization retained across batches. A request above ``max_bytes`` raises
         :class:`hwoutils.memory.MemoryLimit` and names the largest batch that fits. A
         fit with too many parameters for even one item (tens of thousands of disk
         pixel fluxes) is refused, and the way forward is the product ``v -> J^T (J v)``
