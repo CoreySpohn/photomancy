@@ -390,7 +390,30 @@ To spread independent chains across four devices, create
 with `NUTS(n_chains=4, chain_axis="chain")` or `MCLMC(n_chains=4, chain_axis="chain")`.
 The chain count must be divisible by the mesh axis size. Chain order and random keys
 stay the same, but changing the number of chains per device can change the draws
-even with a fixed key.
+even with a fixed key. Each device scores its own stored draws. Pass
+`batch_size` to `run` to limit the number scored together on each device.
+
+The returned samples and log targets stay partitioned along the draw axis.
+Before indexing across chains with `sample`, `resample`, `model_at`, or using
+the posterior as `init`, replicate the posterior while the mesh is bound.
+This step communicates across devices and needs space for all draws on each
+device. Keep it outside the sampler's `no_collectives` context.
+
+```python notest
+import equinox as eqx
+import jax
+
+from photomancy.infer import NUTS, run
+
+mesh = jax.make_mesh((4,), ("chain",))
+with jax.set_mesh(mesh):
+    post = run(fit, NUTS(n_chains=4, chain_axis="chain"), key)
+    arrays, static = eqx.partition(post, eqx.is_array)
+    arrays = jax.sharding.reshard(arrays, jax.sharding.PartitionSpec())
+    replicated = eqx.combine(arrays, static)
+
+model = replicated.model_at(1)
+```
 
 The proposals for the importance backends are `PriorProposal`, `MixtureProposal`, and
 `DefensiveProposal`, which mixes a small share of the prior into another proposal. The

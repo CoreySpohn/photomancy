@@ -55,6 +55,7 @@ from photomancy.infer import (
     run,
 )
 from photomancy.infer.backends import staged
+from photomancy.infer.backends._chains import map_chains
 from photomancy.infer.backends._flat import draw_template, start_points
 from photomancy.infer.backends.base import AbstractBackend, BackendDraws
 from photomancy.infer.backends.grid import gauss_legendre_rule, midpoint_rule
@@ -607,14 +608,95 @@ def test_nuts_shards_independent_chains_in_order():
         assert abs(statistic(samples) - statistic(chains)) < 5 * max(se, 0.01)
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
-def test_mclmc_recovers_the_mean():
-    """MCLMC (two or more dimensions) matches the known mean and has no evidence."""
-    fit = Fit(
+@pytest.mark.float64_only(reason="float64 fit coordinates")
+@pytest.mark.skipif(
+    not hasattr(jax.sharding, "no_collectives"), reason="needs JAX no_collectives"
+)
+def test_map_chains_preserves_start_key_pairs():
+    """Fails if a local batch or a whole shard swaps chains or random streams."""
+    fit = _leaf_fit()
+    starts = jnp.arange(4.0)[:, None]
+    keys = jax.random.split(jax.random.key(0), 4)
+    size = min(2, jax.local_device_count())
+
+    def identify(logdensity, start, key):
+        return start, jax.random.key_data(key)
+
+    with jax.set_mesh(jax.make_mesh((size,), ("chain",))):
+        ids, bits = map_chains(identify, fit, starts, keys, "chain")
+    np.testing.assert_array_equal(ids, starts)
+    np.testing.assert_array_equal(bits, jax.random.key_data(keys))
+    if size == 2:
+        for array in (ids, bits):
+            assert array.sharding.spec[0] == "chain"
+            assert [s.data.shape[0] for s in array.addressable_shards] == [2, 2]
+
+
+def _radius_albedo_fit():
+    return Fit(
         _radius_model(),
         {KEY: Uniform(0.0, HIGH), "planets[0].physical_model.Ag": Uniform(0.1, 1.0)},
         (_Gauss(jnp.asarray(1.5)),),
     )
+
+
+@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
+@pytest.mark.medium(reason="trace the orbit gradients through BlackJAX adaptation")
+@pytest.mark.skipif(
+    not hasattr(jax.sharding, "no_collectives"), reason="needs JAX no_collectives"
+)
+@pytest.mark.parametrize("sampler", [NUTS, MCLMC])
+def test_sharded_orbit_log_target(sampler):
+    """Fails if scoring scatters partitioned draws into a replicated orbit."""
+    fit, key = _golden_fit(), jax.random.key(0)
+    backend = sampler(n_chains=4, n_warmup=200, n_draws=5, chain_axis="chain")
+    mesh = jax.sharding.AbstractMesh((4,), ("chain",))
+    with jax.sharding.use_abstract_mesh(mesh), jax.sharding.no_collectives({"chain"}):
+        post = eqx.filter_eval_shape(run, fit, backend, key)
+    assert post.log_target.shape == (20,)
+    assert post.log_target.sharding.spec[0] == "chain"
+
+
+@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
+@pytest.mark.medium(reason="compile partitioned adaptation and chunked scoring")
+@pytest.mark.skipif(
+    not hasattr(jax.sharding, "no_collectives"), reason="needs JAX no_collectives"
+)
+@pytest.mark.parametrize(
+    "sampler,make_fit", [(NUTS, _leaf_fit), (MCLMC, _radius_albedo_fit)]
+)
+def test_sharded_fit_built_in_mesh(sampler, make_fit):
+    """Fails if fit arrays are captured or a final partial chunk loses draw order."""
+    size = max(n for n in (1, 2, 4) if n <= jax.local_device_count())
+    backend = sampler(n_chains=4, n_warmup=200, n_draws=5, chain_axis="chain")
+    with jax.set_mesh(jax.make_mesh((size,), ("chain",))):
+        fit = make_fit()
+        with jax.sharding.no_collectives({"chain"}):
+            post = _run(fit, backend, jax.random.key(0), batch_size=3)
+        if size > 1:
+            assert post.log_target.sharding.spec[0] == "chain"
+        arrays, static = eqx.partition(post, eqx.is_array)
+        replicated = eqx.combine(
+            jax.sharding.reshard(arrays, jax.sharding.PartitionSpec()), static
+        )
+    _check_contract(replicated, fit, 20)
+    assert np.isfinite(replicated.log_target).all()
+    if sampler is NUTS:
+        key = jax.random.key(0)
+        draws = np.asarray(post.samples[KEY])
+        assert np.isin(replicated.sample(key, (3,))[KEY], draws).all()
+        np.testing.assert_array_equal(
+            replicated.model_at(1).planets[0].Rp_Rearth, draws[1]
+        )
+        _check_contract(replicated.resample(key, 3), fit, 3)
+        starts = start_points(fit, replicated, key, 4)
+        assert np.isin(starts, fit.to_flat(replicated.samples)).all()
+
+
+@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
+def test_mclmc_recovers_the_mean():
+    """MCLMC (two or more dimensions) matches the known mean and has no evidence."""
+    fit = _radius_albedo_fit()
     post = _run(fit, MCLMC(n_warmup=500, n_draws=2000, n_chains=2), jax.random.key(0))
     _check_contract(post, fit, 4000)
     assert np.isnan(float(post.log_evidence))
