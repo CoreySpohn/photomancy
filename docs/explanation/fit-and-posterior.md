@@ -385,6 +385,41 @@ how the draws are made and in whether an evidence comes with them.
 | `MAP()` | a staged optimization, one draw at the optimum | none (NaN) |
 | `Grid(axes)` | a quadrature rule on a product grid | the quadrature sum, with no standard error |
 
+To spread independent chains across four devices, create
+`mesh = jax.make_mesh((4,), ("chain",))` and call `run` inside `with jax.set_mesh(mesh):`
+with `NUTS(n_chains=4, chain_axis="chain")` or `MCLMC(n_chains=4, chain_axis="chain")`.
+The chain count must be divisible by the mesh axis size. Chains and keys retain
+their input order. Use Threefry keys (`jax.random.key(0, impl="threefry2x32")`)
+for per-chain random streams. With RBG keys, vectorized generation uses the first
+key in each device's batch, so changing the number of chains per device can
+change the random numbers. Even with Threefry and a fixed key, changing the
+batch width can affect rounding during adaptation and change the draws.
+
+Each device scores its own stored draws. Pass
+`batch_size` to `run` to limit the number scored together on each device.
+
+The returned samples and log targets stay partitioned along the draw axis.
+Before indexing across chains with `sample`, `resample`, `model_at`, or using
+the posterior as `init`, replicate the posterior while the mesh is bound.
+This step communicates across devices and needs space for all draws on each
+device. Keep it outside the sampler's `no_collectives` context.
+
+```python notest
+import equinox as eqx
+import jax
+
+from photomancy.infer import NUTS, run
+
+mesh = jax.make_mesh((4,), ("chain",))
+with jax.set_mesh(mesh):
+    post = run(fit, NUTS(n_chains=4, chain_axis="chain"), jax.random.key(0))
+    arrays, static = eqx.partition(post, eqx.is_array)
+    arrays = jax.sharding.reshard(arrays, jax.sharding.PartitionSpec())
+    replicated = eqx.combine(arrays, static)
+
+model = replicated.model_at(1)
+```
+
 The proposals for the importance backends are `PriorProposal`, `MixtureProposal`, and
 `DefensiveProposal`, which mixes a small share of the prior into another proposal. The
 orbit package adds proposals and configured backends of its own, described in

@@ -15,12 +15,8 @@ import jax
 import jax.numpy as jnp
 from hwoutils.leaves import as_float_leaf, as_leaf
 
-from photomancy.infer.backends._flat import (
-    flat_problem,
-    require_no_walls,
-    start_points,
-    to_x,
-)
+from photomancy.infer.backends._chains import chain_draws, map_chains
+from photomancy.infer.backends._flat import require_no_walls, start_points
 from photomancy.infer.backends.base import (
     AbstractBackend,
     BackendDraws,
@@ -48,16 +44,15 @@ class NUTSInfo(eqx.Module):
 
 
 @eqx.filter_jit
-def _nuts_chains(fit, key, init, n_warmup, n_draws, dense, thin):
+def _nuts_chains(fit, key, init, n_warmup, n_draws, dense, thin, chain_axis):
     """Window-adapt and sample one NUTS chain per start; return positions and flags."""
     blackjax = import_extra("blackjax", "blackjax")
     run_inference_algorithm = import_extra(
         "blackjax.util", "blackjax"
     ).run_inference_algorithm
-    _, logdensity, _ = flat_problem(fit)
     keys = jax.random.split(key, init.shape[0])
 
-    def one_chain(start, chain_key):
+    def one_chain(logdensity, start, chain_key):
         key_warmup, key_sample = jax.random.split(chain_key)
         warmup = blackjax.window_adaptation(
             blackjax.nuts, logdensity, is_mass_matrix_diagonal=not dense
@@ -77,7 +72,7 @@ def _nuts_chains(fit, key, init, n_warmup, n_draws, dense, thin):
         )
         return positions[::thin], divergent[::thin], depth[::thin], params["step_size"]
 
-    return jax.vmap(one_chain)(init, keys)
+    return map_chains(one_chain, fit, init, keys, chain_axis)
 
 
 class NUTS(AbstractBackend):
@@ -102,6 +97,16 @@ class NUTS(AbstractBackend):
             leading axis of length ``n_chains`` (one explicit start each), or a
             ``Posterior`` whose weights pick the starts; the starts are placed in the
             flat vector by ``fit.to_flat``.
+        chain_axis: Explicit mesh axis for independent chains. For example, set
+            ``chain_axis="chain"`` and call ``run`` under ``jax.set_mesh(mesh)`` with
+            ``mesh = jax.make_mesh((4,), ("chain",))``. Its size must divide
+            ``n_chains``. Requires JAX with ``jax.sharding.no_collectives``.
+            Chains and keys retain their input order. Use Threefry keys for
+            per-chain random streams. With RBG keys, vectorized generation uses
+            the first key in each device's batch. Changing the batch width can
+            also change rounding during adaptation and hence the draws.
+            Scoring uses ``batch_size`` per device. Replicate the posterior before
+            indexing across chains (see the Fits and posteriors guide).
     """
 
     n_warmup: int = eqx.field(static=True, default=500)
@@ -110,6 +115,7 @@ class NUTS(AbstractBackend):
     thin: int = eqx.field(static=True, default=1)
     dense_mass_matrix: bool = eqx.field(static=True, default=True)
     init: Posterior | dict | None = None
+    chain_axis: str | None = eqx.field(static=True, default=None)
 
     def _run(self, fit, key, *, batch_size=None):
         """Adapt and sample every chain; return flat draws with uniform weights."""
@@ -124,10 +130,10 @@ class NUTS(AbstractBackend):
             self.n_draws,
             self.dense_mass_matrix,
             self.thin,
+            self.chain_axis,
         )
-        unravel, _, dim = flat_problem(fit)
+        samples, log_target = chain_draws(fit, positions, self.chain_axis, batch_size)
         n_kept = positions.shape[1]
-        flat = positions.reshape(self.n_chains * n_kept, dim)
         info = NUTSInfo(
             chain=jnp.repeat(jnp.arange(self.n_chains), n_kept),
             divergent=divergent.reshape(-1),
@@ -136,8 +142,9 @@ class NUTS(AbstractBackend):
             thin=self.thin,
         )
         return BackendDraws(
-            samples=to_x(fit, unravel, flat),
-            log_weights=jnp.zeros(flat.shape[0]),
+            samples=samples,
+            log_target=log_target,
+            log_weights=jnp.zeros(self.n_chains * n_kept),
             log_evidence=jnp.asarray(jnp.nan),
             log_evidence_se=jnp.asarray(jnp.nan),
             info=info,
