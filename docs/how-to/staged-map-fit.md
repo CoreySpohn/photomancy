@@ -151,6 +151,33 @@ all `n_steps` and cannot certify convergence, so it raises at its cap unless
 `require_converged=False`. Explicit `stages` run as written: stopping applies only to a
 stage that sets `early_stopping`.
 
+## Resume after an interruption
+
+For an explicit sequence of stages, pass `checkpoint_path="fit.eqx"` to `MAP`
+or `map_fit`. Give each run its own file in an existing directory. After each
+accepted stage the driver atomically replaces that file with the parameters,
+per-group optimizer states and completed traces. A refused stage leaves the
+previous checkpoint intact.
+
+Repeat the same call with the full stage list and starting draw (the same key
+for a prior draw). The driver checks the configuration, skips completed stages
+and continues callback numbering from the actual number of steps taken. An
+interrupted stage starts over, so its callbacks can repeat. A completed file
+restores the result without taking another step.
+
+The check covers stage settings, the starting point, initial key data and the
+structure, shapes, dtypes and weak types of parameters and optimizer states.
+It does not check the objective, callbacks or any other callable. Transform
+hyperparameters captured in closures also go unchecked. Resuming after
+changing any of these silently reuses the saved state. Use a fresh path after
+any such change or to start over. Earlier checkpoint formats are refused.
+
+Parameters and group optimizer states must keep the layout built at the
+starting point. Use strongly typed JAX arrays in dictionaries, lists, tuples
+or named tuples for optimizer states. Typed random keys are supported.
+Checkpointing requires a fixed run density. A stage can supply a `fit`, but
+`prepare` hooks and run fits that can relinearize are refused.
+
 ## When a stage has converged
 
 At its end a stage is evaluated once more at the point it returns, and its trace records
