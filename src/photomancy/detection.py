@@ -979,10 +979,12 @@ def measure(
             the run earlier).
         n_newton: Newton polishing steps.
         batch_size: Hessian columns per batch (``None`` for all at once). The default
-            of ``1`` keeps one tangent active. The linearized gradient retains its
-            residuals across all columns, even at this batch size.
-        max_bytes: Limit on the estimate in ``Fit.information``. It excludes those
-            residuals and render intermediates, so peak memory can exceed it.
+            of ``1`` streams columns, recomputing the gradient for each one.
+            Wider batches and ``None`` retain the gradient linearization so all
+            columns share one primal pass.
+        max_bytes: Limit on the estimate in ``Fit.information``. It excludes
+            differentiation residuals and render intermediates, so peak memory
+            can exceed it.
         max_decrement: Largest Newton decrement, in nats, of a converged estimate.
 
     Returns:

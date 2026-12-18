@@ -17,7 +17,7 @@ from scipy import integrate
 from photomancy.detection import curvature_block, measure
 from photomancy.infer import MAP, AbstractTerm, Fit, ForwardTerm, Laplace, run
 from photomancy.infer._scale import SCALE_SPAN, information_scale
-from photomancy.infer.fit import _gauss_newton
+from photomancy.infer.fit import _gauss_newton, observed_hessian
 from photomancy.infer.likelihoods import (
     _KERNELS,
     gaussian_loglike,
@@ -98,17 +98,21 @@ def test_fisher_and_observed_equal_the_linear_gaussian_closed_form(shape, batch_
             np.testing.assert_allclose(got, want + extra, rtol=1e-12, atol=1e-13)
 
 
-@pytest.mark.parametrize("batch_size", [None, 1, 2])
-def test_forward_fisher_streams_a_scan_for_single_columns_and_full_batches(batch_size):
-    """Fails if the scan saves a grid of residuals for every extra step.
+@pytest.mark.parametrize(
+    "kind, batch_size",
+    [("fisher", None), ("fisher", 1), ("fisher", 2), ("observed", 1)],
+)
+def test_information_streams_scan_columns(kind, batch_size):
+    """Fails if sharing a derivative saves an extra grid per scan step.
 
-    The output has three entries at either length. Allow scratch growth for
-    step indices and loop overhead, up to one grid per extra step.
+    The prediction always has three entries. A single Hessian-vector product
+    already needs scan history for reverse mode. Allow less than one grid per
+    extra step beyond that cost, or beyond zero for forward Fisher.
     """
     point = jnp.array([0.4, -0.2])
     grid = jnp.linspace(0.0, 1.0, 256)
 
-    def information(x, grid, indices):
+    def information(x, grid, indices, direction):
         def step(state, i):
             a, b, c = state
             z = grid * a + b + i
@@ -119,19 +123,32 @@ def test_forward_fisher_streams_a_scan_for_single_columns_and_full_batches(batch
             state, _ = jax.lax.scan(step, initial, indices)
             return jnp.stack(state)
 
-        return _gauss_newton(root, x, 3, True, batch_size)
+        if kind == "fisher":
+            return _gauss_newton(root, x, 3, True, batch_size)
 
-    def scratch(steps):
+        def loss(p):
+            return jnp.sum(root(p) ** 2)
+
+        if direction is not None:
+            return jax.jvp(jax.grad(loss), (x,), (direction,))[1]
+        return observed_hessian(loss, x, batch_size=batch_size)
+
+    def scratch(steps, direction=None):
         indices = jnp.arange(steps, dtype=point.dtype)
-        compiled = jax.jit(information).lower(point, grid, indices).compile()
+        compiled = jax.jit(information).lower(point, grid, indices, direction).compile()
         return compiled.memory_analysis().temp_size_in_bytes
 
-    assert scratch(128) - scratch(8) < (128 - 8) * grid.nbytes
+    growth = scratch(128) - scratch(8)
+    if kind == "observed":
+        direction = jnp.array([1.0, 0.0])
+        growth -= scratch(128, direction) - scratch(8, direction)
+    assert growth < (128 - 8) * grid.nbytes
 
 
 @pytest.mark.float64_only(reason="curvature requires float64")
-def test_forward_fisher_reuses_the_root_across_a_remainder_batch():
-    """Fails if the last column recomputes the root or uses a stale derivative."""
+@pytest.mark.parametrize("kind", ["fisher", "observed"])
+def test_information_reuses_the_primal_across_a_remainder_batch(kind):
+    """Fails if the last column repeats the forward pass or uses a stale derivative."""
     calls = []
 
     def root(x):
@@ -148,12 +165,16 @@ def test_forward_fisher_reuses_the_root_across_a_remainder_batch():
     for point in (jnp.array([0.2, -0.5, 1.0]), jnp.array([0.7, 1.2, -0.3])):
         calls.clear()
         got = fit.information(
-            {"mu": point}, kind="fisher", include_prior=False, batch_size=2
+            {"mu": point}, kind=kind, include_prior=False, batch_size=2
         )
         jax.effects_barrier()
         assert len(calls) == 1
-        jac = jax.jacrev(root)(point)
-        np.testing.assert_allclose(got, jac.T @ jac, rtol=1e-12, atol=1e-13)
+        if kind == "fisher":
+            jac = jax.jacrev(root)(point)
+            want = jac.T @ jac
+        else:
+            want = jax.hessian(lambda x: 0.5 * jnp.sum(root(x) ** 2))(point)
+        np.testing.assert_allclose(got, want, rtol=1e-12, atol=1e-13)
 
 
 @pytest.mark.float64_only(reason="curvature requires float64")

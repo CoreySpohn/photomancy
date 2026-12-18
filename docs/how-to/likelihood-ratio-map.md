@@ -279,13 +279,16 @@ case the sum is not positive semidefinite in general.
 
 `batch_size` controls how many tangents are active at once. `Fit.information` defaults
 to `None` (all at once). `measure` defaults to `1` (one Hessian column at a time).
-Even with one active tangent, the observed Hessian keeps the intermediate values
-saved when linearizing the gradient (the residuals) across all columns.
+Use `batch_size=1` to stream columns when memory is tight. Each column recomputes
+the gradient for the observed Hessian or the root for forward Fisher. A single
+Hessian column can still need scan history for the reverse pass, but it does
+not keep a gradient linearization for subsequent columns.
 
-For a forward Fisher root, `batch_size=1` recomputes the root for each column so
-a long simulation can stream through its steps. A batch covering all columns
-also computes the root and tangents together. Intermediate batch sizes reuse
-one linearization across batches and can keep residuals from every step.
+Wider batches and `None` trade memory for one primal pass. The observed Hessian
+reuses one gradient linearization, which can retain intermediate values
+(residuals) from every simulation step. Forward Fisher does the same for the
+root at intermediate batch sizes. When all columns fit in one batch, forward
+Fisher computes the root and its tangents together.
 
 `max_bytes` limits the estimated storage for the matrix and tangents. If the
 estimate exceeds the limit, the call refuses before building the matrix and

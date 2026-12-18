@@ -1469,16 +1469,16 @@ def test_measure_builds_stored_curvature_for_a_bounded_fit():
 
     Truth source: the saddle has stored information diag(1, -1), whereas the
     support map has derivative 2.5 at the origin. The polish stops at indefinite
-    curvature before reading the objective. Each of the two Hessians (real and
-    stored coordinates) evaluates the likelihood once for both columns, saving
-    two of the seven calls made with separate products.
+    curvature before reading the objective. At the default batch size of one,
+    the real and stored Hessians each evaluate the likelihood once per column,
+    adding four calls to the three outside the Hessians.
     Tolerance basis: exact counts and flags, rtol 1e-10 for curvature.
     Fails if: polishing retries the refusal or substitutes the real-coordinate Hessian.
     """
     calls, estimate, info = _counted_measure(
         _Saddle(), Uniform(-5.0, 5.0), jnp.zeros(2), 4
     )
-    assert calls == 5
+    assert calls == 7
     np.testing.assert_allclose(estimate.value["p"], [0.0, 0.0], rtol=1e-10)
     np.testing.assert_allclose(info, np.diag([1.0, -1.0]), rtol=1e-10)
     np.testing.assert_allclose(estimate.cov, np.diag([1.0, -1.0]), rtol=1e-10)

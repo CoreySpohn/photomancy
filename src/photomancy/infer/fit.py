@@ -759,10 +759,10 @@ def _mapped(fn, items, batch_size):
 def observed_hessian(f, x, *, batch_size: int | None = None) -> jax.Array:
     """Symmetrized Hessian of a scalar ``f`` at the flat vector ``x``.
 
-    Linearize the gradient once at ``x`` and apply it to each unit vector ``e_j``
-    to get column ``j`` (forward over reverse). The residuals of the linearization
-    stay live across batches. ``batch_size=1`` runs the columns in sequence and
-    ``None`` runs all at once.
+    Each column is a Hessian-vector product along a unit vector (forward over
+    reverse). With ``batch_size=1``, recompute the gradient for each column so
+    residuals need not stay live between columns. Wider batches and ``None``
+    reuse one gradient linearization, trading memory for a single primal pass.
 
     Args:
         f: ``x -> scalar``.
@@ -772,8 +772,13 @@ def observed_hessian(f, x, *, batch_size: int | None = None) -> jax.Array:
     Returns:
         The ``(n, n)`` matrix ``0.5 (H + H^T)``.
     """
-    _, hvp = jax.linearize(jax.grad(f), x)
-    hess = _mapped(hvp, jnp.eye(x.shape[0], dtype=x.dtype), batch_size)
+    grad_fn = jax.grad(f)
+    basis = jnp.eye(x.shape[0], dtype=x.dtype)
+    if batch_size == 1:
+        hess = _mapped(lambda v: jax.jvp(grad_fn, (x,), (v,))[1], basis, batch_size)
+    else:
+        _, hvp = jax.linearize(grad_fn, x)
+        hess = _mapped(hvp, basis, batch_size)
     return 0.5 * (hess + hess.T)
 
 
@@ -2011,8 +2016,8 @@ class Fit(eqx.Module):
         built: the ``P`` by ``P`` result and, for ``"fisher"``, the tangent matrix
         (``P`` times the root length times 8 bytes); a batch adds one tangent of the
         root (or one gradient-sized column of length ``P``) per item. That is a lower
-        bound. The estimate excludes render intermediates and the residuals of
-        the linearization retained across batches. A request above ``max_bytes`` raises
+        bound. The estimate excludes render intermediates and residuals saved
+        for differentiation. A request above ``max_bytes`` raises
         :class:`hwoutils.memory.MemoryLimit` and names the largest batch that fits. A
         fit with too many parameters for even one item (tens of thousands of disk
         pixel fluxes) is refused, and the way forward is the product ``v -> J^T (J v)``
@@ -2024,10 +2029,12 @@ class Fit(eqx.Module):
             kind: ``"observed"`` or ``"fisher"``.
             include_prior: Add the Hessian of the negative log prior.
             batch_size: Columns (or rows, in reverse mode) per batch. ``None`` runs all
-                at once. For forward Fisher roots, a single batch evaluates the root
-                and tangents together. Use ``1`` to do this one column at a time,
-                recomputing the root for each column. Intermediate sizes reuse one
-                linearization, which can retain the full history of a scan.
+                at once. Use ``1`` to stream columns, recomputing the gradient
+                (observed Hessian) or root (forward Fisher) for each column.
+                Wider batches and ``None`` share one primal pass. The Hessian
+                retains the gradient linearization, which can include the full
+                history of a scan. Forward Fisher retains a linearization only
+                for intermediate sizes and evaluates a full batch directly.
             max_bytes: Memory limit of the estimate above, or ``None`` for none.
 
         Returns:
