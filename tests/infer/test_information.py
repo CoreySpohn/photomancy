@@ -17,6 +17,7 @@ from scipy import integrate
 from photomancy.detection import curvature_block, measure
 from photomancy.infer import MAP, AbstractTerm, Fit, ForwardTerm, Laplace, run
 from photomancy.infer._scale import SCALE_SPAN, information_scale
+from photomancy.infer.fit import _gauss_newton, observed_hessian
 from photomancy.infer.likelihoods import (
     _KERNELS,
     gaussian_loglike,
@@ -95,6 +96,85 @@ def test_fisher_and_observed_equal_the_linear_gaussian_closed_form(shape, batch_
                 x, kind=kind, include_prior=include_prior, batch_size=batch_size
             )
             np.testing.assert_allclose(got, want + extra, rtol=1e-12, atol=1e-13)
+
+
+@pytest.mark.parametrize(
+    "kind, batch_size",
+    [("fisher", None), ("fisher", 1), ("fisher", 2), ("observed", 1)],
+)
+def test_information_streams_scan_columns(kind, batch_size):
+    """Fails if sharing a derivative saves an extra grid per scan step.
+
+    The prediction always has three entries. A single Hessian-vector product
+    already needs scan history for reverse mode. Allow less than one grid per
+    extra step beyond that cost, or beyond zero for forward Fisher.
+    """
+    point = jnp.array([0.4, -0.2])
+    grid = jnp.linspace(0.0, 1.0, 256)
+
+    def information(x, grid, indices, direction):
+        def step(state, i):
+            a, b, c = state
+            z = grid * a + b + i
+            return (jnp.sin(z).mean(), jnp.cos(z).mean(), c + a), None
+
+        def root(p):
+            initial = (p[0], p[1], jnp.zeros_like(p[0]))
+            state, _ = jax.lax.scan(step, initial, indices)
+            return jnp.stack(state)
+
+        if kind == "fisher":
+            return _gauss_newton(root, x, 3, True, batch_size)
+
+        def loss(p):
+            return jnp.sum(root(p) ** 2)
+
+        if direction is not None:
+            return jax.jvp(jax.grad(loss), (x,), (direction,))[1]
+        return observed_hessian(loss, x, batch_size=batch_size)
+
+    def scratch(steps, direction=None):
+        indices = jnp.arange(steps, dtype=point.dtype)
+        compiled = jax.jit(information).lower(point, grid, indices, direction).compile()
+        return compiled.memory_analysis().temp_size_in_bytes
+
+    growth = scratch(128) - scratch(8)
+    if kind == "observed":
+        direction = jnp.array([1.0, 0.0])
+        growth -= scratch(128, direction) - scratch(8, direction)
+    assert growth < (128 - 8) * grid.nbytes
+
+
+@pytest.mark.float64_only(reason="curvature requires float64")
+@pytest.mark.parametrize("kind", ["fisher", "observed"])
+def test_information_reuses_the_primal_across_a_remainder_batch(kind):
+    """Fails if the last column repeats the forward pass or uses a stale derivative."""
+    calls = []
+
+    def root(x):
+        return jnp.append(jnp.sin(x), jnp.prod(x))
+
+    class Counted(eqx.Module):
+        def __call__(self, model):
+            jax.debug.callback(calls.append, model.mu, ordered=True)
+            return root(model.mu)
+
+    term = ForwardTerm(Counted(), gaussian_loglike(jnp.zeros(4), 1.0))
+    prior = Normal(jnp.zeros(3), jnp.ones(3))
+    fit = Fit(_Model(jnp.zeros(3)), {"mu": prior}, (term,))
+    for point in (jnp.array([0.2, -0.5, 1.0]), jnp.array([0.7, 1.2, -0.3])):
+        calls.clear()
+        got = fit.information(
+            {"mu": point}, kind=kind, include_prior=False, batch_size=2
+        )
+        jax.effects_barrier()
+        assert len(calls) == 1
+        if kind == "fisher":
+            jac = jax.jacrev(root)(point)
+            want = jac.T @ jac
+        else:
+            want = jax.hessian(lambda x: 0.5 * jnp.sum(root(x) ** 2))(point)
+        np.testing.assert_allclose(got, want, rtol=1e-12, atol=1e-13)
 
 
 @pytest.mark.float64_only(reason="curvature requires float64")

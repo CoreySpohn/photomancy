@@ -759,11 +759,10 @@ def _mapped(fn, items, batch_size):
 def observed_hessian(f, x, *, batch_size: int | None = None) -> jax.Array:
     """Symmetrized Hessian of a scalar ``f`` at the flat vector ``x``.
 
-    Column ``j`` is one Hessian-vector product (forward over reverse) along ``e_j``,
-    so only the tangent columns in flight are held: ``batch_size=1`` runs the columns
-    in sequence and holds one gradient's intermediates (on a CPU a wider batch buys at
-    most 20 to 25 percent and costs memory in proportion), ``None`` runs all at once
-    (what :func:`jax.hessian` does, the fast choice on a GPU with the memory for it).
+    Each column is a Hessian-vector product along a unit vector (forward over
+    reverse). With ``batch_size=1``, recompute the gradient for each column so
+    residuals need not stay live between columns. Wider batches and ``None``
+    reuse one gradient linearization, trading memory for a single primal pass.
 
     Args:
         f: ``x -> scalar``.
@@ -774,11 +773,12 @@ def observed_hessian(f, x, *, batch_size: int | None = None) -> jax.Array:
         The ``(n, n)`` matrix ``0.5 (H + H^T)``.
     """
     grad_fn = jax.grad(f)
-
-    def column(v):
-        return jax.jvp(grad_fn, (x,), (v,))[1]
-
-    hess = _mapped(column, jnp.eye(x.shape[0], dtype=x.dtype), batch_size)
+    basis = jnp.eye(x.shape[0], dtype=x.dtype)
+    if batch_size == 1:
+        hess = _mapped(lambda v: jax.jvp(grad_fn, (x,), (v,))[1], basis, batch_size)
+    else:
+        _, hvp = jax.linearize(grad_fn, x)
+        hess = _mapped(hvp, basis, batch_size)
     return 0.5 * (hess + hess.T)
 
 
@@ -806,11 +806,16 @@ def _gauss_newton(root, flat, n_root, forward, batch_size):
     if n_root == 0:
         return jnp.zeros((flat.size, flat.size), flat.dtype)
     if forward:
-        columns = _mapped(
-            lambda v: jax.jvp(root, (flat,), (v,))[1],
-            jnp.eye(flat.size, dtype=flat.dtype),
-            batch_size,
-        )
+        basis = jnp.eye(flat.size, dtype=flat.dtype)
+        # A single batch already shares the primal. Keep the sequential path
+        # streaming too, so a scan need not save its history for a second pass.
+        if batch_size is None or batch_size == 1 or batch_size >= flat.size:
+            columns = _mapped(
+                lambda v: jax.jvp(root, (flat,), (v,))[1], basis, batch_size
+            )
+        else:
+            _, push = jax.linearize(root, flat)
+            columns = _mapped(push, basis, batch_size)
         return columns @ columns.T
     _, pullback = jax.vjp(root, flat)
     rows = _mapped(
@@ -2011,8 +2016,8 @@ class Fit(eqx.Module):
         built: the ``P`` by ``P`` result and, for ``"fisher"``, the tangent matrix
         (``P`` times the root length times 8 bytes); a batch adds one tangent of the
         root (or one gradient-sized column of length ``P``) per item. That is a lower
-        bound on the intermediates of the model's own render, which the estimate does
-        not see. A request above ``max_bytes`` raises
+        bound. The estimate excludes render intermediates and residuals saved
+        for differentiation. A request above ``max_bytes`` raises
         :class:`hwoutils.memory.MemoryLimit` and names the largest batch that fits. A
         fit with too many parameters for even one item (tens of thousands of disk
         pixel fluxes) is refused, and the way forward is the product ``v -> J^T (J v)``
@@ -2024,8 +2029,12 @@ class Fit(eqx.Module):
             kind: ``"observed"`` or ``"fisher"``.
             include_prior: Add the Hessian of the negative log prior.
             batch_size: Columns (or rows, in reverse mode) per batch. ``None`` runs all
-                at once (the fast choice on a GPU), ``1`` one at a time (the choice
-                on a CPU with a large image).
+                at once. Use ``1`` to stream columns, recomputing the gradient
+                (observed Hessian) or root (forward Fisher) for each column.
+                Wider batches and ``None`` share one primal pass. The Hessian
+                retains the gradient linearization, which can include the full
+                history of a scan. Forward Fisher retains a linearization only
+                for intermediate sizes and evaluates a full batch directly.
             max_bytes: Memory limit of the estimate above, or ``None`` for none.
 
         Returns:

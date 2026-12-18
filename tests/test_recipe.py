@@ -501,7 +501,7 @@ class _RootedGaussian(_Gaussian):
     ``measure`` run unscaled, and an unscaled run never stops early.
     """
 
-    def fisher_root(self, predicted):
+    def fisher_root(self, predicted, curvature="fisher"):
         return jnp.linalg.cholesky(self.precision).T @ predicted
 
 

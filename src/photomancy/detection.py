@@ -929,10 +929,10 @@ def measure(
     Fisher matrix (``kind="fisher"``) cannot make these statements.
 
     Size. The observed information over every free scalar is the cost: about 20 s and
-    7 GB for ten parameters on a full-scene fit. ``measure`` refuses with
-    :class:`hwoutils.memory.MemoryLimit` beyond ``max_bytes`` before it optimizes,
-    and is for tens of free scalars, not free pixels. The optimization loop runs on
-    the host, so ``measure`` is not itself compiled or vmapped.
+    7 GB for ten parameters on a full-scene fit. Before optimizing, ``measure``
+    raises :class:`hwoutils.memory.MemoryLimit` if the estimated matrix and batch
+    storage exceeds ``max_bytes``. Plan for tens of free scalars. The optimization
+    loop runs on the host, so ``measure`` is not itself compiled or vmapped.
 
     Held entries. Over its own free set the covariance is marginal: every free entry
     of ``fit`` is inside the inversion. A fit made with
@@ -978,9 +978,13 @@ def measure(
         n_steps: L-BFGS iterations at the most (the default stage's stop rule can end
             the run earlier).
         n_newton: Newton polishing steps.
-        batch_size: Hessian columns per batch (``None`` for all at once); the default
-            holds one gradient's intermediates.
-        max_bytes: Memory limit of the closed-form estimate, as in ``Fit.information``.
+        batch_size: Hessian columns per batch (``None`` for all at once). The default
+            of ``1`` streams columns, recomputing the gradient for each one.
+            Wider batches and ``None`` retain the gradient linearization so all
+            columns share one primal pass.
+        max_bytes: Limit on the estimate in ``Fit.information``. It excludes
+            differentiation residuals and render intermediates, so peak memory
+            can exceed it.
         max_decrement: Largest Newton decrement, in nats, of a converged estimate.
 
     Returns:

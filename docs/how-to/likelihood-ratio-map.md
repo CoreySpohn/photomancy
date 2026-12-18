@@ -275,10 +275,22 @@ np.testing.assert_allclose(observed, fisher, rtol=1e-9)
 ```
 
 `include_prior=True` (the default) adds the Hessian of the negative log prior, in which
-case the sum is not positive semidefinite in general. `batch_size` is the number of
-Hessian columns (or Jacobian tangents) built at once: `None` builds all at once, which
-is the fast choice on a GPU with the memory for it, and `1` builds one at a time, which
-holds one gradient's intermediates and is the choice on a CPU with a large image.
-`max_bytes` refuses, before anything is built, a matrix whose closed-form size (the
-`P` by `P` result and the tangents) is above the limit, and names the batch size that
-fits.
+case the sum is not positive semidefinite in general.
+
+`batch_size` controls how many tangents are active at once. `Fit.information` defaults
+to `None` (all at once). `measure` defaults to `1` (one Hessian column at a time).
+Use `batch_size=1` to stream columns when memory is tight. Each column recomputes
+the gradient for the observed Hessian or the root for forward Fisher. A single
+Hessian column can still need scan history for the reverse pass, but it does
+not keep a gradient linearization for subsequent columns.
+
+Wider batches and `None` trade memory for one primal pass. The observed Hessian
+reuses one gradient linearization, which can retain intermediate values
+(residuals) from every simulation step. Forward Fisher does the same for the
+root at intermediate batch sizes. When all columns fit in one batch, forward
+Fisher computes the root and its tangents together.
+
+`max_bytes` limits the estimated storage for the matrix and tangents. If the
+estimate exceeds the limit, the call refuses before building the matrix and
+reports a batch size that fits when possible. The estimate excludes residuals
+and render intermediates. Leave room for both when planning peak memory.
