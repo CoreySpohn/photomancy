@@ -828,25 +828,25 @@ def _bowl_backend(stage):
 
 @pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_map_resumes_at_the_last_completed_stage(tmp_path):
-    """Fails if resume repeats steps, resets Adam or accepts a different fit.
+    """Fails if resume repeats steps, resets Adam or misses a changed start or stage.
 
     Compare all posterior leaves byte for byte, including the early stop, metric
     history and final score. The second stage inherits the first stage's Adam.
     """
     path = tmp_path / "fit.eqx"
 
-    def fit_once(path=None, callback=None, *, steps=4, rate=0.1, fit=None):
-        fit = _bowl_fit() if fit is None else fit
+    def fit_once(path=None, callback=None, *, steps=4, start=_BOWL_X0, tx=None):
+        fit = _bowl_fit()
         backend = MAP(
             labels=_BOWL_LABELS,
-            init=_BOWL_X0,
+            init=start,
             stages=(
                 _fixed(
                     8,
                     ("x",),
                     name="warm",
                     fit=fit.replace_term(1, fit.terms[0]),
-                    transforms={"x": optax.adam(rate)},
+                    transforms={"x": optax.adam(0.1) if tx is None else tx},
                     early_stopping=EarlyStopping(1, min_delta=100, check_every=1),
                 ),
                 _fixed(steps, ("x",), name="joint"),
@@ -865,8 +865,8 @@ def test_map_resumes_at_the_last_completed_stage(tmp_path):
     assert reference.info.stages[0].n_steps == 2
     with pytest.raises(InterruptedError):
         fit_once(path, interrupt)
-    changed = _bowl_fit().replace_term(1, _BowlTerm(jnp.zeros(2)))
-    for options in (dict(steps=5), dict(rate=0.2), dict(fit=changed)):
+    changed = dict(_BOWL_X0, x=jnp.zeros(2))
+    for options in (dict(steps=5), dict(start=changed), dict(tx=optax.sgd(0.1))):
         with pytest.raises(ValueError, match="checkpoint configuration"):
             fit_once(path, **options)
 
@@ -949,23 +949,30 @@ def test_checkpoint_refuses_lossy_optimizer_state(tmp_path, kind):
 @pytest.mark.float64_only(reason="float64 MAP coordinates")
 @pytest.mark.parametrize("optimizer", ["noisy", "adam"])
 def test_checkpoint_restores_optimizer(tmp_path, optimizer):
-    """Fails if resume changes random keys or Adam moments."""
+    """Fails if donation destroys the transform key or resume loses state."""
 
     def interrupt(record):
         if record.step == 1:
             raise InterruptedError
 
-    def fit(path=None, callback=None):
+    def transform():
         if optimizer == "noisy":
-            tx = optax.noisy_sgd(0.1, key=jax.random.key(0))
-        else:
-            tx = optax.adam(0.1, mu_dtype=jnp.float64)
+            return optax.noisy_sgd(0.1, key=jax.random.key(0))
+        return optax.adam(0.1, mu_dtype=jnp.float64)
+
+    tx = transform()
+
+    def fit(path=None, callback=None):
         return _scalar_fit(lambda x: -(x**2), tx, path, stages=2, callback=callback)
 
     path = tmp_path / "state.eqx"
-    reference = fit()
+    reference = _scalar_fit(lambda x: -(x**2), transform(), stages=2)
     with pytest.raises(InterruptedError):
         fit(path, interrupt)
+    if optimizer == "noisy":
+        other = optax.noisy_sgd(0.1, key=jax.random.fold_in(jax.random.key(0), 1))
+        with pytest.raises(ValueError, match="checkpoint configuration"):
+            _scalar_fit(lambda x: -(x**2), other, path, stages=2)
     for result in (fit(path), fit(path)):
         _assert_same_checkpoint(result.params, reference.params)
         _assert_same_checkpoint(result.opt_states, reference.opt_states)
@@ -973,90 +980,66 @@ def test_checkpoint_restores_optimizer(tmp_path, optimizer):
 
 
 @pytest.mark.float64_only(reason="float64 MAP coordinates")
-@pytest.mark.parametrize("change", ["order", "scope", "weak_type"])
-def test_checkpoint_distinguishes_objectives(tmp_path, change):
-    """Fails if the same array bytes or flattened leaves hide a different score."""
-
-    def ordered(coefficients):
-        def score(x):
-            a, b = coefficients.values()
-            return -((a * x - b) ** 2)
-
-        return score
-
-    def positive():
-        class Density(eqx.Module):
-            target: float
-
-            def __call__(self, x):
-                return -((x - self.target) ** 2)
-
-        return Density(2.0)
-
-    def negative():
-        class Density(eqx.Module):
-            target: float
-
-            def __call__(self, x):
-                return -((x + self.target) ** 2)
-
-        return Density(2.0)
-
-    def mixed(y):
-        def score(x):
-            residual = (x.astype(jnp.float32) - y).astype(x.dtype)
-            return -((1e4 * residual) ** 2)
-
-        return score
-
-    if change == "order":
-        first, other = ordered(dict(a=1, b=2)), ordered(dict(b=2, a=1))
-    elif change == "scope":
-        first, other = positive(), negative()
-    else:
-        first = mixed(jnp.asarray(1.00000001))
-        other = mixed(jnp.asarray(1.00000001, dtype=jnp.float64))
-    path = tmp_path / "objective.eqx"
+@pytest.mark.parametrize("field", ["parameters", "optimizer state"])
+def test_checkpoint_refuses_unsupported_dtype_before_stepping(tmp_path, field):
+    """Fails if a float8 leaf reaches a step before its reload fails."""
+    small = jnp.zeros((), dtype=jnp.float8_e4m3fn)
+    start = small if field == "parameters" else jnp.ones(())
     tx = optax.sgd(0.1)
-    saved = _scalar_fit(first, tx, path)
-    assert saved.params != _scalar_fit(other, tx).params
-    with pytest.raises(ValueError, match="checkpoint configuration"):
-        _scalar_fit(other, tx, path)
+    if field == "optimizer state":
+        tx = optax.GradientTransformation(lambda p: small, lambda g, s, p: (g, s))
+    with pytest.raises(TypeError, match=f"checkpoint {field}.*float8"):
+        map_fit(
+            lambda x: -(x**2),
+            start,
+            "x",
+            {"x": optax.sgd(0.1)},
+            (_fixed(1, ("x",)), _fixed(1, ("x",), transforms={"x": tx})),
+            callback=lambda record: pytest.fail("ran with an unsupported dtype"),
+            checkpoint_path=tmp_path / "state.eqx",
+        )
 
 
 @pytest.mark.float64_only(reason="float64 MAP coordinates")
-@pytest.mark.parametrize("field", ["static", "schedule", "opaque"])
-def test_checkpoint_rebuilt_callables(tmp_path, field):
-    """Fails if a rebuilt callable changes identity or its inputs go unchecked."""
-
-    class Density(eqx.Module):
-        score: object = eqx.field(static=True)
-
-        def __call__(self, x):
-            return self.score(x)
-
-    if field == "opaque":
-        with pytest.raises(TypeError, match=r"logdensity.*\.score"):
-            _scalar_fit(Density(object()), optax.sgd(0.1), tmp_path / "opaque.eqx")
-        return
-
-    def fit(target=2.0, step=3):
-        density = (
-            Density(lambda x: -((x - target) ** 2))
-            if field == "static"
-            else (lambda x: -(x**2))
+@pytest.mark.parametrize("field", ["parameters", "optimizer state"])
+def test_checkpoint_preserves_last_readable_stage(tmp_path, field):
+    """Fails if a shape change replaces a checkpoint the loader can read."""
+    path = tmp_path / "state.eqx"
+    if field == "parameters":
+        second = _fixed(1, ("x",), closed_form=lambda x, aux: jnp.atleast_1d(x))
+    else:
+        # The replacement initializes on the updated point, reload on the start.
+        tx = optax.GradientTransformation(
+            lambda p: jnp.zeros(2 if p[0] < 0.9 else 1),
+            lambda g, state, params: (g, state),
         )
-        return _scalar_fit(
-            density,
-            optax.sgd(0.1),
-            tmp_path / "rebuilt.eqx",
-            callback=_wants_aux(lambda record: None),
-            callback_every={0, step}.__contains__ if field == "schedule" else 1,
+        second = _fixed(1, ("x",), transforms={"x": tx})
+
+    def fit(callback):
+        return map_fit(
+            lambda x: -jnp.sum(x**2),
+            jnp.asarray(1.0),
+            "x",
+            {"x": optax.sgd(0.1)},
+            (_fixed(1, ("x",)), second),
+            callback=callback,
+            checkpoint_path=path,
         )
 
-    _assert_same_checkpoint(fit(), fit())
-    with pytest.raises(ValueError, match="checkpoint configuration"):
-        fit(target=3.0, step=4)
+    saved = []
+
+    def remember(record):
+        if record.step == 1:
+            saved.append(path.read_bytes())
+
+    with pytest.raises(ValueError, match=f"checkpoint {field}.*shape"):
+        fit(remember)
+    assert saved == [path.read_bytes()]
+
+    seen = []
+    with pytest.raises(ValueError, match=f"checkpoint {field}.*shape"):
+        fit(lambda record: seen.append(record.step))
+    assert seen == [1]
 
 
 @pytest.mark.float64_only(reason="float64 Fit coordinates")

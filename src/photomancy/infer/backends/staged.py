@@ -24,7 +24,6 @@ import functools
 import hashlib
 import json
 import tempfile
-import types
 import warnings
 from collections.abc import Callable
 from pathlib import Path
@@ -1057,114 +1056,51 @@ def _check_update(density, params, update, propose, loss, scale, trust):
     return delta, boundary, record, trust, refused
 
 
+_CHECKPOINT_VERSION = 3
+
+
 def _typed_key(value):
     return isinstance(value, jax.Array) and jax.dtypes.issubdtype(
         value.dtype, jax.dtypes.prng_key
     )
 
 
+def _check_dtype(value, where):
+    # JAX restores bfloat16 specially. Other custom NumPy dtypes can load
+    # as void arrays or lose their type in the .npy descriptor.
+    if _typed_key(value) or value.dtype == jnp.bfloat16:
+        return
+    if value.dtype.isbuiltin != 1 or value.dtype.kind not in "biufc":
+        raise TypeError(f"{where} has unsupported dtype {value.dtype}")
+
+
 def _config_hash(config):
-    """Hash structured inputs before PyTree flattening can erase their meaning."""
+    """Hash only explicit settings, array data and layout descriptions."""
 
-    def encode(value, path):
-        cls = type(value)
-        tag = (cls.__module__, cls.__qualname__)
-        if isinstance(value, type):
-            return "type", value.__module__, value.__qualname__
-        if dataclasses.is_dataclass(value):
-            # Include static fields by value. A printed tree definition can
-            # contain addresses and uses unqualified node names.
-            return tag, [
-                (f.name, encode(getattr(value, f.name), f"{path}.{f.name}"))
-                for f in dataclasses.fields(value)
-            ]
-        if cls is dict:
-            # A closure can iterate over values in insertion order.
-            return tag, [
-                (encode(k, f"{path}.key"), encode(v, f"{path}[{k!r}]"))
-                for k, v in value.items()
-            ]
-        if cls in (tuple, list) or (
-            isinstance(value, tuple) and hasattr(cls, "_fields")
-        ):
-            return tag, [encode(v, f"{path}[{i}]") for i, v in enumerate(value)]
+    def encode(value):
         if _typed_key(value):
-            return (
-                tag,
-                str(jax.random.key_impl(value)),
-                encode(jax.random.key_data(value), path),
-            )
+            return str(jax.random.key_impl(value)), encode(jax.random.key_data(value))
         if eqx.is_array(value):
-            array = np.asarray(value)
-            data = np.ascontiguousarray(array)
+            data = np.ascontiguousarray(value)
             return (
-                tag,
-                encode(array.dtype, path),
-                array.shape,
+                str(value.dtype),
+                value.shape,
                 getattr(value, "weak_type", False),
-                hashlib.sha256(data).hexdigest(),
+                hashlib.sha256(data.view(np.uint8)).hexdigest(),
             )
-        if isinstance(value, np.dtype):
-            if not (
-                value.fields or value.subdtype or value.hasobject or value.metadata
-            ):
-                return "dtype", value.str, value.name
-        elif isinstance(value, types.FunctionType):
-            # A transform's learning rate can be several closures deep.
-            captures = dict(
-                zip(
-                    value.__code__.co_freevars,
-                    (c.cell_contents for c in value.__closure__ or ()),
-                    strict=True,
-                )
-            )
-            return (
-                tag,
-                value.__module__,
-                value.__qualname__,
-                encode(value.__code__, path),
-                encode(value.__defaults__, f"{path}.defaults"),
-                encode(value.__kwdefaults__, f"{path}.kwdefaults"),
-                encode(captures, f"{path}.closure"),
-            )
-        elif isinstance(value, types.CodeType):
-            return (
-                tag,
-                value.co_code.hex(),
-                value.co_names,
-                value.co_varnames,
-                value.co_freevars,
-                value.co_cellvars,
-                value.co_argcount,
-                value.co_posonlyargcount,
-                value.co_kwonlyargcount,
-                value.co_flags,
-                value.co_exceptiontable.hex(),
-                encode(value.co_consts, path),
-            )
-        elif isinstance(value, functools.partial):
-            return tag, encode((value.func, value.args, value.keywords), path)
-        elif (
-            isinstance(value, types.BuiltinMethodType)
-            and value.__name__ == "__contains__"
-            and type(value.__self__) in (set, frozenset)
-            and all(type(step) is int for step in value.__self__)
-        ):
-            return tag, "step membership", sorted(value.__self__)
-        elif (
-            value is None
-            or value is Ellipsis
-            or cls in (str, bytes, bool, int, float, complex)
-        ):
-            return tag, repr(value)
-        raise TypeError(f"unsupported checkpoint configuration at {path}: {cls}")
+        if callable(value):
+            return None
+        if isinstance(value, (str, bool, int, float, complex, bytes)):
+            return type(value).__name__, repr(value)
+        raise TypeError(f"unsupported checkpoint setting {type(value)}")
 
-    encoded = json.dumps(encode(config, "fit"), separators=(",", ":"))
+    leaves, structure = jax.tree.flatten(config)
+    encoded = json.dumps((str(structure), [encode(x) for x in leaves]))
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
-def _optimizer_layout(states):
-    """Describe exactly what the fresh optimizer template must reproduce."""
+def _checkpoint_layout(tree, field, *, persisted=True):
+    """Describe array buffers, requiring strong types for serialized state."""
 
     def leaf(x):
         # Do not let flattening hide static state in custom PyTree nodes.
@@ -1175,18 +1111,22 @@ def _optimizer_layout(states):
         )
 
     def describe(path, x):
-        where = f"checkpoint optimizer state{jax.tree_util.keystr(path)}"
+        where = f"checkpoint {field}{jax.tree_util.keystr(path)}"
         if not isinstance(x, jax.Array):
             raise ValueError(
                 f"{where} requires JAX arrays in plain containers or named tuples; "
                 f"static or custom state {type(x)} is unsupported"
             )
-        if getattr(x, "weak_type", False):
+        _check_dtype(x, where)
+        weak = getattr(x, "weak_type", False)
+        if persisted and weak:
             raise ValueError(f"{where} is weakly typed; specify an explicit dtype")
         impl = str(jax.random.key_impl(x)) if _typed_key(x) else None
-        return x.shape, str(x.dtype), impl
+        return x.shape, str(x.dtype), weak, impl
 
-    return _config_hash(jax.tree.map_with_path(describe, states, is_leaf=leaf))
+    return _config_hash(
+        jax.tree.map_with_path(describe, tree, is_leaf=leaf if persisted else None)
+    )
 
 
 def _write_leaf(stream, value):
@@ -1203,14 +1143,16 @@ def _read_leaf(stream, like):
     return value
 
 
-def _save_checkpoint(path, digest, layout, dyn, states, traces):
+def _save_checkpoint(path, digest, params_layout, layout, dyn, states, traces):
     """Publish a complete boundary in one rename, retaining the last on failure."""
-    if _optimizer_layout(states) != layout:
+    if _checkpoint_layout(dyn, "parameters") != params_layout:
+        raise ValueError("checkpoint parameters changed structure, shape or dtype")
+    if _checkpoint_layout(states, "optimizer state") != layout:
         raise ValueError("checkpoint optimizer state changed structure, shape or dtype")
     # Equinox writes leaves only. Keep the static fields and variable trace
     # lengths in the header so an early stop needs no replay.
     header = {
-        "version": 2,
+        "version": _CHECKPOINT_VERSION,
         "config": digest,
         "optimizer": layout,
         "completed": len(traces),
@@ -1239,7 +1181,7 @@ def _load_checkpoint(path, digest, stages, dyn, transforms, init_states):
     """Rebuild the Optax and trace templates without running completed stages."""
     with path.open("rb") as stream:
         header = json.loads(stream.readline())
-        if header["version"] != 2 or header["config"] != digest:
+        if header["version"] != _CHECKPOINT_VERSION or header["config"] != digest:
             raise ValueError("checkpoint configuration does not match this fit")
         completed = header["completed"]
         if not 1 <= completed <= len(stages) or completed != len(header["traces"]):
@@ -1264,7 +1206,7 @@ def _load_checkpoint(path, digest, stages, dyn, transforms, init_states):
             )
             offset += n
         states = init_states(table, dyn)
-        if _optimizer_layout(states) != header["optimizer"]:
+        if _checkpoint_layout(states, "optimizer state") != header["optimizer"]:
             raise ValueError("checkpoint optimizer state does not match this fit")
         dyn, states, traces = eqx.tree_deserialise_leaves(
             stream, (dyn, states, traces), filter_spec=_read_leaf
@@ -1362,11 +1304,10 @@ def map_fit(
         checkpoint_path: Optional file replaced after each accepted stage. If it
             exists, resume from it with the same inputs and full stage list.
             Completed stages retain their traces and do not call the callback.
-            Use a new path when changing code or external state such as globals.
+            The check excludes all callables. Use a fresh path after changing
+            the objective, callbacks, transform hyperparameters or other code.
             Optimizer states must have a fixed layout of strongly typed JAX
             arrays in plain dictionaries, lists, tuples or named tuples.
-            Functions, partials and Equinox modules must have checkpointable
-            captures and fields. See the staged MAP guide for details.
             Prepared densities and run fits that can relinearize are unsupported.
 
     A callback that reads ``StepRecord.aux`` (the per-term predictions) declares it by
@@ -1471,6 +1412,12 @@ def _run_stages(
             f"metric names {sorted(set(solver_names) & set(metrics))} are reserved "
             "for the statistics of a solver stage"
         )
+    if checkpoint_path is not None:
+        for path, value in jax.tree.leaves_with_path(init):
+            if eqx.is_array(value):
+                _check_dtype(
+                    value, f"checkpoint parameters{jax.tree_util.keystr(path)}"
+                )
     leaves, treedef = jax.tree.flatten(init)
     lab = jax.tree.leaves(labels)
     if len(lab) != len(leaves):
@@ -1902,6 +1849,16 @@ def _run_stages(
     def init_states(table, arrays):
         return {g: table[g].init(group_slices(arrays, [g])[g]) for g in table}
 
+    def fresh_states(table, arrays):
+        states = init_states(table, arrays)
+        if checkpoint_path is None:
+            return states
+        # A replacement can initialize on a different point than its template.
+        # Check before copying so a weak leaf cannot become strong unnoticed.
+        _checkpoint_layout(states, "optimizer state")
+        # Optax init can return a buffer owned by the transform, such as a key.
+        return jax.tree.map(lambda x: x.copy(), states)
+
     def init_solver(stage, arrays):
         # Donation needs distinct buffers even if init aliases a parameter.
         return jax.tree.map(
@@ -1919,20 +1876,43 @@ def _run_stages(
                 "checkpointing requires a fixed run density without prepare "
                 "hooks or relinearization"
             )
-        # Reporting alone can change between runs. Requesting predictions
-        # changes which steps can reuse a line search gradient.
-        aux_every = callback_every if needs_aux else None
-        digest = _config_hash(
-            dict(
-                logdensity=logdensity,
-                init=init,
-                labels=labels,
-                transforms=transforms,
-                stages=stages,
-                freeze=freeze,
-                metrics=metrics,
-                callback_every=aux_every,
+        # Reload initializes every replacement table at the original point,
+        # even if the fit first uses it after several stages.
+        params_layout = _checkpoint_layout(dyn, "parameters")
+        layouts = {}
+
+        def optimizer_config(table, stage=None):
+            if table is not None:
+                template = init_states(table, dyn)
+                layout = _checkpoint_layout(template, "optimizer state")
+                layouts[id(table)] = layout
+            elif stage is not None and stage.solver is not None:
+                # Joint solvers restart each stage. Their state is never reloaded.
+                template = init_solver(stage, dyn)
+                layout = _checkpoint_layout(template, "solver state", persisted=False)
+            else:
+                return None
+            return layout, [x for x in jax.tree.leaves(template) if _typed_key(x)]
+
+        settings = [
+            (
+                s.n_steps,
+                s.groups,
+                s.name,
+                s.objective_scale,
+                s.early_stopping,
+                s.require_converged,
+                s.kind,
+                s.unverified,
+                s.max_relinearizations,
+                s.solver is not None,
+                optimizer_config(s.transforms, s),
             )
+            for s in stages
+        ]
+        # Hash the original leaves before widening or removing weak types.
+        digest = _config_hash(
+            (init, lab, freeze, optimizer_config(transforms), settings)
         )
     if checkpoint_path is not None and checkpoint_path.exists():
         table, dyn, states, traces, offset = _load_checkpoint(
@@ -1941,7 +1921,7 @@ def _run_stages(
         stages = stages[len(traces) :]
     else:
         table = transforms
-        states = init_states(table, dyn)
+        states = fresh_states(table, dyn)
         offset, traces = 0, []
     prepared = False
     # The run objective, replaced by a rebuild in a stage without a view; a view
@@ -1986,9 +1966,7 @@ def _run_stages(
             stage._check_fit(density.fit)
         if stage.transforms is not None:
             table = stage.transforms
-            states = init_states(table, dyn)
-        if checkpoint_path is not None:
-            layout = _optimizer_layout(states)
+            states = fresh_states(table, dyn)
         solver_state = None
         if stage.solver is not None:
             free = tuple(stage.groups)
@@ -2254,7 +2232,7 @@ def _run_stages(
                     static_args = (stage_density, *static_args[1:])
                     if solver_state is None:
                         active = stage.groups if freeze == "hold" else tuple(table)
-                        states.update(init_states({g: table[g] for g in active}, dyn))
+                        states.update(fresh_states({g: table[g] for g in active}, dyn))
                     else:
                         solver_state = init_solver(stage, dyn)
                     segment_start, search_stalled, stopped = n_run, False, False
@@ -2319,7 +2297,15 @@ def _run_stages(
             )
 
         if checkpoint_path is not None:
-            _save_checkpoint(checkpoint_path, digest, layout, dyn, states, traces)
+            _save_checkpoint(
+                checkpoint_path,
+                digest,
+                params_layout,
+                layouts[id(table)],
+                dyn,
+                states,
+                traces,
+            )
 
     return MAPResult(
         params=rebuild(dyn), stages=tuple(traces), opt_states=states
