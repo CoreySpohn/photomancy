@@ -385,6 +385,13 @@ how the draws are made and in whether an evidence comes with them.
 | `MAP()` | a staged optimization, one draw at the optimum | none (NaN) |
 | `Grid(axes)` | a quadrature rule on a product grid | the quadrature sum, with no standard error |
 
+To spread independent chains across four devices, create
+`mesh = jax.make_mesh((4,), ("chain",))` and call `run` inside `with jax.set_mesh(mesh):`
+with `NUTS(n_chains=4, chain_axis="chain")` or `MCLMC(n_chains=4, chain_axis="chain")`.
+The chain count must be divisible by the mesh axis size. Chain order and random keys
+stay the same, but changing the number of chains per device can change the draws
+even with a fixed key.
+
 The proposals for the importance backends are `PriorProposal`, `MixtureProposal`, and
 `DefensiveProposal`, which mixes a small share of the prior into another proposal. The
 orbit package adds proposals and configured backends of its own, described in

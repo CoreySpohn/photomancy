@@ -552,6 +552,62 @@ def test_nuts_has_no_evidence_and_the_right_moments():
 
 
 @pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
+@pytest.mark.medium(reason="compiles both single-device and partitioned NUTS")
+@pytest.mark.skipif(
+    not hasattr(jax.sharding, "no_collectives"), reason="needs JAX no_collectives"
+)
+def test_nuts_shards_independent_chains_in_order():
+    """Fails if sharding changes the posterior or synchronizes independent chains.
+
+    Set JAX_NUM_CPU_DEVICES=4 for one chain per device. Reuse the moments
+    test's 4 x 500 draws and five standard errors (floor 0.01), estimated
+    across reference chains for both mean and standard deviation.
+    """
+    fit, key = _leaf_fit(), jax.random.key(0)
+    mesh = jax.sharding.AbstractMesh((4,), ("chain",))
+    with jax.sharding.use_abstract_mesh(mesh):
+        with pytest.raises(ValueError, match="n_chains=3 must be divisible by the 4"):
+            eqx.filter_eval_shape(run, fit, NUTS(n_chains=3, chain_axis="chain"), key)
+
+    size = max(n for n in (1, 2, 4) if n <= jax.local_device_count())
+    options = dict(n_chains=4, n_warmup=200, n_draws=500)
+    reference = _run(fit, NUTS(**options), key)
+    backend = NUTS(**options, chain_axis="chain")
+    with (
+        jax.set_mesh(jax.make_mesh((size,), ("chain",))),
+        jax.sharding.no_collectives({"chain"}),
+    ):
+        program = _run.lower(fit, backend, key).compile()
+        post = program(fit, backend, key)
+    hlo = program.compiled.as_text()
+    assert hlo
+    for op in (
+        "all-reduce",
+        "all-gather",
+        "collective-permute",
+        "reduce-scatter",
+        "all-to-all",
+        "collective-broadcast",
+    ):
+        assert op not in hlo
+    draws = post.samples[KEY]
+    assert len(draws.addressable_shards) == size
+    if size > 1:
+        assert draws.sharding.spec[0] == "chain"
+    for actual, expected in zip(
+        jax.tree.leaves(post), jax.tree.leaves(reference), strict=True
+    ):
+        assert actual.shape == expected.shape and actual.dtype == expected.dtype
+    np.testing.assert_array_equal(post.info.chain, reference.info.chain)
+    samples = np.asarray(draws)
+    assert np.isfinite(samples).all()
+    chains = np.asarray(reference.samples[KEY]).reshape(4, -1)
+    for statistic in (np.mean, np.std):
+        se = statistic(chains, axis=1).std(ddof=1) / 2.0
+        assert abs(statistic(samples) - statistic(chains)) < 5 * max(se, 0.01)
+
+
+@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 def test_mclmc_recovers_the_mean():
     """MCLMC (two or more dimensions) matches the known mean and has no evidence."""
     fit = Fit(

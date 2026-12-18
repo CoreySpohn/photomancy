@@ -21,6 +21,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 
+from photomancy.infer.backends._chains import map_chains
 from photomancy.infer.backends._flat import (
     flat_problem,
     require_no_walls,
@@ -54,7 +55,7 @@ class MCLMCInfo(eqx.Module):
 
 
 @eqx.filter_jit
-def _mclmc_chains(fit, key, init, n_warmup, n_draws, thin):
+def _mclmc_chains(fit, key, init, n_warmup, n_draws, thin, chain_axis):
     """Tune and sample one MCLMC chain per start; return positions and tuned values."""
     blackjax = import_extra("blackjax", "blackjax")
     mclmc = import_extra("blackjax.mcmc.mclmc", "blackjax")
@@ -91,7 +92,7 @@ def _mclmc_chains(fit, key, init, n_warmup, n_draws, thin):
         )
         return positions[::thin], energy[::thin], params.L, params.step_size
 
-    return jax.vmap(one_chain)(init, keys)
+    return map_chains(one_chain, init, keys, chain_axis)
 
 
 class MCLMC(AbstractBackend):
@@ -112,6 +113,12 @@ class MCLMC(AbstractBackend):
             ``n_chains`` (one explicit start each), or a ``Posterior`` whose weights
             pick the starts; the starts are placed in the flat vector by
             ``fit.to_flat``.
+        chain_axis: Explicit mesh axis for independent chains. For example, set
+            ``chain_axis="chain"`` and call ``run`` under ``jax.set_mesh(mesh)`` with
+            ``mesh = jax.make_mesh((4,), ("chain",))``. Its size must divide
+            ``n_chains``. Requires JAX with ``jax.sharding.no_collectives``.
+            Chain order and keys are preserved. Changing the number of chains per
+            device can change rounding during adaptation and hence the draws.
     """
 
     n_warmup: int = eqx.field(static=True, default=2000)
@@ -119,6 +126,7 @@ class MCLMC(AbstractBackend):
     n_chains: int = eqx.field(static=True, default=4)
     thin: int = eqx.field(static=True, default=1)
     init: Posterior | dict | None = None
+    chain_axis: str | None = eqx.field(static=True, default=None)
 
     def _run(self, fit, key, *, batch_size=None):
         """Tune and sample every chain; return flat draws with uniform weights."""
@@ -126,7 +134,13 @@ class MCLMC(AbstractBackend):
         key_init, key_run = jax.random.split(key)
         starts = start_points(fit, self.init, key_init, self.n_chains)
         positions, energy, length, step = _mclmc_chains(
-            fit, key_run, starts, self.n_warmup, self.n_draws, self.thin
+            fit,
+            key_run,
+            starts,
+            self.n_warmup,
+            self.n_draws,
+            self.thin,
+            self.chain_axis,
         )
         unravel, _, dim = flat_problem(fit)
         n_kept = positions.shape[1]

@@ -15,6 +15,7 @@ import jax
 import jax.numpy as jnp
 from hwoutils.leaves import as_float_leaf, as_leaf
 
+from photomancy.infer.backends._chains import map_chains
 from photomancy.infer.backends._flat import (
     flat_problem,
     require_no_walls,
@@ -48,7 +49,7 @@ class NUTSInfo(eqx.Module):
 
 
 @eqx.filter_jit
-def _nuts_chains(fit, key, init, n_warmup, n_draws, dense, thin):
+def _nuts_chains(fit, key, init, n_warmup, n_draws, dense, thin, chain_axis):
     """Window-adapt and sample one NUTS chain per start; return positions and flags."""
     blackjax = import_extra("blackjax", "blackjax")
     run_inference_algorithm = import_extra(
@@ -77,7 +78,7 @@ def _nuts_chains(fit, key, init, n_warmup, n_draws, dense, thin):
         )
         return positions[::thin], divergent[::thin], depth[::thin], params["step_size"]
 
-    return jax.vmap(one_chain)(init, keys)
+    return map_chains(one_chain, init, keys, chain_axis)
 
 
 class NUTS(AbstractBackend):
@@ -102,6 +103,12 @@ class NUTS(AbstractBackend):
             leading axis of length ``n_chains`` (one explicit start each), or a
             ``Posterior`` whose weights pick the starts; the starts are placed in the
             flat vector by ``fit.to_flat``.
+        chain_axis: Explicit mesh axis for independent chains. For example, set
+            ``chain_axis="chain"`` and call ``run`` under ``jax.set_mesh(mesh)`` with
+            ``mesh = jax.make_mesh((4,), ("chain",))``. Its size must divide
+            ``n_chains``. Requires JAX with ``jax.sharding.no_collectives``.
+            Chain order and keys are preserved. Changing the number of chains per
+            device can change rounding during adaptation and hence the draws.
     """
 
     n_warmup: int = eqx.field(static=True, default=500)
@@ -110,6 +117,7 @@ class NUTS(AbstractBackend):
     thin: int = eqx.field(static=True, default=1)
     dense_mass_matrix: bool = eqx.field(static=True, default=True)
     init: Posterior | dict | None = None
+    chain_axis: str | None = eqx.field(static=True, default=None)
 
     def _run(self, fit, key, *, batch_size=None):
         """Adapt and sample every chain; return flat draws with uniform weights."""
@@ -124,6 +132,7 @@ class NUTS(AbstractBackend):
             self.n_draws,
             self.dense_mass_matrix,
             self.thin,
+            self.chain_axis,
         )
         unravel, _, dim = flat_problem(fit)
         n_kept = positions.shape[1]
