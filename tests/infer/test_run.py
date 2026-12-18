@@ -9,6 +9,7 @@ where the old chains are trapped by its walls, NUTS against MCLMC.
 """
 
 import math
+import os
 
 import equinox as eqx
 import jax
@@ -54,7 +55,7 @@ from photomancy.infer import (
     UnconvergedStageError,
     run,
 )
-from photomancy.infer.backends import staged
+from photomancy.infer.backends import mclmc, nuts, staged
 from photomancy.infer.backends._chains import map_chains
 from photomancy.infer.backends._flat import draw_template, start_points
 from photomancy.infer.backends.base import AbstractBackend, BackendDraws
@@ -552,6 +553,15 @@ def test_nuts_has_no_evidence_and_the_right_moments():
     assert not np.any(np.asarray(post.info.divergent))
 
 
+def _chain_mesh(max_devices=4):
+    """Use the largest available divisor of four, requiring four CPUs in CI."""
+    available = jax.local_device_count()
+    if os.environ.get("PHOTOMANCY_REQUIRE_FOUR_DEVICES") == "1":
+        assert available == 4
+    size = max(n for n in (1, 2, 4) if n <= min(available, max_devices))
+    return jax.make_mesh((size,), ("chain",))
+
+
 @pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 @pytest.mark.medium(reason="compiles both single-device and partitioned NUTS")
 @pytest.mark.skipif(
@@ -570,12 +580,12 @@ def test_nuts_shards_independent_chains_in_order():
         with pytest.raises(ValueError, match="n_chains=3 must be divisible by the 4"):
             eqx.filter_eval_shape(run, fit, NUTS(n_chains=3, chain_axis="chain"), key)
 
-    size = max(n for n in (1, 2, 4) if n <= jax.local_device_count())
+    mesh = _chain_mesh()
     options = dict(n_chains=4, n_warmup=200, n_draws=500)
     reference = _run(fit, NUTS(**options), key)
     backend = NUTS(**options, chain_axis="chain")
     with (
-        jax.set_mesh(jax.make_mesh((size,), ("chain",))),
+        jax.set_mesh(mesh),
         jax.sharding.no_collectives({"chain"}),
     ):
         program = _run.lower(fit, backend, key).compile()
@@ -592,8 +602,8 @@ def test_nuts_shards_independent_chains_in_order():
     ):
         assert op not in hlo
     draws = post.samples[KEY]
-    assert len(draws.addressable_shards) == size
-    if size > 1:
+    assert len(draws.addressable_shards) == mesh.size
+    if mesh.size > 1:
         assert draws.sharding.spec[0] == "chain"
     for actual, expected in zip(
         jax.tree.leaves(post), jax.tree.leaves(reference), strict=True
@@ -617,16 +627,16 @@ def test_map_chains_preserves_start_key_pairs():
     fit = _leaf_fit()
     starts = jnp.arange(4.0)[:, None]
     keys = jax.random.split(jax.random.key(0), 4)
-    size = min(2, jax.local_device_count())
+    mesh = _chain_mesh(max_devices=2)
 
     def identify(logdensity, start, key):
         return start, jax.random.key_data(key)
 
-    with jax.set_mesh(jax.make_mesh((size,), ("chain",))):
+    with jax.set_mesh(mesh):
         ids, bits = map_chains(identify, fit, starts, keys, "chain")
     np.testing.assert_array_equal(ids, starts)
     np.testing.assert_array_equal(bits, jax.random.key_data(keys))
-    if size == 2:
+    if mesh.size == 2:
         for array in (ids, bits):
             assert array.sharding.spec[0] == "chain"
             assert [s.data.shape[0] for s in array.addressable_shards] == [2, 2]
@@ -638,6 +648,65 @@ def _radius_albedo_fit():
         {KEY: Uniform(0.0, HIGH), "planets[0].physical_model.Ag": Uniform(0.1, 1.0)},
         (_Gauss(jnp.asarray(1.5)),),
     )
+
+
+@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
+@pytest.mark.medium(reason="compile and repeat eager partitioned NUTS")
+@pytest.mark.skipif(
+    not hasattr(jax.sharding, "no_collectives"), reason="needs JAX no_collectives"
+)
+def test_sharded_scoring_reuses_compilation(caplog):
+    """Fails if plain run rebuilds the scoring shard_map for each fit or key."""
+    # A distinct draw count keeps the warm-up independent of the other tests.
+    backend = NUTS(n_chains=4, n_warmup=50, n_draws=7, chain_axis="chain")
+    fits = [_leaf_fit(center) for center in (1.5, 1.6, 1.7)]
+    keys = tuple(jax.random.split(jax.random.key(0), 3))
+    with jax.set_mesh(_chain_mesh()), jax.log_compiles(True):
+        for fit, key in zip(fits, keys, strict=True):
+            jax.block_until_ready(run(fit, backend, key))
+    compiles = [msg for msg in caplog.messages if msg.startswith("Compiling ")]
+    assert sum("_sharded_draws" in msg for msg in compiles) == 1
+
+
+@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
+@pytest.mark.skipif(
+    not hasattr(jax.sharding, "no_collectives"), reason="needs JAX no_collectives"
+)
+@pytest.mark.parametrize("sampler", [NUTS, MCLMC])
+def test_sharded_draws_preserve_diagnostic_order(monkeypatch, sampler):
+    """Fails if conversion swaps chains, draws or their transition diagnostics.
+
+    Supply identical sampler outputs to both paths to isolate storage from
+    adaptation. Each of two devices scores ten rows in chunks of 3, 3, 3, 1.
+    """
+    fit, key = _radius_albedo_fit(), jax.random.key(0)
+    mesh = _chain_mesh(max_devices=2)
+    row = jnp.arange(20).reshape(4, 5)
+    positions = jnp.stack((row / 8, -row / 16), axis=-1)
+    steps = jnp.arange(1.0, 5.0) / 8
+    if sampler is NUTS:
+        module, name = nuts, "_nuts_chains"
+        outputs = positions, row % 3 == 0, row + 1, steps
+    else:
+        module, name = mclmc, "_mclmc_chains"
+        outputs = positions, row / 4, steps + 1, steps
+
+    monkeypatch.setattr(module, name, lambda *args: outputs)
+    reference = run(fit, sampler(n_chains=4, n_draws=5), key)
+    with jax.set_mesh(mesh):
+        layout = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("chain"))
+        sharded = jax.device_put(outputs, layout)
+        monkeypatch.setattr(module, name, lambda *args: sharded)
+        backend = sampler(n_chains=4, n_draws=5, chain_axis="chain")
+        post = run(fit, backend, key, batch_size=3)
+    for name, expected in reference.samples.items():
+        np.testing.assert_array_max_ulp(post.samples[name], expected, maxulp=4)
+    np.testing.assert_array_max_ulp(post.log_target, reference.log_target, maxulp=4)
+    assert post.info.thin == reference.info.thin
+    for actual, expected in zip(
+        jax.tree.leaves(post.info), jax.tree.leaves(reference.info), strict=True
+    ):
+        np.testing.assert_array_equal(actual, expected)
 
 
 @pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
@@ -667,13 +736,13 @@ def test_sharded_orbit_log_target(sampler):
 )
 def test_sharded_fit_built_in_mesh(sampler, make_fit):
     """Fails if fit arrays are captured or a final partial chunk loses draw order."""
-    size = max(n for n in (1, 2, 4) if n <= jax.local_device_count())
+    mesh = _chain_mesh()
     backend = sampler(n_chains=4, n_warmup=200, n_draws=5, chain_axis="chain")
-    with jax.set_mesh(jax.make_mesh((size,), ("chain",))):
+    with jax.set_mesh(mesh):
         fit = make_fit()
         with jax.sharding.no_collectives({"chain"}):
             post = _run(fit, backend, jax.random.key(0), batch_size=3)
-        if size > 1:
+        if mesh.size > 1:
             assert post.log_target.sharding.spec[0] == "chain"
         arrays, static = eqx.partition(post, eqx.is_array)
         replicated = eqx.combine(

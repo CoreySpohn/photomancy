@@ -68,31 +68,38 @@ def map_chains(one_chain, fit, init, keys, chain_axis):
         return _on_shards(sample, fit, inputs, chain_axis)
 
 
+def _stored_samples(fit, positions):
+    """Flatten chains in input order and convert to stored coordinates."""
+    unravel, _, dim = flat_problem(fit)
+    n_chains, n_kept = positions.shape[:2]
+    return to_x(fit, unravel, positions.reshape(n_chains * n_kept, dim))
+
+
+@eqx.filter_jit
+def _sharded_draws(fit, positions, chain_axis, batch_size):
+    """Compile local conversion and scoring together even for eager callers."""
+
+    def score(local_fit, local_positions):
+        samples = _stored_samples(local_fit, local_positions)
+        return samples, local_fit.log_density(samples, batch_size=batch_size)
+
+    with jax.sharding.no_collectives({chain_axis}):
+        return _on_shards(score, fit, positions, chain_axis)
+
+
 def chain_draws(fit, positions, chain_axis, batch_size):
     """Convert chain-major positions and score stored draws on their own devices.
-
-    Return the stored samples and their log targets. For unsharded chains,
-    return ``None`` for the targets so that ``run`` evaluates them.
 
     Args:
         fit: Fit shared by the chains.
         positions: Flat positions of shape ``(n_chains, n_kept, dim)``.
         chain_axis: Explicit mesh axis or ``None`` for one batch.
         batch_size: Optional chunk size for density evaluation on each device.
+
+    Returns:
+        Stored samples and their log targets. For unsharded chains, the targets
+        are ``None`` so that ``run`` evaluates them.
     """
-
-    def convert(local_fit, local_positions):
-        unravel, _, dim = flat_problem(local_fit)
-        n_chains, n_kept = local_positions.shape[:2]
-        flat = local_positions.reshape(n_chains * n_kept, dim)
-        return to_x(local_fit, unravel, flat)
-
     if chain_axis is None:
-        return convert(fit, positions), None
-
-    def score(local_fit, local_positions):
-        samples = convert(local_fit, local_positions)
-        return samples, local_fit.log_density(samples, batch_size=batch_size)
-
-    with jax.sharding.no_collectives({chain_axis}):
-        return _on_shards(score, fit, positions, chain_axis)
+        return _stored_samples(fit, positions), None
+    return _sharded_draws(fit, positions, chain_axis, batch_size)

@@ -121,6 +121,15 @@ jobs:
             --durations=15 --durations-min=1.0 \
             --junitxml=junit-quick.xml
 
+      - name: Check chain sharding on four CPU devices
+        if: matrix.precision == 'float64'
+        env:
+          JAX_NUM_CPU_DEVICES: "4"
+          PHOTOMANCY_REQUIRE_FOUR_DEVICES: "1"
+        run: |
+          pytest tests/infer/test_run.py -q --precision=float64 \
+            -k "(shard or map_chains) and not orbit"
+
       - name: Save the JAX compile cache
         if: always() && steps.jax-quick-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

@@ -101,8 +101,10 @@ class NUTS(AbstractBackend):
             ``chain_axis="chain"`` and call ``run`` under ``jax.set_mesh(mesh)`` with
             ``mesh = jax.make_mesh((4,), ("chain",))``. Its size must divide
             ``n_chains``. Requires JAX with ``jax.sharding.no_collectives``.
-            Chain order and keys are preserved. Changing the number of chains per
-            device can change rounding during adaptation and hence the draws.
+            Chains and keys retain their input order. Use Threefry keys for
+            per-chain random streams. With RBG keys, vectorized generation uses
+            the first key in each device's batch. Changing the batch width can
+            also change rounding during adaptation and hence the draws.
             Scoring uses ``batch_size`` per device. Replicate the posterior before
             indexing across chains (see the Fits and posteriors guide).
     """
