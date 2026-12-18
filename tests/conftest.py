@@ -11,6 +11,7 @@ import importlib.util
 import os
 from pathlib import Path
 
+import equinox as eqx
 import jax
 import pytest
 from hypothesis import settings
@@ -72,6 +73,7 @@ def release_compiled_programs():
         and budget_memory.current_rss_bytes() < _WORKER_CACHE_RSS_GIB * budget_memory.GB
     ):
         return
+    eqx.clear_caches()
     jax.clear_caches()
     _MODULES_SINCE_CLEAR = 0
     gc.collect()

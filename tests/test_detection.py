@@ -359,11 +359,8 @@ def test_jitted_vmap_profiles_match_scalar_profiles_bitwise():
     exactly representable Huber transition, with no pixel reduction to reorder.
     Fails if: batching mixes brackets, changes a result, or retraces for new data.
     """
-    traces = 0
 
     def profile(data):
-        nonlocal traces
-        traces += 1
         like = huber_loglike(data, 1.0, delta=1.0)
         return profile_amplitude(like, jnp.asarray(0.0), jnp.asarray(1.0))
 
@@ -371,12 +368,10 @@ def test_jitted_vmap_profiles_match_scalar_profiles_bitwise():
     expected = tuple(
         np.stack(col) for col in zip(*(profile(y) for y in data), strict=True)
     )
-    traces = 0
-    batch = eqx.filter_jit(jax.vmap(profile))
+    batch = eqx.filter_jit(eqx.debug.assert_max_traces(jax.vmap(profile), max_traces=1))
     for order in (slice(None), slice(None, None, -1)):
         for got, want in zip(batch(data[order]), expected, strict=True):
             assert np.asarray(got).tobytes() == want[order].tobytes()
-    assert traces == 1
 
 
 @vv.case("scene-fits", "code-verification", basis="floating-point")

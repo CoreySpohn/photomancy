@@ -151,6 +151,7 @@ library = "photomancy"
 "tests/test_likelihoods.py" = { case = "scene-fits", evidence = "code-verification" }
 
 [tool.pytest.ini_options]
+strict = true
 addopts = "-p hwoutils.testing.precision"
 default_precision = "float32"
 precision_guard_enforce = true
