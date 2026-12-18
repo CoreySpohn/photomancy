@@ -21,8 +21,13 @@ hold for it, and a stage that does not free a group can leave its state alone.
 
 import dataclasses
 import functools
+import hashlib
+import json
+import tempfile
+import types
 import warnings
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import equinox as eqx
@@ -1052,6 +1057,108 @@ def _check_update(density, params, update, propose, loss, scale, trust):
     return delta, boundary, record, trust, refused
 
 
+def _config_hash(config):
+    """Hash concrete inputs, including static stage fields and Optax closures."""
+    digest = hashlib.sha256()
+
+    def feed(tree):
+        leaves, structure = jax.tree.flatten(tree)
+        digest.update(str(structure).encode())
+        for leaf in leaves:
+            if eqx.is_array(leaf):
+                array = np.asarray(leaf)
+                digest.update(f"{array.dtype}:{array.shape}".encode())
+                digest.update(np.ascontiguousarray(array))
+            elif isinstance(leaf, types.FunctionType):
+                # A transform's learning rate can be several closures deep.
+                feed(
+                    (
+                        leaf.__module__,
+                        leaf.__qualname__,
+                        leaf.__code__,
+                        leaf.__defaults__,
+                        leaf.__kwdefaults__,
+                        tuple(c.cell_contents for c in leaf.__closure__ or ()),
+                    )
+                )
+            elif isinstance(leaf, types.CodeType):
+                feed((leaf.co_code, leaf.co_names, leaf.co_consts))
+            elif isinstance(leaf, functools.partial):
+                feed((leaf.func, leaf.args, leaf.keywords))
+            elif leaf is Ellipsis or isinstance(
+                leaf, (str, bytes, bool, int, float, complex, type)
+            ):
+                digest.update(repr(leaf).encode())
+            else:
+                raise TypeError(
+                    f"unsupported checkpoint configuration leaf: {type(leaf)}"
+                )
+            digest.update(b"\0")
+
+    feed(config)
+    return digest.hexdigest()
+
+
+def _save_checkpoint(path, digest, dyn, states, traces):
+    """Publish a complete boundary in one rename, retaining the last on failure."""
+    # Equinox writes leaves only. Keep the static fields and variable trace
+    # lengths in the header so an early stop needs no replay.
+    header = {
+        "version": 1,
+        "config": digest,
+        "completed": len(traces),
+        "traces": [
+            {
+                "n_steps": t.n_steps,
+                "exit": t.exit,
+                "grad_scaled": t.grad_scaled,
+                "relinearizations": t.relinearizations,
+                "metrics": list(t.metrics),
+            }
+            for t in traces
+        ],
+    }
+    with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+        temporary = Path(directory) / "checkpoint"
+        with temporary.open("wb") as stream:
+            stream.write((json.dumps(header) + "\n").encode())
+            eqx.tree_serialise_leaves(stream, (dyn, states, traces))
+        temporary.replace(path)
+
+
+def _load_checkpoint(path, digest, stages, dyn, transforms, init_states):
+    """Rebuild the Optax and trace templates without running completed stages."""
+    with path.open("rb") as stream:
+        header = json.loads(stream.readline())
+        if header["version"] != 1 or header["config"] != digest:
+            raise ValueError("checkpoint configuration does not match this fit")
+        completed = header["completed"]
+        if not 1 <= completed <= len(stages) or completed != len(header["traces"]):
+            raise ValueError("invalid checkpoint stage index")
+        table, offset, traces = transforms, 0, []
+        for stage, info in zip(stages[:completed], header["traces"], strict=True):
+            if stage.transforms is not None:
+                table = stage.transforms
+            n = info["n_steps"]
+            if not 0 <= n <= stage.n_steps:
+                raise ValueError("invalid checkpoint step count")
+            series = jnp.empty(n)
+            traces.append(
+                StageTrace(
+                    name=stage.name,
+                    start=offset,
+                    max_steps=stage.n_steps,
+                    metrics=dict.fromkeys(info.pop("metrics"), series),
+                    loss=series,
+                    **info,
+                )
+            )
+            offset += n
+        like = dyn, init_states(table, dyn), traces
+        dyn, states, traces = eqx.tree_deserialise_leaves(stream, like)
+    return table, dyn, states, traces, offset
+
+
 def map_fit(
     logdensity,
     init,
@@ -1063,6 +1170,7 @@ def map_fit(
     metrics=None,
     callback=None,
     callback_every=1,
+    checkpoint_path: str | Path | None = None,
 ):
     """Run a staged MAP fit of ``logdensity`` over the PyTree ``init``.
 
@@ -1138,6 +1246,11 @@ def map_fit(
             ``step -> bool`` on the global step index (for example a set's
             ``__contains__``), so a fit can report at stage boundaries without a
             copy of the parameters every step.
+        checkpoint_path: Optional file replaced after each accepted stage. If it
+            exists, resume from it with the same inputs and full stage list.
+            Completed stages retain their traces and do not call the callback.
+            Use a new path when changing code or external state such as globals.
+            Prepared densities and run fits that can relinearize are unsupported.
 
     A callback that reads ``StepRecord.aux`` (the per-term predictions) declares it by
     setting ``callback.needs_aux = True``. Only the steps that feed such a callback
@@ -1159,6 +1272,7 @@ def map_fit(
         that failed its decrease condition returns the point before that step.
 
     Raises:
+        ValueError: If a checkpoint does not match the configuration.
         UnconvergedStageError: At the end of a stage that requires convergence and
             does not end ``"converged"`` (``"regressed"`` included: the returned
             point is worse than the trace's best by more than the stall tolerance),
@@ -1175,6 +1289,7 @@ def map_fit(
         metrics=metrics,
         callback=callback,
         callback_every=callback_every,
+        checkpoint_path=checkpoint_path,
     )
     return result
 
@@ -1190,6 +1305,7 @@ def _run_stages(
     metrics,
     callback,
     callback_every,
+    checkpoint_path,
 ):
     """Return the fit result and the active density for a possible solver restart."""
     require_float64("map_fit")
@@ -1676,9 +1792,31 @@ def _run_stages(
             stage.solver.init(group_slices(arrays, stage.groups)),
         )
 
-    table = transforms
-    states = init_states(table, dyn)
-    offset, traces = 0, []
+    if checkpoint_path is not None:
+        checkpoint_path = Path(checkpoint_path)
+        run_fit = logdensity.fit if isinstance(logdensity, _RealLogProb) else logdensity
+        if any(s.prepare is not None for s in stages) or (
+            isinstance(run_fit, Fit) and run_fit.has_trial_status
+        ):
+            raise ValueError(
+                "checkpointing requires a fixed run density without prepare "
+                "hooks or relinearization"
+            )
+        # Reporting alone can change between runs. Requesting predictions
+        # changes which steps can reuse a line search gradient.
+        aux_every = callback_every if needs_aux else None
+        digest = _config_hash(
+            (logdensity, init, labels, transforms, stages, freeze, metrics, aux_every)
+        )
+    if checkpoint_path is not None and checkpoint_path.exists():
+        table, dyn, states, traces, offset = _load_checkpoint(
+            checkpoint_path, digest, stages, dyn, transforms, init_states
+        )
+        stages = stages[len(traces) :]
+    else:
+        table = transforms
+        states = init_states(table, dyn)
+        offset, traces = 0, []
     prepared = False
     # The run objective, replaced by a rebuild in a stage without a view; a view
     # ends with its stage.
@@ -2052,6 +2190,9 @@ def _run_stages(
                 ),
             )
 
+        if checkpoint_path is not None:
+            _save_checkpoint(checkpoint_path, digest, dyn, states, traces)
+
     return MAPResult(
         params=rebuild(dyn), stages=tuple(traces), opt_states=states
     ), density
@@ -2366,6 +2507,8 @@ class MAP(AbstractBackend):
         require_converged: Whether the default stage raises
             :class:`UnconvergedStageError` when it does not end ``"converged"``.
             Explicit ``stages`` carry their own ``MAPStage.require_converged``.
+        checkpoint_path: Save or resume explicit stages as in :func:`map_fit`.
+            Use the same starting draw (the same key for a prior draw).
     """
 
     n_steps: int = eqx.field(static=True, default=200)
@@ -2379,6 +2522,7 @@ class MAP(AbstractBackend):
     init: Posterior | dict | None = eqx.field(default=None, converter=_init_leaves)
     scale: bool = eqx.field(static=True, default=True)
     require_converged: bool = eqx.field(static=True, default=True)
+    checkpoint_path: str | Path | None = eqx.field(static=True, default=None)
 
     def _start(self, fit, key):
         if self.init is None:
@@ -2404,6 +2548,8 @@ class MAP(AbstractBackend):
         scale_fallback_reason = None
         unscaled = None
         if stages is None:
+            if self.checkpoint_path is not None:
+                raise ValueError("MAP checkpointing requires explicit stages")
             scale = None
             if self.scale:
                 scale, scale_fallback_reason = _map_scale(fit, start)
@@ -2500,6 +2646,7 @@ class MAP(AbstractBackend):
             metrics=self.metrics,
             callback=callback,
             callback_every=every,
+            checkpoint_path=self.checkpoint_path,
         )
 
     def _finish_default(self, fit, labels, stage, result):

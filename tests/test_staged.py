@@ -827,6 +827,62 @@ def _bowl_backend(stage):
 
 
 @pytest.mark.float64_only(reason="float64 Fit coordinates")
+def test_map_resumes_at_the_last_completed_stage(tmp_path):
+    """Fails if resume repeats steps, resets Adam or accepts a different fit.
+
+    Compare all posterior leaves byte for byte, including the early stop, metric
+    history and final score. The second stage inherits the first stage's Adam.
+    """
+    path = tmp_path / "fit.eqx"
+
+    def fit_once(path=None, callback=None, *, steps=4, rate=0.1, fit=None):
+        fit = _bowl_fit() if fit is None else fit
+        backend = MAP(
+            labels=_BOWL_LABELS,
+            init=_BOWL_X0,
+            stages=(
+                _fixed(
+                    8,
+                    ("x",),
+                    name="warm",
+                    fit=fit.replace_term(1, fit.terms[0]),
+                    transforms={"x": optax.adam(rate)},
+                    early_stopping=EarlyStopping(1, min_delta=100, check_every=1),
+                ),
+                _fixed(steps, ("x",), name="joint"),
+            ),
+            metrics={"x0": lambda p, aux: p["x"][0]},
+            callback=callback,
+            checkpoint_path=path,
+        )
+        return run(fit, backend, jax.random.key(0))
+
+    def interrupt(record):
+        if record.stage.name == "joint":
+            raise InterruptedError
+
+    reference = fit_once()
+    assert reference.info.stages[0].n_steps == 2
+    with pytest.raises(InterruptedError):
+        fit_once(path, interrupt)
+    changed = _bowl_fit().replace_term(1, _BowlTerm(jnp.zeros(2)))
+    for options in (dict(steps=5), dict(rate=0.2), dict(fit=changed)):
+        with pytest.raises(ValueError, match="checkpoint configuration"):
+            fit_once(path, **options)
+
+    seen = []
+    for steps in ([2, 3, 4, 5], []):
+        seen.clear()
+        result = fit_once(path, lambda record: seen.append(record.step))
+        assert seen == steps
+        assert jax.tree.structure(result) == jax.tree.structure(reference)
+        for got, want in zip(
+            jax.tree.leaves(result), jax.tree.leaves(reference), strict=True
+        ):
+            assert np.asarray(got).tobytes() == np.asarray(want).tobytes()
+
+
+@pytest.mark.float64_only(reason="float64 Fit coordinates")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_map_stage_fit_view_equals_a_hand_restriction():
     """A stage ``Fit`` over one term runs the fit that holds only that term.
