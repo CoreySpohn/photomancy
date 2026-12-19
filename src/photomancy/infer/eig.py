@@ -445,6 +445,35 @@ def _null_update(weights, means, covs, a, b):
     return weights_new, means_new, covs_new
 
 
+def _probit_entropy_term(x, variance, n_nodes):
+    """Average -Phi(x) log Phi(x) over a Gaussian displacement."""
+    nodes, weights = np.polynomial.hermite.hermgauss(n_nodes)
+    # Symmetric nodes cancel odd powers of the standard deviation. Expand
+    # through variance squared near zero so both variance derivatives survive
+    # without differentiating sqrt(0). One and two nodes miss higher moments.
+    # The first omitted term scales as variance cubed.
+    small = variance < np.cbrt(np.finfo(variance.dtype).eps)
+    scale = jnp.sqrt(2.0 * jnp.where(small, 1.0, variance))
+    log_p = norm.logcdf(x[:, None] + scale[:, None] * nodes)
+    quadrature = -jnp.sum(weights * jnp.exp(log_p) * log_p, axis=1) / jnp.sqrt(jnp.pi)
+
+    log_p = norm.logcdf(x)
+    density = norm.pdf(x)
+    ratio = jnp.exp(norm.logpdf(x) - log_p)
+    second = density * (x * (1.0 + log_p) - ratio)
+    fourth = density * (
+        (x**3 - 3.0 * x) * (1.0 + log_p)
+        + (4.0 - 7.0 * x**2) * ratio
+        - 6.0 * x * ratio**2
+        - 2.0 * ratio**3
+    )
+    v = jnp.where(small, variance, 0.0)
+    series = -jnp.exp(log_p) * log_p
+    if n_nodes >= 2:
+        series += v * (0.5 * second + v * fourth / (24 if n_nodes == 2 else 8))
+    return jnp.where(small, series, quadrature)
+
+
 def eig_detection_channel(weights, means, covs, a, b, n_nodes=32):
     """Exact detection-channel EIG ``I((M, theta); D)`` for linearized sites (nats).
 
@@ -479,13 +508,26 @@ def eig_detection_channel(weights, means, covs, a, b, n_nodes=32):
     m_u = a_arr + jnp.einsum("kd,kd->k", b_arr, means)
     s2_u = jnp.einsum("kd,kde,ke->k", b_arr, covs, b_arr)
 
-    d_k = norm.cdf(m_u / jnp.sqrt(1.0 + s2_u))
-    h_marginal = _binary_entropy(jnp.sum(weights * d_k))
+    # Evaluate both outcomes directly. Subtracting a rounded CDF from
+    # one would feed zero to the entropy logarithm in the upper tail.
+    def outcome_information(x):
+        log_p = norm.logcdf(x / jnp.sqrt(1.0 + s2_u))
+        log_mass = logsumexp(log_p, b=weights)
+        marginal = -jnp.exp(log_mass) * log_mass
+        # Weighted logsumexp omits zero weights. Restore their derivatives
+        # with the entropy expansion at the live mass m. Their contribution
+        # d is exactly zero, so -(1 + log m) d - d**2 / (2 m) suffices
+        # through order two. Scale before squaring to avoid dividing by a
+        # tail probability that may already have rounded to zero.
+        inactive = jnp.where(weights == 0, weights, 0.0)
+        delta = jnp.sum(inactive * jnp.exp(log_p))
+        limit = 0.5 * np.log(np.finfo(weights.dtype).max)
+        scaled = jnp.sum(inactive * jnp.exp(jnp.minimum(log_p - log_mass / 2, limit)))
+        marginal -= (1 + log_mass) * delta + 0.5 * scaled**2
+        conditional = _probit_entropy_term(x, s2_u, n_nodes)
+        return marginal - jnp.sum(weights * conditional)
 
-    nodes, gh_weights = np.polynomial.hermite.hermgauss(n_nodes)
-    u = m_u[:, None] + jnp.sqrt(2.0 * s2_u)[:, None] * nodes[None, :]
-    h_cond = jnp.sum(gh_weights[None, :] * _binary_entropy(norm.cdf(u)), axis=1)
-    return h_marginal - jnp.sum(weights * h_cond) / jnp.sqrt(jnp.pi)
+    return outcome_information(m_u) + outcome_information(-m_u)
 
 
 @eqx.filter_jit
