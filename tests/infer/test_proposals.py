@@ -205,8 +205,10 @@ def test_the_shared_covariance_path_equals_the_general_path():
     shared = MixtureProposal(means, cov)
     tiled = MixtureProposal(means, jnp.tile(cov[None], (5, 1, 1)))
     key = jax.random.key(3)  # Same component picks and noise for both layouts.
-    z, _ = _draw(shared, fit, key, 40)
-    reference, _ = _draw(tiled, fit, key, 40)
+    with jax.debug_key_reuse(True):
+        tiled_key = jax.random.clone(key)
+        z, _ = _draw(shared, fit, key, 40)
+        reference, _ = _draw(tiled, fit, tiled_key, 40)
     np.testing.assert_allclose(
         z, reference, rtol=0, atol=float(ulps(2 * d, jnp.max(jnp.abs(reference))))
     )
@@ -214,6 +216,39 @@ def test_the_shared_covariance_path_equals_the_general_path():
         np.asarray(_log_q(shared, z, fit)),
         np.asarray(_log_q(tiled, z, fit)),
         rtol=1e-9,
+    )
+
+
+@pytest.mark.parametrize("shared,limit", [(True, 225), (False, 600)])
+def test_mixture_balances_blocks_and_trims_padding(monkeypatch, shared, limit):
+    """Five images cost 45 or 120 elements per row, so five rows fit."""
+
+    class OnePeriod:
+        def periods(self):
+            return (None, TWO_PI, None)
+
+    fit = OnePeriod()
+    means = jnp.eye(3)
+    cov = 0.4 * jnp.eye(3) + 0.1
+    mixture = MixtureProposal(means, cov if shared else jnp.tile(cov, (3, 1, 1)))
+    rows = jnp.arange(21.0).reshape(7, 3) / 10
+    reference = mixture.log_prob(rows, fit)
+    mapped = []
+    original_map = jax.lax.map
+
+    def record_blocks(fn, blocks):
+        mapped.append(blocks)
+        return original_map(fn, blocks)
+
+    monkeypatch.setattr("photomancy.infer.proposals._BLOCK_ELEMENTS", limit)
+    monkeypatch.setattr(jax.lax, "map", record_blocks)
+    scores = mixture.log_prob(rows, fit)
+    (blocks,) = mapped
+    assert blocks.shape == (2, 4, 3)
+    np.testing.assert_array_equal(blocks[-1, -1], rows[0])
+    assert scores.shape == (7,)
+    np.testing.assert_allclose(
+        scores, reference, rtol=0, atol=float(ulps(16, jnp.max(jnp.abs(reference))))
     )
 
 
