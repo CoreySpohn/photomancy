@@ -488,15 +488,18 @@ def eig_detection_channel(weights, means, covs, a, b, n_nodes=32):
     return h_marginal - jnp.sum(weights * h_cond) / jnp.sqrt(jnp.pi)
 
 
-def _build_eig_batch_fn(forward, detectable=None):
-    """JIT-compile the batched EIG once for a given forward / detectable pair."""
+@eqx.filter_jit
+def _linearized_scores(
+    forward, detectable, candidates, means, covs, weights, obs_var, detectable_args
+):
+    """Reuse a compiled candidate sweep for a fixed pair of callbacks."""
 
     def _pred_and_jac(z, candidate):
         y = forward(z, candidate)
         jac = jax.jacrev(lambda zz: forward(zz, candidate))(z)
         return y, jac
 
-    def _one_candidate(candidate, means, covs, weights, obs_var, detectable_args):
+    def _one_candidate(candidate):
         y_preds, jacobians = jax.vmap(lambda z: _pred_and_jac(z, candidate))(means)
         # A mode that never reports contributes exactly nothing: its gain is
         # computed on a trivial stand-in so no NaN or infinity can reach the sum.
@@ -543,13 +546,7 @@ def _build_eig_batch_fn(forward, detectable=None):
             )
         return weighted_geom + alias_val, weighted_geom, alias_val, y_preds, det_w
 
-    @jax.jit
-    def _batch(candidates, means, covs, weights, obs_var, detectable_args):
-        return jax.vmap(
-            lambda c: _one_candidate(c, means, covs, weights, obs_var, detectable_args)
-        )(candidates)
-
-    return _batch
+    return jax.vmap(_one_candidate)(candidates)
 
 
 class LinearizedEIG(eqx.Module):
@@ -647,14 +644,15 @@ def eig_linearized(
     covs = tril @ jnp.swapaxes(tril, -1, -2)
     weights = jax.nn.softmax(logits)
     obs_var = jnp.atleast_1d(obs_var)
-    batch_fn = _build_eig_batch_fn(forward, detectable)
-    total, geom, alias, preds, det_w = batch_fn(
+    total, geom, alias, preds, det_w = _linearized_scores(
+        forward,
+        detectable,
         jnp.asarray(candidates),
         means,
         covs,
         weights,
         obs_var,
-        detectable_args,
+        jax.tree.map(jnp.asarray, detectable_args),
     )
     return LinearizedEIG(
         total=total,
