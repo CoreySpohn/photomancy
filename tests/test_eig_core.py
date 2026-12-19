@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -101,15 +102,26 @@ def test_eig_linearized_detectable_splits_modes():
     def forward(z, c):
         return jnp.array([c * z[0]])
 
-    def detectable(z, c):
-        return jnp.where(z[0] < 1.5, 1.0, 0.0)  # mode 0 detectable, mode 1 not
+    @eqx.debug.assert_max_traces(max_traces=1)
+    def detectable(z, c, threshold):
+        return jnp.where(z[0] < threshold, 1.0, 0.0)
 
-    res = eig_linearized(
-        posterior, jnp.array([1.0]), forward, 1.0, detectable=detectable
-    )
-    assert res.detectability.shape == (1, 2)
-    assert jnp.allclose(res.detectability[0], jnp.array([1.0, 0.0]))
-    assert jnp.isfinite(res.total[0])
+    def score(design, threshold):
+        return eig_linearized(
+            posterior,
+            jnp.array([design]),
+            forward,
+            1.0,
+            detectable=detectable,
+            detectable_args=(threshold,),
+        )
+
+    split = score(1.0, 1.5)
+    both = score(2.0, 2.5)
+    np.testing.assert_array_equal(split.detectability, [[1.0, 0.0]])
+    np.testing.assert_array_equal(both.detectability, [[1.0, 1.0]])
+    np.testing.assert_array_equal(both.predictions, 2.0 * split.predictions)
+    assert jnp.isfinite(split.total[0])
 
 
 # ---------------------------------------------------------------------------
