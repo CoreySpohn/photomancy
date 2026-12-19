@@ -448,7 +448,20 @@ def test_laplace_merges_starts_that_reach_the_same_mode():
     fit = _bimodal_fit()
     starts = {KEY: jnp.array([[1.1], [0.9], [2.9]])}
     backend = Laplace(n_draws=400, n_modes=3, init=starts)
-    post = run(fit, backend, jax.random.key(0))
+    key, wide_key = jax.random.split(jax.random.key(0))
+    post = run(fit, backend, key)
+    # A wider merge radius combines even the two distinct modes on the warm trace.
+    wide = Laplace(
+        n_draws=400,
+        n_modes=3,
+        init=starts,
+        min_eigenvalue=0.01,
+        max_decrement=1.5,
+        merge_distance=1000.0,
+    )
+    with jax.no_tracing():
+        combined = run(fit, wide, wide_key)
+    assert int(combined.info.n_modes_kept) == 1
     info = post.info
     assert int(info.n_modes_kept) == 2
     index = np.asarray(info.mode_index)

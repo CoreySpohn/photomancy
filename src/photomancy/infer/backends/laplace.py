@@ -293,7 +293,7 @@ class Laplace(AbstractBackend):
     n_steps: int = eqx.field(static=True, default=100)
     min_eigenvalue: jax.Array = eqx.field(default=0.03, converter=as_float_leaf)
     max_decrement: jax.Array = eqx.field(default=1.0, converter=as_float_leaf)
-    merge_distance: float = eqx.field(static=True, default=1.0)
+    merge_distance: jax.Array = eqx.field(default=1.0, converter=as_float_leaf)
     init: Posterior | dict | None = eqx.field(default=None, converter=_init_leaves)
 
     @eqx.filter_jit
