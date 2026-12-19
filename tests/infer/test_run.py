@@ -778,21 +778,33 @@ def test_mclmc_recovers_the_mean():
 def test_chain_key_is_fresh_after_prior_starts(monkeypatch):
     """Fails if NUTS or MCLMC sends the prior draw key to the chains.
 
-    Stop at the chain boundary because JAX flags the key selections in
+    This checks only the root splits. The compiled chains were checked
+    separately by hand. JAX flags the key selections in
     BlackJAX's vmapped conditionals even when only one branch draws.
     """
 
     class ChainsReached(Exception):
         pass
 
+    def record_key(fit, init, key, n):
+        nonlocal start_key
+        start_key = jax.random.key_data(key)
+        return start_points(fit, init, key, n)
+
     def check_key(fit, key, starts, *args):
+        # Separate derivations can give identical bits without reusing an object.
+        assert start_key is not None
+        assert not np.array_equal(start_key, jax.random.key_data(key))
         jax.random.split(key, starts.shape[0])
         raise ChainsReached
 
+    monkeypatch.setattr("photomancy.infer.backends.nuts.start_points", record_key)
+    monkeypatch.setattr("photomancy.infer.backends.mclmc.start_points", record_key)
     monkeypatch.setattr("photomancy.infer.backends.nuts._nuts_chains", check_key)
     monkeypatch.setattr("photomancy.infer.backends.mclmc._mclmc_chains", check_key)
     fit = _leaf_fit()
     for backend in (NUTS(), MCLMC()):
+        start_key = None
         with jax.debug_key_reuse(True), pytest.raises(ChainsReached):
             run(fit, backend, jax.random.key(0))
 
