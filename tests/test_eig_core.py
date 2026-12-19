@@ -11,6 +11,7 @@ import pytest
 from hwoutils import PrecisionError
 from hwoutils.testing import ulps
 from jax.scipy.stats import norm
+from jax.test_util import check_grads
 from nmc_reference import (
     class_mi_mc,
     detection_channel_mi_mc,
@@ -634,6 +635,60 @@ def test_null_update_shaves_a_mode_cut_by_the_limit():
     _w_new, m_new, c_new = _null_update(weights, means, covs, a, b)
     assert m_new[0, 0] < -0.3  # pushed toward the undetectable side
     assert c_new[0, 0, 0] < 1.0  # tail shaved
+
+
+@_posterior_information
+def test_detection_channel_derivatives_at_zero_spread_and_in_the_tails():
+    """The centered unit Gaussian site has I(b) = b^2 / pi + O(b^4)."""
+    weights = jnp.ones(1)
+    means = jnp.zeros((1, 1))
+    covs = jnp.ones((1, 1, 1))
+
+    def information(a, b):
+        return eig_detection_channel(weights, means, covs, a, b[None], n_nodes=32)
+
+    offsets = jnp.array([0.0, 0.0, 0.0, 13.0])
+    spreads = jnp.array([0.0, 0.1, 1.0, 1.0])
+    batch = eqx.filter_jit(jax.vmap(information))
+    check_grads(
+        batch,
+        (offsets, spreads),
+        order=2,
+        modes=("fwd", "rev"),
+        eps=1e-4,
+        atol=1e-6,
+        rtol=1e-6,
+    )
+    slope = jax.grad(information, argnums=1)
+    at_zero = eqx.filter_jit(jax.value_and_grad(slope, argnums=1))
+    actual = at_zero(offsets[0], spreads[0])
+    np.testing.assert_allclose(actual, [0.0, 2.0 / np.pi], atol=1e-14, rtol=1e-12)
+
+
+@_posterior_information
+def test_detection_channel_zero_weight_derivatives():
+    """Adding a mode has slope KL(new outcome law || original outcome law)."""
+    means = jnp.zeros((2, 1))
+    covs = jnp.ones((2, 1, 1))
+
+    def information(t, offset):
+        weights = jnp.array([t, 1.0 - t])
+        a = jnp.array([0.0, offset])
+        return eig_detection_channel(weights, means, covs, a, jnp.zeros(1))
+
+    @eqx.filter_jit
+    @jax.vmap
+    def derivatives(offset):
+        slope = jax.grad(information)(0.0, offset)
+        curvature = jax.grad(jax.grad(information, 1), 1)(0.0, offset)
+        return slope, curvature
+
+    offsets = jnp.array([0.0, 30.0, 40.0])
+    slopes, curvatures = derivatives(offsets)
+    kl = -jnp.log(2.0) - (norm.logcdf(offsets) + norm.logcdf(-offsets)) / 2
+    np.testing.assert_allclose(slopes, kl, atol=1e-14, rtol=1e-12)
+    # A single constant site has zero information for every offset.
+    np.testing.assert_allclose(curvatures, 0.0, atol=1e-14)
 
 
 @_posterior_information
