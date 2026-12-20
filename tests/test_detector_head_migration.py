@@ -11,6 +11,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.leaves import canonical
 from hwoutils.precision import PrecisionError
 from hwoutils.provenance import StampMismatchError
 from image_scene import (
@@ -24,6 +25,7 @@ from image_scene import (
 from optixstuff import (
     AbstractInformation,
     DeliveredVarianceDetector,
+    Detector,
     ExposureData,
     FramePlan,
     PoissonDetector,
@@ -378,6 +380,97 @@ def test_joint_detector_whitens_residual_and_reads_both_status_words(monkeypatch
         assert np.isneginf(score(bad))
         _render_rates(monkeypatch, bad)
         assert np.isnan(term.residual(model)).all()
+
+
+@vv.case("scene-fits", "code-verification", basis="exact-algebra")
+@vv.seam("optixstuff", "photomancy")
+@pytest.mark.parametrize("source", [1e6, jnp.nan], ids=["bright", "missing"])
+def test_residual_keeps_masked_ipc_neighbor(monkeypatch, source):
+    """Fails if the image mask discards charge or hides a required NaN.
+
+    The observation equals the axial neighbor's expected charge. The detector
+    and image term must agree exactly, including at undefined pixels.
+    """
+    chargedup = pytest.importorskip(
+        "chargedup", reason="IPC requires chargedup", exc_type=ModuleNotFoundError
+    )
+    tap = 0.006
+    detector = chargedup.IntegratingDetector(
+        pixel_scale_arcsec=0.01,
+        shape=(5, 5),
+        ipc=chargedup.InterpixelCapacitance([[0, tap, 0], [tap, 0, tap], [0, tap, 0]]),
+    )
+    plan = FramePlan(10.0, 1)
+    pixel = (0, 2, 3)
+    plane = jnp.full((1, 5, 5), 100.0).at[0, 2, 2].set(source)
+    rates = Rates(BANDS, "electron", planet=plane)
+    _render_rates(monkeypatch, rates)
+    valid = jnp.ones_like(plane, dtype=bool).at[0, 2, 2].set(False)
+    observed = jnp.full_like(plane, 1000.0 + tap * (1e7 - 1000.0))
+    term = ImageTerm(observed, valid, **_hardware(detector, plan))
+    model = _Model()
+    _, score = term.split(model)
+    expected = score.map_observations(
+        lambda obs: detector.residual(obs, rates).residual, BANDS
+    )
+    actual = term.residual(model)
+    assert jnp.isfinite(expected[pixel]) == jnp.isfinite(source)
+    np.testing.assert_array_equal(actual, expected)
+
+
+@vv.regression
+@pytest.mark.parametrize(
+    ("cls", "narrow"),
+    [
+        (PoissonDetector, False),
+        (Detector, False),
+        pytest.param(
+            Detector,
+            True,
+            marks=pytest.mark.float64_only(reason="wide data and a float32 forward"),
+        ),
+    ],
+)
+def test_independent_residual_bitwise(monkeypatch, cls, narrow):
+    """Fails if moving the residual changes any independent pixel's bits."""
+    detector = cls(pixel_scale_arcsec=1, shape=(1, 5))
+    plan = FramePlan(0.75, 4)
+    plane = jnp.array([[[0.0, 0.25, 3.7, -1.0, 1e8]]])
+    rates = Rates(BANDS, "electron", planet=plane)
+    if narrow:
+        detector, plan, rates = canonical((detector, plan, rates), precision="float32")
+    _render_rates(monkeypatch, rates)
+    valid = jnp.array([[[True, True, True, True, False]]])
+    observed = jnp.array([[[0.0, 2.0, 7.0, 3.0, jnp.nan]]])
+    term = ImageTerm(observed, valid, **_hardware(detector, plan))
+    model = _Model()
+    _, score = term.split(model)
+
+    # Copy of the old independent ImageTerm residual path, for this test only.
+    masked = image._masked_rates(rates, valid, preserve_floor=True)
+    floored, bad = masked.floor()
+
+    def previous(observation):
+        mean, variance = detector.mean_and_variance(
+            floored, score.plan, variance=observation.variance
+        )
+        dtype = jnp.result_type(observation.observed, mean, variance)
+        mean, variance = mean.astype(dtype), variance.astype(dtype)
+        delta = jnp.where(valid, observation.observed, 0) - mean
+        defined = ~bad & jnp.isfinite(delta) & jnp.isfinite(variance)
+        try:
+            defined &= jnp.isfinite(detector.pixel_log_prob(observation, rates))
+        except PrecisionError:
+            if detector.count_law:
+                value = observation.observed
+                defined &= (value >= 0) & (value == jnp.floor(value))
+                defined &= (mean > 0) | (value == 0)
+        defined &= masked.status == 0
+        ok = valid & defined & (variance > 0)
+        return jnp.where(ok, delta / jnp.sqrt(jnp.where(ok, variance, 1)), jnp.nan)
+
+    expected = score.map_observations(previous, BANDS)
+    assert np.asarray(term.residual(model)).tobytes() == np.asarray(expected).tobytes()
 
 
 @pytest.mark.float64_only(reason="pixel log masses require float64")

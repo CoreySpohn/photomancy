@@ -81,7 +81,7 @@ from hwoutils.conversions import mas_to_arcsec
 from hwoutils.epoch import Epoch
 from hwoutils.leaves import as_float_leaf, is_concrete, is_traced
 from hwoutils.model_paths import canonical_path, join, paths_overlap
-from hwoutils.precision import PrecisionError, float_dtype, require_float64
+from hwoutils.precision import require_float64
 from hwoutils.provenance import bind_reads, build_stamps, check_stamps, warn_unverified
 from optixstuff import (
     ELECTRON_COUNT_QUANTITIES,
@@ -1937,18 +1937,14 @@ class ImageTerm(_Sources, AbstractTerm):
         )
 
     def residual(self, model) -> jax.Array:
-        """Return ``(observed - mean) / sqrt(variance)`` per pixel, NaN where unscored.
+        """Return the detector's whitened residual for each observed frame.
 
-        The mean and variance are the detector's own
-        (:meth:`optixstuff.AbstractDetector.mean_and_variance`) of the rates
-        ``log_prob`` scores: the total rate clipped at zero, as
-        :func:`optixstuff.rates.floor_rate` returns it. For a photon counter this is
-        the Pearson residual, skewed where the mean is a few electrons. A pixel is NaN
-        where it is not scored, where ``log_prob`` is ``-inf`` (a total below the
-        floor's tolerance, or a count a zero mean cannot produce) and where the
-        variance is zero. The NaN entries have a zero derivative, so the residual is
-        safe to differentiate. Standalone whitening uses the common precision of
-        the observations and detector moments. Fit residuals whiten in float64.
+        The detector applies its scoring mask after charge mixing. Independent
+        pixels use the observed minus expected value divided by the standard
+        deviation. For counts this is the Pearson residual, which can be skewed
+        at low counts. Joint laws use their own whitener. Undefined pixels give
+        NaN with zero derivative. Standalone diagnostics use the common precision
+        of observations and moments where supported. Fit residuals use float64.
 
         Args:
             model: The model PyTree holding the scene, and the observatory, exposure
@@ -1959,48 +1955,9 @@ class ImageTerm(_Sources, AbstractTerm):
             scored or has no residual.
         """
         rates, score = self.split(model)
-        detector = score.detector
-        raw_rates = rates
-        rates = _masked_rates(
-            rates, self.mask, preserve_floor=detector.pixels_independent
+        return score.map_observations(
+            lambda obs: score.detector.residual(obs, rates).residual, rates.bands
         )
-        floored, bad = rates.floor()
-
-        def residual(observation):
-            mean, variance = detector.mean_and_variance(
-                floored, score.plan, variance=observation.variance
-            )
-            dtype = jnp.result_type(observation.observed, mean, variance)
-            mean, variance = mean.astype(dtype), variance.astype(dtype)
-            delta = jnp.where(self.mask, observation.observed, 0) - mean
-            if not detector.pixels_independent:
-                status = raw_rates.status | detector.status(observation, raw_rates)
-                return jnp.where(
-                    self.mask & (status == 0),
-                    detector.whiten(observation, delta, rates),
-                    jnp.nan,
-                )
-            defined = ~bad & jnp.isfinite(delta) & jnp.isfinite(variance)
-            try:
-                defined &= jnp.isfinite(detector.pixel_log_prob(observation, raw_rates))
-            except PrecisionError:
-                if float_dtype() == np.float64:
-                    raise
-                # Native-precision diagnostics remain available for count images.
-                if detector.law == "exact" and detector.count_law:
-                    value = observation.observed
-                    defined &= (value >= 0) & (value == jnp.floor(value))
-                    defined &= (mean > 0) | (value == 0)
-                    if detector.observable == "counted frame" and isinstance(
-                        score.plan, FramePlan
-                    ):
-                        frames = jnp.asarray(score.plan.n_frames).reshape((-1, 1, 1))
-                        defined &= value <= frames
-            defined &= rates.status == 0
-            ok = self.mask & defined & (variance > 0)
-            return jnp.where(ok, delta / jnp.sqrt(jnp.where(ok, variance, 1)), jnp.nan)
-
-        return score.map_observations(residual, rates.bands)
 
     def _fit_residual(self, model):
         wide = eqx.tree_at(
