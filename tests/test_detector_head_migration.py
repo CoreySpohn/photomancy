@@ -37,6 +37,7 @@ from optixstuff import (
 from optixstuff.grids import Image, Measure
 from optixstuff.spectral import Band
 from optixstuff.status import HEAD_ACCURACY, OUT_OF_CALIBRATION_DOMAIN
+from optixstuff.testing import CoupledGaussianDetector
 
 from photomancy import image
 from photomancy.image import ImageForward, ImageTerm, ObservationLayout
@@ -391,15 +392,8 @@ def test_residual_keeps_masked_ipc_neighbor(monkeypatch, source):
     The observation equals the axial neighbor's expected charge. The detector
     and image term must agree exactly, including at undefined pixels.
     """
-    chargedup = pytest.importorskip(
-        "chargedup", reason="IPC requires chargedup", exc_type=ModuleNotFoundError
-    )
-    tap = 0.006
-    detector = chargedup.IntegratingDetector(
-        pixel_scale_arcsec=0.01,
-        shape=(5, 5),
-        ipc=chargedup.InterpixelCapacitance([[0, tap, 0], [tap, 0, tap], [0, tap, 0]]),
-    )
+    detector = CoupledGaussianDetector(pixel_scale_arcsec=0.01, shape=(5, 5))
+    tap = detector.ipc.tap
     plan = FramePlan(10.0, 1)
     pixel = (0, 2, 3)
     plane = jnp.full((1, 5, 5), 100.0).at[0, 2, 2].set(source)
