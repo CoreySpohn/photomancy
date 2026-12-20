@@ -19,11 +19,11 @@ classifiers = [
 dependencies = [
     # The pixel likelihood renders expected electrons with coronagraphoto.expected.
     "coronagraphoto>=8.0.0",
-    "equinox>=0.13.2",
+    "equinox>=0.13.3",
     "hwoutils[jax]>=4.0.0",
-    "jax>=0.8.1",
-    "jaxlib>=0.8.1",
-    "numpy>=2.1.2",
+    "jax>=0.12.1",
+    "jaxlib>=0.12.1",
+    "numpy>=2.2",
     # >=0.2.4: fixes stalled orbit fits with the revised L-BFGS defaults.
     # >=0.2.5: the L-BFGS state keeps one dtype under x64, which blackjax's
     # pathfinder needs (0.2.4 fails with "cond branches must have equal output types").
@@ -52,7 +52,7 @@ docs = [
     "ipywidgets>=8.1.1",
     "hwostyle>=1.7.0",
     "matplotlib>=3.11",
-    "eyepiece>=0.1.0",
+    "eyepiece>=0.16.0",
     # The post-processing example builds a template provider from a yippy coronagraph.
     "yippy>=5.0.0",
     # The example notebooks run the sampler backends.
@@ -72,10 +72,10 @@ test = [
     "pytest-markdown-docs>=0.5.0",
     "pytest-timeout>=1.3.1",
     "packaging>=24.2",
-    "scipy>=1.13",
+    "scipy>=1.15",
     # jaxns uses this provider of tensorflow_probability.
     "tfp-nightly>=0.26.0.dev20260621",
-    "eyepiece>=0.1.0",
+    "eyepiece>=0.16.0",
     "matplotlib>=3.11",
     "blackjax>=1.6",
     "jaxctx>=1.2.0",
@@ -107,7 +107,7 @@ samplers = [
 # eyepiece>=0.1.0 carries every interface photomancy.viz calls (corner,
 # corner_overlay, sky_fan, cov_ellipse, save_fig, PlotResult); checked by
 # interface in the test suite rather than by version string.
-viz = ["eyepiece>=0.1.0", "matplotlib>=3.11"]
+viz = ["eyepiece>=0.16.0", "matplotlib>=3.11"]
 
 [project.urls]
 Homepage = "https://github.com/CoreySpohn/photomancy"
