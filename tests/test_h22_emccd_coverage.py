@@ -95,7 +95,7 @@ def test_simulated_exposures_enforce_count_support():
 @pytest.mark.slow(reason="fits 2000 independent EMCCD exposures")
 @pytest.mark.float64_only(reason="observed flux curvature requires float64")
 @vv.case("scene-fits", "code-verification", basis="monte-carlo")
-def test_emccd_flux_coverage(record_property):
+def test_emccd_flux_coverage(request):
     """Verify the central 68 percent Laplace interval at fixed true flux.
 
     Truth source: one known point source, with independent binomial frame counts.
@@ -157,6 +157,6 @@ def test_emccd_flux_coverage(record_property):
         signal_to_noise=snr,
     )
     for name, value in metrics.items():
-        record_property(name, float(value))
+        request.node.user_properties.append((name, float(value)))
     assert low <= hits <= high, metrics
     assert abs(ratio - 1.0) + half_width < 0.01, metrics
