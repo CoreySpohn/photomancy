@@ -53,7 +53,7 @@ from test_disk_fitting import (
 
 import photomancy.detection as detection
 from photomancy.detection import (
-    _correlation_inverse,
+    _dense_diagnostics,
     curvature_block,
     detect,
     measure,
@@ -581,8 +581,8 @@ def _correlation_signature(fit, estimate, scales):
     out = []
     for unit in (1.0, np.pi / 648000.0):
         c = np.asarray(scales) * unit
-        _, _, definite, smallest = _correlation_inverse(
-            jnp.asarray(info / np.outer(c, c))
+        _, _, definite, smallest, _ = _dense_diagnostics(
+            jnp.asarray(info / np.outer(c, c)), jnp.zeros_like(jnp.asarray(c))
         )
         out.append((bool(definite), float(smallest)))
     return out

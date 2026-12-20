@@ -70,10 +70,9 @@ from photomancy.infer.widths import (
     _FLAT_GRADIENT,
     CG_RTOL,
     MAX_DECREMENT,
-    _correlation_inverse,
+    _dense_diagnostics,
     _polish,
     _Problem,
-    _stationarity,
     _widths,
     stationary_point,
 )
@@ -1076,9 +1075,9 @@ def measure(
             batch_size=batch_size,
             max_bytes=max_bytes,
         )
-    cov, corr, positive, min_eig = _correlation_inverse(info)
     grad = _gradient(fit, x)
-    grad_norm, decrement, flat_gradient = _stationarity(info, grad)
+    cov, corr, positive, min_eig, norms = _dense_diagnostics(info, grad)
+    grad_norm, decrement, flat_gradient = norms
     likelihood = _as_wide(fit.log_likelihood(x))
     finite = (
         jnp.all(jnp.isfinite(jax.flatten_util.ravel_pytree(x)[0]))

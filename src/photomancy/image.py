@@ -159,17 +159,13 @@ def disk_node_flux_density(system, sampling, grid, time_d):
     """
     quadrature = sampling.quadrature
     sources = system.sources(quadrature, sampling.resolution, time_d)
-    cell_sr = grid.cell_area("sr")
-    bands = [
-        system.photon_radiance(
-            quadrature.nodes_nm[w],
-            time_d,
-            grid=grid,
-            star=sources.node_star(w, None),
-        ).data
-        for w in range(quadrature.nodes_nm.shape[0])
-    ]
-    return jnp.stack(bands) * cell_sr
+    return _disk_cells(system, quadrature.nodes_nm, grid, time_d, sources)
+
+
+def _disk_cells(scene, nodes, grid, time_d, sources):
+    """Integrate all bands on the sky grid with the same node-effective star."""
+    image = scene.photon_radiance(nodes, time_d, grid=grid, star=sources.node_star())
+    return image.integrated().data
 
 
 def _masked_rates(rates, mask, *, preserve_floor=False, only_nonfinite=False):
@@ -1857,6 +1853,12 @@ class ImageTerm(_Sources, AbstractTerm):
             PrecisionError: If float64 is unavailable.
             ValueError: If the observed frame or mask has the wrong shape.
         """
+        self._check_scoring(model)
+        rates, score = self.split(model)
+        return score(rates)
+
+    def _check_scoring(self, model):
+        """Check the observed frame and precision before scoring a render."""
         observatory, exposure, _ = self._hardware(model)
         shape = (
             len(exposure.bands),
@@ -1864,8 +1866,6 @@ class ImageTerm(_Sources, AbstractTerm):
         )
         _check_score_shape(self.mask, self.observed_e, shape)
         require_float64("image log likelihood")
-        rates, score = self.split(model)
-        return score(rates)
 
     def split(self, model):
         """Return the expected rates at ``model`` and the function that scores them.
@@ -1909,7 +1909,24 @@ class ImageTerm(_Sources, AbstractTerm):
         Returns:
             Expected electron counts per pixel, shape ``(W, ny, nx)``.
         """
+        return self._prediction(*self.split(model))
+
+    def predict_and_value(self, model, *, unverified: str = "reject") -> tuple:
+        """Return expected electron counts and the log likelihood from one render.
+
+        Args:
+            model: The model PyTree for this exposure.
+            unverified: Ignored because the render is exact.
+
+        Returns:
+            The prediction and the scalar log likelihood of the original rates.
+        """
+        self._check_scoring(model)
         rates, score = self.split(model)
+        return self._prediction(rates, score), score(rates)
+
+    def _prediction(self, rates, score):
+        """Convert rates to counts with the variance of each observation."""
         if self.variance is None:
             return score.detector.mean_and_variance(rates, score.plan)[0]
         return score.map_observations(
@@ -2400,18 +2417,22 @@ def _row_sources(scene, sampling, exposure, optics, observer, sky_grid):
         detector-frame offsets in arcsec, shape ``(S, 2)``, pointing included.
     """
     time_d = exposure.time_d
-    read = scene.sources(sampling.quadrature, sampling.resolution, time_d)
+    times = jnp.atleast_1d(time_d)
+    ephemeris = scene.ephemeris(times)
+    read = scene.sources(
+        sampling.quadrature, sampling.resolution, times, ephemeris=ephemeris
+    )
     flux = [(read.star_scale * read.unscaled_star)[:, :, None, 0], read.planets[..., 0]]
-    east, north = scene.positions(jnp.atleast_1d(time_d))
+    east, north = scene.positions(times, ephemeris=ephemeris)
     zero = jnp.zeros((1,), east.dtype)
     easts, norths = [zero, east[:, 0]], [zero, north[:, 0]]
     if scene.field_sources is not None:
-        offsets = scene.field_offsets(jnp.atleast_1d(time_d), observer)
+        offsets = scene.field_offsets(times, observer, ephemeris=ephemeris)
         flux.append(read.field_sources[..., 0])
         easts.append(offsets[0, :, 0])
         norths.append(offsets[1, :, 0])
     if scene.disk is not None:
-        cells = disk_node_flux_density(scene, sampling, sky_grid, time_d)
+        cells = _disk_cells(scene, sampling.quadrature.nodes_nm, sky_grid, time_d, read)
         flux.append(cells.reshape(*cells.shape[:2], -1))
         cell_east, cell_north = sky_grid.orientation.detector_to_sky(
             *sky_grid.coordinates(dtype=east.dtype)
@@ -2422,6 +2443,55 @@ def _row_sources(scene, sampling, exposure, optics, observer, sky_grid):
         jnp.concatenate(easts), jnp.concatenate(norths), optics.parity
     )
     return jnp.concatenate(flux, axis=2), jnp.stack([x, y], axis=-1)
+
+
+# Amortize relay setup across several 64-source propagation batches. The
+# optics own preparation and normalization, so keep one call for small scenes.
+_SOURCE_BLOCK = 256
+
+
+def _source_rate(
+    optics, offsets, weights, *, flux_scale, nodes_nm, grid, margin_px, **state
+):
+    """Sum the source and node axes on the optics' refined grid, one block at a time."""
+
+    def partial(positions, gains):
+        images = optics.node_fractions(
+            offsets_arcsec=positions,
+            nodes_nm=nodes_nm,
+            grid=grid,
+            margin_px=margin_px,
+            **state,
+        )
+        check_node_images(
+            images,
+            n_sources=positions.shape[0],
+            n_nodes=nodes_nm.shape[0],
+            grid=grid,
+            margin_px=margin_px,
+        )
+        data = jnp.einsum("sq,sqyx->yx", gains, images.data)
+        return data, images
+
+    n = offsets.shape[0]
+    blocks = (n + _SOURCE_BLOCK - 1) // _SOURCE_BLOCK
+    size = (n + blocks - 1) // blocks
+    total, first = partial(offsets[:size], weights[:size])
+    if blocks > 1:
+        # A padded source must be a valid optical input even with zero weight.
+        pad = ((0, blocks * size - n), (0, 0))
+        positions = jnp.pad(offsets[size:], pad, mode="edge").reshape(-1, size, 2)
+        gains = jnp.pad(weights[size:], pad).reshape(-1, size, weights.shape[1])
+
+        def add(total, block):
+            data, _ = partial(*block)
+            return total + data, None
+
+        total, _ = jax.lax.scan(jax.checkpoint(add), total, (positions, gains))
+
+    return dataclasses.replace(
+        first, data=flux_scale * total, leading_axes=(), quantity="electron s^-1"
+    )
 
 
 def _row_image(
@@ -2468,9 +2538,13 @@ def _row_image(
         fractions = reference_fractions[index]
         q = zero_point.reference_node_rates
         live = zero_point.with_reference_fraction(jnp.sum(q * fractions) / jnp.sum(q))
-        node_images = optics.node_fractions(
+        weighted = live.node_gain[None, :] * flux[index].T
+        rate = _source_rate(
+            optics,
+            offsets,
+            weighted,
+            flux_scale=selected.flux_scale,
             nodes_nm=nodes,
-            offsets_arcsec=offsets,
             registration_arcsec=registration,
             grid=grid,
             margin_px=margin,
@@ -2478,20 +2552,6 @@ def _row_image(
             si_coeffs=si_coeffs,
             si_drift_coeffs=si_drift_coeffs,
             state=state,
-        )
-        check_node_images(
-            node_images,
-            n_sources=offsets.shape[0],
-            n_nodes=nodes.shape[0],
-            grid=grid,
-            margin_px=margin,
-        )
-        weighted = live.node_gain[None, :] * flux[index].T
-        rate = selected.flux_scale * jnp.einsum(
-            "sq,sqyx->yx", weighted, node_images.data
-        )
-        rate = dataclasses.replace(
-            node_images, data=rate, leading_axes=(), quantity="electron s^-1"
         )
         native = selected.detector.native_rate(rate, grid, origin_yx=origin_yx)
         images.append(live.to_data(native.data))

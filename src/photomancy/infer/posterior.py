@@ -315,7 +315,7 @@ def _support_swap(old_fit, new_fit, moved):
 
     def one(x):
         x = _wide_coordinates(x)
-        model = old_fit.model_at(x)
+        model, old = old_fit._walk(x)
         x_new = dict(x)
         logdet = _as_wide(0)
         finite = jnp.asarray(True)
@@ -330,7 +330,6 @@ def _support_swap(old_fit, new_fit, moved):
 
             logdet = logdet + jnp.linalg.slogdet(jax.jacfwd(to_new)(flat))[1]
             finite = finite & jnp.all(jnp.isfinite(ravel_pytree(x_new[key])[0]))
-        old = old_fit._log_prior_one(x)
         new = new_fit._log_prior_one(x_new)
         outside = ~finite | jnp.isneginf(old) | ~jnp.isfinite(logdet)
         outside = outside | jnp.isneginf(new)

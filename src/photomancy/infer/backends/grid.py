@@ -122,11 +122,12 @@ class Grid(AbstractBackend):
                 samples[key_] = value
             else:
                 samples.setdefault(key_, {})[coord] = value
-        log_target = fit.log_density(samples)
+        log_target = fit.log_density(samples, batch_size=batch_size)
         log_weights = log_w + log_target
         log_z = jax.scipy.special.logsumexp(log_weights)
         return BackendDraws(
             samples=samples,
+            log_target=log_target,
             log_weights=log_weights,
             log_evidence=log_z,
             log_evidence_se=jnp.asarray(jnp.nan),

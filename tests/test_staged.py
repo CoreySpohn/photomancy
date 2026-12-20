@@ -21,8 +21,9 @@ from photomancy.infer.backends.staged import (
     EarlyStopping,
     MAPStage,
     UnconvergedStageError,
-    _line_search_stalled,
     _step_rose,
+    _zoom_stalled,
+    _zoom_state,
     group_labels,
     map_fit,
     rescaled_transform,
@@ -1692,7 +1693,7 @@ def _stalling_oracle(logdensity, x0, n_steps, stop_on_stall):
         stalls.append(
             bool(max(float(info.decrease_error), float(info.curvature_error)) > 0)
         )
-        resolved.append(_line_search_stalled(state))
+        resolved.append(bool(_zoom_stalled(_zoom_state(state))))
         if stop_on_stall and stalls[-1]:
             break
     return np.asarray(x), len(stalls), stalls, resolved
@@ -1856,7 +1857,7 @@ def test_zoom_at_a_tiny_step_still_reports_a_curvature_failure(precision):
         np.testing.assert_allclose(
             state.info.curvature_error, 0.1, rtol=0, atol=float(ulps(2, state.value))
         )
-        assert _line_search_stalled(state)
+        assert _zoom_stalled(state)
         assert not bool(_step_rose(state, jnp.asarray(1, dtype=precision)))
 
     if precision == np.float64:
@@ -2023,10 +2024,10 @@ def test_stall_read_ignores_group_names_and_other_line_searches():
     above = np.nextafter(floor, np.inf)
     assert np.float32(floor) == np.float32(above)
     for make_state in (with_error, jax.jit(with_error)):
-        assert not _line_search_stalled(make_state(floor, 0.0))
-        assert _line_search_stalled(make_state(above, 0.0))
-        assert not _line_search_stalled(make_state(0.0, floor))
-        assert _line_search_stalled(make_state(0.0, above))
+        assert not _zoom_stalled(make_state(floor, 0.0))
+        assert _zoom_stalled(make_state(above, 0.0))
+        assert not _zoom_stalled(make_state(0.0, floor))
+        assert _zoom_stalled(make_state(0.0, above))
 
 
 @pytest.mark.float32_only(reason="MAP coordinates require float64")

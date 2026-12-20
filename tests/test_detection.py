@@ -26,7 +26,7 @@ from skyscapes.physical_model import GridPhysicalModel
 
 import photomancy.detection as detection
 from photomancy.detection import (
-    _correlation_inverse,
+    _dense_diagnostics,
     curvature_block,
     detect,
     likelihood_ratio_map,
@@ -1284,7 +1284,7 @@ def test_correlation_form_inverse_recovers_a_known_covariance_at_condition_1e12(
     k = _spd(6, seed=2, cond=5.0)
     info = k / np.outer(scale, scale)
     assert np.linalg.cond(info) > 0.5 * span**2
-    cov, corr, regular, min_eig = _correlation_inverse(jnp.asarray(info))
+    cov, corr, regular, min_eig, _ = _dense_diagnostics(jnp.asarray(info), jnp.zeros(6))
     want = np.linalg.inv(k)
     diag = np.sqrt(np.diag(k))
     np.testing.assert_allclose(
@@ -1313,12 +1313,16 @@ def test_regular_is_false_at_a_saddle_and_true_at_a_maximum():
     Fails if: a saddle reports a covariance without the flag, or the inversion turns
     the indefinite matrix into NaN or inf.
     """
-    cov, _, regular, min_eig = _correlation_inverse(jnp.diag(jnp.array([2.0, -3.0])))
+    cov, _, regular, min_eig, _ = _dense_diagnostics(
+        jnp.diag(jnp.array([2.0, -3.0])), jnp.zeros(2)
+    )
     assert not bool(regular)
     assert float(min_eig) == pytest.approx(-1.0, rel=1e-12)  # diag(1, -1)
     np.testing.assert_allclose(cov, np.diag([0.5, -1.0 / 3.0]), rtol=1e-12)
     assert np.all(np.isfinite(cov))
-    cov, _, regular, min_eig = _correlation_inverse(jnp.diag(jnp.array([2.0, 3.0])))
+    cov, _, regular, min_eig, _ = _dense_diagnostics(
+        jnp.diag(jnp.array([2.0, 3.0])), jnp.zeros(2)
+    )
     assert bool(regular) and float(min_eig) == pytest.approx(1.0, rel=1e-12)
 
 

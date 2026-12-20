@@ -65,6 +65,18 @@ def _categorical_entropy(p, axis=-1):
     return -jnp.sum(xlogy(p, p), axis=axis)
 
 
+def _gain_factor(whitened):
+    """Triangular QR factor of the stacked identity and whitened sensitivities."""
+    # Householder QR is only row-wise stable when the rows are sorted by
+    # decreasing norm (Cox and Higham 1998, IMA Journal of Numerical Analysis
+    # 18); with the unit rows first, a large W loses the unit diagonal again on
+    # some LAPACK builds. A row permutation leaves T^T T unchanged.
+    identity = jnp.eye(whitened.shape[1], dtype=whitened.dtype)
+    stacked = jnp.concatenate([identity, whitened])
+    row_norms = jnp.max(jnp.abs(stacked), axis=1)
+    return jnp.linalg.qr(stacked[jnp.argsort(-row_norms)], mode="r")
+
+
 def eig_geometric(cov_old, jacobian, obs_variance, qoi_projection=None):
     """Information gain from covariance shrinkage at one mode (nats).
 
@@ -94,18 +106,9 @@ def eig_geometric(cov_old, jacobian, obs_variance, qoi_projection=None):
     # has the same Gram matrix, so the triangular factor T of its QR
     # (T^T T = I + W^T W; Golub and Van Loan, Matrix Computations, sec. 5.2)
     # carries the gain as log|diag T| and the posterior root as T^-T L^T.
-    # Householder QR is only row-wise stable when the rows are sorted by
-    # decreasing norm (Cox and Higham 1998, IMA Journal of Numerical Analysis
-    # 18); with the unit rows first, a large W loses the unit diagonal again on
-    # some LAPACK builds. A row permutation leaves T^T T unchanged.
     root = jnp.linalg.cholesky(cov_old)
     whitened = (jacobian @ root) / jnp.sqrt(obs_var)[:, None]
-    stacked = jnp.concatenate(
-        [jnp.eye(root.shape[0], dtype=root.dtype), whitened], axis=0
-    )
-    row_norms = jnp.max(jnp.abs(stacked), axis=1)
-    stacked = stacked[jnp.argsort(-row_norms)]
-    triangular = jnp.linalg.qr(stacked, mode="r")
+    triangular = _gain_factor(whitened)
     shrink = solve_triangular(triangular, root.T, trans="T", lower=False)
     cov_new = shrink.T @ shrink
     if qoi_projection is None:
@@ -530,9 +533,20 @@ def eig_detection_channel(weights, means, covs, a, b, n_nodes=32):
     return outcome_information(m_u) + outcome_information(-m_u)
 
 
+def _mode_score(jac, tril, variance):
+    """Gain and predictive covariance from the same projected prior factor."""
+    projected = jac @ tril
+    whitened = projected / jnp.sqrt(variance)[:, None]
+    # det(I + W.T W) = det(I + W W.T). Only the gain needs this factor.
+    thin = whitened.T if whitened.shape[0] < whitened.shape[1] else whitened
+    triangular = _gain_factor(thin)
+    gain = jnp.sum(jnp.log(jnp.abs(jnp.diagonal(triangular))))
+    return gain, projected @ projected.T + jnp.diag(variance)
+
+
 @eqx.filter_jit
 def _linearized_scores(
-    forward, detectable, candidates, means, covs, weights, obs_var, detectable_args
+    forward, detectable, candidates, means, tril, weights, obs_var, detectable_args
 ):
     """Reuse a compiled candidate sweep for a fixed pair of callbacks."""
 
@@ -551,21 +565,14 @@ def _linearized_scores(
                 means
             )
             active = active & (det_w > 0.0)
-        eye = jnp.eye(means.shape[1], dtype=covs.dtype)
-        safe_covs = jnp.where(active[:, None, None], covs, eye)
+        eye = jnp.eye(means.shape[1], dtype=tril.dtype)
+        safe_tril = jnp.where(active[:, None, None], tril, eye)
         safe_jacs = jnp.where(active[:, None, None], jacobians, 0.0)
-        geom_eigs = jnp.where(
-            active,
-            jax.vmap(lambda cov, jac: eig_geometric(cov, jac, obs_var)[0])(
-                safe_covs, safe_jacs
-            ),
-            0.0,
+        variance = jnp.broadcast_to(obs_var, (y_preds.shape[1],))
+        gains, pred_cov = jax.vmap(_mode_score, in_axes=(0, 0, None))(
+            safe_jacs, safe_tril, variance
         )
-        # Full per-mode predictive covariance S_k = J_k Sigma_k J_k^T + R.
-        noise = jnp.diag(jnp.broadcast_to(obs_var, (y_preds.shape[1],)))
-        pred_cov = (
-            jax.vmap(lambda jac, cov: jac @ cov @ jac.T)(safe_jacs, safe_covs) + noise
-        )
+        geom_eigs = jnp.where(active, gains, 0.0)
         if detectable is None:
             det_w = jnp.ones(means.shape[0])
             weighted_geom = jnp.sum(weights * geom_eigs)
@@ -683,7 +690,6 @@ def eig_linearized(
         mixture.mixing_logits,
         obs_variance,
     )
-    covs = tril @ jnp.swapaxes(tril, -1, -2)
     weights = jax.nn.softmax(logits)
     obs_var = jnp.atleast_1d(obs_var)
     total, geom, alias, preds, det_w = _linearized_scores(
@@ -691,7 +697,7 @@ def eig_linearized(
         detectable,
         jnp.asarray(candidates),
         means,
-        covs,
+        tril,
         weights,
         obs_var,
         jax.tree.map(jnp.asarray, detectable_args),
@@ -731,6 +737,21 @@ def _require_slice(posterior, name):
         raise ValueError(
             f"{name} takes one slice; map it over the batch with eqx.filter_vmap"
         )
+
+
+def _marginal_and_variance(row, log_weights=None):
+    """Log marginal and relative variance for one row of log likelihoods."""
+    scaled = jnp.exp(row - jnp.max(row))
+    if log_weights is None:
+        marginal = logsumexp(row) - jnp.log(row.size)
+        mean = jnp.mean(scaled)
+        relative = jnp.sum((scaled - mean) ** 2) / (row.size**2 * mean**2)
+    else:
+        marginal = logsumexp(row + log_weights)
+        weights = jnp.exp(log_weights)
+        mean = jnp.sum(weights * scaled)
+        relative = jnp.sum((weights * (scaled - mean)) ** 2) / mean**2
+    return marginal, relative
 
 
 def eig_contrastive(posterior, term, key, *, n_outer, batch_size=None):
@@ -788,20 +809,16 @@ def eig_contrastive(posterior, term, key, *, n_outer, batch_size=None):
     def one(key_k, x_k):
         model_k = fit.model_at(x_k)
         drawn = term.draw(key_k, model_k)
-        return drawn(model_k), score(drawn)
+        marginal, relative = _marginal_and_variance(score(drawn), log_weights)
+        return drawn(model_k) - marginal, relative
 
     keys = jax.random.split(key_y, n_outer)
     if batch_size is None:
-        log_joint, logg = jax.vmap(one)(keys, outer)
+        gain, relative_variance = jax.vmap(one)(keys, outer)
     else:
-        log_joint, logg = jax.lax.map(lambda args: one(*args), (keys, outer))
-    log_marginal = logsumexp(logg + log_weights[None, :], axis=1)
-    scaled = jnp.exp(logg - jnp.max(logg, axis=1, keepdims=True))
-    w = jnp.exp(log_weights)[None, :]
-    mean = jnp.sum(w * scaled, axis=1, keepdims=True)
-    relative_variance = jnp.sum((w * (scaled - mean)) ** 2, axis=1) / mean[:, 0] ** 2
+        gain, relative_variance = jax.lax.map(lambda args: one(*args), (keys, outer))
     return EIGEstimate(
-        eig=jnp.mean(log_joint - log_marginal),
+        eig=jnp.mean(gain),
         bias_scale=0.5 * jnp.mean(relative_variance),
         n_eff=kish_ess(log_weights),
     )
@@ -865,7 +882,8 @@ def eig_nested(posterior, term, key, *, n_outer, n_inner, min_n_eff, batch_size=
             scored = jax.lax.map(
                 lambda x: drawn(fit.model_at(x)), inner, batch_size=batch_size
             )
-        return drawn(model_k), scored, kish_ess(rest)
+        marginal, relative = _marginal_and_variance(scored)
+        return drawn(model_k) - marginal, relative, kish_ess(rest)
 
     args = (
         jax.random.split(key_y, n_outer),
@@ -874,21 +892,15 @@ def eig_nested(posterior, term, key, *, n_outer, n_inner, min_n_eff, batch_size=
         outer,
     )
     if batch_size is None:
-        log_joint, logg, n_rest = jax.vmap(one)(*args)
+        gain, relative_variance, n_rest = jax.vmap(one)(*args)
     else:
-        log_joint, logg, n_rest = jax.lax.map(lambda a: one(*a), args)
-    log_marginal = logsumexp(logg, axis=1) - jnp.log(n_inner)
-    scaled = jnp.exp(logg - jnp.max(logg, axis=1, keepdims=True))
-    mean = jnp.mean(scaled, axis=1, keepdims=True)
-    relative_variance = jnp.sum((scaled - mean) ** 2, axis=1) / (
-        n_inner**2 * mean[:, 0] ** 2
-    )
+        gain, relative_variance, n_rest = jax.lax.map(lambda a: one(*a), args)
     n_eff = kish_ess(log_weights)
     ok = ~jnp.any(jnp.isnan(log_weights)) & (n_eff >= min_n_eff)
     ok = ok & (n_inner <= jnp.min(n_rest))
     nan = jnp.asarray(jnp.nan, dtype=log_weights.dtype)
     return EIGEstimate(
-        eig=jnp.where(ok, jnp.mean(log_joint - log_marginal), nan),
+        eig=jnp.where(ok, jnp.mean(gain), nan),
         bias_scale=jnp.where(ok, 0.5 * jnp.mean(relative_variance), nan),
         n_eff=n_eff,
     )

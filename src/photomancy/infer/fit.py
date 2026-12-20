@@ -1557,14 +1557,28 @@ class Fit(eqx.Module):
     # ----- the model at a draw ---------------------------------------------------
 
     def _assign_leaf_laws(self, x, model):
-        for path in self.leaf_laws:
-            value = x[path]
+        # Fit already checked that the laws do not overlap and mapped names to indices.
+        # Select all leaves together without a pairwise overlap check per draw.
+        paths = []
+        values = []
+        for key, path in self._canonical:
+            if not isinstance(self.free[key], AbstractDistribution):
+                continue
+            value = x[key]
             leaf = resolve(model, path)
-            expected = leaf.shape
-            if value.shape != expected:
-                raise ValueError(f"{path} has shape {value.shape}, expected {expected}")
-            model = assign(model, path, value.astype(leaf.dtype))
-        return model
+            if value.shape != leaf.shape:
+                raise ValueError(
+                    f"{key} has shape {value.shape}, expected {leaf.shape}"
+                )
+            paths.append(path)
+            values.append(value.astype(leaf.dtype))
+        if not paths:
+            return model
+        return eqx.tree_at(
+            lambda tree: tuple(resolve(tree, path) for path in paths),
+            model,
+            tuple(values),
+        )
 
     def _walk(self, x, scored=None):
         """Walk the block chain once: return the model of ``x`` and its log prior.
@@ -1601,7 +1615,7 @@ class Fit(eqx.Module):
         Returns:
             The base model with every free entry written.
         """
-        return self._walk(x)[0]
+        return self._walk(x, scored=())[0]
 
     def entries_at(self, model: eqx.Module) -> dict:
         """Return the entries of one draw that ``model`` holds; inverts ``model_at``.

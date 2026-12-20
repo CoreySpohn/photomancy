@@ -166,7 +166,9 @@ def test_fisher_root_names_its_curvatures(poisson_image):
 
 @pytest.mark.float64_only(reason="float64 image log-density reduction")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
-def test_poisson_value_is_the_summed_pmf_of_the_expected_counts(poisson_image):
+def test_poisson_value_is_the_summed_pmf_of_the_expected_counts(
+    poisson_image, monkeypatch
+):
     """A photon-counting detector scores the Poisson pmf of ``predict`` per pixel.
 
     Truth source: ``scipy.stats.poisson.logpmf`` at the expected counts, summed over the
@@ -183,6 +185,19 @@ def test_poisson_value_is_the_summed_pmf_of_the_expected_counts(poisson_image):
     observed = np.where(mask, counts, np.nan)
     term = ImageTerm(observed, mask, exposure=exposure, **_PATHS)
     want = stats.poisson.logpmf(counts[mask], mean[mask]).sum()
+    renders = []
+    split = ImageTerm.split
+
+    def counted(term, model):
+        renders.append(1)
+        return split(term, model)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ImageTerm, "split", counted)
+        prediction, score = term.predict_and_value(model)
+    assert len(renders) == 1
+    np.testing.assert_array_equal(prediction, term.predict(model))
+    np.testing.assert_allclose(score, want, rtol=1e-12)
     value, grad = eqx.filter_jit(eqx.filter_value_and_grad(lambda m, t: t(m)))(
         model, term
     )
@@ -2057,7 +2072,7 @@ def test_disk_node_flux_density_matches_an_equal_flux_point_source(step_arcsec):
         M0_rad=jnp.empty(0),
         epoch=EPOCH,
     )
-    rule = Quadrature.build(BANDS, order=3)
+    rule = Quadrature.build((*BANDS, Band(600.0, 650.0)), order=3)
     sampling = SpectralSampling(
         rule, Resolution.build((rule,), *scene.spectral_tables())
     )

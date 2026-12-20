@@ -1152,18 +1152,57 @@ def test_a_disk_cell_is_a_point_source_at_its_signed_position(step_arcsec):
     np.testing.assert_allclose(got, want, rtol=0, atol=ulps(64, np.max(np.abs(want))))
 
 
+def test_padded_source_blocks_preserve_the_image_and_gradient(monkeypatch):
+    """Fails if a padded source adds light or a block loses its flux gradient.
+
+    Compare 11 lit sources in three blocks to one contraction. Allow 64 ulps
+    at the peak for the reordered source sum and its squared-image gradient.
+    """
+    model, _ = fx.build()
+    optics = model.optics[0]
+    nodes = model.samplings[0].quadrature.nodes_nm[0]
+    offsets = jnp.linspace(-0.04, 0.04, 22).reshape(11, 2)
+
+    def loss(weights):
+        rate = image._source_rate(
+            optics,
+            offsets,
+            weights,
+            flux_scale=1.0,
+            nodes_nm=nodes,
+            grid=fx.make_grid((11, 13), (5.4, 6.2)),
+            margin_px=0,
+            registration_arcsec=jnp.zeros(2),
+            opd_nm=model.telescope_epochs[0].surface.opd(),
+            si_coeffs=model.instrument_epochs[0].si_coeffs,
+            si_drift_coeffs=model.instrument_epochs[0].si_drift_coeffs,
+            state=model.states[0],
+        )
+        return jnp.sum(rate.data**2), rate.data
+
+    weights = jnp.ones((11, nodes.size))
+    render = jax.grad(loss, has_aux=True)
+    expected = render(weights)
+    monkeypatch.setattr(image, "_SOURCE_BLOCK", 4)
+    actual = render(weights)
+    for got, want in zip(actual, expected, strict=True):
+        peak = jnp.max(jnp.abs(want))
+        assert peak > 0
+        np.testing.assert_allclose(got, want, rtol=0, atol=ulps(64, peak))
+
+
 def test_a_disk_cell_test_fails_when_the_pixel_area_replaces_the_cell_area(
     monkeypatch,
 ):
     """The mutant scales the cells by the detector pixel solid angle per cell area."""
-    original = image.disk_node_flux_density
+    original = image._disk_cells
 
-    def pixel_area(scene, sampling, grid, time_d):
-        cells = original(scene, sampling, grid, time_d)
+    def pixel_area(scene, nodes, grid, time_d, sources):
+        cells = original(scene, nodes, grid, time_d, sources)
         pixel = float(arcsec_to_rad(PIXEL_ARCSEC)) ** 2
         return cells * pixel / grid.cell_area("sr")
 
-    monkeypatch.setattr(image, "disk_node_flux_density", pixel_area)
+    monkeypatch.setattr(image, "_disk_cells", pixel_area)
     with pytest.raises(AssertionError):
         test_a_disk_cell_is_a_point_source_at_its_signed_position(0.12)
 
@@ -1227,7 +1266,9 @@ def test_a_field_point_source_is_rendered_at_its_offset():
     np.testing.assert_allclose(got, want, rtol=0, atol=atol)
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(
-            type(scene), "field_offsets", lambda self, t, o: jnp.zeros_like(offsets)
+            type(scene),
+            "field_offsets",
+            lambda self, t, o, *, ephemeris=None: jnp.zeros_like(offsets),
         )
         zeroed = np.asarray(fx.forwards(model, measured)[0](model))[0, 0]
     assert np.max(np.abs(zeroed - want)) > 1e-3 * np.max(np.abs(want))

@@ -897,44 +897,14 @@ def _carried_gradient_map(solver):
     return None
 
 
-def _line_search_stalled(state):
-    """Whether the last zoom line search ended without meeting its conditions.
-
-    Reads the public ``info`` (``optax.ZoomLinesearchInfo``) of the
-    ``optax.ScaleByZoomLinesearchState`` inside ``optax.lbfgs``: a positive decrease
-    or curvature error must exceed objective roundoff to count. The curvature error
-    is the slope excess per unit of the dimensionless line-search parameter; compare
-    that unit-step scale to objective roundoff independently of the final learning
-    rate, which may come from a different trial. The errors describe the last trial,
-    not necessarily the step the search applied (after a failure optax may apply an
-    earlier trial that met the decrease condition), so they say only that the search
-    stalled; whether the applied step went uphill is read from the value at it
-    (:func:`_step_rose`). This assumes the zoom search's default tolerance of zero
-    (``optax.scale_by_zoom_linesearch(tol=0.0)``), which the state does not record.
-    A solver without a zoom line search never stalls.
-
-    Args:
-        state: The optax state of a solver stage after a step.
-
-    Returns:
-        True when the search failed either condition.
-    """
-    part = _zoom_state(state)
-    if part is None:
-        return False
-    info = part.info
-    decrease = float(info.decrease_error)
-    curvature = float(info.curvature_error)
-    if int(info.num_linesearch_steps) == 0 or (decrease == curvature == 0.0):
-        return False
-    floor = float(roundoff(jnp.abs(part.value)))
-    return not (np.isfinite(decrease) and np.isfinite(curvature)) or (
-        max(decrease, curvature) > floor
-    )
-
-
 def _zoom_stalled(part):
-    """Traceable stall check when a zoom search encountered a range error."""
+    """Whether the last zoom trial missed a Wolfe condition above roundoff.
+
+    Compare the slope excess at unit step to objective roundoff independently
+    of the applied learning rate. The search may apply an earlier trial, so
+    only the value at that point tells us whether the step rose. This assumes
+    the default zoom tolerance of zero, which the state does not record.
+    """
     info = part.info
     decrease, curvature = info.decrease_error, info.curvature_error
     return (info.num_linesearch_steps > 0) & (
@@ -1766,6 +1736,8 @@ def _run_stages(
                 value_fn=value_fn,
                 **extra,
             )
+            zoom = _zoom_state(state)
+            zoom_stall = jnp.asarray(False) if zoom is None else _zoom_stalled(zoom)
             record = {"loss": loss}
             if validity:
 
@@ -1785,10 +1757,8 @@ def _run_stages(
                     refused |= outside[...]
                     boundary |= (refused & ~OUT_OF_LINEAR_RANGE) != 0
                 update = jax.tree.map(lambda d: jnp.where(boundary, 0, d), update)
-                zoom = _zoom_state(state)
-                if zoom is not None:
-                    stalled = _zoom_stalled(zoom)
-                else:
+                stalled = zoom_stall
+                if zoom is None:
                     # Other searches can signal a stall with a zero update.
                     stalled = jnp.all(
                         jnp.stack([jnp.all(d == 0) for d in jax.tree.leaves(update)])
@@ -1833,7 +1803,8 @@ def _run_stages(
             if keep_previous:
                 # The search judged a step the stage may have scaled or halved.
                 rose = jnp.asarray(False) if validity else _step_rose(state, loss)
-                moved = (moved, rose, tuple(fit[g] for g in free))
+                flags = jnp.stack((zoom_stall, rose))
+                moved = (moved, flags, tuple(fit[g] for g in free))
             return (
                 tuple(new_arrays),
                 state,
@@ -2031,7 +2002,7 @@ def _run_stages(
                 if validity:
                     moved, boundary = moved
                 if solver_state is not None and stopping is not None:
-                    moved, rose, previous = moved
+                    moved, flags, previous = moved
                 n_run = j + 1
                 if pre is not None:
                     callback(
@@ -2057,8 +2028,8 @@ def _run_stages(
                 # can be followed by steps that make progress).
                 stalled = False
                 if stopping is not None and solver_state is not None:
-                    stalled = _line_search_stalled(solver_state)
-                    if bool(rose):
+                    stalled, rose = np.asarray(flags).tolist()
+                    if rose:
                         # The step the search applied went uphill (a failed search,
                         # or an accepted step under the approximate decrease
                         # condition): the stage returns the point before it and ends,

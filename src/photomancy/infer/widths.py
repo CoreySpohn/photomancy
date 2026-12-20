@@ -62,6 +62,7 @@ from hwoutils.memory import DEFAULT_MAX_BYTES, MemoryLimit
 from hwoutils.precision import require_float64
 from jax.flatten_util import ravel_pytree
 
+from photomancy.infer._cg import _cg as _conjugate_gradient
 from photomancy.infer._precision import _as_wide
 from photomancy.infer._scale import _diagonal, _scale_of
 from photomancy.infer.fit import (
@@ -260,7 +261,7 @@ def _scaling(info):
     return jnp.where(scale > 0.0, scale, 1.0)
 
 
-def _correlation_inverse(info):
+def _dense_diagnostics(info, grad):
     """Invert a symmetric matrix in correlation form and classify it.
 
     Scaling by the square roots of the absolute diagonal, ``C = D^-1 A D^-1``, takes a
@@ -271,23 +272,25 @@ def _correlation_inverse(info):
     and the eigenvalues of ``C`` do not depend on the units of the coordinates.
 
     Returns:
-        ``(cov, corr, positive_definite, min_eigenvalue)``: the inverse, its
-        correlation matrix, whether the smallest eigenvalue of ``C`` is above 1e-8, and
-        that eigenvalue.
+        The inverse, its correlation matrix, whether the smallest eigenvalue
+        of ``C`` exceeds the floor, that eigenvalue and the stationarity diagnostics.
     """
     scale = _scaling(info)
-    scaled = info / jnp.outer(scale, scale)
+    outer = jnp.outer(scale, scale)
+    scaled = info / outer
+    values, vectors = jnp.linalg.eigh(scaled)
     inverse = jnp.linalg.inv(scaled)
-    cov = inverse / jnp.outer(scale, scale)
+    cov = inverse / outer
     cov = 0.5 * (cov + cov.T)
     root = jnp.sqrt(jnp.abs(jnp.diag(inverse)))
     root = jnp.where(root > 0.0, root, 1.0)
     corr = inverse / jnp.outer(root, root)
-    smallest = jnp.linalg.eigvalsh(scaled)[0]
-    return cov, 0.5 * (corr + corr.T), smallest > _EIGENVALUE_FLOOR, smallest
+    smallest = values[0]
+    norms = _stationarity(grad / scale, values, vectors)
+    return cov, 0.5 * (corr + corr.T), smallest > _EIGENVALUE_FLOOR, smallest, norms
 
 
-def _stationarity(info, grad):
+def _stationarity(scaled, values, vectors):
     """Scaled gradient, Newton decrement and the gradient along the flat directions.
 
     With ``C = D^-1 A D^-1`` and ``g_s = D^-1 g``, the decrement is
@@ -299,9 +302,6 @@ def _stationarity(info, grad):
     Returns:
         ``(norm of g_s, decrement, norm of the flat projection)``.
     """
-    scale = _scaling(info)
-    values, vectors = jnp.linalg.eigh(info / jnp.outer(scale, scale))
-    scaled = grad / scale
     along = vectors.T @ scaled
     above = values > _EIGENVALUE_FLOOR
     safe = jnp.where(above, values, 1.0)
@@ -378,46 +378,20 @@ def _dense(fit, x, u, prior_on, curvature, batch_size):
     return 0.5 * (info + info.T)
 
 
-def _cg_loop(product, scale, b, rtol, max_iterations):
+def _scaled_solve(product, scale, b, rtol, max_iterations):
     """Conjugate gradients on ``S A S w = S b`` from zero; return ``S w`` and a record.
 
     The loop ends when the residual of the scaled system is at most ``rtol`` of its
     right-hand side, at ``max_iterations``, or on a direction of non-positive
     curvature (``p' S A S p <= 0``), which a maximum does not have.
     """
-    rhs = scale * b
-    target = rtol * jnp.linalg.norm(rhs)
 
     def matvec(p):
         return scale * product(scale * p)
 
-    def pending(carry):
-        _, _, _, rr, k, negative = carry
-        return (jnp.sqrt(rr) > target) & (k < max_iterations) & ~negative
-
-    def iterate(carry):
-        w, r, p, rr, k, _ = carry
-        ap = matvec(p)
-        curvature = p @ ap
-        negative = ~(curvature > 0.0)
-        alpha = jnp.where(negative, 0.0, rr / jnp.where(negative, 1.0, curvature))
-        w = w + alpha * p
-        r = r - alpha * ap
-        rr_next = r @ r
-        p = r + (rr_next / jnp.where(rr > 0.0, rr, 1.0)) * p
-        return w, r, p, rr_next, k + 1, negative
-
-    start = (
-        jnp.zeros_like(rhs),
-        rhs,
-        rhs,
-        rhs @ rhs,
-        jnp.asarray(0),
-        jnp.asarray(False),
+    w, k, relative, _, negative = _conjugate_gradient(
+        matvec, scale * b, rtol, max_iterations, count_dtype=jnp.asarray(0).dtype
     )
-    w, _, _, rr, k, negative = jax.lax.while_loop(pending, iterate, start)
-    norm = jnp.linalg.norm(rhs)
-    relative = jnp.sqrt(rr) / jnp.where(norm > 0.0, norm, 1.0)
     return scale * w, k, relative, negative
 
 
@@ -457,7 +431,7 @@ def _cg(
     else:
         scale = jnp.ones_like(flat)
     z, k, relative, negative_curvature = _mapped(
-        lambda b: _cg_loop(product, scale, b, rtol, max_iterations), rhs, batch
+        lambda b: _scaled_solve(product, scale, b, rtol, max_iterations), rhs, batch
     )
     return z, k, relative, negative_curvature, scale
 
@@ -691,8 +665,8 @@ def _solve(problem, method, rtol, max_iterations, batch_size, extra_rhs=True):
     if method == "dense":
         info = _dense(p.fit, p.x, p.u, p.prior_on, p.curvature, batch_size)
         finite = bool(jnp.all(jnp.isfinite(info)) & jnp.all(jnp.isfinite(grad)))
-        cov_full, _, positive, min_eig = _correlation_inverse(info)
-        _, decrement, _ = _stationarity(info, grad)
+        cov_full, _, positive, min_eig, norms = _dense_diagnostics(info, grad)
+        _, decrement, _ = norms
         return _Solution(
             cov=cov_full[ix][:, ix],
             step=cov_full @ grad,

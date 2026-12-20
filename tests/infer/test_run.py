@@ -1027,17 +1027,23 @@ def test_a_stalled_default_stage_restarts_once_with_a_new_scale(monkeypatch):
     """
     fit, start, _ = _badly_scaled_fit()
     key = jax.random.key(0)
-    real = staged._line_search_stalled
+    real = staged._zoom_stalled
     real_scale, real_stage = staged._map_scale, staged.default_stage
 
     def stall_on(reads):
         calls = []
 
-        def stalled(state):
+        def force_stall():
             calls.append(1)
-            return len(calls) in reads or real(state)
+            return len(calls) in reads
 
-        monkeypatch.setattr(staged, "_line_search_stalled", stalled)
+        def stalled(zoom):
+            forced = jax.experimental.io_callback(
+                force_stall, jax.ShapeDtypeStruct((), bool), ordered=True
+            )
+            return forced | real(zoom)
+
+        monkeypatch.setattr(staged, "_zoom_stalled", stalled)
 
     scales, stage_scales = [], []
 
