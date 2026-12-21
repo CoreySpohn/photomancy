@@ -1732,7 +1732,7 @@ def test_named_and_numeric_free_paths_constrain_the_same_model():
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 @pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_numeric_free_path_preserves_released_digest_layout_and_draw():
-    """Exact reference values for the numeric-path fixture.
+    """Preserve the numeric-path fixture and its seeded log-uniform draw.
 
     The digest was re-recorded for the v4 scene structure: the scene and the
     sky frame gained optional slots that are None here, which changes the
@@ -1748,7 +1748,8 @@ def test_numeric_free_path_preserves_released_digest_layout_and_draw():
     assert fit.flat_layout() == (((path, None),), (1,))
     draw = fit.sample_prior(jax.random.key(0))
     assert draw.keys() == {path}
-    np.testing.assert_array_equal(draw[path], [0.6959669742207993])
+    # The log/exp transform differs by one float64 ULP on JAX 0.12.2 (CPU).
+    np.testing.assert_array_max_ulp(draw[path], [0.6959669742207993], maxulp=1)
     pair = {**fit.free, "planets[0].physical_model.Ag": Uniform(0.0, 1.0)}
     reversed_pair = dict(reversed(pair.items()))
     assert Fit(fit.model, pair).digest() == Fit(fit.model, reversed_pair).digest()
