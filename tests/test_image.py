@@ -851,12 +851,15 @@ def test_a_mask_on_unsupported_pixels_is_refused_at_fit_setup():
         Fit(model, law, (full,))
     # Held in a SheetSum the term is refused exactly as it is bare, and the sum reports
     # the footprint the term does.
-    held = SheetSum((full,), orbit_path="orbits")
+    held = SheetSum((full,), orbit_path="scenes[0].dynamics.orbits")
+    record = held.requirements(model)
     with pytest.raises(ValueError, match=rf"scores {n_bad} pixel"):
-        held.check(model)
+        record.check()
     with pytest.raises(ValueError, match=rf"scores {n_bad} pixel"):
         Fit(model, law, (held,))
-    assert held.footprint_paths == full.footprint_paths != ()
+    original, reflected = record.children
+    assert original.footprint == reflected.footprint == full.resolved_footprint(model)
+    assert original.footprint
 
     scored = ImageTerm(observed, supported, exposure=exposure, **_PATHS)
     scored.check(model)

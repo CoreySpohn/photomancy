@@ -9,7 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import toy_coronagraph as toy
-from hwoutils.leaves import canonical
+from hwoutils.leaves import as_float_leaf, canonical
 from hwoutils.memory import MemoryLimit
 from hwoutils.precision import PrecisionError
 from hwoutils.testing import assert_precision_closed, precision_pair, ulps
@@ -858,7 +858,7 @@ class _RenderedTrial(AbstractForward):
 
     base: jax.Array
     template: jax.Array
-    pa_deg: float
+    pa_deg: jax.Array = eqx.field(converter=as_float_leaf)
 
     def __call__(self, model):
         prediction = self.base + model.amplitude * self.template
@@ -1768,8 +1768,8 @@ def test_the_detection_results_copy_the_fit_assumptions():
     """Fails if ``detect``, ``measure`` or a ``SheetSum`` loses the fit's assumptions.
 
     Truth source: the names the terms declare; ``Fit.assumptions`` is their sorted
-    union (a name two terms share appears once), and a ``SheetSum`` reports the
-    union of the terms it holds. Tolerance basis: exact (tuples of strings). A
+    union (a name two terms share appears once), including both branches of a
+    ``SheetSum``. Tolerance basis: exact (tuples of strings). A
     cheap Gaussian forward term stands in for an image term, since the record is
     generic over term types.
     """
@@ -1787,7 +1787,6 @@ def test_the_detection_results_copy_the_fit_assumptions():
     assert measure(fit, start, n_newton=1).assumptions == fit.assumptions
     assert Fit(_sky(0.0, 0.0), free, (ForwardTerm(_Line(), data),)).assumptions == ()
     sheets = SheetSum(terms, orbit_path="orbits")
-    assert sheets.assumptions == ("flat_field", "no_drift")
 
     class _Stack(eqx.Module):
         quat: jax.Array
@@ -1797,7 +1796,14 @@ def test_the_detection_results_copy_the_fit_assumptions():
 
     sky = _sky(0.0, 0.0)
     held = _SkyWithOrbit(sky.amplitude, sky.pa_deg, _Stack(jnp.zeros((1, 4))))
-    assert Fit(held, free, (sheets,)).assumptions == sheets.assumptions
+    record = sheets.requirements(held)
+    assert [node.assumptions for node in record.children] == [
+        ("no_drift", "flat_field"),
+        ("no_drift",),
+        ("no_drift", "flat_field"),
+        ("no_drift",),
+    ]
+    assert Fit(held, free, (sheets,)).assumptions == ("flat_field", "no_drift")
 
 
 @pytest.mark.float64_only(reason="curvature requires float64")
