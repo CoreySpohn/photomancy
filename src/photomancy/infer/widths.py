@@ -60,6 +60,7 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.memory import DEFAULT_MAX_BYTES, MemoryLimit
 from hwoutils.precision import require_float64
+from hwoutils.quadratic import Quadratic
 from jax.flatten_util import ravel_pytree
 
 from photomancy.infer._cg import _cg as _conjugate_gradient
@@ -255,12 +256,6 @@ class Widths(eqx.Module):
         return jnp.sqrt(jnp.diag(self.cov))
 
 
-def _scaling(info):
-    """``D = sqrt(|diag A|)`` with a zero entry replaced by one."""
-    scale = jnp.sqrt(jnp.abs(jnp.diag(info)))
-    return jnp.where(scale > 0.0, scale, 1.0)
-
-
 def _dense_diagnostics(info, grad):
     """Invert a symmetric matrix in correlation form and classify it.
 
@@ -275,18 +270,17 @@ def _dense_diagnostics(info, grad):
         The inverse, its correlation matrix, whether the smallest eigenvalue
         of ``C`` exceeds the floor, that eigenvalue and the stationarity diagnostics.
     """
-    scale = _scaling(info)
+    model, scale = Quadratic.from_information(info, -grad).equilibrate()
     outer = jnp.outer(scale, scale)
-    scaled = info / outer
-    values, vectors = jnp.linalg.eigh(scaled)
-    inverse = jnp.linalg.inv(scaled)
+    values, vectors = jnp.linalg.eigh(model.H)
+    inverse = model.covariance()
     cov = inverse / outer
     cov = 0.5 * (cov + cov.T)
     root = jnp.sqrt(jnp.abs(jnp.diag(inverse)))
     root = jnp.where(root > 0.0, root, 1.0)
     corr = inverse / jnp.outer(root, root)
     smallest = values[0]
-    norms = _stationarity(grad / scale, values, vectors)
+    norms = _stationarity(-model.g, values, vectors)
     return cov, 0.5 * (corr + corr.T), smallest > _EIGENVALUE_FLOOR, smallest, norms
 
 

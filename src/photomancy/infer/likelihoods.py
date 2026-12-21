@@ -39,10 +39,11 @@ from collections.abc import Callable
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import jax.scipy as jsp
 import numpy as np
 from hwoutils.leaves import as_bulk_leaf, as_float_leaf, as_leaf, is_traced
-from hwoutils.precision import float_dtype, like, require_float64
+from hwoutils.lowrank import solve_modes
+from hwoutils.precision import float_dtype, host_build, like, require_float64
+from hwoutils.quadratic import Quadratic
 
 from photomancy.infer._curvature import check_curvature
 from photomancy.infer._precision import _as_wide
@@ -130,12 +131,22 @@ def _noise_factors(sigma, mask, basis, log_const):
     norm = xp.sum(xp.asarray(mask), dtype=dtype) * log_const - xp.sum(xp.log(scale))
     factors = ()
     if basis is not None:
-        # Factor concrete matrices on the host, even with x64 disabled.
-        linalg = jnp if traced else np
-        w = linalg.asarray(basis, dtype) / linalg.asarray(sigma, dtype).ravel()[:, None]
-        chol = linalg.linalg.cholesky(linalg.eye(w.shape[1], dtype=dtype) + w.T @ w)
-        norm = norm - linalg.log(linalg.diag(chol)).sum()
-        factors = (w, chol)
+        # The public low-rank constructor accepts concrete noise only.
+        def build_modes(basis, sigma):
+            dtype = float_dtype()
+            w = jnp.asarray(basis, dtype) / jnp.asarray(sigma, dtype).ravel()[:, None]
+            model = Quadratic.from_whitened(
+                w, prior_root=jnp.eye(w.shape[1], dtype=dtype)
+            )
+            # Positive diagonal keeps the public lower Cholesky convention.
+            lower = model.R.T * jnp.sign(jnp.diag(model.R))
+            return w, lower, model.logdet() / 2
+
+        w, chol, penalty = host_build(build_modes, basis, sigma)
+        norm = norm - (penalty if working == np.float64 else np.asarray(penalty))
+        factors = (
+            (np.asarray(w), np.asarray(chol)) if working != np.float64 else (w, chol)
+        )
     return tuple(as_float_leaf(f) for f in (*factors, norm))
 
 
@@ -538,7 +549,7 @@ class LowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
         return (jnp.where(self.mask, image, 0) / self._like(self.sigma)).ravel()
 
     def _coefficients(self, z):
-        return jsp.linalg.cho_solve((self.cholesky, True), self.whitened.T @ z)
+        return solve_modes(self.cholesky, self.whitened.T @ z)
 
     def solve(self, image):
         """Apply the masked inverse covariance; return an image shaped like data.
@@ -611,7 +622,7 @@ class LowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
     def _score(z, whitened, chol, log_norm):
         if not whitened.shape[1]:
             return log_norm - jnp.sum(0.5 * z**2)
-        a = jsp.linalg.cho_solve((chol, True), whitened.T @ z)
+        a = solve_modes(chol, whitened.T @ z)
         # Avoid subtracting two large quadratic forms for strongly aligned images.
         return log_norm - 0.5 * (jnp.sum((z - whitened @ a) ** 2) + jnp.sum(a**2))
 

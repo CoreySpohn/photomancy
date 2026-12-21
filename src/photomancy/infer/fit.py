@@ -68,6 +68,7 @@ from hwoutils.leaves import (
 from hwoutils.memory import DEFAULT_MAX_BYTES, MemoryLimit, largest_batch
 from hwoutils.model_paths import assign, canonical_path, paths_overlap, resolve
 from hwoutils.precision import PrecisionError, require_float64
+from hwoutils.quadratic import Quadratic
 from jax.flatten_util import ravel_pytree
 from jax.scipy.special import log_ndtr, logsumexp
 from priorities import AbstractDistribution, from_real, to_real
@@ -816,12 +817,12 @@ def _gauss_newton(root, flat, n_root, forward, batch_size):
         else:
             _, push = jax.linearize(root, flat)
             columns = _mapped(push, basis, batch_size)
-        return columns @ columns.T
+        return Quadratic.from_whitened(columns.T).H
     _, pullback = jax.vjp(root, flat)
     rows = _mapped(
         lambda c: pullback(c)[0], jnp.eye(n_root, dtype=flat.dtype), batch_size
     )
-    return rows.T @ rows
+    return Quadratic.from_whitened(rows).H
 
 
 @eqx.filter_jit
