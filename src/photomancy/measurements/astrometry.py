@@ -641,6 +641,17 @@ class FieldAstrometryTerm(AbstractTerm):
                 f"{type(self.observer).__name__}"
             )
 
+    def observers(self, model):
+        """This record has its own vantage.
+
+        Args:
+            model: Input model of this evaluation.
+
+        Returns:
+            The observer trajectories used by this node.
+        """
+        return (self.observer,)
+
     def check(self, model) -> None:
         """Require valid rows that name real slots inside the observer's span.
 

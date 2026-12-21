@@ -34,7 +34,7 @@ from photomancy.detection import (
     profile_amplitude,
 )
 from photomancy.image import ImageTerm
-from photomancy.infer import ForwardTerm, stationary_point, widths
+from photomancy.infer import AbstractForward, ForwardTerm, stationary_point, widths
 from photomancy.infer.fit import AbstractTerm, Fit
 from photomancy.infer.likelihoods import (
     gaussian_loglike,
@@ -853,7 +853,7 @@ def constant_image_problem():
     return _image_problem("constant")
 
 
-class _RenderedTrial(eqx.Module):
+class _RenderedTrial(AbstractForward):
     """The background and unit planet image rendered at one position angle."""
 
     base: jax.Array
@@ -1326,7 +1326,7 @@ def test_regular_is_false_at_a_saddle_and_true_at_a_maximum():
     assert bool(regular) and float(min_eig) == pytest.approx(1.0, rel=1e-12)
 
 
-class _Identity(eqx.Module):
+class _Identity(AbstractForward):
     def __call__(self, model):
         return model.p
 
@@ -1647,7 +1647,7 @@ def test_measure_needs_signed_support_for_a_faint_source_and_sizes_itself():
     assert _FORWARD_CALLS == []  # refused before any evaluation of the model
 
 
-class _Square(eqx.Module):
+class _Square(AbstractForward):
     """``model -> (a + 0.4 a**2, a * pa_deg / 360)``, nonlinear in ``a``."""
 
     def __call__(self, model):
@@ -1659,7 +1659,7 @@ class _Square(eqx.Module):
         )
 
 
-class _Root(eqx.Module):
+class _Root(AbstractForward):
     """``model -> (a sqrt(1 + a), 0)``: not finite below ``a = -1``."""
 
     def __call__(self, model):
@@ -1738,7 +1738,7 @@ def test_render_once_detect_holds_only_for_a_prediction_linear_in_the_amplitude(
 _FORWARD_CALLS = []  # one entry per trace or call of ``_CountingLine``
 
 
-class _CountingLine(eqx.Module):
+class _CountingLine(AbstractForward):
     """``_Line`` that records each time it is evaluated or traced."""
 
     def __call__(self, model):
@@ -1746,7 +1746,7 @@ class _CountingLine(eqx.Module):
         return jnp.stack([model.amplitude, model.amplitude * model.pa_deg / 360.0])
 
 
-class _Line(eqx.Module):
+class _Line(AbstractForward):
     """``model -> (amplitude, amplitude * pa_deg / 360)``."""
 
     def __call__(self, model):

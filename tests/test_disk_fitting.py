@@ -17,7 +17,7 @@ from orbix.system import IsotropicInclination
 from priorities import Normal
 
 from photomancy.disk import default_disk_prior, radiance_forward
-from photomancy.infer import MAP, Fit, ForwardTerm, Laplace, run
+from photomancy.infer import MAP, AbstractForward, Fit, ForwardTerm, Laplace, run
 from photomancy.infer.diagnostics import weighted_mean
 from photomancy.infer.likelihoods import gaussian_loglike
 
@@ -324,10 +324,13 @@ def test_disk_aliases_have_equal_likelihood_and_equal_or_zero_prior(make_system)
     assert not np.isclose(half_turn, values[0], rtol=1e-12, atol=0)
 
 
-class _Scaled(eqx.Module):
+class _Scaled(AbstractForward):
     """A swapped forward, standing in for a coronagraph stage: 0.7 times the render."""
 
-    base: eqx.Module
+    base: AbstractForward
+
+    def children(self, model):
+        return ((self.base, model),)
 
     def __call__(self, system):
         return 0.7 * self.base(system)

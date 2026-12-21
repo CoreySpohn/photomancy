@@ -10,7 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import as_float_leaf, canonical, is_concrete
-from hwoutils.model_paths import resolve
+from hwoutils.model_paths import canonical_path, resolve
 from hwoutils.precision import require_float64
 from orbix.system import System
 
@@ -347,7 +347,7 @@ class RadialVelocityTerm(AbstractTerm):
     Data ``time_d`` is in days from the system's epoch.
 
     The offset of an instrument is one latent across the whole fit: the term names it
-    in ``marginalizes`` as ``"rv_offset:<system_path>:<instrument>"``, so ``Fit``
+    in ``resolved_marginalizes`` by system and instrument, so ``Fit``
     refuses a second term that integrates the same offset. Rows of an instrument that
     arrive later join the term through :meth:`merged` (``photomancy.infer.update``
     does it); a separate calibration of the same spectrograph takes its own name.
@@ -377,12 +377,17 @@ class RadialVelocityTerm(AbstractTerm):
         if self.jitters is not None and jnp.shape(self.jitters) != (self.data.n_inst,):
             raise ValueError("jitters must have shape (data.n_inst,)")
 
-    @property
-    def marginalizes(self) -> tuple[str, ...]:
-        """One latent per instrument: ``"rv_offset:<system_path>:<instrument>"``."""
-        return tuple(
-            f"rv_offset:{self.system_path}:{name}" for name in self.data.instruments
-        )
+    def resolved_marginalizes(self, model):
+        """Identify each offset by the system owner and instrument name.
+
+        Args:
+            model: Input model of this evaluation.
+
+        Returns:
+            Local latent keys in declaration order.
+        """
+        system = canonical_path(model, self.system_path)
+        return tuple(("rv_offset", system, name) for name in self.data.instruments)
 
     def merged(self, other) -> Self:
         """Return the term scoring the rows of both under one offset per instrument.

@@ -80,7 +80,7 @@ def update(
     ``filter_vmap``. Takes one slice.
 
     With ``index=None`` the new term is first compared with the held ones by the
-    latents they sum over (:attr:`AbstractTerm.marginalizes`). A new term that shares
+    latents they sum over (:attr:`TermRequirements.latents`). A new term that shares
     none is appended. One that shares latents with exactly one held term (a later
     epoch of an instrument already in the fit) is merged into it with
     :meth:`AbstractTerm.merged` and the held term is replaced, because two terms
@@ -119,16 +119,15 @@ def update(
         NotImplementedError: When the term to merge into has no ``merged``.
     """
     if index is None:
-        latents = set(term.marginalizes)
-        hits = [
-            i
-            for i, held in enumerate(posterior.fit.terms)
-            if latents & set(held.marginalizes)
-        ]
+
+        def keys(node):
+            return {key for _, key in node.requirements(posterior.fit.model).latents}
+
+        latents = keys(term)
+        overlaps = [latents & keys(held) for held in posterior.fit.terms]
+        hits = [i for i, shared in enumerate(overlaps) if shared]
         if len(hits) > 1:
-            shared = sorted(
-                latents & {m for i in hits for m in posterior.fit.terms[i].marginalizes}
-            )
+            shared = sorted(set.union(*overlaps), key=repr)
             raise ValueError(
                 f"the new term shares the latents {shared} with terms {hits}; "
                 "update cannot merge it into more than one"

@@ -12,7 +12,7 @@ import jax.numpy as jnp
 from hwoutils.precision import require_float64
 
 from photomancy.infer._precision import _as_wide
-from photomancy.infer.fit import AbstractTerm
+from photomancy.infer.fit import AbstractForward, AbstractTerm
 from photomancy.infer.likelihoods import (
     LowRankGaussianLogLikelihood,
     MaskedLogLikelihood,
@@ -50,18 +50,12 @@ class ForwardTerm(AbstractTerm):
     ``predict(model)`` is ``forward(model)`` and the value is
     ``likelihood(forward(model))``. A forward that holds a build made from model
     values (an exposure built from the scene, say) declares the model paths that
-    build read in its own ``reads``; the term reports them, so ``Fit`` refuses to free
-    a path the forward would not see change. In the same way the term reports the
-    forward's ``footprint_paths`` and ``assumptions`` and calls its ``check(model)``
-    and ``check_block(block, model)``, each only when the forward defines it, so a
-    ``Fit`` tests the endpoints of the leaves that move the field of view of an
-    :class:`photomancy.ImageForward`, and the field sources it cannot see. When the
-    forward resolves them on the model (``resolved_reads``, ``resolved_footprint``,
-    ``describe_read``), the term delegates those as well.
+    build read in its own ``reads``. Fit follows the declared child to collect
+    its constraints, including any model-dependent reads and footprints.
 
     Attributes:
         forward_fields: Forward differentiation uses ``forward``.
-        forward: ``model -> prediction``, an ``eqx.Module`` so that the arrays it
+        forward: ``model -> prediction``, an ``AbstractForward`` so the arrays it
             holds (a grid, a mask, a table) stay leaves of the term and are traced
             instead of compiled in. A closure is refused.
         likelihood: ``prediction -> scalar`` normalized log likelihood, normally a
@@ -72,93 +66,29 @@ class ForwardTerm(AbstractTerm):
     """
 
     forward_fields = ("forward",)
-    forward: eqx.Module
+    forward: AbstractForward
     likelihood: eqx.Module
 
-    @property
-    def reads(self) -> tuple[str, ...]:
-        """Model paths the forward's held build read: its ``reads``, else none."""
-        return tuple(getattr(self.forward, "reads", ()))
-
-    @property
-    def footprint_paths(self) -> tuple[str, ...]:
-        """Model paths that move the field of view: the forward's, else none."""
-        return tuple(getattr(self.forward, "footprint_paths", ()))
-
-    def resolved_footprint(self, model) -> tuple[str, ...]:
-        """The forward's footprint paths resolved on ``model``, else its static ones.
+    def children(self, model):
+        """The prediction is evaluated on the score's model.
 
         Args:
-            model: The model the paths are read on.
+            model: Input model of this evaluation.
 
         Returns:
-            The footprint paths.
+            Pairs of child and input model in evaluation order.
         """
-        resolve = getattr(self.forward, "resolved_footprint", None)
-        return self.footprint_paths if resolve is None else tuple(resolve(model))
-
-    def resolved_reads(self, model) -> tuple[str, ...]:
-        """The forward's reads resolved on ``model``, else its static ones.
-
-        Args:
-            model: The model the paths are read on.
-
-        Returns:
-            The model paths a fit must not write.
-        """
-        resolve = getattr(self.forward, "resolved_reads", None)
-        return self.reads if resolve is None else tuple(resolve(model))
-
-    def describe_read(self, read, model) -> str:
-        """The forward's account of what froze ``read``, else the default.
-
-        Args:
-            read: A path from :meth:`resolved_reads`.
-            model: The model the paths are read on.
-
-        Returns:
-            The sentence appended to the refusal.
-        """
-        describe = getattr(self.forward, "describe_read", None)
-        if describe is None:
-            return super().describe_read(read, model)
-        return describe(read, model)
-
-    @property
-    def assumptions(self) -> tuple[str, ...]:
-        """Names of the assumptions the forward declares, else none."""
-        return tuple(getattr(self.forward, "assumptions", ()))
-
-    def check(self, model) -> None:
-        """Run the forward's ``check`` at a concrete ``model`` when it has one.
-
-        Args:
-            model: The concrete model to test.
-        """
-        check = getattr(self.forward, "check", None)
-        if check is not None:
-            check(model)
-
-    def check_block(self, block, model) -> None:
-        """Run the forward's ``check_block`` when it has one.
-
-        Args:
-            block: A block of the fit.
-            model: The concrete model to test.
-        """
-        check = getattr(self.forward, "check_block", None)
-        if check is not None:
-            check(block, model)
+        return ((self.forward, model),)
 
     def __check_init__(self):
-        """Refuse a forward or likelihood that is not an ``eqx.Module``."""
-        for name in ("forward", "likelihood"):
-            value = getattr(self, name)
-            if not isinstance(value, eqx.Module):
-                raise TypeError(
-                    f"{name} is a {type(value).__name__}; make it an eqx.Module "
-                    "so the arrays it holds stay pytree leaves"
-                )
+        """Keep prediction requirements explicit and likelihood data traceable."""
+        if not isinstance(self.forward, AbstractForward):
+            raise TypeError("forward must subclass AbstractForward (an eqx.Module)")
+        if not isinstance(self.likelihood, eqx.Module):
+            raise TypeError(
+                f"likelihood is a {type(self.likelihood).__name__}; "
+                "make it an eqx.Module so the data remain array leaves"
+            )
 
     def predict(self, model):
         """Return the forward model's output at ``model``.
@@ -217,7 +147,7 @@ class ForwardTerm(AbstractTerm):
         if isinstance(self.likelihood, MaskedLogLikelihood):
             if self.likelihood.kind in ("laplace", "huber"):
                 return False
-        return getattr(self.forward, "twice_differentiable", True) and getattr(
+        return self.forward.twice_differentiable and getattr(
             self.likelihood, "twice_differentiable", True
         )
 

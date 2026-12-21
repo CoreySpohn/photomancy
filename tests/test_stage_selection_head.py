@@ -558,5 +558,7 @@ def test_sheet_sum_inherits_the_observed_refusal_of_its_held_terms():
         observatory=obs,
     )
     wrapped = SheetSum((term,), orbit_path="scenes[0].dynamics.orbits")
-    assert wrapped.observed_unavailable(model) == term.observed_unavailable(model)
-    assert "second derivative" in wrapped.observed_unavailable(model)
+    assert wrapped.requirements(
+        model
+    ).observed_unavailable() == term.observed_unavailable(model)
+    assert "second derivative" in wrapped.requirements(model).observed_unavailable()

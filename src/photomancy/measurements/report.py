@@ -28,7 +28,7 @@ from jax.scipy.stats import norm
 from optixstuff.spectral import Quadrature, Resolution, Transmission
 
 from photomancy.infer._precision import _as_wide
-from photomancy.infer.fit import AbstractProposingTerm, LeafProposal
+from photomancy.infer.fit import AbstractForward, AbstractProposingTerm, LeafProposal
 from photomancy.measurements._observables import (
     _band_contrasts,
     _check_planets,
@@ -306,7 +306,7 @@ class ReportPrediction(eqx.Module):
         )
 
 
-class AbstractReportPredictor(eqx.Module):
+class AbstractReportPredictor(AbstractForward):
     """Predict counts, their variance and the centroid for a row bank."""
 
     @abstractmethod
@@ -549,13 +549,16 @@ class ReportTerm(AbstractProposingTerm):
     leaf_path: str | None = eqx.field(static=True, default=None)
     leaf_exponent: float = eqx.field(static=True, default=2.0)
 
-    @property
-    def reads(self) -> tuple[str, ...]:
-        """Model paths a held build cached: the knot leaves of a precomputed table.
+    def children(self, model):
+        """The predictor reads this model alongside the held report rows.
 
-        Empty for a predictor that holds no build.
+        Args:
+            model: Input model of this evaluation.
+
+        Returns:
+            Pairs of child and input model in evaluation order.
         """
-        return getattr(self.predictor, "reads", ())
+        return ((self.predictor, model),)
 
     def check(self, model) -> None:
         """Require a precomputed predictor's planet to index a planet of the model.

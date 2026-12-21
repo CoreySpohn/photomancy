@@ -20,6 +20,7 @@ from kinematics import (
 from priorities import Uniform
 
 from photomancy.infer import (
+    AbstractForward,
     Fit,
     ForwardTerm,
     Laplace,
@@ -103,7 +104,7 @@ class _Orbit(eqx.Module):
     log_Mp: jnp.ndarray
 
 
-class _Reflex(eqx.Module):
+class _Reflex(AbstractForward):
     """``orbit -> (ra, dec)`` stellar reflex, concatenated."""
 
     times: jax.Array

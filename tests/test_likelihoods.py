@@ -22,7 +22,7 @@ from jax.test_util import check_grads
 from priorities import Normal
 from scipy import integrate, stats
 
-from photomancy.infer import MAP, Fit, run
+from photomancy.infer import MAP, AbstractForward, Fit, run
 from photomancy.infer.likelihoods import (
     LowRankGaussianLogLikelihood,
     MaskedLogLikelihood,
@@ -527,7 +527,7 @@ def test_residual_basis_rejects_invalid_inputs(residuals, rank, mask, message):
         residual_basis(residuals, rank, mask)
 
 
-class _Mu(eqx.Module):
+class _Mu(AbstractForward):
     """Forward ``scene -> scene.mu``."""
 
     def __call__(self, scene):

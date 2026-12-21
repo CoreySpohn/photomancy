@@ -20,6 +20,7 @@ from orbix.equations.orbit import period_a, period_to_sma
 from priorities import Uniform
 
 from photomancy.infer import (
+    AbstractForward,
     Fit,
     ForwardTerm,
     Laplace,
@@ -117,7 +118,7 @@ class _Sys(eqx.Module):
     log_Mp: jnp.ndarray
 
 
-class _Forward(eqx.Module):
+class _Forward(AbstractForward):
     """``system -> (ra, dec, pma)`` concatenated: relative orbit plus the anomaly."""
 
     t_ast: jax.Array

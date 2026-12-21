@@ -518,8 +518,10 @@ def test_rv_offset_is_one_latent_per_instrument_and_merged_terms_score_the_union
 
     first = _rv_row_term([0.0], [0.0], [0], ("a",))
     second = _rv_row_term([100.0], [10.0], [0], ("a",))
-    assert first.marginalizes == ("rv_offset::a",)
-    with pytest.raises(ValueError, match="rv_offset::a"):
+    assert first.resolved_marginalizes(_Ramp(jnp.asarray(0.0))) == (
+        ("rv_offset", "", "a"),
+    )
+    with pytest.raises(ValueError, match=r"rv_offset.*a"):
         Fit(_Ramp(jnp.asarray(0.0)), {}, (first, second))
     merged = first.merged(second)
     together = _rv_row_term([0.0, 100.0], [0.0, 10.0], [0, 0], ("a",))

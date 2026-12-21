@@ -15,7 +15,15 @@ from priorities import Normal, Uniform
 from scipy import integrate
 
 from photomancy.detection import curvature_block, measure
-from photomancy.infer import MAP, AbstractTerm, Fit, ForwardTerm, Laplace, run
+from photomancy.infer import (
+    MAP,
+    AbstractForward,
+    AbstractTerm,
+    Fit,
+    ForwardTerm,
+    Laplace,
+    run,
+)
 from photomancy.infer._scale import SCALE_SPAN, information_scale
 from photomancy.infer.fit import _gauss_newton, observed_hessian
 from photomancy.infer.likelihoods import (
@@ -31,7 +39,7 @@ class _Model(eqx.Module):
     mu: jax.Array
 
 
-class _Linear(eqx.Module):
+class _Linear(AbstractForward):
     """Forward ``model -> A @ mu``."""
 
     matrix: jax.Array
@@ -160,7 +168,7 @@ def test_information_reuses_the_primal_across_a_remainder_batch(kind):
     def root(x):
         return jnp.append(jnp.sin(x), jnp.prod(x))
 
-    class Counted(eqx.Module):
+    class Counted(AbstractForward):
         def __call__(self, model):
             jax.debug.callback(calls.append, model.mu, ordered=True)
             return root(model.mu)
@@ -350,7 +358,7 @@ class _Two(eqx.Module):
     other: jax.Array
 
 
-class _TwoForward(eqx.Module):
+class _TwoForward(AbstractForward):
     """``model -> [flux * s1, faint * s2]``: two independent unit-weight data."""
 
     s1: float = eqx.field(static=True)

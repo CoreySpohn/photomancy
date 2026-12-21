@@ -11,10 +11,12 @@ import equinox as eqx
 import jax.numpy as jnp
 from hwoutils.leaves import as_float_leaf
 
+from photomancy.infer import AbstractForward
+
 __all__ = ["contrast_forward"]
 
 
-class _ContrastForward(eqx.Module):
+class _ContrastForward(AbstractForward):
     """``pm -> reflected-light contrast spectrum`` at a fixed observing geometry.
 
     Attributes:

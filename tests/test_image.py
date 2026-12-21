@@ -47,6 +47,7 @@ from priorities import LogUniform, Normal
 from scipy import stats
 from skyscapes.physical_model import LambertianPhysicalModel
 from skyscapes.scene import FlatStar
+from term_utils import WithScene
 
 from photomancy import DispersedForward, detection
 from photomancy.image import (
@@ -1912,7 +1913,11 @@ def test_a_forward_term_reports_the_forwards_footprint_and_check(poisson_image):
     law = gaussian_loglike(jnp.zeros(shape), jnp.ones(shape))
     term = ForwardTerm(forward, law)
     released = ImageTerm.on_support(model, jnp.zeros(shape), **paths)
-    assert term.footprint_paths == released.footprint_paths != ()
+    assert (
+        term.requirements(model).children[0].footprint
+        == released.requirements(model).footprint
+        != ()
+    )
     nodes = model.samplings[0].quadrature.nodes_nm
     prior = {"samplings[0].quadrature.nodes_nm": Normal(nodes, jnp.ones_like(nodes))}
     for scored in (term, released):
@@ -1938,14 +1943,30 @@ def test_a_forward_term_reports_the_forwards_footprint_and_check(poisson_image):
     for separation, refused in ((0.05, True), (0.02, False)):
         scene = make_scene(contrast=1e-10, separation_arcsec=separation)
         bounded, _ = _built(observatory, scene, held=True)
-        for wrapped in (term, dispersed, held):
+        # Only the transformed scene has the tested separation.
+        other = make_scene(contrast=1e-10, separation_arcsec=0.02 if refused else 0.05)
+        opposite = eqx.tree_at(lambda m: m.scenes[0], bounded, other)
+        for render in (
+            WithScene(dispersed.forward, scene),
+            DispersedForward(WithScene(forward, scene), shape),
+        ):
+            wrapped = ForwardTerm(render, law)
             if refused:
                 with pytest.raises(
                     ValueError, match="outside the coronagraph's source"
                 ):
-                    wrapped.check(bounded)
+                    Fit(opposite, {}, (wrapped,))
             else:
-                wrapped.check(bounded)
+                Fit(opposite, {}, (wrapped,))
+        nested = SheetSum((dispersed,), held.orbit_path)
+        for wrapped in (term, dispersed, held, nested):
+            if refused:
+                with pytest.raises(
+                    ValueError, match="outside the coronagraph's source"
+                ):
+                    Fit(bounded, {}, (wrapped,))
+            else:
+                Fit(bounded, {}, (wrapped,))
 
 
 def test_a_term_holding_an_unverifiable_event_warns_and_is_silent_when_staged():

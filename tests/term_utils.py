@@ -12,7 +12,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 
-from photomancy.infer import run
+from photomancy.infer import AbstractForward, run
 from photomancy.infer.diagnostics import pareto_khat
 from photomancy.measurements import RadialVelocityTerm
 
@@ -53,7 +53,23 @@ class ExposureRecord(eqx.Module):
     scene: Any
 
 
-class ExposureRender(eqx.Module):
+class WithScene(AbstractForward):
+    """Evaluate a render with a replacement scene in the same model layout."""
+
+    render: AbstractForward
+    scene: eqx.Module
+
+    def children(self, model):
+        """Only the replacement scene reaches the render."""
+        return ((self.render, eqx.tree_at(lambda m: m.scenes[0], model, self.scene)),)
+
+    def __call__(self, model):
+        """Predict on the declared branch."""
+        ((render, moved),) = self.children(model)
+        return render(moved)
+
+
+class ExposureRender(AbstractForward):
     """Forward ``model -> render(instrument, exposures[index], scene)``.
 
     The forward of a ``ForwardTerm`` over an :class:`ExposureRecord`; ``render`` is

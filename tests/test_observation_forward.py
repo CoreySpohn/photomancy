@@ -448,6 +448,97 @@ def test_permuting_records_independently_of_exposures_changes_nothing(families):
         np.testing.assert_allclose(b, a, rtol=0, atol=atol)
 
 
+@vv.case("scene-fits", "code-verification", basis="floating-point")
+@pytest.mark.medium(reason="two layouts of the two-device image and its JVP")
+def test_named_visits_preserve_images_and_mode_derivatives():
+    """Fails if a row, device, scene or mode is selected by its old position.
+
+    One target and one reference, distinct detector registrations, and the
+    same two mode names on each instrument. The first device alone reverses
+    its coefficient storage. A pure permutation changes no arithmetic beyond
+    fusion under JIT, allowing 16 ulps at the peak of each output.
+    """
+    base, data = fx.build()
+    (first,) = base.observatory.instruments
+    second = dataclasses.replace(
+        first, name="other", detector=fx.toy_detector(jnp.array([5.0, -8.0]))
+    )
+    observatory = dataclasses.replace(base.observatory, instruments=(first, second))
+    event = dataclasses.replace(base.exposures[1], instrument=second.name)
+    other = make_sampling(observatory, event, base.scenes[1])
+    rows = (0, 1)
+    model = _with(
+        base,
+        observatory=observatory,
+        exposures=(base.exposures[0], event),
+        samplings=(base.samplings[0], other),
+        states=(
+            base.states[0],
+            dataclasses.replace(base.states[1], instrument="other"),
+        ),
+        instrument_epochs=(
+            base.instrument_epochs[0],
+            dataclasses.replace(base.instrument_epochs[1], instrument="other"),
+        ),
+        optics=(*base.optics, ToyOptics(name="other")),
+        table=ObservationTable(
+            scene=rows,
+            epoch=rows,
+            sampling=rows,
+            state=rows,
+            calibration_state=rows,
+            si_epoch=rows,
+        ),
+        scene_ids=("target", "reference"),
+        visit_ids=("early", "late"),
+        modes=tuple(
+            (d, m, i) for d in (NAME, "other") for i, m in enumerate(("x", "y"))
+        ),
+    )
+    measured = (data[0], dataclasses.replace(data[1], exposure=event))
+    forward = ObservationForward.from_exposure_data(model, rows, measured)
+    moved = model.remap(
+        devices=("other", NAME),
+        scenes=("reference", "target"),
+        visits=("late", "early"),
+        modes={NAME: ("y", "x")},
+    )
+    assert forward.rows_for(moved) == (1, 0)
+    assert moved.optics_keys == rows
+    np.testing.assert_array_equal(
+        moved.instrument_epochs[0].si_coeffs, model.instrument_epochs[0].si_coeffs[::-1]
+    )
+
+    @eqx.filter_jit
+    def predict(fwd, owners, direction):
+        def at(coeffs):
+            trial = eqx.tree_at(
+                lambda m: m.instrument_epochs[0].si_coeffs, owners, coeffs
+            )
+            return fwd(trial)
+
+        return jax.jvp(at, (owners.instrument_epochs[0].si_coeffs,), (direction,))
+
+    tangent = jnp.asarray([1.0, -2.0])
+    original = predict(forward, model, tangent)
+    remapped = predict(forward, moved, tangent[::-1])
+    assert np.any(original[1][0]) and not np.any(original[1][1])
+    for want, got in zip(original, remapped, strict=True):
+        np.testing.assert_allclose(
+            got, want, rtol=0, atol=ulps(16, jnp.max(jnp.abs(want)))
+        )
+    for invalid in (
+        dict(devices=(NAME, NAME)),
+        dict(scenes=("target", "absent")),
+        dict(visits=("early",)),
+        dict(modes={NAME: ("x", "x")}),
+    ):
+        with pytest.raises(ValueError, match="permutation"):
+            model.remap(**invalid)
+    with pytest.raises(ValueError, match="optical basis"):
+        forward.check(_with(model, modes=((NAME, "x", 1), (NAME, "y", 0))))
+
+
 def _epoch_zero(self, model, row):
     record = _ORIGINAL_ROW(self, model, row)
     return (record[0], record[1], model.telescope_epochs[0].surface, *record[3:])
@@ -864,7 +955,7 @@ def test_a_free_baseline_surface_beside_epoch_records_is_refused_when_the_fit_is
     with pytest.raises(ValueError, match="telescope baseline is fixed"):
         Fit(model, free, (term,))
     with monkeypatch.context() as patch:
-        patch.setattr(ObservationForward, "resolved_reads", lambda self, model: ())
+        patch.setattr(ObservationForward, "read_reasons", lambda self, model: ())
         Fit(model, free, (term,))
 
 
@@ -898,7 +989,7 @@ def test_a_placement_coordinate_the_optics_do_not_qualify_is_refused_at_fit(
     with pytest.raises(ValueError, match="qualified"):
         Fit(model, free, (term,))
     with monkeypatch.context() as patch:
-        patch.setattr(ObservationForward, "resolved_reads", lambda self, model: ())
+        patch.setattr(ObservationForward, "read_reasons", lambda self, model: ())
         Fit(model, free, (term,))
     Fit(model, {"states[0].placement.shift_m": Normal(jnp.zeros(2), 0.05)}, (term,))
 

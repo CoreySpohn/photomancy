@@ -23,6 +23,7 @@ from optixstuff.grids import Image, Measure, PixelGrid
 from optixstuff.spectral import Band
 
 from photomancy import DispersedTerm
+from photomancy.infer import AbstractForward
 
 pytestmark = pytest.mark.float64_only(reason="photomancy scores in float64")
 
@@ -34,7 +35,7 @@ class _Model(eqx.Module):
     amplitude: jax.Array
 
 
-class _Render(eqx.Module):
+class _Render(AbstractForward):
     """Expected dispersed counts of a scene whose spectrum and shape are fixed."""
 
     renderer: eqx.Module

@@ -218,7 +218,7 @@ import numpy as np
 from priorities import Uniform
 
 from photomancy.detection import measure
-from photomancy.infer import Fit, ForwardTerm
+from photomancy.infer import AbstractForward, Fit, ForwardTerm
 from photomancy.infer.likelihoods import gaussian_loglike
 
 jax.config.update("jax_enable_x64", True)
@@ -228,7 +228,7 @@ class Bump(eqx.Module):
     amplitude: jnp.ndarray
 
 
-class Render(eqx.Module):
+class Render(AbstractForward):
     grid: jnp.ndarray
 
     def __call__(self, model):

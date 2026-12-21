@@ -9,7 +9,15 @@ import optax
 import pytest
 from priorities import Normal
 
-from photomancy.infer import MAP, EarlyStopping, Fit, ForwardTerm, MAPStage, run
+from photomancy.infer import (
+    MAP,
+    AbstractForward,
+    EarlyStopping,
+    Fit,
+    ForwardTerm,
+    MAPStage,
+    run,
+)
 from photomancy.infer.backends.newton import (
     STAT_NAMES,
     NewtonState,
@@ -34,14 +42,14 @@ class _Model(eqx.Module):
     mu: jax.Array
 
 
-class _Linear(eqx.Module):
+class _Linear(AbstractForward):
     matrix: jax.Array
 
     def __call__(self, model):
         return self.matrix @ model.mu
 
 
-class _Exp(eqx.Module):
+class _Exp(AbstractForward):
     """Forward ``model -> exp(A @ mu) - 1``, a mild nonlinearity."""
 
     matrix: jax.Array
@@ -115,7 +123,7 @@ def test_one_step_on_a_linear_gaussian_model_reaches_the_closed_form_map():
     assert info.n_steps < 6
 
 
-class _Oscillating(eqx.Module):
+class _Oscillating(AbstractForward):
     """Forward ``model -> sin(3 A mu) + 0.3 A mu``, far from quadratic."""
 
     matrix: jax.Array
@@ -319,7 +327,7 @@ def test_the_callback_receives_the_solver_statistics_of_every_step():
             )
 
 
-class _CountedLinear(eqx.Module):
+class _CountedLinear(AbstractForward):
     """``matrix @ mu`` that appends one entry per executed render (host callback)."""
 
     matrix: jax.Array

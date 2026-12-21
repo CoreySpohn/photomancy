@@ -16,6 +16,7 @@ import jax
 import jax.numpy as jnp
 import equinox as eqx
 from priorities import Uniform
+from photomancy.infer import AbstractForward
 from photomancy.infer.likelihoods import gaussian_loglike
 from photomancy.infer import MCLMC, NUTS, Fit, NestedSampling, Pathfinder, run
 from photomancy.infer.terms import ForwardTerm
@@ -23,7 +24,7 @@ from photomancy.infer.terms import ForwardTerm
 class Model(eqx.Module):
     x: jax.Array
 
-class Forward(eqx.Module):
+class Forward(AbstractForward):
     def __call__(self, model):
         return model.x
 

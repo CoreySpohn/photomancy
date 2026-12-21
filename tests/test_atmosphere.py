@@ -21,7 +21,7 @@ from photomancy.atmosphere import (
     contrast_forward,
     default_abundance_prior,
 )
-from photomancy.infer import MAP, Fit, ForwardTerm, Laplace, run
+from photomancy.infer import MAP, AbstractForward, Fit, ForwardTerm, Laplace, run
 from photomancy.infer.diagnostics import weighted_mean
 from photomancy.infer.likelihoods import gaussian_loglike
 
@@ -55,7 +55,7 @@ def _atmo(lm0, lm1):
     )
 
 
-class _ToyForward(eqx.Module):
+class _ToyForward(AbstractForward):
     """``pm -> a0 * B0 + a1 * B1`` from the two species abundances."""
 
     def __call__(self, pm):

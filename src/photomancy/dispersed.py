@@ -3,7 +3,7 @@
 A dispersed frame is one detector plane that integrates many wavelengths. Its
 exposure commands one bandpass, so the measured image is ``(1, ny, nx)`` and the
 fine spectral grid belongs to whatever renders the prediction. The term scores
-that frame with the variance the data carries; the render is any ``eqx.Module``
+that frame with the variance the data carries; the render is an ``AbstractForward``
 that maps the model to the expected electron counts of the frame.
 """
 
@@ -14,14 +14,14 @@ import jax.numpy as jnp
 from optixstuff import ELECTRON_COUNT_QUANTITIES, ExposureData
 
 from photomancy.image import _check_data_image
-from photomancy.infer.fit import _DEFAULT_READ_REASON
+from photomancy.infer import AbstractForward
 from photomancy.infer.likelihoods import MaskedLogLikelihood
 from photomancy.infer.terms import ForwardTerm
 
 __all__ = ["DispersedForward", "DispersedTerm"]
 
 
-class DispersedForward(eqx.Module):
+class DispersedForward(AbstractForward):
     """Expected electron counts of one dispersed frame, shape ``(1, ny, nx)``.
 
     ``render(model)`` returns the expected counts, ``(ny, nx)`` or ``(1, ny, nx)``,
@@ -30,97 +30,32 @@ class DispersedForward(eqx.Module):
     descriptions so a ``Fit`` can enforce the render's constraints.
 
     Attributes:
-        render: ``model -> expected electrons``, an ``eqx.Module`` so the arrays
+        render: ``model -> expected electrons``, an ``AbstractForward`` so the arrays
             it holds stay leaves of the term.
         shape: Shape ``(1, ny, nx)`` of the measured frame.
     """
 
-    render: eqx.Module
+    render: AbstractForward
     shape: tuple[int, int, int] = eqx.field(static=True)
 
-    @property
-    def reads(self) -> tuple[str, ...]:
-        """Model paths the render's held build read: its ``reads``, else none."""
-        return tuple(getattr(self.render, "reads", ()))
+    def __check_init__(self):
+        """Require the render to declare its model requirements."""
+        if not isinstance(self.render, AbstractForward):
+            raise TypeError("render must subclass AbstractForward")
 
-    @property
-    def footprint_paths(self) -> tuple[str, ...]:
-        """Model paths that move the render's field of view."""
-        return tuple(getattr(self.render, "footprint_paths", ()))
-
-    @property
-    def assumptions(self) -> tuple[str, ...]:
-        """Names of the assumptions the render declares, else none."""
-        return tuple(getattr(self.render, "assumptions", ()))
-
-    def resolved_reads(self, model) -> tuple[str, ...]:
-        """Return the render's resolved reads, falling back to its static reads.
+    def children(self, model):
+        """The frame reshape leaves the input model unchanged.
 
         Args:
-            model: The model the paths are read on.
+            model: Input model of this evaluation.
 
         Returns:
-            The model paths a fit must not write.
+            Pairs of child and input model in evaluation order.
         """
-        resolve = getattr(self.render, "resolved_reads", None)
-        return self.reads if resolve is None else tuple(resolve(model))
-
-    def resolved_footprint(self, model) -> tuple[str, ...]:
-        """Return the render's resolved footprint, falling back to its static paths.
-
-        Args:
-            model: The model the paths are read on.
-
-        Returns:
-            The footprint paths.
-        """
-        resolve = getattr(self.render, "resolved_footprint", None)
-        return self.footprint_paths if resolve is None else tuple(resolve(model))
-
-    def describe_read(self, read, model) -> str:
-        """Return the render's reason for freezing a read, or the default reason.
-
-        Args:
-            read: A path from :meth:`resolved_reads`.
-            model: The model the paths are read on.
-
-        Returns:
-            The sentence appended to the refusal.
-        """
-        describe = getattr(self.render, "describe_read", None)
-        if describe is None:
-            return _DEFAULT_READ_REASON
-        return describe(read, model)
-
-    def check(self, model) -> None:
-        """Run the render's ``check`` at a concrete ``model`` when it has one.
-
-        A render that images sources (a coronagraphoto render, say) refuses a lit
-        planet outside the coronagraph's source domain.
-
-        Args:
-            model: The concrete model to test.
-        """
-        check = getattr(self.render, "check", None)
-        if check is not None:
-            check(model)
-
-    def check_block(self, block, model) -> None:
-        """Run the render's ``check_block`` when it has one.
-
-        A render that images the field sources (a coronagraphoto render, say)
-        refuses there a block that frees what it cannot see.
-
-        Args:
-            block: A block of the fit.
-            model: The concrete model to test.
-        """
-        check = getattr(self.render, "check_block", None)
-        if check is not None:
-            check(block, model)
+        return ((self.render, model),)
 
     @classmethod
-    def from_exposure_data(cls, data: ExposureData, render: eqx.Module) -> Self:
+    def from_exposure_data(cls, data: ExposureData, render: AbstractForward) -> Self:
         """Build the forward of a measured dispersed frame.
 
         Args:
@@ -181,7 +116,7 @@ class DispersedTerm(ForwardTerm):
     def from_exposure_data(
         cls,
         data: ExposureData,
-        render: eqx.Module,
+        render: AbstractForward,
         *,
         kind: str = "gaussian",
         shape_param: float | None = None,

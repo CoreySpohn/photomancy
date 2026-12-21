@@ -60,7 +60,7 @@ from photomancy.detection import (
 )
 from photomancy.disk import radiance_forward
 from photomancy.image import ImageTerm
-from photomancy.infer import MAP, NUTS, Fit, ForwardTerm, Laplace, run
+from photomancy.infer import MAP, NUTS, AbstractForward, Fit, ForwardTerm, Laplace, run
 
 pytestmark = pytest.mark.float64_only(reason="float64 Fit coordinates")
 
@@ -513,7 +513,7 @@ class _Source(eqx.Module):
     north: jax.Array
 
 
-class _SourceForward(eqx.Module):
+class _SourceForward(AbstractForward):
     def __call__(self, model):
         return jnp.stack([model.a, model.east, model.north])
 
@@ -731,7 +731,7 @@ class _Pair(eqx.Module):
     d: jax.Array
 
 
-class _PairForward(eqx.Module):
+class _PairForward(AbstractForward):
     def __call__(self, model):
         return jnp.stack([model.a, model.d])
 

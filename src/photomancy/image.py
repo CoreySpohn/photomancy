@@ -63,7 +63,7 @@ checks that the static map beyond the field is bright enough. A fit, a
 import dataclasses
 import operator
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Self
 
@@ -109,9 +109,10 @@ from optixstuff.rates import floor_rate
 from optixstuff.spectral import Band
 from skyscapes.scene import Scene
 
+from photomancy.field import FieldSourceBlock
 from photomancy.infer._curvature import check_curvature
 from photomancy.infer._precision import _as_wide
-from photomancy.infer.fit import AbstractTerm, _resolve_or_explain
+from photomancy.infer.fit import AbstractForward, AbstractTerm, _resolve_or_explain
 from photomancy.infer.likelihoods import MaskedLogLikelihood
 from photomancy.infer.terms import ForwardTerm
 
@@ -533,9 +534,8 @@ class _Sources:
             block: A block of the fit.
             model: The concrete model, as for :meth:`check`.
         """
-        check = getattr(block, "check_field_support", None)
-        if check is not None:
-            check(self.scene_path, self.field_source_support, model)
+        if isinstance(block, FieldSourceBlock):
+            block.check_field_support(self.scene_path, self.field_source_support, model)
 
     def _read_products(self, model):
         """``(bound read, product)`` pairs of what the render's held products froze."""
@@ -596,44 +596,47 @@ class _Sources:
         }
         return bind_reads(self.sampling.reads, roots)
 
-    def resolved_reads(self, model) -> tuple[str, ...]:
-        """The reads of what the render uses, resolved on ``model``.
-
-        These are the values a held or path-resolved sampling froze and the calibrated
-        coronagraph reads of the components the scene has (the uniform sky map when
-        the scene has local zodi), in canonical spelling.
+    def read_reasons(self, model) -> Iterator[tuple[str, str]]:
+        """Preserve every product that froze the same model path.
 
         Args:
-            model: The model the paths are read on.
+            model: Input model of this evaluation.
+
+        Yields:
+            Each frozen path and the reason it must stay fixed.
+        """
+        for path, product in self._read_products(model):
+            yield (
+                canonical_path(model, path),
+                (
+                    f"{product} froze it. Pass the sampling by sampling_path and "
+                    "rebuild it in the block that writes the value, or call "
+                    "recalibrated() outside the fit"
+                ),
+            )
+
+    def resolved_reads(self, model) -> tuple[str, ...]:
+        """Canonical paths frozen by the sampling or coronagraph calibration.
+
+        Args:
+            model: Input model of this evaluation.
 
         Returns:
-            The model paths a fit must not write.
+            The paths excluded from the fit.
         """
-        return tuple(
-            dict.fromkeys(
-                canonical_path(model, path) for path, _ in self._read_products(model)
-            )
-        )
+        return tuple(dict.fromkeys(path for path, _ in self.read_reasons(model)))
 
     def describe_read(self, read, model) -> str:
-        """Name the product that froze ``read`` and the remedy, for a refusal.
+        """Name the product that froze the canonical path and the remedy.
 
         Args:
-            read: A canonical path from :meth:`resolved_reads`.
-            model: The model the paths are read on.
+            read: One declared frozen path.
+            model: Input model of this evaluation.
 
         Returns:
-            The sentence ``Fit`` appends to its refusal.
+            The reason this path must stay fixed.
         """
-        products = {
-            canonical_path(model, path): product
-            for path, product in self._read_products(model)
-        }
-        return (
-            f"{products[read]} froze it. Pass the sampling by sampling_path and "
-            "rebuild it in the block that writes the value, or call recalibrated() "
-            "outside the fit"
-        )
+        return dict(self.read_reasons(model))[read]
 
     @property
     def footprint_paths(self) -> tuple[str, ...]:
@@ -1107,6 +1110,11 @@ class ImageModel(eqx.Module):
         instrument_epochs: Science-instrument residual coefficients, one per epoch.
         optics: One :class:`optixstuff.AbstractObservationOptics` per instrument.
         table: The keys, or ``None`` for a model without keyed records.
+        scene_ids: Unique scene names in storage order. Empty for positional scenes.
+        visit_ids: Unique visit names in exposure order. Empty for positional rows.
+        modes: Triples (instrument name, mode name, optical basis index) in the
+            storage order of each instrument's si_coeffs. Omit for positional modes.
+            A mode name is local to a device and can recur on another device.
     """
 
     scenes: tuple[Scene, ...]
@@ -1118,6 +1126,9 @@ class ImageModel(eqx.Module):
     instrument_epochs: tuple[InstrumentEpoch, ...] = ()
     optics: tuple[AbstractObservationOptics, ...] = ()
     table: ObservationTable | None = None
+    scene_ids: tuple[str, ...] = eqx.field(static=True, default=())
+    visit_ids: tuple[str, ...] = eqx.field(static=True, default=())
+    modes: tuple[tuple[str, str, int], ...] = eqx.field(static=True, default=())
 
     def __check_init__(self):
         """Require ``scenes`` to be a tuple, and validate the keyed records."""
@@ -1126,6 +1137,20 @@ class ImageModel(eqx.Module):
                 f"scenes must be a tuple of scenes, got {type(self.scenes).__name__}: "
                 "spell one scene as ImageModel((scene,), observatory)"
             )
+        for axis, names, records in (
+            ("scene", self.scene_ids, self.scenes),
+            ("visit", self.visit_ids, self.exposures),
+        ):
+            if names:
+                _check_ids(axis, names, len(records))
+        devices = {o.name: o.n_si_coeffs for o in self.optics}
+        for device in {d for d, _, _ in self.modes}:
+            if device not in devices:
+                raise ValueError(f"unknown mode device {device!r}")
+            names, slots = self._mode_axis(device)
+            _check_ids("mode", names, devices[device])
+            if sorted(slots) != list(range(devices[device])):
+                raise ValueError(f"{device!r} mode slots must cover the optical basis")
         if self.table is not None:
             _check_observation_model(self)
         elif any(
@@ -1134,6 +1159,76 @@ class ImageModel(eqx.Module):
             raise ValueError(
                 "epoch, state and optics records need an ObservationTable to key them"
             )
+
+    def _mode_axis(self, device):
+        pairs = [(name, slot) for d, name, slot in self.modes if d == device]
+        return tuple(name for name, _ in pairs), tuple(slot for _, slot in pairs)
+
+    def remap(self, *, devices=None, scenes=None, visits=None, modes=None) -> Self:
+        """Reorder named records while preserving the experiment.
+
+        Args:
+            devices: Instrument names in desired optics and observatory order.
+            scenes: Scene IDs in desired storage order.
+            visits: Visit IDs in desired exposure order.
+            modes: Mapping of device name to mode IDs in desired coefficient order.
+
+        Returns:
+            A checked model. Omitted orders are unchanged. Forwards bound to
+            named visits retain their prediction order. Rebuild positional free
+            paths against the returned model before constructing a fit.
+
+        Raises:
+            ValueError: For an unnamed axis or a nonbijective change of IDs.
+        """
+        if self.table is None:
+            raise ValueError("a remap requires an ObservationTable")
+        changes = {}
+        table = self.table
+        if devices is not None:
+            devices = tuple(devices)
+            optics = tuple(o.name for o in self.optics)
+            instruments = self.observatory.instruments
+            names = tuple(i.name for i in instruments)
+            changes["optics"] = tuple(
+                self.optics[i] for i in _permutation("device", optics, devices)
+            )
+            order = _permutation("device", names, devices)
+            changes["observatory"] = replace(
+                self.observatory, instruments=tuple(instruments[i] for i in order)
+            )
+        if scenes is not None:
+            scenes = tuple(scenes)
+            order = _permutation("scene", self.scene_ids, scenes)
+            changes["scenes"] = tuple(self.scenes[i] for i in order)
+            changes["scene_ids"] = scenes
+            table = replace(table, scene=tuple(order.index(i) for i in table.scene))
+        if visits is not None:
+            visits = tuple(visits)
+            order = _permutation("visit", self.visit_ids, visits)
+            changes["exposures"] = tuple(self.exposures[i] for i in order)
+            changes["visit_ids"] = visits
+            table = ObservationTable(
+                **{
+                    key: tuple(getattr(table, key)[i] for i in order)
+                    for key in _COLUMNS
+                }
+            )
+        if modes:
+            bindings = [item for item in self.modes if item[0] not in modes]
+            epochs = list(self.instrument_epochs)
+            for device, new in modes.items():
+                names, slots = self._mode_axis(device)
+                order = _permutation(f"{device} mode", names, tuple(new))
+                bindings.extend((device, names[i], slots[i]) for i in order)
+                for index, epoch in enumerate(epochs):
+                    if epoch.instrument == device:
+                        epochs[index] = replace(
+                            epoch, si_coeffs=epoch.si_coeffs[jnp.asarray(order)]
+                        )
+            changes["modes"] = tuple(bindings)
+            changes["instrument_epochs"] = tuple(epochs)
+        return replace(self, table=table, **changes)
 
     @property
     def optics_keys(self) -> tuple[int, ...]:
@@ -1153,6 +1248,22 @@ class ImageModel(eqx.Module):
                     f"{exposure.instrument!r}, which no optics serves ({names})"
                 )
         return tuple(names.index(e.instrument) for e in self.exposures)
+
+
+def _check_ids(axis, names, size):
+    if (
+        not isinstance(names, tuple)
+        or len(names) != size
+        or any(not isinstance(name, str) or not name for name in names)
+        or len(set(names)) != size
+    ):
+        raise ValueError(f"expected {size} unique nonempty {axis} IDs, got {names!r}")
+
+
+def _permutation(axis, old, new):
+    if not old or len(new) != len(old) or set(new) != set(old):
+        raise ValueError(f"{axis} remap must be a permutation of {old!r}, got {new!r}")
+    return tuple(old.index(name) for name in new)
 
 
 def _check_observation_model(model):
@@ -2132,7 +2243,7 @@ class ImageTerm(_Sources, AbstractTerm):
 _QUANTITIES = (*ELECTRON_COUNT_QUANTITIES, "electron/s", "counted frame")
 
 
-class ImageForward(_Sources, eqx.Module):
+class ImageForward(_Sources, AbstractForward):
     """The expected detector image of a model, as the forward of a ``ForwardTerm``.
 
     It renders with the same function as :class:`ImageTerm` and returns the mean
@@ -2532,7 +2643,7 @@ def _group_images(records, fixed, batch_size):
     return jax.lax.map(jax.checkpoint(render), stacked, batch_size=batch_size)
 
 
-class ObservationForward(eqx.Module):
+class ObservationForward(AbstractForward):
     """The expected images of keyed exposures, in the data unit, as a forward.
 
     One forward serves one group of exposures that share a measured grid. It stores
@@ -2570,7 +2681,7 @@ class ObservationForward(eqx.Module):
     fits no group is a group of one.
 
     Attributes:
-        rows: The exposures this forward renders, as row numbers of the table.
+        rows: Original row numbers in prediction order.
         grid: The measured crop-local grid of every row.
         layouts: The recorded :class:`ObservationLayout` of each row's exposure.
         identities: The host identity of each row's measured data (instrument, epoch,
@@ -2585,6 +2696,9 @@ class ObservationForward(eqx.Module):
             (``lax.map`` over batches) and rematerializes each row in the reverse
             pass, so the peak memory of a value and gradient scales with the batch
             and not with the row count. The values and gradients are the same.
+        visit_ids: Stable visit keys for named rows.
+        scene_ids: Scene identity at each named scene read.
+        modes: Device and mode bindings of the optical basis, sorted by identity.
     """
 
     rows: tuple[int, ...] = eqx.field(static=True)
@@ -2593,6 +2707,10 @@ class ObservationForward(eqx.Module):
     identities: tuple = eqx.field(static=True)
     sky_grid: PixelGrid | None = eqx.field(static=True, default=None)
     batch_size: int | None = eqx.field(static=True, default=None)
+
+    visit_ids: tuple[str, ...] = eqx.field(static=True, default=())
+    scene_ids: tuple[str, ...] = eqx.field(static=True, default=())
+    modes: tuple[tuple[str, str, int], ...] = eqx.field(static=True, default=())
 
     def __check_init__(self):
         """Require a positive batch size (invariant: not expressible in the type)."""
@@ -2643,6 +2761,13 @@ class ObservationForward(eqx.Module):
         _check_sky_grid(model, rows, sky_grid)
         return cls(
             rows=rows,
+            visit_ids=tuple(model.visit_ids[r] for r in rows)
+            if model.visit_ids
+            else (),
+            scene_ids=tuple(model.scene_ids[model.table.scene[r]] for r in rows)
+            if model.scene_ids
+            else (),
+            modes=tuple(sorted(model.modes)),
             grid=data[0].image.grid,
             layouts=tuple(ObservationLayout.of(model.exposures[r]) for r in rows),
             identities=identities,
@@ -2714,70 +2839,66 @@ class ObservationForward(eqx.Module):
         )
         return ForwardTerm(self, likelihood)
 
-    @property
-    def reads(self) -> tuple[str, ...]:
-        """Model paths that must stay fixed: the optics, which are static data."""
-        return ()
-
-    def resolved_reads(self, model) -> tuple[str, ...]:
-        """Paths a fit must not free.
-
-        The fixed baseline surface of the telescope when epoch records are present
-        (the epoch records hold the residual, so a free baseline would be a second
-        owner of the same wavefront), the optics, which are static data, and every
-        placement leaf and the edge offset of a state that the state's optics do not
-        declare qualified (``placement_qualified``: a coordinate the stop renderer
-        has not passed an off-nominal reference test for).
+    def read_reasons(self, model) -> Iterator[tuple[str, str]]:
+        """Bind each fixed path to the calibration or qualification that froze it.
 
         Args:
-            model: The model the paths are read on.
+            model: Input model of this evaluation.
 
-        Returns:
-            The paths, so that ``Fit`` refuses to free them when it is built.
+        Yields:
+            Each frozen path and the reason it must stay fixed.
         """
-        paths = [f"optics[{i}]" for i in range(len(model.optics))]
-        paths += [f"observatory.instruments[{o.name}].flux_scale" for o in model.optics]
+        for i, optics in enumerate(model.optics):
+            yield f"optics[{i}]", "the optics are static data of the instrument"
+            yield (
+                f"observatory.instruments[{optics.name}].flux_scale",
+                "the instrument flux scale is fixed at the calibration",
+            )
+        reason = (
+            "the optics' stop renderer has not been qualified for it against an "
+            "off-nominal reference (optics.placement_qualified)"
+        )
         qualified = {o.name: set(o.placement_qualified) for o in model.optics}
         for i, state in enumerate(model.states):
             have = qualified[state.instrument]
-            paths += [
-                f"states[{i}].placement.{leaf}"
-                for leaf in dict.fromkeys(COORDINATE_LEAVES.values())
-                if not all(
-                    name in have
+            for leaf in dict.fromkeys(COORDINATE_LEAVES.values()):
+                if any(
+                    name not in have
                     for name, owner in COORDINATE_LEAVES.items()
                     if owner == leaf
-                )
-            ]
+                ):
+                    yield f"states[{i}].placement.{leaf}", reason
             if "edge_offset" not in have:
-                paths.append(f"states[{i}].edge_offset_m")
+                yield f"states[{i}].edge_offset_m", reason
         if model.telescope_epochs and model.observatory.telescope.surface is not None:
-            paths.append("observatory.telescope.surface")
-        return tuple(paths)
+            yield (
+                "observatory.telescope.surface",
+                "the telescope baseline is fixed while telescope epochs hold the "
+                "residual; free the epoch's surface instead",
+            )
 
-    def describe_read(self, read, model) -> str:
-        """Say why ``read`` cannot be free.
+    def resolved_reads(self, model):
+        """Paths that must stay fixed under a fitted calibration.
 
         Args:
-            read: A path from :meth:`resolved_reads`.
-            model: The model the paths are read on.
+            model: Input model of this evaluation.
 
         Returns:
-            The sentence appended to the refusal.
+            The paths excluded from the fit.
         """
-        if read.startswith("optics"):
-            return "the optics are static data of the instrument"
-        if read.endswith(".flux_scale"):
-            return "the instrument flux scale is fixed at the calibration"
-        if ".placement." in read or read.endswith(".edge_offset_m"):
-            return (
-                "the optics' stop renderer has not been qualified for it against an "
-                "off-nominal reference (optics.placement_qualified)"
-            )
-        return (
-            "the telescope baseline is fixed while telescope epochs hold the "
-            "residual; free the epoch's surface instead"
-        )
+        return tuple(path for path, _ in self.read_reasons(model))
+
+    def describe_read(self, read, model):
+        """Return the qualification for a path declared by this forward.
+
+        Args:
+            read: One declared frozen path.
+            model: Input model of this evaluation.
+
+        Returns:
+            The reason this path must stay fixed.
+        """
+        return dict(self.read_reasons(model))[read]
 
     def check(self, model) -> None:
         """Require a table and the recorded layout of every exposure.
@@ -2791,23 +2912,65 @@ class ObservationForward(eqx.Module):
         """
         self._require(model)
 
+    def observers(self, model):
+        """Read the observatory that projects this group of exposures.
+
+        Args:
+            model: Input model of this evaluation.
+
+        Returns:
+            The observer trajectories used by this node.
+        """
+        observer = model.observatory.observer
+        return () if observer is None else (observer,)
+
+    def rows_for(self, model: ImageModel) -> tuple[int, ...]:
+        """Resolve measured visits in prediction order on a remapped model.
+
+        Args:
+            model: Input model of this evaluation.
+
+        Returns:
+            Row indices in the order of the measured images.
+        """
+        if not self.visit_ids:
+            return self.rows
+        if not set(self.visit_ids) <= set(model.visit_ids):
+            raise ValueError(f"model lacks a measured visit from {self.visit_ids!r}")
+        return tuple(model.visit_ids.index(name) for name in self.visit_ids)
+
     def _require(self, model):
         if not isinstance(model, ImageModel) or model.table is None:
             raise ValueError("ObservationForward needs an ImageModel with a table")
-        for row, layout in zip(self.rows, self.layouts, strict=True):
+        rows = self.rows_for(model)
+        if self.modes != tuple(sorted(model.modes)):
+            raise ValueError("the device mode bindings differ from the optical basis")
+        if self.scene_ids and (
+            not model.scene_ids
+            or self.scene_ids
+            != tuple(model.scene_ids[model.table.scene[r]] for r in rows)
+        ):
+            raise ValueError("the scene IDs differ from the measured visits")
+        for row, layout in zip(rows, self.layouts, strict=True):
             layout.require(model.exposures[row], f"exposures[{row}]")
 
     def _row(self, model, row):
         table = model.table
         epoch = model.telescope_epochs[table.epoch[row]]
+        instrument = model.instrument_epochs[table.si_epoch[row]]
+        coeffs = instrument.si_coeffs
+        _, slots = model._mode_axis(instrument.instrument)
+        if slots:
+            order = tuple(slots.index(i) for i in range(len(slots)))
+            coeffs = coeffs[jnp.asarray(order)]
         return (
             model.scenes[table.scene[row]],
             model.exposures[row],
             epoch.surface,
             _unnamed(model.states[table.state[row]]),
             _unnamed(model.states[table.calibration_state[row]]),
-            model.instrument_epochs[table.si_epoch[row]].si_coeffs,
-            model.instrument_epochs[table.si_epoch[row]].si_drift_coeffs,
+            coeffs,
+            instrument.si_drift_coeffs,
         )
 
     def _reference_fractions(self, model, group, optics, sampling):
@@ -2822,9 +2985,10 @@ class ObservationForward(eqx.Module):
             The tuple of per-band fractions of each row of ``group``, in its order.
         """
         table = model.table
+        rows = self.rows_for(model)
         by_key = {}
         for position in group:
-            key = _calibration_key(table, self.rows[position])
+            key = _calibration_key(table, rows[position])
             if key in by_key:
                 continue
             state = _unnamed(model.states[key])
@@ -2834,16 +2998,14 @@ class ObservationForward(eqx.Module):
                 )
                 for index in range(len(sampling.bands))
             )
-        return [
-            by_key[_calibration_key(table, self.rows[position])] for position in group
-        ]
+        return [by_key[_calibration_key(table, rows[position])] for position in group]
 
     def _groups(self, model):
         """Row positions grouped by what must agree for ``vmap``."""
         table = model.table
         keys = model.optics_keys
         groups = {}
-        for position, row in enumerate(self.rows):
+        for position, row in enumerate(self.rows_for(model)):
             record = self._row(model, row)
             key = (
                 keys[row],
@@ -2867,9 +3029,10 @@ class ObservationForward(eqx.Module):
         self._require(model)
         table = model.table
         keys = model.optics_keys
-        out = [None] * len(self.rows)
+        rows = self.rows_for(model)
+        out = [None] * len(rows)
         for group in self._groups(model):
-            first = self.rows[group[0]]
+            first = rows[group[0]]
             optics = model.optics[keys[first]]
             selected = model.observatory.select(optics.name)
             registration = selected.detector.registration_mas
@@ -2892,7 +3055,7 @@ class ObservationForward(eqx.Module):
             records = [
                 (*record[:4], shared, *record[5:])
                 for record, shared in zip(
-                    (self._row(model, self.rows[p]) for p in group),
+                    (self._row(model, rows[p]) for p in group),
                     fractions,
                     strict=True,
                 )

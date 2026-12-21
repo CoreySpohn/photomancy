@@ -8,7 +8,7 @@ import pytest
 from hwoutils.precision import PrecisionError
 from priorities import Normal
 
-from photomancy.infer import AbstractTerm, Fit, ForwardTerm
+from photomancy.infer import AbstractForward, AbstractTerm, Fit, ForwardTerm
 from photomancy.infer.likelihoods import (
     gaussian_loglike,
     huber_loglike,
@@ -19,7 +19,7 @@ class _Model(eqx.Module):
     mu: jax.Array
 
 
-class _Scale(eqx.Module):
+class _Scale(AbstractForward):
     """Forward ``model -> weights * mu``; the weights are a pytree leaf."""
 
     weights: jax.Array
@@ -55,7 +55,7 @@ def _term(likelihood=None):
     )
 
 
-class _Built(eqx.Module):
+class _Built(AbstractForward):
     """A forward holding a build that cached the model's ``mu``."""
 
     weights: jax.Array
@@ -77,7 +77,10 @@ def test_reads_are_the_forwards_reads_and_a_fit_refuses_freeing_them():
     assert isinstance(term, AbstractTerm)
     assert term.reads == ()
     built = ForwardTerm(_Built(jnp.ones(3)), gaussian_loglike(jnp.zeros(3), 1.0))
-    assert built.reads == ("mu",)
+    assert built.requirements(_Model(jnp.ones(3))).children[0].reads[0][:2] == (
+        "mu",
+        "mu",
+    )
     law = Normal(jnp.zeros(3), jnp.ones(3))
     with pytest.raises(ValueError, match="reads"):
         Fit(_Model(jnp.ones(3)), {"mu": law}, (built,))

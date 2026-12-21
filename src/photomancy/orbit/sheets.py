@@ -12,7 +12,7 @@ from typing import Self
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from hwoutils.model_paths import assign, resolve
+from hwoutils.model_paths import assign, canonical_path, resolve
 from orbix.system import reflect_line_of_sight
 
 from photomancy.infer import AbstractProposingTerm, AbstractTerm, LeafProposal
@@ -27,14 +27,13 @@ class SheetSum(AbstractProposingTerm):
     ``reflected`` the model whose orbit of ``planet`` at ``orbit_path`` is reflected
     through the sky plane (:func:`orbix.system.reflect_line_of_sight`). Every term that
     tells the sheets of that planet apart belongs inside one ``SheetSum``: a product of
-    two sheet sums is not the sheet sum of the product. ``marginalizes`` names the
+    two sums differs from the sum of the product. ``resolved_marginalizes`` names the
     sheet, so a ``Fit`` refuses a second ``SheetSum`` over the same planet, and a term
     added later enters through ``replace_term`` of the ``SheetSum``. Terms that do not
     see the sheet (relative astrometry) stay outside it. For an orbit law that is
     symmetric under the reflection the sum is exact.
 
-    ``check``, ``check_block`` and ``footprint_paths`` are those of the held terms, so
-    a ``Fit`` tests a held ``ImageTerm`` against its support as it would the bare term.
+    Fit checks each held term against both the original and reflected model.
 
     The leaf record is that of the one held term that proposes a leaf, on both sheets:
     its components on the model, then those on the reflected model.
@@ -43,6 +42,7 @@ class SheetSum(AbstractProposingTerm):
         terms: The terms summed over the two sheets.
         orbit_path: Model path of the stacked orbits.
         planet: Index of the planet whose orbit sheet is summed.
+        n_branches: The two alternatives share one set of latent variables.
     """
 
     terms: tuple[AbstractTerm, ...]
@@ -68,100 +68,44 @@ class SheetSum(AbstractProposingTerm):
             if isinstance(t, AbstractProposingTerm) and t.leaf_path is not None
         ]
 
-    @property
-    def reads(self) -> tuple[str, ...]:
-        """The reads of every held term."""
-        return tuple(r for t in self.terms for r in t.reads)
+    n_branches = 2
 
-    def resolved_reads(self, model) -> tuple[str, ...]:
-        """The resolved reads of every held term.
+    def resolved_marginalizes(self, model):
+        """Identify a sheet by the canonical orbit owner and row.
 
         Args:
-            model: The model the paths are read on.
+            model: Input model of this evaluation.
 
         Returns:
-            The model paths a fit must not write.
+            Local latent keys in declaration order.
         """
-        return tuple(r for t in self.terms for r in t.resolved_reads(model))
+        return (("sheet", canonical_path(model, self.orbit_path), self.planet),)
 
-    def describe_read(self, read, model) -> str:
-        """The account of the first held term that reads ``read``.
+    def children(self, model):
+        """Evaluate each term on both sheets, in likelihood order.
 
         Args:
-            read: A path from :meth:`resolved_reads`.
-            model: The model the paths are read on.
+            model: Input model of this evaluation.
 
         Returns:
-            The sentence appended to the refusal.
+            Pairs of child and input model in evaluation order.
         """
-        for term in self.terms:
-            if read in term.resolved_reads(model):
-                return term.describe_read(read, model)
-        return super().describe_read(read, model)
-
-    @property
-    def marginalizes(self) -> tuple[str, ...]:
-        """The sheet of the planet orbit, and what the held terms marginalize."""
-        own = f"{self.orbit_path}[{self.planet}].sheet"
-        return (own, *(m for t in self.terms for m in t.marginalizes))
-
-    @property
-    def assumptions(self) -> tuple[str, ...]:
-        """The sorted union of the held terms' assumptions."""
-        return tuple(sorted({a for t in self.terms for a in t.assumptions}))
-
-    @property
-    def footprint_paths(self) -> tuple[str, ...]:
-        """The union of the held terms' footprint paths, in first-seen order."""
-        return tuple(dict.fromkeys(p for t in self.terms for p in t.footprint_paths))
-
-    def resolved_footprint(self, model) -> tuple[str, ...]:
-        """The union of the held terms' resolved footprints, in first-seen order.
-
-        Args:
-            model: The model the paths are read on.
-
-        Returns:
-            The footprint paths.
-        """
+        self.check(model)
         return tuple(
-            dict.fromkeys(p for t in self.terms for p in t.resolved_footprint(model))
+            (term, branch)
+            for branch in (model, self.reflected(model))
+            for term in self.terms
         )
 
-    def observed_unavailable(self, model, free_paths=()):
-        """The first reason a held term has no observed Hessian, or ``None``.
-
-        Args:
-            model: Reference model of the fit.
-            free_paths: Canonical paths written by the fit.
-
-        Returns:
-            A reason for refusal, or None when every held term is eligible.
-        """
-        for term in self.terms:
-            reason = term.observed_unavailable(model, free_paths)
-            if reason is not None:
-                return reason
-        return None
-
     def check(self, model) -> None:
-        """Run every held term's check on ``model``.
-
-        The two sheets share one sky track, so the support a term reads is the same on
-        both and one check covers the sum.
+        """Require a stacked orbit owner and a valid row before reflecting.
 
         Args:
-            model: The model to test, with concrete values.
-
-        Raises:
-            ValueError: When ``orbit_path`` does not resolve to stacked orbits, or
-                ``planet`` is outside the last batch axis of the orbits there.
+            model: Input model of this evaluation.
         """
-        for term in self.terms:
-            term.check(model)
         try:
             quat = resolve(model, self.orbit_path).quat
-        except (AttributeError, KeyError, IndexError) as error:
+        except (AttributeError, KeyError, IndexError, ValueError) as error:
             raise ValueError(
                 f"SheetSum orbit_path {self.orbit_path!r} does not resolve to "
                 "stacked orbits in the model"
@@ -172,16 +116,6 @@ class SheetSum(AbstractProposingTerm):
                 f"SheetSum planet {self.planet} is outside the {count} orbit "
                 f"row(s) at {self.orbit_path!r}; indices lie in [0, {count})"
             )
-
-    def check_block(self, block, model) -> None:
-        """Run every held term's ``check_block`` on ``block``.
-
-        Args:
-            block: A block of the fit.
-            model: The concrete model to test.
-        """
-        for term in self.terms:
-            term.check_block(block, model)
 
     @property
     def leaf_path(self) -> str | None:

@@ -59,12 +59,14 @@ from photomancy.infer.eig import (
 )
 from photomancy.infer.evidence import importance_evidence, sigma_from_log_bayes_factor
 from photomancy.infer.fit import (
+    AbstractForward,
     AbstractLinearGaussianTerm,
     AbstractProposingTerm,
     AbstractTerm,
     Fit,
     LeafProposal,
     LinearGaussian,
+    TermRequirements,
 )
 from photomancy.infer.posterior import (
     Forecast,
@@ -98,6 +100,7 @@ __all__ = [
     "NUTS",
     "AbstractBackend",
     "AbstractDensityProposal",
+    "AbstractForward",
     "AbstractLinearGaussianTerm",
     "AbstractProposal",
     "AbstractProposingTerm",
@@ -131,6 +134,7 @@ __all__ = [
     "PriorProposal",
     "ReweightInfo",
     "SolverCapability",
+    "TermRequirements",
     "UnconvergedSolveError",
     "UnconvergedStageError",
     "UpdateInfo",

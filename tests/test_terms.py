@@ -35,7 +35,7 @@ from photomancy import (
     RadialVelocityTerm,
     RelativeAstrometryTerm,
 )
-from photomancy.infer import AbstractTerm, Fit, ForwardTerm
+from photomancy.infer import AbstractForward, AbstractTerm, Fit, ForwardTerm
 from photomancy.infer.likelihoods import gaussian_loglike
 from photomancy.measurements import (
     AstrometryData,
@@ -1251,7 +1251,7 @@ def test_measurement_curvature_owners_exclude_data_and_include_band_response():
         narrow._check_forward_precision("curvature", "term")
 
 
-class _PlainForward(eqx.Module):
+class _PlainForward(AbstractForward):
     """A forward that defines none of the optional attributes of a term."""
 
     def __call__(self, model):
@@ -1266,5 +1266,8 @@ def test_a_forward_without_footprint_check_or_assumptions_keeps_the_empty_defaul
     ``check`` that accepts the model. Tolerance basis: exact.
     """
     term = ForwardTerm(_PlainForward(), gaussian_loglike(jnp.zeros(()), jnp.ones(())))
-    assert (term.footprint_paths, term.assumptions, term.reads) == ((), (), ())
-    assert term.check(named_model()) is None
+    record = term.requirements(named_model())
+    root, child = record.walk()
+    for node in (root, child):
+        assert (node.footprint, node.assumptions, node.reads) == ((), (), ())
+    assert record.check() is None

@@ -12,7 +12,7 @@ from optixstuff.grids import Image, Measure
 from priorities import Uniform
 
 from photomancy import DispersedForward, DispersedTerm
-from photomancy.infer import Fit
+from photomancy.infer import AbstractForward, Fit
 from photomancy.infer.terms import ForwardTerm
 
 
@@ -24,7 +24,7 @@ class _ReadModel(_Model):
     dispersion: jax.Array
 
 
-class _Render(eqx.Module):
+class _Render(AbstractForward):
     """Expected counts amplitude * template: the simplest linear dispersed render."""
 
     template: jax.Array
@@ -143,9 +143,13 @@ def test_the_dispersed_forward_reports_reads_and_refuses_a_draw_axis():
     draw at a time. Tolerance basis: exact.
     """
     data, render, *_ = _world()
-    held = _Render(render.template, reads=("scene.amplitude",))
-    assert DispersedTerm.from_exposure_data(data, held).reads == ("scene.amplitude",)
-    assert DispersedTerm.from_exposure_data(data, render).reads == ()
+    held = _Render(render.template, reads=("amplitude",))
+    model = _Model(jnp.asarray(1.0))
+    for source, paths in ((held, ["amplitude"]), (render, [])):
+        term = DispersedTerm.from_exposure_data(data, source)
+        assert [
+            p for n in term.requirements(model).walk() for p, _, _ in n.reads
+        ] == paths
     drawn = ExposureData(
         Image(
             data.image.data[None],
@@ -182,11 +186,11 @@ def test_the_dispersed_term_delegates_resolved_reads_and_footprint():
         render.template, reads=("dispersion",), footprint_paths=("amplitude",)
     )
     term = DispersedTerm.from_exposure_data(data, resolved)
-    assert term.resolved_reads(model) == ("amplitude",)
-    assert term.resolved_footprint(model) == ("dispersion",)
-    assert term.describe_read("amplitude", model) == (
-        "the dispersed render cached amplitude"
+    record = term.requirements(model).children[0].children[0]
+    assert record.reads == (
+        ("amplitude", "amplitude", "the dispersed render cached amplitude"),
     )
+    assert record.footprint == ("dispersion",)
 
 
 def test_the_dispersed_term_uses_static_read_and_footprint_fallbacks():
@@ -197,12 +201,11 @@ def test_the_dispersed_term_uses_static_read_and_footprint_fallbacks():
         render.template, reads=("amplitude",), footprint_paths=("dispersion",)
     )
     term = DispersedTerm.from_exposure_data(data, held)
-    assert term.resolved_reads(model) == ("amplitude",)
-    assert term.resolved_footprint(model) == ("dispersion",)
-    assert term.footprint_paths == ("dispersion",)
-    assert term.describe_read("amplitude", model) == (
-        "the term holds a build that cached it"
+    record = term.requirements(model).children[0].children[0]
+    assert record.reads == (
+        ("amplitude", "amplitude", "the term holds a build that cached it"),
     )
+    assert record.footprint == ("dispersion",)
 
 
 @pytest.mark.float64_only(reason="float64 Fit coordinates")

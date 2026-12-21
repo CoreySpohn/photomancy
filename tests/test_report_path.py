@@ -32,7 +32,7 @@ from photomancy import (
     ReportRule,
     ReportTerm,
 )
-from photomancy.infer import Fit, Importance
+from photomancy.infer import AbstractTerm, Fit, Importance
 from photomancy.measurements import AstrometryData, RelativeAstrometryTerm
 from photomancy.orbit.completion import CompletedProposal, Completion
 from photomancy.orbit.proposals import ScaleRotateProposal, ShapePriorProposal
@@ -211,8 +211,33 @@ def test_unproposed_free_entries_are_refused_by_name():
         Completion.from_fit(bare)
     with pytest.raises(ValueError, match=r"planets\[0\]\.Rp_Rearth"):
         ScaleRotateProposal().sample(jax.random.key(0), build_fit(), 4)
-    with pytest.raises(ValueError, match=r"dynamics\.orbits\[0\]\.sheet"):
+    with pytest.raises(ValueError, match=r"sheet.*dynamics\.orbits.*0"):
         bare.append_term(sheet_sum(report_term(leaf=None)))
+
+    class Summed(AbstractTerm):
+        marginalizes = ("gain",)
+
+        def __call__(self, model):
+            return jnp.asarray(0.0)
+
+        def draw(self, key, model):
+            return self
+
+    once = sheet_sum(Summed())
+    Fit(bare.model, {}, (once,))
+    with pytest.raises(ValueError, match=r"both marginalize.*gain"):
+        Fit(bare.model, {}, (SheetSum((Summed(), Summed()), ORBITS),))
+
+    class OneSheet(Summed):
+        def check(self, model):
+            if not np.array_equal(
+                model.dynamics.orbits.quat, bare.model.dynamics.orbits.quat
+            ):
+                raise ValueError("reflected orbit")
+
+    Fit(bare.model, {}, (OneSheet(),))
+    with pytest.raises(ValueError, match="reflected orbit"):
+        Fit(bare.model, {}, (sheet_sum(OneSheet()),))
 
 
 @pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")

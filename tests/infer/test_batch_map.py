@@ -16,6 +16,7 @@ from hwoutils.testing import PeakUlps, stored_reference, ulps
 from priorities import Normal
 
 from photomancy.infer import (
+    AbstractForward,
     Fit,
     ForwardTerm,
     kish_ess,
@@ -35,7 +36,7 @@ class _Model(eqx.Module):
     mu: jax.Array
 
 
-class _Scale(eqx.Module):
+class _Scale(AbstractForward):
     weights: jax.Array
 
     def __call__(self, model):

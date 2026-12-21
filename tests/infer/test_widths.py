@@ -27,6 +27,7 @@ from priorities import HalfNormal, LogUniform, Normal, Uniform
 from photomancy.detection import measure
 from photomancy.infer import (
     MAP,
+    AbstractForward,
     AbstractTerm,
     Fit,
     ForwardTerm,
@@ -58,7 +59,7 @@ class _Toy(eqx.Module):
     n: jax.Array
 
 
-class _Forward(eqx.Module):
+class _Forward(AbstractForward):
     """Forward ``model -> a s + B n``."""
 
     s: jax.Array

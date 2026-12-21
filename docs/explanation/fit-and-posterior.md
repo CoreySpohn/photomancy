@@ -64,6 +64,26 @@ term = GaussianTerm(y=jnp.array([0.9, 1.3, 1.1]), sigma=0.5)
 
 The method `draw` returns a copy of the term holding a simulated data set at a given
 model, which is how a test or a survey simulation makes data from a known truth. The field
+A forward passed to `ForwardTerm` subclasses `AbstractForward`. Each term or
+forward declares its own checks and assumptions. A wrapper implements
+`children(model)` and returns a tuple of `(child, input_model)` pairs. For example,
+a rescaling of the output returns `((self.forward, model),)`. A change to the
+input belongs in the pair as well. Keep the model path layout fixed.
+
+`term.requirements(model)` returns a host-side `TermRequirements` tree.
+`record.walk()` yields nodes in evaluation order. Each records its origin,
+the forward and model to check, frozen reads with canonical paths and reasons,
+footprint and assumptions. `record.latents` includes all descendant declarations
+in order. When a sum evaluates the same children on alternative branches,
+declare `n_branches` and list the pairs in branch order. Fit checks both
+branches and counts their common latent declarations once. Duplicate sums
+within one branch still conflict.
+
+Use `record.check(blocks)` for the combined model and block checks. Fit also
+checks both ends of a footprint prior, applying any model transformations
+again at those endpoints. A successful endpoint check does not guarantee
+coverage inside the interval. Trial status still applies during evaluation.
+
 `reads` lists the model paths of any cached build the term holds. This term caches
 nothing, so it reads nothing beyond the model it is handed. The library ships terms for the
 measurements of direct imaging in `photomancy.measurements`, each paired with a data class
@@ -307,7 +327,8 @@ the refit's proposal could vouch for its weights.
 A radial-velocity instrument has a constant offset that the likelihood integrates out
 analytically, so the offset is one latent for the whole fit. `RadialVelocityData` names
 its instruments, and `RadialVelocityTerm` lists one latent per instrument in
-`marginalizes`, as `rv_offset:<system_path>:<instrument>`. Two terms that integrate the
+`resolved_marginalizes(model)` as `("rv_offset", canonical_system_path, instrument)`.
+Two terms that integrate the
 same offset would be a product of two integrals, so `Fit` refuses them. New epochs of an
 instrument already in the fit therefore go through `update`, which merges the new rows
 into the held term (`RadialVelocityTerm.merged`) and reweights the cloud once for the

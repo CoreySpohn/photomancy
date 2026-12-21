@@ -47,6 +47,7 @@ detected.
 import hashlib
 import re
 from abc import abstractmethod
+from collections.abc import Iterator
 from dataclasses import fields
 from typing import ClassVar, NamedTuple, Self
 
@@ -54,7 +55,14 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.blocks import AbstractBlock, block_order, check_ties, check_writers
+from hwoutils.blocks import (
+    AbstractBlock,
+    Tie,
+    block_order,
+    check_ties,
+    check_writers,
+    resolve_blocks,
+)
 from hwoutils.constants import two_pi
 from hwoutils.leaves import (
     as_float_leaf,
@@ -66,7 +74,13 @@ from hwoutils.leaves import (
     require_tree,
 )
 from hwoutils.memory import DEFAULT_MAX_BYTES, MemoryLimit, largest_batch
-from hwoutils.model_paths import assign, canonical_path, paths_overlap, resolve
+from hwoutils.model_paths import (
+    apply_writes,
+    assign,
+    canonical_path,
+    paths_overlap,
+    resolve,
+)
 from hwoutils.precision import PrecisionError, require_float64
 from hwoutils.quadratic import Quadratic
 from jax.flatten_util import ravel_pytree
@@ -93,17 +107,303 @@ STAGE_KINDS = ("first_order", "fisher", "irls", "observed")
 """The curvature sources of a fit stage (``MAPStage.kind``)."""
 
 __all__ = [
+    "AbstractForward",
     "AbstractLinearGaussianTerm",
     "AbstractProposingTerm",
     "AbstractTerm",
     "Fit",
     "LeafProposal",
     "LinearGaussian",
+    "TermRequirements",
     "observed_hessian",
 ]
 
 
-class AbstractTerm(eqx.Module):
+class AbstractForward(eqx.Module):
+    """A prediction or score with local requirements on the model it reads.
+
+    Override only the hooks belonging to this node. A composite declares each
+    evaluation in children(), in score order, including alternate evaluations of
+    the same child. Model transformations must preserve the model path layout.
+    For alternative branches, group evaluations by branch and set n_branches.
+    Each branch must marginalize the same ordered variables.
+
+    Attributes:
+        reads: Paths frozen by local products.
+        marginalizes: Ordered identifiers of locally integrated variables.
+        footprint_paths: Paths whose prior endpoints affect model coverage.
+        assumptions: Names of local modeling assumptions.
+        n_branches: Number of alternative evaluations of the child sequence.
+        own_vantage: Whether a record states an independent observer.
+        twice_differentiable: Whether the prediction supports observed curvature.
+    """
+
+    # Plain defaults let subclasses declare static dataclass fields in their
+    # own argument order, after the arrays required by their prediction.
+    reads = ()
+    marginalizes = ()
+    footprint_paths = ()
+    assumptions = ()
+    n_branches: ClassVar[int] = 1
+    own_vantage: ClassVar[bool] = False
+    twice_differentiable: ClassVar[bool] = True
+
+    @abstractmethod
+    def __call__(self, model):
+        """Evaluate the forward on one model.
+
+        Args:
+            model: Input model of this evaluation.
+        """
+
+    def children(self, model) -> tuple[tuple["AbstractForward", object], ...]:
+        """Return direct (child, model) pairs, empty for a leaf.
+
+        Args:
+            model: Input model of this evaluation.
+
+        Returns:
+            Pairs of child and input model in evaluation order.
+        """
+        return ()
+
+    def requirements(self, model) -> "TermRequirements":
+        """Gather requirements on the host without traversing unrelated fields.
+
+        Args:
+            model: Input model of this evaluation.
+
+        Returns:
+            The tree of declared evaluations and their checks.
+        """
+        return _requirements(self, model, type(self).__name__, ())
+
+    def resolved_marginalizes(self, model) -> tuple:
+        """Return ordered latent keys, resolving model aliases when applicable.
+
+        Args:
+            model: Input model of this evaluation.
+
+        Returns:
+            Local latent keys in declaration order.
+        """
+        return self.marginalizes
+
+    def resolved_footprint(self, model) -> tuple[str, ...]:
+        """Footprint paths that need the model to name; the static ones by default.
+
+        Args:
+            model: The model the paths are read on.
+
+        Returns:
+            The footprint paths.
+        """
+        return tuple(self.footprint_paths)
+
+    def resolved_reads(self, model) -> tuple[str, ...]:
+        """The model paths the term's held products froze, resolved on ``model``.
+
+        ``Fit`` calls this before its write-overlap pass and refuses a free path or
+        block write that meets one. The default is the static :attr:`reads`.
+
+        Args:
+            model: The model the paths are read on.
+
+        Returns:
+            The model paths a fit must not write.
+        """
+        return tuple(self.reads)
+
+    def read_reasons(self, model) -> Iterator[tuple[str, str]]:
+        """Pair each declared path with its reason, in declaration order.
+
+        Args:
+            model: Input model of this evaluation.
+
+        Yields:
+            Each frozen path and the reason it must stay fixed.
+        """
+        for path in self.resolved_reads(model):
+            yield path, self.describe_read(path, model)
+
+    def describe_read(self, read, model) -> str:
+        """Say what froze ``read`` and how to remedy it, for the refusal of ``Fit``.
+
+        Args:
+            read: A path from :meth:`resolved_reads`.
+            model: The model the paths are read on.
+
+        Returns:
+            The sentence appended to the refusal.
+        """
+        return _DEFAULT_READ_REASON
+
+    def check(self, model) -> None:
+        """Raise when the term cannot be scored at ``model``; the default accepts all.
+
+        ``Fit`` calls it once at setup on the concrete base model, and at both ends of
+        the prior of every free leaf under :attr:`footprint_paths`.
+
+        Args:
+            model: The model to test, with concrete values.
+        """
+
+    def check_block(self, block, model) -> None:
+        """Raise when ``block`` frees coordinates this term cannot see.
+
+        Fit calls it for each block on the concrete model of this evaluation,
+        including footprint endpoints. A term that renders only part of what a
+        block can move (an image term and the field sources inside its coronagraph's
+        source domain) refuses the rest here.
+
+        Args:
+            block: A block of the fit.
+            model: The model to test, with concrete values.
+        """
+
+    def observers(self, model) -> tuple:
+        """Trajectories local to this node, excluding its declared children.
+
+        Args:
+            model: Input model of this evaluation.
+
+        Returns:
+            The observer trajectories used by this node.
+        """
+        return ()
+
+    def observed_unavailable(self, model, free_paths=()):
+        """Explain a missing observed Hessian at the selected model.
+
+        Args:
+            model: Reference model of the fit.
+            free_paths: Canonical paths written by the fit; a term that reads
+                hardware from the model ignores a reference leaf one of them replaces.
+
+        Returns:
+            A reason for refusal, or None for a twice-differentiable score.
+        """
+        return (
+            None if self.twice_differentiable else "the score has no second derivative"
+        )
+
+
+class TermRequirements(NamedTuple):
+    """Host record of a forward evaluation and its declared descendants.
+
+    Attributes:
+        origin: Route from the term to this evaluation.
+        forward: Owner of the local model and block checks.
+        model: Input of this evaluation, including branch transformations.
+        reads: Ordered triples of declared path, canonical path and reason.
+        footprint: Canonical paths whose endpoints need coverage checks.
+        assumptions: Local modeling assumptions.
+        latents: Ordered pairs of declaring origin and latent key in this subtree.
+            Duplicates survive until collision checking. Alternative evaluations
+            of the same declarations count once.
+        children: Requirements for each declared evaluation, in order.
+    """
+
+    origin: str
+    forward: AbstractForward
+    model: object
+    reads: tuple[tuple[str, str, str], ...]
+    footprint: tuple[str, ...]
+    assumptions: tuple[str, ...]
+    latents: tuple[tuple[str, object], ...]
+    children: tuple[Self, ...]
+
+    def walk(self) -> Iterator[Self]:
+        """Yield evaluations in declaration order, parent first.
+
+        Yields:
+            Each node with its own model and local declarations.
+        """
+        yield self
+        for child in self.children:
+            yield from child.walk()
+
+    def check(self, blocks=()) -> None:
+        """Check every evaluation on its own model and each applicable block.
+
+        Args:
+            blocks: Blocks that write the model being checked.
+        """
+        blocks = tuple(blocks)
+        for node in self.walk():
+            try:
+                node.forward.check(node.model)
+                for block in blocks:
+                    node.forward.check_block(block, node.model)
+            except (TypeError, ValueError) as error:
+                error.add_note(f"while checking {node.origin}")
+                raise
+
+    def observed_unavailable(self, free_paths=()):
+        """Return the first local obstruction to an observed Hessian.
+
+        Args:
+            free_paths: Canonical paths written by the fit.
+
+        Returns:
+            A refusal reason or None when every node is eligible.
+        """
+        for node in self.walk():
+            reason = node.forward.observed_unavailable(node.model, free_paths)
+            if reason is not None:
+                return reason
+        return None
+
+
+def _requirements(forward, model, origin, ancestors):
+    if not isinstance(forward, AbstractForward):
+        raise TypeError(f"{origin} must be an AbstractForward")
+    if id(forward) in ancestors:
+        raise ValueError(f"cycle in declared children at {origin}")
+    ancestors = (*ancestors, id(forward))
+    reads = tuple(
+        (
+            path,
+            _require_path(model, path, f"{origin}.reads"),
+            reason,
+        )
+        for path, reason in forward.read_reasons(model)
+    )
+    footprint = tuple(
+        _require_path(model, path, f"{origin}.footprint_paths")
+        for path in forward.resolved_footprint(model)
+    )
+    children = tuple(
+        _requirements(child, branch, f"{origin}[{i}].{type(child).__name__}", ancestors)
+        for i, (child, branch) in enumerate(forward.children(model))
+    )
+    latents = [(origin, key) for key in forward.resolved_marginalizes(model)]
+    count = forward.n_branches
+    if count < 1 or len(children) % count:
+        raise ValueError(f"{origin} must declare equally sized branches")
+    width = len(children) // count
+    for index in range(count):
+        group = children[index * width : (index + 1) * width]
+        declarations = [item for child in group for item in child.latents]
+        keys = [key for _, key in declarations]
+        if index == 0:
+            first = keys
+            latents.extend(declarations)
+        elif keys != first:
+            raise ValueError(f"{origin} branches marginalize different latents")
+    return TermRequirements(
+        origin,
+        forward,
+        model,
+        reads,
+        footprint,
+        forward.assumptions,
+        tuple(latents),
+        children,
+    )
+
+
+class AbstractTerm(AbstractForward):
     """One data contribution: a normalized log likelihood of held data at a model.
 
     A term closes over its data (arrays held as fields, so they stay in the pytree) and
@@ -131,32 +431,15 @@ class AbstractTerm(eqx.Module):
     another owner (``optixstuff.SelectedInstrument``): ``Fit`` refuses one.
 
     Attributes:
-        reads: Model paths a held build cached. ``Fit`` refuses a free path or block
-            write that meets one, because the likelihood would no longer see the change.
-        marginalizes: Names of the latents the term sums over inside itself; empty by
-            default.
         forward_fields: Field names holding the objects differentiated by the
             forward calculation. By default, Equinox modules held directly or in
             containers are checked for narrow floating leaves. Declare names when
             the forward uses a raw array or when a module holds only observations.
             A held term applies its own declaration recursively.
-        own_vantage: True when the term's data are a record with its own stated
-            observer, not a render through the model's observatory. False by
-            default; :func:`photomancy.bound_vs_background` compares its observer
-            only with the terms where it is False.
-        twice_differentiable: Whether observed stages can take Hessian products of
-            the joint score.
         has_trial_status: Whether this term can return a nonzero linear-range word.
     """
 
-    reads: eqx.AbstractVar[tuple[str, ...]]
-    marginalizes: ClassVar[tuple[str, ...]] = ()
-
     forward_fields: ClassVar[tuple[str, ...] | None] = None
-    own_vantage: ClassVar[bool] = False
-
-    twice_differentiable: ClassVar[bool] = True
-
     has_trial_status: ClassVar[bool] = False
 
     def trial_status(self, model) -> jax.Array:
@@ -340,121 +623,6 @@ class AbstractTerm(eqx.Module):
     def _fit_residual(self, model):
         """Evaluate the term's residual at Fit precision."""
         return self.residual(model)
-
-    @property
-    def footprint_paths(self) -> tuple[str, ...]:
-        """Model paths whose value changes what the term can read (the field of view).
-
-        ``Fit`` runs :meth:`check` at both ends of the prior of a free leaf under one
-        of these paths. Empty by default.
-        """
-        return ()
-
-    def resolved_footprint(self, model) -> tuple[str, ...]:
-        """Footprint paths that need the model to name; the static ones by default.
-
-        ``Fit`` calls this where it used to read :attr:`footprint_paths`.
-
-        Args:
-            model: The model the paths are read on.
-
-        Returns:
-            The footprint paths.
-        """
-        return tuple(self.footprint_paths)
-
-    def resolved_reads(self, model) -> tuple[str, ...]:
-        """The model paths the term's held products froze, resolved on ``model``.
-
-        ``Fit`` calls this before its write-overlap pass and refuses a free path or
-        block write that meets one. The default is the static :attr:`reads`.
-
-        Args:
-            model: The model the paths are read on.
-
-        Returns:
-            The model paths a fit must not write.
-        """
-        return tuple(self.reads)
-
-    def describe_read(self, read, model) -> str:
-        """Say what froze ``read`` and how to remedy it, for the refusal of ``Fit``.
-
-        Args:
-            read: A path from :meth:`resolved_reads`.
-            model: The model the paths are read on.
-
-        Returns:
-            The sentence appended to the refusal.
-        """
-        return _DEFAULT_READ_REASON
-
-    @property
-    def assumptions(self) -> tuple[str, ...]:
-        """Names of the modeling assumptions the term's likelihood makes; empty here.
-
-        Static Python strings, never traced, so they survive a transformation.
-        """
-        return ()
-
-    def check(self, model) -> None:
-        """Raise when the term cannot be scored at ``model``; the default accepts all.
-
-        ``Fit`` calls it once at setup on the concrete base model, and at both ends of
-        the prior of every free leaf under :attr:`footprint_paths`.
-
-        Args:
-            model: The model to test, with concrete values.
-        """
-
-    def check_block(self, block, model) -> None:
-        """Raise when ``block`` frees coordinates this term cannot see.
-
-        ``Fit`` calls it once at setup on the concrete base model for every block of
-        the fit. The default accepts all; a term that renders only part of what a
-        block can move (an image term and the field sources inside its coronagraph's
-        source domain) refuses the rest here.
-
-        Args:
-            block: A block of the fit.
-            model: The model to test, with concrete values.
-        """
-
-    def observers(self, model) -> tuple:
-        """The observers the term's data were taken from, as the term reads them.
-
-        An observer is the trajectory a prediction is seen from (an
-        ``orbix.observatory.AbstractObserver``): it sets the parallax of every source
-        the term places on the sky. The terms of one fit may state different
-        observers (images from one facility, astrometry from another), and each
-        applies the parallax of its own. The default returns every observer the
-        term holds in its fields, at any depth, and asks each module it holds that
-        defines ``observers`` (a forward, a render, another term). A term that reads
-        its observer from the model by path (an image term with
-        ``observatory_path``) overrides this to read it there.
-
-        Args:
-            model: The model to read on, with concrete values.
-
-        Returns:
-            The observers, in field order; empty for a term that sees no sky.
-        """
-        return _held_observers(self, model)
-
-    def observed_unavailable(self, model, free_paths=()):
-        """Explain a missing observed Hessian at the selected model.
-
-        Args:
-            model: Reference model of the fit.
-            free_paths: Canonical paths written by the fit; a term that reads
-                hardware from the model ignores a reference leaf one of them replaces.
-
-        Returns:
-            A reason for refusal, or None for a twice-differentiable score.
-        """
-        return (
-            None if self.twice_differentiable else "the score has no second derivative"
-        )
 
     def information_unavailable(self, model, free_paths):
         """Check whether this likelihood has expected information.
@@ -893,39 +1061,6 @@ def _keep_model_leaf(x):
     )
 
 
-def _block_node(previous, value):
-    """Cast matching leaves by path, using the replacement's tree and metadata."""
-    destinations = dict(jax.tree.leaves_with_path(previous))
-    leaves, tree = jax.tree.flatten_with_path(value)
-    converted = None
-    result = []
-    for key, leaf in leaves:
-        destination = destinations.get(key)
-        if eqx.is_array(destination) and eqx.is_array_like(leaf):
-            leaf = jnp.asarray(leaf, destination.dtype)
-        else:
-            # Canonicalize the node in context, respecting bulk and foreign fields.
-            if converted is None:
-                converted = dict(jax.tree.leaves_with_path(canonical(value)))
-            leaf = converted[key]
-        result.append(leaf)
-    return jax.tree.unflatten(tree, result)
-
-
-class _BlockPaths(NamedTuple):
-    """One snapshot of a block's path declarations for the structural checks.
-
-    Attributes:
-        owns: Path of the owned node.
-        reads: Paths whose values the block uses.
-        writes: Paths the block may replace.
-    """
-
-    owns: str
-    reads: tuple[str, ...]
-    writes: tuple[str, ...]
-
-
 def _check_path_aliases(paths, what):
     """Refuse two original spellings of one path before either is discarded."""
     seen = set()
@@ -934,31 +1069,6 @@ def _check_path_aliases(paths, what):
             first = next(other for other, target in paths if target == path)
             raise ValueError(f"{what} {first!r} and {key!r} both name {path!r}")
         seen.add(path)
-
-
-def _write_block(model, writes, *, declared_paths=None):
-    """Check returned paths and write nodes at their destination leaf dtypes.
-
-    The support-swap Jacobian reapplies writes from a block already checked by Fit.
-    """
-    paths = [(key, _require_path(model, key, "block forward")) for key in writes]
-    _check_path_aliases(paths, "block returned aliases")
-    if declared_paths is not None:
-        declared = tuple(canonical_path(model, path) for path in declared_paths)
-        for key, path in paths:
-            if not any(
-                len(target) <= len(path) and paths_overlap(target, path)
-                for target in declared
-            ):
-                raise ValueError(
-                    f"block returned path {key!r} outside its declared writes "
-                    f"{declared_paths}"
-                )
-    for key, path in paths:
-        value = writes[key]
-        node = _block_node(resolve(model, path), value)
-        model = assign(model, path, node)
-    return model
 
 
 def _root_hint(model, path):
@@ -982,38 +1092,6 @@ def _is_view(node):
         f"{cls.__module__}.{cls.__qualname__}" == _VIEW_TYPE
         for cls in type(node).__mro__
     )
-
-
-_OBSERVER_TYPE = "orbix.observatory.observer.AbstractObserver"
-
-
-def _is_observer(node):
-    """Whether ``node`` is an observer trajectory (by qualified name)."""
-    return any(
-        f"{cls.__module__}.{cls.__qualname__}" == _OBSERVER_TYPE
-        for cls in type(node).__mro__
-    )
-
-
-def _states_observers(node):
-    """Whether ``node`` is a module that answers ``observers(model)`` itself."""
-    return isinstance(node, eqx.Module) and callable(getattr(node, "observers", None))
-
-
-def _held_observers(term, model):
-    """The observers ``term`` holds, and those stated by the modules it holds."""
-    found = []
-    for field in fields(term):
-        nodes = jax.tree_util.tree_leaves(
-            getattr(term, field.name),
-            is_leaf=lambda n: _is_observer(n) or _states_observers(n),
-        )
-        for node in nodes:
-            if _is_observer(node):
-                found.append(node)
-            elif _states_observers(node):
-                found.extend(node.observers(model))
-    return tuple(found)
 
 
 def _check_stored_views(term, index):
@@ -1157,6 +1235,9 @@ class Fit(eqx.Module):
     _walls: tuple[tuple[str, tuple[str, ...]], ...] = eqx.field(static=True)
     held: tuple[str, ...] = eqx.field(static=True, default=())
     _canonical: tuple[tuple[str, str], ...] = eqx.field(static=True, init=False)
+    _writes: tuple[tuple[str, str, str], ...] = eqx.field(static=True, init=False)
+    _order: tuple[str, ...] = eqx.field(static=True, init=False)
+    _assumptions: tuple[str, ...] = eqx.field(static=True, init=False)
 
     def __init__(
         self,
@@ -1208,170 +1289,125 @@ class Fit(eqx.Module):
             )
             paths.append((key, self._require_path(key, who)))
         self._canonical = tuple(paths)
-        held = tuple(sorted(set(held)))
-        written = list(paths)
-        for key, entry in free.items():
-            if isinstance(entry, AbstractBlock):
-                written.extend(
-                    (key, self._require_path(path, f"block {key!r}"))
-                    for path in (entry.owns, *entry.writes)
+        self.held = tuple(sorted(set(held)))
+        self._writes, self._order = self._resolve_writers()
+        self._assumptions = self._check_fit()
+        self._walls = _block_walls(free) if _walls is None else _walls
+
+    def _resolve_writers(self):
+        """Resolve one inventory of (key, declared path, indexed path) writes."""
+        _check_path_aliases(self._canonical, "two writers:")
+        for key, entry in self.free.items():
+            if isinstance(entry, AbstractDistribution):
+                self._check_leaf(key, entry)
+            elif not isinstance(entry, AbstractBlock):
+                raise TypeError(
+                    f"free[{key!r}] is a {type(entry).__name__}; "
+                    "expected a priorities distribution or a block"
                 )
-        for path in held:
+        leaves = self.leaf_laws
+        blocks = resolve_blocks(self.model, dict(sorted(self.blocks.items())))
+        check_writers(blocks, leaves, model=self.model)
+        check_ties(
+            model=self.model,
+            writes={
+                **{key: (key,) for key in leaves},
+                **{b.key: b.writes for b in blocks},
+            },
+            reads={b.key: b.reads for b in blocks},
+        )
+        writes = [(key, key, path) for key, path in self._canonical if key in leaves]
+        for block in blocks:
+            writes.extend(
+                (block.key, path, target)
+                for path, target in zip(
+                    block.writes, block.canonical_writes, strict=True
+                )
+            )
+        for path in self.held:
             target = self._require_path(path, "held")
-            for key, source in written:
+            for key, _, source in writes:
                 if paths_overlap(source, target):
                     raise ValueError(
                         f"held path {path!r} meets free entry {key!r}: a path cannot "
                         "be both free and held"
                     )
-        self.held = held
-
-        self._check_fit()
-        self._walls = _block_walls(free) if _walls is None else _walls
+        return tuple(writes), block_order(blocks)
 
     def _check_fit(self):
-        """Refuse an inconsistent fit on the host.
-
-        Raises:
-            TypeError: For an entry that is neither a distribution nor a block, or a
-                term that is not an :class:`AbstractTerm`.
-            ValueError: For an unknown path, a leaf law that does not fit its leaf, an
-                entry that breaks a declared tie (``check_ties``), two writers of one
-                path, a block cycle, a free path or block write that meets a term's
-                ``reads``, or two terms that marginalize the same latent
-                (``AbstractTerm.marginalizes``), named in the message.
-        """
-        _check_path_aliases(self._canonical, "two writers:")
-        canonical = self.canonical_keys
-        leaf_paths, blocks = [], {}
-        for path, entry in self.free.items():
-            if isinstance(entry, AbstractDistribution):
-                self._check_leaf(path, entry)
-                leaf_paths.append(path)
-            elif isinstance(entry, AbstractBlock):
-                blocks[path] = _BlockPaths(entry.owns, entry.reads, entry.writes)
-            else:
-                raise TypeError(
-                    f"free[{path!r}] is a {type(entry).__name__}; "
-                    "expected a priorities distribution or a block"
-                )
-        written = [(path, canonical[path]) for path in leaf_paths]
-        for key, paths in blocks.items():
-            who = f"block {key!r}"
-            self._require_path(paths.owns, who)
-            for path in paths.reads:
-                self._require_path(path, who)
-            written.extend(
-                (path, self._require_path(path, who)) for path in paths.writes
-            )
-        check_ties(
-            model=self.model,
-            writes={
-                **{path: (path,) for path in leaf_paths},
-                **{key: block.writes for key, block in blocks.items()},
-            },
-            reads={key: block.reads for key, block in blocks.items()},
-        )
-        check_writers(blocks, leaf_paths, model=self.model)
-        block_order(blocks, model=self.model)
-        summed = {}
+        """Collect declarations before checking collisions or concrete support."""
+        records = []
         for i, term in enumerate(self.terms):
             if not isinstance(term, AbstractTerm):
                 raise TypeError(
                     f"terms[{i}] is a {type(term).__name__}; expected an AbstractTerm"
                 )
-            for latent in term.marginalizes:
+            records.append(term.requirements(self.model))
+
+        summed = {}
+        assumptions = set()
+        for i, record in enumerate(records):
+            _check_stored_views(record.forward, i)
+            for origin, latent in record.latents:
+                where = f"terms[{i}].{origin}"
                 if latent in summed:
                     raise ValueError(
-                        f"terms[{summed[latent]}] and terms[{i}] both marginalize "
+                        f"{summed[latent]} and {where} both marginalize "
                         f"{latent!r}; hold the terms that see it in one sum"
                     )
-                summed[latent] = i
-            _check_stored_views(term, i)
-            for read in term.resolved_reads(self.model):
-                target = self._require_path(read, f"{type(term).__name__}.reads")
-                for path, source in written:
-                    if paths_overlap(source, target):
-                        raise ValueError(
-                            f"free path {path!r} meets {type(term).__name__}.reads "
-                            f"entry {read!r}: "
-                            f"{term.describe_read(read, self.model)}"
-                        )
-        self._check_terms(
-            [(path, canonical[path]) for path in leaf_paths],
-            {key: self.free[key] for key in blocks},
-        )
+                summed[latent] = where
+            for node in record.walk():
+                assumptions.update(node.assumptions)
+                for read, target, reason in node.reads:
+                    for _, path, source in self._writes:
+                        if paths_overlap(source, target):
+                            raise ValueError(
+                                f"free path {path!r} meets "
+                                f"terms[{i}].{node.origin}.reads "
+                                f"entry {read!r}: {reason}"
+                            )
+        if is_concrete(self.model):
+            for i, record in enumerate(records):
+                record.check(self.blocks.values())
+                self._check_endpoints(record, i)
+        return tuple(sorted(assumptions))
 
-    def _check_terms(self, leaf_paths, blocks=None):
-        """Run each term's :meth:`AbstractTerm.check` on the concrete model.
-
-        The base model is checked once; every free leaf under a term's
-        ``footprint_paths`` is also set to each end of its prior and checked there,
-        because the field of view moves with it. A block that writes such a leaf and
-        carries a ``law`` over one unmapped coordinate (a ``Tie``) is checked the same
-        way, at the ends of its law written through ``forward``; a block without one
-        is not evaluated. Each term's ``check_block`` is also called with each block,
-        so a term can refuse a block's coordinates that it cannot see. A
-        model with traced leaves (a fit built inside a transformation) is not
-        checked.
-        """
-        if not is_concrete(self.model):
-            return
-        for i, term in enumerate(self.terms):
-            term.check(self.model)
-            footprints = tuple(
-                self._require_path(path, f"terms[{i}].footprint_paths")
-                for path in term.resolved_footprint(self.model)
-            )
-            for path, target in leaf_paths:
-                if not any(paths_overlap(target, f) for f in footprints):
-                    continue
-                leaf = resolve(self.model, path)
-                for end in self.free[path].support():
-                    if not bool(jnp.all(jnp.isfinite(end))):
-                        raise ValueError(
-                            f"free path {path!r} moves the field of view of "
-                            f"terms[{i}] and its prior has an unbounded end: bound "
-                            "the prior or hold the path"
-                        )
-                    moved = assign(
-                        self.model,
-                        path,
-                        jnp.broadcast_to(end, leaf.shape).astype(leaf.dtype),
+    def _check_endpoints(self, record, index):
+        """Move the root first, then reapply every branch transformation."""
+        footprints = tuple(p for node in record.walk() for p in node.footprint)
+        checked = set()
+        for key, path, target in self._writes:
+            if key in checked or not any(paths_overlap(target, f) for f in footprints):
+                continue
+            checked.add(key)
+            entry = self.free[key]
+            if isinstance(entry, Tie):
+                law = entry.law
+                what = f"block {key!r} writes {path!r}, which"
+            elif isinstance(entry, AbstractDistribution):
+                law = entry
+                what = f"free path {path!r}"
+            else:
+                # General charts own their support check in check_block.
+                continue
+            leaf = resolve(self.model, key)
+            for end in law.support():
+                value = jnp.broadcast_to(end, leaf.shape).astype(leaf.dtype)
+                if not bool(jnp.all(jnp.isfinite(value))):
+                    raise ValueError(
+                        f"{what} moves the field of view of terms[{index}] and "
+                        "has an unbounded end: bound the prior or hold the path"
                     )
-                    term.check(moved)
-            for key, block in (blocks or {}).items():
-                self._check_block_ends(term, i, footprints, key, block)
-                term.check_block(block, self.model)
-
-    def _check_block_ends(self, term, i, footprints, key, block):
-        law = getattr(block, "law", None)
-        names = block.coordinate_names
-        if law is None or len(names) != 1 or names[0].startswith("mapped_"):
-            return
-        hit = [
-            path
-            for path in block.writes
-            if any(
-                paths_overlap(self._require_path(path, f"block {key!r}"), f)
-                for f in footprints
-            )
-        ]
-        if not hit:
-            return
-        shape = jnp.shape(resolve(self.model, block.owns))
-        for end in law.support():
-            if not bool(jnp.all(jnp.isfinite(end))):
-                raise ValueError(
-                    f"block {key!r} writes {hit[0]!r}, which moves the field of view "
-                    f"of terms[{i}], and its law has an unbounded end: bound the law "
-                    "or hold the path"
-                )
-            x = {names[0]: jnp.broadcast_to(end, shape)}
-            moved = _write_block(
-                self.model, block.forward(x, self.model), declared_paths=block.writes
-            )
-            term.check(moved)
+                if isinstance(entry, Tie):
+                    moved = apply_writes(
+                        self.model,
+                        entry.forward({"value": value}, self.model),
+                        scope=entry.writes,
+                        conversion="destination",
+                    )
+                else:
+                    moved = assign(self.model, key, value)
+                record.forward.requirements(moved).check(self.blocks.values())
 
     def _require_path(self, path, who):
         return _require_path(self.model, path, who)
@@ -1444,7 +1480,7 @@ class Fit(eqx.Module):
     @property
     def block_order(self) -> tuple[str, ...]:
         """Block keys in the order they are applied."""
-        return block_order(self.blocks, model=self.model)
+        return self._order
 
     @property
     def assumptions(self) -> tuple[str, ...]:
@@ -1453,7 +1489,7 @@ class Fit(eqx.Module):
         A likelihood, an information matrix or an evidence is comparable with another
         only when the two fits make the same assumptions.
         """
-        return tuple(sorted({name for term in self.terms for name in term.assumptions}))
+        return self._assumptions
 
     def _schema_of(self, key):
         """Stored coordinate shape from the current model, at the draw precision."""
@@ -1604,8 +1640,11 @@ class Fit(eqx.Module):
             block = blocks[key]
             if scored is None or key in scored:
                 total = total + block.log_prob(x[key], model)
-            model = _write_block(
-                model, block.forward(x[key], model), declared_paths=block.writes
+            model = apply_writes(
+                model,
+                block.forward(x[key], model),
+                scope=block.writes,
+                conversion="destination",
             )
         return model, total
 
@@ -1917,12 +1956,7 @@ class Fit(eqx.Module):
             raise ValueError(f"unknown stage kind {kind!r}")
         if kind == "first_order":
             return
-        paths = tuple(path for _, path in self._canonical) + tuple(
-            self._require_path(path, key)
-            for key, entry in self.free.items()
-            if isinstance(entry, AbstractBlock)
-            for path in entry.writes
-        )
+        paths = tuple(target for _, _, target in self._writes)
         for index, term in enumerate(self.terms):
             reason = None
             if kind in ("fisher", "irls"):
@@ -1934,7 +1968,7 @@ class Fit(eqx.Module):
                         term, curvature, needs_root
                     )
             else:
-                reason = term.observed_unavailable(self.model, paths)
+                reason = term.requirements(self.model).observed_unavailable(paths)
                 capability = "twice-differentiable log_prob"
             if reason is not None:
                 raise NotImplementedError(
@@ -2363,8 +2397,11 @@ class Fit(eqx.Module):
         for bkey in self.block_order:
             block = blocks[bkey]
             x[bkey] = _wide_coordinates(block.sample(subkeys[bkey], model))
-            model = _write_block(
-                model, block.forward(x[bkey], model), declared_paths=block.writes
+            model = apply_writes(
+                model,
+                block.forward(x[bkey], model),
+                scope=block.writes,
+                conversion="destination",
             )
         return x
 
@@ -2441,8 +2478,11 @@ class Fit(eqx.Module):
         for key in self.block_order:
             block = blocks[key]
             x[key] = _wide_coordinates(block.from_unit(u[key], model))
-            model = _write_block(
-                model, block.forward(x[key], model), declared_paths=block.writes
+            model = apply_writes(
+                model,
+                block.forward(x[key], model),
+                scope=block.writes,
+                conversion="destination",
             )
         return {key: x[key] for key in self.free}
 

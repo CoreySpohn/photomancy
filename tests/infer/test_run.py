@@ -40,6 +40,7 @@ from photomancy.infer import (
     MAP,
     MCLMC,
     NUTS,
+    AbstractForward,
     AbstractTerm,
     AdaptiveImportance,
     Fit,
@@ -289,7 +290,7 @@ class _Sinusoid(eqx.Module):
     phi: jax.Array
 
 
-class _SinusoidForward(eqx.Module):
+class _SinusoidForward(AbstractForward):
     t: jax.Array
 
     def __call__(self, p):
@@ -859,7 +860,7 @@ class _Row(eqx.Module):
     mu: jax.Array
 
 
-class _Matrix(eqx.Module):
+class _Matrix(AbstractForward):
     """Forward ``model -> A @ mu``."""
 
     matrix: jax.Array

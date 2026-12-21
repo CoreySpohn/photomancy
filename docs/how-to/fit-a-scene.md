@@ -84,6 +84,21 @@ and the term then names them with `scene_path`, `observatory_path`, `exposure_pa
 `observatory.instruments[imager].detector`. The model may hold several observatories; each term
 names its own.
 
+### Keeping fitted images aligned when records move
+
+For a keyed `ImageModel`, set `scene_ids` in scene order and `visit_ids` in exposure
+order. Device IDs are the instrument names. Supply `modes` as triples of instrument,
+mode name and optical basis index, in the storage order of each instrument's
+`si_coeffs`. For example, `(("camera", "focus", 0), ("camera", "coma", 1))`
+identifies two coefficients of the camera. An unnamed axis keeps positional indexing.
+
+Use `model.remap(scenes=("reference", "target"), modes={"camera": ("coma", "focus")})`
+to change storage order. Each order must be a permutation of existing IDs.
+`devices` and `visits` work the same way. The method moves the records, rekeys the
+table, and keeps the basis index of each mode. An existing
+`ObservationForward` still predicts in measured order. Its `rows_for(model)`
+gives the current indices. Build positional free paths against the returned model.
+
 ### What a sampling froze
 
 A sampling froze values when it was built: a tabulated source's knots and, for a calibrated
@@ -153,7 +168,7 @@ from priorities import LogNormal, Normal, Uniform
 from scipy import stats
 
 from photomancy.detection import curvature_block, detect, measure
-from photomancy.infer import MAP, Fit, ForwardTerm, run
+from photomancy.infer import MAP, AbstractForward, Fit, ForwardTerm, run
 from photomancy.infer.likelihoods import gaussian_loglike
 
 jax.config.update("jax_enable_x64", True)
@@ -166,7 +181,7 @@ class Sky(eqx.Module):
     pos1: jax.Array
 
 
-class Render(eqx.Module):
+class Render(AbstractForward):
     x: jax.Array
 
     def __call__(self, sky):

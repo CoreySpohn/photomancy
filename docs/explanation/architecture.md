@@ -120,7 +120,7 @@ import jax
 import jax.numpy as jnp
 from priorities import Normal
 
-from photomancy.infer import Fit, ForwardTerm
+from photomancy.infer import AbstractForward, Fit, ForwardTerm
 from photomancy.infer.likelihoods import gaussian_loglike, huber_loglike
 
 jax.config.update("jax_enable_x64", True)
@@ -130,7 +130,7 @@ class Scene(eqx.Module):
     flux: jax.Array
 
 
-class Identity(eqx.Module):
+class Identity(AbstractForward):
     def __call__(self, scene):
         return scene.flux
 

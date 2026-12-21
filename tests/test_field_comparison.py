@@ -30,9 +30,10 @@ from orbix.observatory import GeocentricObserver, L2HaloObserver, PrecomputedObs
 from priorities import Normal, Uniform
 from skyscapes.physical_model import GridPhysicalModel
 from skyscapes.scene import FieldSources, FlatStar, Planet, Scene
+from term_utils import WithScene
 
 import photomancy
-from photomancy.dispersed import DispersedTerm
+from photomancy.dispersed import DispersedForward, DispersedTerm
 from photomancy.field import (
     FieldSourceBlock,
     _background_center,
@@ -1100,6 +1101,18 @@ def _bounded_fit(
             if route == "dispersed"
             else ForwardTerm(forward, law)
         )
+        if route in ("inner", "outer"):
+            # The parent has the opposite visibility. Only the child sees scene.
+            other = _stored_offset((0.2 if east < 0.1 else 0.03, 0.01))
+            field = _field([other[0]], [other[1]], capacity=1)
+            model = eqx.tree_at(lambda m: m.scenes[0].field_sources, model, field)
+            if route == "inner":
+                term = DispersedTerm.from_exposure_data(
+                    measured, WithScene(forward, scene)
+                )
+            else:
+                dispersed = DispersedForward.from_exposure_data(measured, forward)
+                term = ForwardTerm(WithScene(dispersed, scene), law)
         if route == "sheet":
             term = SheetSum((term,), "scenes[0].dynamics.orbits")
     east_law = (
@@ -1146,7 +1159,7 @@ def test_a_freed_field_slot_outside_the_source_domain_is_refused():
 
 
 @pytest.mark.medium(reason="three one-epoch fits per route, 6 s on first compile")
-@pytest.mark.parametrize("route", ["forward", "dispersed", "sheet"])
+@pytest.mark.parametrize("route", ["forward", "dispersed", "sheet", "inner", "outer"])
 def test_a_forward_route_over_an_image_render_refuses_the_same_slot(route):
     """Fails if a wrapper hides its held term's source domain from the block.
 

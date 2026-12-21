@@ -26,6 +26,7 @@ from priorities import Normal
 from photomancy.infer import (
     MAP,
     Fit,
+    AbstractForward,
     ForwardTerm,
     MAPStage,
     group_labels,
@@ -41,7 +42,7 @@ class Model(eqx.Module):
     offset: jax.Array
 
 
-class Render(eqx.Module):
+class Render(AbstractForward):
     rows: jax.Array
 
     def __call__(self, m):
@@ -360,7 +361,7 @@ import jax.numpy as jnp
 import numpy as np
 from priorities import Normal
 
-from photomancy.infer import MAP, Fit, ForwardTerm, Laplace, run
+from photomancy.infer import MAP, AbstractForward, Fit, ForwardTerm, Laplace, run
 from photomancy.infer.likelihoods import gaussian_loglike
 
 jax.config.update("jax_enable_x64", True)
@@ -370,7 +371,7 @@ class Shape(eqx.Module):
     s: jax.Array
 
 
-class Curve(eqx.Module):
+class Curve(AbstractForward):
     tilt: float = eqx.field(static=True)
 
     def __call__(self, m):

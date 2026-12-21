@@ -46,6 +46,9 @@ class _ExtraVariance(AbstractReportPredictor):
     base: PrecomputedReportPredictor
     extra: jax.Array = eqx.field(converter=as_float_leaf)
 
+    def children(self, model):
+        return ((self.base, model),)
+
     def __call__(self, model, rows):
         prediction = self.base(model, rows)
         return eqx.tree_at(

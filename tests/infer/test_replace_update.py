@@ -532,7 +532,9 @@ def test_update_appends_a_differently_named_instrument(rv_cloud):
     second = _rv([300.0, 400.0], [-0.4, 0.9], "b")
     two = _rv_append(_rv_append(rv_cloud, first), second)
     rvs = two.fit.terms[1:]
-    assert len(rvs) == 2 and not set(rvs[0].marginalizes) & set(rvs[1].marginalizes)
+    assert len(rvs) == 2 and not set(rvs[0].resolved_marginalizes(two.fit.model)) & set(
+        rvs[1].resolved_marginalizes(two.fit.model)
+    )
     combined = RadialVelocityTerm(
         RadialVelocityData.pad(
             time_d=[100.0, 200.0, 300.0, 400.0],
@@ -573,7 +575,7 @@ def test_update_refuses_ambiguous_and_unmergeable_shared_latents(rv_cloud):
             max_n=4,
         )
     )
-    with pytest.raises(ValueError, match=r"rv_offset::a.*rv_offset::b"):
+    with pytest.raises(ValueError, match=r"rv_offset.*a.*rv_offset.*b"):
         _rv_update(posterior, both_terms)
 
     fit = rv_cloud.fit.append_term(_Summing())

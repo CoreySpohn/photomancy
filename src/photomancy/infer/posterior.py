@@ -34,6 +34,7 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.blocks import AbstractBlock
 from hwoutils.leaves import as_float_leaf, is_traced
+from hwoutils.model_paths import apply_writes
 from hwoutils.precision import PrecisionError
 from jax.flatten_util import ravel_pytree
 from priorities import AbstractDistribution, Mixture, MultivariateNormal
@@ -41,7 +42,7 @@ from priorities import AbstractDistribution, Mixture, MultivariateNormal
 from photomancy.infer._precision import _as_wide
 from photomancy.infer.diagnostics import kish_ess, mc_se, pareto_khat, weighted_mean
 from photomancy.infer.evidence import importance_evidence
-from photomancy.infer.fit import Fit, _check_draws, _wide_coordinates, _write_block
+from photomancy.infer.fit import Fit, _check_draws, _wide_coordinates
 from photomancy.infer.particles import (
     categorical_indices,
     systematic_indices,
@@ -325,7 +326,12 @@ def _support_swap(old_fit, new_fit, moved):
             flat, unravel = ravel_pytree(x[key])
 
             def to_new(v, old_block=old_block, new_block=new_block, unravel=unravel):
-                mapped = _write_block(model, old_block.forward(unravel(v), model))
+                mapped = apply_writes(
+                    model,
+                    old_block.forward(unravel(v), model),
+                    scope=old_block.writes,
+                    conversion="destination",
+                )
                 return ravel_pytree(_wide_coordinates(new_block.inverse(mapped)))[0]
 
             logdet = logdet + jnp.linalg.slogdet(jax.jacfwd(to_new)(flat))[1]

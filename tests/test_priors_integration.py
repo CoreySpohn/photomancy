@@ -13,6 +13,7 @@ import pytest
 from priorities import Mixture, Normal, Uniform
 
 from photomancy.infer import (
+    AbstractForward,
     Fit,
     ForwardTerm,
     Grid,
@@ -34,7 +35,7 @@ class _Toy(eqx.Module):
     theta: jnp.ndarray
 
 
-class _Identity(eqx.Module):
+class _Identity(AbstractForward):
     """Forward ``model -> theta``."""
 
     def __call__(self, model):
@@ -92,7 +93,7 @@ def test_mixture_from_a_cloud_is_the_law_of_the_next_leaf():
     drop below the gap between modes), or does not serve as a ``(1,)`` leaf law.
     """
 
-    class _TwoBumps(eqx.Module):
+    class _TwoBumps(AbstractForward):
         def __call__(self, model):
             return model.theta
 

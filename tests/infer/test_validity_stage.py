@@ -26,6 +26,7 @@ from priorities import Normal, Uniform
 
 from photomancy.infer import (
     MAP,
+    AbstractForward,
     AbstractTerm,
     EarlyStopping,
     Fit,
@@ -65,7 +66,7 @@ class _Model(eqx.Module):
     x: jax.Array
 
 
-class _Forward(eqx.Module):
+class _Forward(AbstractForward):
     matrix: jax.Array
 
     def __call__(self, model):
@@ -75,7 +76,7 @@ class _Forward(eqx.Module):
         return jnp.exp(self.matrix @ x)[:, None] * self.matrix
 
 
-class _Square(eqx.Module):
+class _Square(AbstractForward):
     """``f(x) = (x, x**2)``: its tangent at zero drops the square."""
 
     def __call__(self, model):
@@ -572,7 +573,7 @@ def test_a_rebuilt_run_objective_outlives_a_later_stage_view():
     assert abs(float(result.params["x"][0]) - SQUARE_ROOT) < tolerance
 
 
-class _SaturatedLogRate(eqx.Module):
+class _SaturatedLogRate(AbstractForward):
     def __call__(self, model):
         return jnp.tanh(model.x)
 

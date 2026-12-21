@@ -24,6 +24,8 @@ from priorities import (
     Uniform,
 )
 
+from photomancy.infer import AbstractForward
+
 __all__ = ["default_disk_prior", "radiance_forward"]
 
 
@@ -59,7 +61,7 @@ class _IsotropicInclinationDeg(AbstractDistribution):
         return self.radians.icdf(q) * rad2deg
 
 
-class _RadianceForward(eqx.Module):
+class _RadianceForward(AbstractForward):
     """``system -> photon radiance image`` at one wavelength and time.
 
     Attributes:

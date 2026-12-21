@@ -15,12 +15,28 @@ import pytest
 import photomancy.infer
 
 FORBIDDEN = {
-    "orbix",
-    "skyscapes",
-    "coronagraphoto",
-    "optixstuff",
-    "yippy",
     "physicaloptix",
+    "tiptilt",
+    "chargedup",
+    "coronachrome",
+    "yippy",
+    "sinchole",
+    "instrumentarium",
+    "planit",
+    "planit_py",
+    "spaceodyssey",
+}
+# Enumerate the third-party numerical stack so new owned packages fail closed.
+INFER_IMPORTS = sys.stdlib_module_names | {
+    "hwoutils",
+    "priorities",
+    "jax",
+    "numpy",
+    "equinox",
+    "optax",
+    "blackjax",
+    "jaxns",
+    "jaxctx",
 }
 ROOT = Path(photomancy.infer.__file__).parent
 
@@ -50,23 +66,23 @@ def _imported_modules(path):
 
 
 def _violations(path):
+    infer = path.is_relative_to(ROOT)
     found = []
     for name in _imported_modules(path):
         root = name.split(".")[0]
-        outside = root == "photomancy" and not (
-            name == "photomancy.infer" or name.startswith("photomancy.infer.")
-        )
-        if root in FORBIDDEN or outside:
+        internal = name == "photomancy.infer" or name.startswith("photomancy.infer.")
+        if root in FORBIDDEN or (infer and not internal and root not in INFER_IMPORTS):
             found.append(name)
     return found
 
 
-def test_infer_imports_no_astronomy_and_no_other_photomancy_module():
-    """No module under ``photomancy.infer`` reaches outside the subpackage."""
-    modules = sorted(ROOT.rglob("*.py"))
-    assert len(modules) > 10
+def test_import_boundaries():
+    """Fails if a hardware import leaks in or inference depends on astronomy."""
+    modules = sorted(ROOT.parent.rglob("*.py"))
+    assert any(path.is_relative_to(ROOT) for path in modules)
+    assert any(not path.is_relative_to(ROOT) for path in modules)
     violations = {
-        str(path.relative_to(ROOT)): found
+        str(path.relative_to(ROOT.parent)): found
         for path in modules
         if (found := _violations(path))
     }
@@ -103,7 +119,8 @@ def test_scan_catches_function_level_and_relative_imports(tmp_path, monkeypatch)
     package = tmp_path / "src" / "photomancy" / "infer"
     package.mkdir(parents=True)
     module = package / "leak.py"
-    module.write_text(
+    module.touch()
+    original = (
         "from . import model\n"
         "from .. import priors\n"
         "from photomancy import detection\n"
@@ -112,6 +129,33 @@ def test_scan_catches_function_level_and_relative_imports(tmp_path, monkeypatch)
         "    from skyscapes.scene import Scene\n"
     )
     monkeypatch.setattr(sys.modules[__name__], "ROOT", package)
+    for path, forbidden in (
+        (package.parent / "image.py", FORBIDDEN),
+        (
+            package / "terms.py",
+            FORBIDDEN
+            | {
+                "orbix",
+                "skyscapes",
+                "optixstuff",
+                "coronagraphoto",
+                "zodi",
+                "eyepiece",
+                "hwostyle",
+            },
+        ),
+    ):
+        path.write_text(
+            "import hwoutils, priorities\n"
+            + "".join(
+                f"def deferred(): import {name}.api\n" for name in sorted(forbidden)
+            )
+        )
+        assert set(_violations(path)) == {f"{name}.api" for name in forbidden}
+        with pytest.raises(AssertionError, match=path.name):
+            test_import_boundaries()
+        path.write_text("import hwoutils, priorities\n")
+    module.write_text(original)
     assert _violations(module) == [
         "photomancy",
         "photomancy.priors",
@@ -390,6 +434,7 @@ PUBLIC_NAMES = (
     "NUTS",
     "AbstractBackend",
     "AbstractDensityProposal",
+    "AbstractForward",
     "AbstractLinearGaussianTerm",
     "AbstractProposal",
     "AbstractProposingTerm",
@@ -423,6 +468,7 @@ PUBLIC_NAMES = (
     "PriorProposal",
     "ReweightInfo",
     "SolverCapability",
+    "TermRequirements",
     "UnconvergedSolveError",
     "UnconvergedStageError",
     "UpdateInfo",

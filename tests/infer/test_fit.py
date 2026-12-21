@@ -40,7 +40,15 @@ from photomancy import (
     StellarAstrometryTerm,
 )
 from photomancy.detection import detect, measure
-from photomancy.infer import MAP, AbstractTerm, Fit, ForwardTerm, Laplace, run
+from photomancy.infer import (
+    MAP,
+    AbstractForward,
+    AbstractTerm,
+    Fit,
+    ForwardTerm,
+    Laplace,
+    run,
+)
 from photomancy.infer.likelihoods import gaussian_loglike
 from photomancy.measurements import (
     AstrometryData,
@@ -1480,14 +1488,15 @@ def test_curvature_checks_layer_installed_by_block(operation):
             fields = {"value": x["u"], "optional": self.layer}
             return {"a": _Payload(fields, "installed")}
 
-    def predict(model):
-        return model.a.fields["optional"](jnp.reshape(model.b, (1,)))
+    class Predict(AbstractForward):
+        def __call__(self, model):
+            return model.a.fields["optional"](jnp.reshape(model.b, (1,)))
 
     node = _Payload({"value": jnp.float64(0), "optional": None}, "empty")
     model = _Written(node, jnp.float64(0), jnp.float64(0))
     key = jax.random.key(0)
     block = InstallLayer(eqx.nn.Linear(1, 1, dtype=jnp.float32, key=key))
-    term = ForwardTerm(eqx.Partial(predict), gaussian_loglike(jnp.zeros(1), 1.0))
+    term = ForwardTerm(Predict(), gaussian_loglike(jnp.zeros(1), 1.0))
     fit = Fit(model, {"a": block, "b": Normal(0.0, 1.0)}, (term,))
     start = {"a": {"u": jnp.float64(0)}, "b": jnp.float64(0)}
     path = r"model\.a\.fields\['optional'\]\.weight"
@@ -1678,7 +1687,7 @@ class _TiedElement(NamedElement):
     derived: NamedElement
 
 
-class _FirstX(eqx.Module):
+class _FirstX(AbstractForward):
     def __call__(self, model):
         return model.els[0].x
 
@@ -1778,6 +1787,12 @@ def test_block_ownership_and_overlap_follow_canonical_paths():
     )
     assert fit.block_order == ("els[first]", "els[second]")
     assert fit.canonical_keys == {"els[first]": "els[0]", "els[second]": "els[1]"}
+
+    class Cycle(_NamedWritingBlock):
+        reads = ("els[second].x",)
+
+    with pytest.raises(ValueError, match="cycle"):
+        Fit(model, {"els[second]": _DependentBlock(), "els[first]": Cycle()})
     at = fit.model_at({"els[first]": {"u": 4.0}, "els[second]": {"u": 5.0}})
     assert float(at.els[1].x) == 9.0
 
@@ -1807,7 +1822,7 @@ def test_block_forward_respects_instance_write_paths():
     fit = Fit(model, {"els[first]": _NamedWritingBlock()})
     assert float(fit.model_at(x).els[0].x) == 4.0
     for outputs, message in (
-        (("els[1].x",), r"els\[1\]\.x.*declared writes"),
+        (("els[1].x",), r"els\[1\]\.x.*declared scope"),
         (("els[0].x", "els[first].x"), r"els\[0\]\.x.*els\[first\]\.x"),
     ):
         fit = Fit(model, {"els[first]": _NamedWritingBlock(outputs=outputs)})
@@ -1842,3 +1857,35 @@ def test_named_footprint_checks_indexed_leaf_prior_endpoints():
     """An unbounded x prior moves the first element's footprint and is refused."""
     with pytest.raises(ValueError, match=r"els\[0\]\.x.*unbounded end"):
         Fit(named_model(), {"els[0].x": Normal(0.0, 1.0)}, (_NameFootprintTerm(),))
+
+    class Limited(_FirstX):
+        footprint_paths = ("els[first]",)
+
+        def check(self, model):
+            if self(model) > 5:
+                raise ValueError("outside transformed domain")
+
+    class Double(AbstractForward):
+        child: AbstractForward
+        unused: AbstractForward
+
+        def __call__(self, model):
+            ((child, moved),) = self.children(model)
+            return child(moved)
+
+        def children(self, model):
+            moved = eqx.tree_at(lambda m: m.els[0].x, model, model.els[0].x * 2)
+            return ((self.child, moved),)
+
+    class Recursive(_FirstX):
+        def children(self, model):
+            return ((self, model),)
+
+    model = eqx.tree_at(lambda m: m.els[0].x, named_model(), jnp.asarray(1.0))
+    like = gaussian_loglike(1.0, 1.0)
+    term = ForwardTerm(Double(Limited(), Recursive()), like)
+    Fit(model, {"els[0].x": Uniform(0.0, 2.0)}, (term,))
+    with pytest.raises(ValueError, match="outside transformed domain"):
+        Fit(model, {"els[0].x": Uniform(0.0, 3.0)}, (term,))
+    with pytest.raises(ValueError, match="cycle"):
+        Fit(model, {}, (ForwardTerm(Recursive(), like),))

@@ -460,9 +460,11 @@ def _require_observer(observer, terms, model, epoch, time_d) -> None:
         )
     stated = [("the observer argument", observer)]
     for i, term in enumerate(terms):
-        if not term.own_vantage:
-            name = f"terms[{i}] ({type(term).__name__})"
-            stated.extend((name, found) for found in term.observers(model))
+        for node in term.requirements(model).walk():
+            if not node.forward.own_vantage:
+                name = f"terms[{i}].{node.origin}"
+                observers = node.forward.observers(node.model)
+                stated.extend((name, found) for found in observers)
     if is_concrete([found for _, found in stated]):
         for name, found in stated[1:]:
             if not bool(eqx.tree_equal(observer, found)):
