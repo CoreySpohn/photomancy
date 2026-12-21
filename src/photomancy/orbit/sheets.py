@@ -33,8 +33,8 @@ class SheetSum(AbstractProposingTerm):
     see the sheet (relative astrometry) stay outside it. For an orbit law that is
     symmetric under the reflection the sum is exact.
 
-    ``check`` and ``footprint_paths`` are those of the held terms, so a ``Fit`` tests a
-    held ``ImageTerm`` against its support as it would the bare term.
+    ``check``, ``check_block`` and ``footprint_paths`` are those of the held terms, so
+    a ``Fit`` tests a held ``ImageTerm`` against its support as it would the bare term.
 
     The leaf record is that of the one held term that proposes a leaf, on both sheets:
     its components on the model, then those on the reflected model.
@@ -172,6 +172,16 @@ class SheetSum(AbstractProposingTerm):
                 f"SheetSum planet {self.planet} is outside the {count} orbit "
                 f"row(s) at {self.orbit_path!r}; indices lie in [0, {count})"
             )
+
+    def check_block(self, block, model) -> None:
+        """Run every held term's ``check_block`` on ``block``.
+
+        Args:
+            block: A block of the fit.
+            model: The concrete model to test.
+        """
+        for term in self.terms:
+            term.check_block(block, model)
 
     @property
     def leaf_path(self) -> str | None:

@@ -48,7 +48,7 @@ from scipy import stats
 from skyscapes.physical_model import LambertianPhysicalModel
 from skyscapes.scene import FlatStar
 
-from photomancy import detection
+from photomancy import DispersedForward, detection
 from photomancy.image import (
     ImageForward,
     ImageModel,
@@ -1930,15 +1930,22 @@ def test_a_forward_term_reports_the_forwards_footprint_and_check(poisson_image):
             inside = jnp.hypot(jnp.atleast_1d(x_lod), jnp.atleast_1d(y_lod)) <= 2.0
             return type(psfs)(psfs.image, inside)
 
+    # The same forward held by a dispersed forward as its render, and the term held in a
+    # SheetSum, are refused exactly as the bare term is.
+    dispersed = ForwardTerm(DispersedForward(forward, shape), law)
+    held = SheetSum((term,), orbit_path="scenes[0].dynamics.orbits")
     observatory = make_observatory(make_detector(), coronagraph=Bounded())
     for separation, refused in ((0.05, True), (0.02, False)):
         scene = make_scene(contrast=1e-10, separation_arcsec=separation)
         bounded, _ = _built(observatory, scene, held=True)
-        if refused:
-            with pytest.raises(ValueError, match="outside the coronagraph's source"):
-                term.check(bounded)
-        else:
-            term.check(bounded)
+        for wrapped in (term, dispersed, held):
+            if refused:
+                with pytest.raises(
+                    ValueError, match="outside the coronagraph's source"
+                ):
+                    wrapped.check(bounded)
+            else:
+                wrapped.check(bounded)
 
 
 def test_a_term_holding_an_unverifiable_event_warns_and_is_silent_when_staged():
