@@ -508,6 +508,9 @@ def test_infer_all_is_the_pinned_public_surface():
     ``infer.__all__`` holds every name needed to state a fit, run it and read the
     result; each name resolves, and ``backends`` does not export the staged engine.
     """
+    assert set(photomancy.__all__) <= set(dir(photomancy))
+    for name in photomancy.__all__:
+        assert hasattr(photomancy, name), name
     assert sorted(photomancy.infer.__all__) == sorted(PUBLIC_NAMES)
     for name in PUBLIC_NAMES:
         assert hasattr(photomancy.infer, name), name

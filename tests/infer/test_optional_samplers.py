@@ -58,13 +58,18 @@ def _run(code):
 
 
 def test_import_photomancy_loads_no_sampler_library():
-    """Importing the package and its backends leaves blackjax and jaxns unloaded.
+    """Check the imports of inference and orbit fitting in a clean interpreter.
 
-    Fails if a backend module, or anything ``import photomancy`` reaches, imports
-    a sampler library at module level, which would make the extras mandatory.
+    Fails if the parent initializer imports astronomy before inference, or
+    a backend imports an optional sampler at module scope.
     """
     result = _run(
-        "import sys; import photomancy; import photomancy.infer.backends; "
+        "import sys; import photomancy; assert photomancy.infer.Fit; "
+        "import photomancy.infer.backends; "
+        "owned = {'orbix', 'skyscapes', 'coronagraphoto', 'optixstuff', 'zodi', "
+        "'chargedup', 'physicaloptix', 'tiptilt', 'sinchole', 'yippy', "
+        "'coronachrome', 'instrumentarium', 'eyepiece', 'hwostyle'}; "
+        "assert not owned.intersection(sys.modules), owned.intersection(sys.modules); "
         "import photomancy.orbit; "
         "loaded = {'blackjax', 'jaxns', 'jaxctx'} & set(sys.modules); "
         "assert not loaded, loaded"
