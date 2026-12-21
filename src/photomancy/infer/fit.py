@@ -797,7 +797,7 @@ def _observed_information(fit, x, include_prior, batch_size):
     return observed_hessian(negative, flat, batch_size=batch_size)
 
 
-def _gauss_newton(root, flat, n_root, forward, batch_size):
+def _gauss_newton(root, flat, n_root, forward, batch_size, *, as_quadratic=False):
     """``J' J`` of ``root`` at ``flat``, by columns (forward) or rows (reverse).
 
     Forward mode takes one tangent per parameter and suits a root longer than the
@@ -805,8 +805,8 @@ def _gauss_newton(root, flat, n_root, forward, batch_size):
     suits a short root (a few astrometric points).
     """
     if n_root == 0:
-        return jnp.zeros((flat.size, flat.size), flat.dtype)
-    if forward:
+        rows = jnp.zeros((0, flat.size), flat.dtype)
+    elif forward:
         basis = jnp.eye(flat.size, dtype=flat.dtype)
         # A single batch already shares the primal. Keep the sequential path
         # streaming too, so a scan need not save its history for a second pass.
@@ -817,12 +817,13 @@ def _gauss_newton(root, flat, n_root, forward, batch_size):
         else:
             _, push = jax.linearize(root, flat)
             columns = _mapped(push, basis, batch_size)
-        return Quadratic.from_whitened(columns.T).H
-    _, pullback = jax.vjp(root, flat)
-    rows = _mapped(
-        lambda c: pullback(c)[0], jnp.eye(n_root, dtype=flat.dtype), batch_size
-    )
-    return Quadratic.from_whitened(rows).H
+        rows = columns.T
+    else:
+        _, pullback = jax.vjp(root, flat)
+        rows = _mapped(
+            lambda c: pullback(c)[0], jnp.eye(n_root, dtype=flat.dtype), batch_size
+        )
+    return Quadratic.from_whitened(rows) if as_quadratic else rows.T @ rows
 
 
 @eqx.filter_jit
@@ -844,14 +845,15 @@ def _fisher_information(fit, x, include_prior, batch_size, forward, n_root):
     def root(theta):
         return fit._root_vector(unravel(theta))
 
-    info = _gauss_newton(root, flat, n_root, forward, batch_size)
-    if include_prior:
+    model = _gauss_newton(root, flat, n_root, forward, batch_size, as_quadratic=True)
+    if not include_prior:
+        return model
 
-        def negative_prior(theta):
-            return -fit.log_prior(unravel(theta))
+    def negative_prior(theta):
+        return -fit.log_prior(unravel(theta))
 
-        info = info + observed_hessian(negative_prior, flat, batch_size=batch_size)
-    return 0.5 * (info + info.T)
+    prior = observed_hessian(negative_prior, flat, batch_size=batch_size)
+    return model.add(Quadratic.from_information(prior))
 
 
 class _Float32OwnerError(PrecisionError):
@@ -2061,6 +2063,40 @@ class Fit(eqx.Module):
             NotImplementedError: A Fisher forecast needs information from every term.
             MemoryLimit: When the estimate is above ``max_bytes``.
         """
+        return self.quadratic(
+            x,
+            kind=kind,
+            include_prior=include_prior,
+            batch_size=batch_size,
+            max_bytes=max_bytes,
+        ).H
+
+    def quadratic(
+        self,
+        x: dict,
+        *,
+        kind: str,
+        include_prior: bool = True,
+        batch_size: int | None = None,
+        max_bytes: int | None = DEFAULT_MAX_BYTES,
+    ) -> Quadratic:
+        """Return the curvature model underlying :meth:`information`.
+
+        This forecast is centered at zero displacement with zero score.
+        A Fisher forecast retains its triangular root when all terms expose
+        roots and the prior is excluded. Product-only terms and the observed
+        prior or objective Hessian give an information-only model.
+
+        Args:
+            x: Draw in stored coordinates, flattened as in :meth:`information`.
+            kind: "observed" or "fisher".
+            include_prior: Include the observed negative log prior Hessian.
+            batch_size: Number of derivative directions per batch.
+            max_bytes: Memory bound as in :meth:`information`.
+
+        Returns:
+            Curvature in flat parameter order with float64 leaves.
+        """
         if kind not in ("observed", "fisher"):
             raise ValueError(f"kind must be 'observed' or 'fisher', got {kind!r}")
         model = self._require_float64_forward("Fit.information", x)
@@ -2070,7 +2106,9 @@ class Fit(eqx.Module):
             _admit_information(
                 n_param, n_param * 8, 2 * n_param * n_param * 8, batch_size, max_bytes
             )
-            return _observed_information(self, x, include_prior, batch_size)
+            return Quadratic.from_information(
+                _observed_information(self, x, include_prior, batch_size)
+            )
         self.check_stage("fisher", name="forecast")
         if any(
             type(term).information_action is not AbstractTerm.information_action
@@ -2079,7 +2117,9 @@ class Fit(eqx.Module):
             _admit_information(
                 n_param, n_param * 8, 2 * n_param * n_param * 8, batch_size, max_bytes
             )
-            return _product_information(self, x, include_prior, batch_size)
+            return Quadratic.from_information(
+                _product_information(self, x, include_prior, batch_size)
+            )
         n_root = self._root_length(model)
         forward = n_root > n_param
         _admit_information(

@@ -96,6 +96,12 @@ def test_fisher_and_observed_equal_the_linear_gaussian_closed_form(shape, batch_
                 x, kind=kind, include_prior=include_prior, batch_size=batch_size
             )
             np.testing.assert_allclose(got, want + extra, rtol=1e-12, atol=1e-13)
+            if batch_size is None:
+                model = fit.quadratic(x, kind=kind, include_prior=include_prior)
+                assert (model.R is not None) == (kind == "fisher" and not include_prior)
+                np.testing.assert_allclose(
+                    model.H, want + extra, rtol=1e-12, atol=1e-13
+                )
 
 
 @pytest.mark.parametrize(
