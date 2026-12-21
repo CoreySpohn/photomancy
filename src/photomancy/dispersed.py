@@ -48,6 +48,11 @@ class DispersedForward(eqx.Module):
         """Model paths that move the render's field of view."""
         return tuple(getattr(self.render, "footprint_paths", ()))
 
+    @property
+    def assumptions(self) -> tuple[str, ...]:
+        """Names of the assumptions the render declares, else none."""
+        return tuple(getattr(self.render, "assumptions", ()))
+
     def resolved_reads(self, model) -> tuple[str, ...]:
         """Return the render's resolved reads, falling back to its static reads.
 
@@ -86,6 +91,19 @@ class DispersedForward(eqx.Module):
         if describe is None:
             return _DEFAULT_READ_REASON
         return describe(read, model)
+
+    def check(self, model) -> None:
+        """Run the render's ``check`` at a concrete ``model`` when it has one.
+
+        A render that images sources (a coronagraphoto render, say) refuses a lit
+        planet outside the coronagraph's source domain.
+
+        Args:
+            model: The concrete model to test.
+        """
+        check = getattr(self.render, "check", None)
+        if check is not None:
+            check(model)
 
     def check_block(self, block, model) -> None:
         """Run the render's ``check_block`` when it has one.

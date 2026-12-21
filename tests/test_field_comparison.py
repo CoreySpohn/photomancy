@@ -49,6 +49,7 @@ from photomancy.measurements import (
     FieldAstrometryData,
     FieldAstrometryTerm,
 )
+from photomancy.orbit.sheets import SheetSum
 
 pytestmark = pytest.mark.float64_only(reason="float64 Fit coordinates")
 
@@ -1053,8 +1054,9 @@ def _bounded_fit(
     ``reach`` makes the east law uniform from 0.01 arcsec below the stored offset to
     ``reach`` above it; otherwise it is a Normal law about the stored offset.
     ``route`` scores the frame with an ``ImageTerm`` (``"image"``), a ``ForwardTerm``
-    of an ``ImageForward`` (``"forward"``) or a ``DispersedTerm`` rendered by one
-    (``"dispersed"``). ``extra`` terms follow the frame's term in the fit, and
+    of an ``ImageForward`` (``"forward"``), a ``DispersedTerm`` rendered by one
+    (``"dispersed"``) or that forward term held in a ``SheetSum`` (``"sheet"``).
+    ``extra`` terms follow the frame's term in the fit, and
     ``observer`` is the observatory's.
     """
     coronagraph = _BoundedCoronagraph(24)
@@ -1092,11 +1094,14 @@ def _bounded_fit(
             sampling=model.samplings[0],
             scene_path="scenes[0]",
         )
+        law = MaskedLogLikelihood.from_exposure_data(measured)
         term = (
-            ForwardTerm(forward, MaskedLogLikelihood.from_exposure_data(measured))
-            if route == "forward"
-            else DispersedTerm.from_exposure_data(measured, forward)
+            DispersedTerm.from_exposure_data(measured, forward)
+            if route == "dispersed"
+            else ForwardTerm(forward, law)
         )
+        if route == "sheet":
+            term = SheetSum((term,), "scenes[0].dynamics.orbits")
     east_law = (
         Normal(stored[0], 0.005)
         if reach is None
@@ -1140,16 +1145,19 @@ def test_a_freed_field_slot_outside_the_source_domain_is_refused():
     _bounded_fit(0.03, reach=0.02)
 
 
-@pytest.mark.parametrize("route", ["forward", "dispersed"])
+@pytest.mark.medium(reason="three one-epoch fits per route, 6 s on first compile")
+@pytest.mark.parametrize("route", ["forward", "dispersed", "sheet"])
 def test_a_forward_route_over_an_image_render_refuses_the_same_slot(route):
-    """Fails if a forward term hides its render's source domain from the block.
+    """Fails if a wrapper hides its held term's source domain from the block.
 
-    Truth: a ``ForwardTerm`` of an ``ImageForward`` and a ``DispersedTerm`` rendered by
-    one score the same pixels as the image term, so a freed slot outside the bounded
-    domain (0.068 arcsec) is refused on both routes and one inside builds. No
+    Truth: a ``ForwardTerm`` of an ``ImageForward``, a ``DispersedTerm`` rendered by
+    one and a ``SheetSum`` holding the forward term score the same pixels as the
+    image term, so a freed slot outside the bounded domain (0.068 arcsec) is refused
+    on every route, one inside builds, and a held slot outside is accepted. No
     tolerance.
     """
     _bounded_fit(0.03, route=route)
+    _bounded_fit(0.2, free=False, route=route)
     with pytest.raises(ValueError, match="outside the coronagraph's source domain"):
         _bounded_fit(0.2, route=route)
 
