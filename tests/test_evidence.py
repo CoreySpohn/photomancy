@@ -5,6 +5,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from hwoutils.precision import PrecisionError
+from jax.test_util import check_grads
 from scipy.optimize import brentq
 from scipy.special import erfc, erfcinv, log_ndtr, ndtri_exp
 
@@ -46,6 +47,21 @@ def test_monotonic_and_large_log_bayes_factors(precision):
     log_p = log_ndtr(-actual.astype(np.float64)) + np.log(2)
     recovered_log_b = -1 - log_p - np.log(-log_p)
     np.testing.assert_allclose(recovered_log_b, log_b, atol=1e-3, rtol=0)
+
+
+def test_sigma_gradient(precision):
+    """Check the central and tail derivatives away from the branch point."""
+    # Balance second-order truncation against roundoff in the central difference.
+    step = np.finfo(precision).eps ** (1 / 3)
+    check_grads(
+        sigma_from_log_bayes_factor,
+        (jnp.array([1.0, 40.0], dtype=precision),),
+        order=1,
+        modes=("fwd", "rev"),
+        eps=step,
+        rtol=32 * step**2,
+        atol=32 * step**2,
+    )
 
 
 def test_domain_and_branch_endpoint(precision):

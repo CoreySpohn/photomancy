@@ -3,7 +3,7 @@
 import jax
 import jax.numpy as jnp
 from hwoutils.precision import float_dtype, require_float64
-from jax.scipy.special import log_ndtr, logsumexp, ndtri
+from jax.scipy.special import logsumexp, ndtri_exp
 
 __all__ = ["importance_evidence", "sigma_from_log_bayes_factor"]
 
@@ -52,7 +52,7 @@ def sigma_from_log_bayes_factor(log_bayes_factor):
     ``p = erfc(sigma / sqrt(2))``. This is a bound-based calibration, not a
     measured frequentist false-alarm probability.
 
-    The inversions use fixed Newton iterations in log space, avoiding
+    The Newton solve and Gaussian quantile use log probabilities, avoiding
     overflow in ``B`` and underflow in ``p`` even beyond 20 sigma. The
     function supports :func:`jax.jit` and :func:`jax.vmap`.
 
@@ -103,17 +103,6 @@ def sigma_from_log_bayes_factor(log_bayes_factor):
 
     # Invert log Phi(-sigma) = log(p/2), without exponentiating a tiny p.
     log_q = log_p - jnp.log(2.0)
-    sigma = jnp.sqrt(2.0) * jnp.sqrt(-log_q)
-
-    def sigma_step(_, sigma):
-        log_tail = log_ndtr(-sigma)
-        log_density = -0.5 * sigma**2 - 0.5 * jnp.log(2 * jnp.pi)
-        hazard = jnp.exp(log_density - log_tail)
-        return sigma + (log_tail - log_q) / hazard
-
-    sigma = jax.lax.fori_loop(0, 6, sigma_step, sigma)
-    # The direct lower-tail inverse avoids Newton roundoff near the endpoint.
-    central_sigma = -ndtri(jnp.exp(jnp.maximum(log_q, -32.0)))
-    sigma = jnp.where(log_q >= -32.0, central_sigma, sigma)
+    sigma = -ndtri_exp(log_q)
     sigma = jnp.where(jnp.isposinf(log_bayes_factor), jnp.inf, sigma)
     return jnp.where(log_bayes_factor >= 0, sigma, jnp.nan)
