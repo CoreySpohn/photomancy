@@ -761,7 +761,8 @@ def test_sharded_fit_built_in_mesh(sampler, make_fit):
         replicated = eqx.combine(
             jax.sharding.reshard(arrays, jax.sharding.PartitionSpec()), static
         )
-    _check_contract(replicated, fit, 20)
+        # Scoring uses prior parameters created on the explicit mesh.
+        _check_contract(replicated, fit, 20)
     assert np.isfinite(replicated.log_target).all()
     if sampler is NUTS:
         key = jax.random.key(0)
@@ -770,7 +771,9 @@ def test_sharded_fit_built_in_mesh(sampler, make_fit):
         np.testing.assert_array_equal(
             replicated.model_at(1).planets[0].Rp_Rearth, draws[1]
         )
-        _check_contract(replicated.resample(key, 3), fit, 3)
+        resampled = replicated.resample(key, 3)
+        with jax.set_mesh(mesh):
+            _check_contract(resampled, fit, 3)
         starts = start_points(fit, replicated, key, 4)
         assert np.isin(starts, fit.to_flat(replicated.samples)).all()
 
