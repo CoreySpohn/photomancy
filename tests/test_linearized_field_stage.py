@@ -49,7 +49,7 @@ class _FieldTerm(AbstractTerm):
 
     def __call__(self, model, *, unverified="reject"):
         value, status = self.linearization.field(
-            model.eps - self.center, tolerance=TOLERANCE, unverified=unverified
+            model.eps - self.center, tolerance=TOLERANCE
         )
         score = self._score(value)
         if unverified == "allow":
