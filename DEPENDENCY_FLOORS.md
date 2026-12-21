@@ -41,7 +41,7 @@ self-version constraint on shallow VCS checkouts.
 | orbix | >=6.0.0 | not run at the floor (unreleased; sibling pin) | runtime |
 | packaging | >=24.2 | 24.2 | test |
 | pre-commit | >=3.6 | 3.6.0 | dev |
-| priorities | none | not run at the floor | runtime |
+| priorities | >=0.1.0 | 0.1.0 (release source) | runtime |
 | pytest | >=7.3.2 | 7.3.2 | test |
 | pytest-fail-slow | >=0.1.0 | 0.1.0 | test |
 | pytest-markdown-docs | >=0.5.0 | 0.5.0 | test |
@@ -57,6 +57,12 @@ self-version constraint on shallow VCS checkouts.
 | sphinxcontrib-mermaid | >=0.9.2 | 0.9.2 | docs |
 | tfp-nightly | >=0.26.0.dev20260621 | 0.26.0.dev20260621 | test |
 | yippy | >=4.0.0 | not run at the floor (unreleased; sibling pin) | docs, test |
+
+The priorities floor was checked separately. The first release, v0.1.0,
+supplies the distribution and unconstrained-coordinate APIs. Its source was
+placed first on the dependency search path for the float32 and float64 quick
+tiers in Python 3.12 with JAX 0.12.2. The other dependencies retained their
+test environment versions during this check.
 
 The sibling floors for coronachrome, coronagraphoto, hwoutils, optixstuff, orbix, skyscapes and yippy name the
 next releases of those libraries; until they are on PyPI the lowest-direct job installs the

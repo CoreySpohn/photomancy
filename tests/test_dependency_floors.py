@@ -24,6 +24,7 @@ SKY_FLOORS = {
 
 # First release of each other sibling that this release is built against.
 RELEASE_FLOORS = {
+    "priorities": Version("0.1.0"),  # distribution and unconstrained coordinate APIs
     "hwoutils": Version("4.0.0"),  # canonical Epoch
     "optixstuff": Version("8.0.0"),  # Observatory, Exposure and SpectralSampling
     "yippy": Version("5.0.0"),  # coronagraph pupil objects

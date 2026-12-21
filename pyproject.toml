@@ -32,7 +32,7 @@ dependencies = [
     # >=3.0.0: raw positions and velocities use (east, north, away).
     # >=6.0.0: the sky-design, line-of-sight and Thiele-Innes block APIs.
     "orbix>=7.0.0",
-    "priorities",
+    "priorities>=0.1.0",
     # >=2.1.0: scene states and the disk chart use the same (east, north) sky
     # chart as orbix 3, so an older skyscapes must not install beside photomancy.
     "skyscapes>=7.0.0",
