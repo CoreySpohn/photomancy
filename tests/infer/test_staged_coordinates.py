@@ -255,6 +255,27 @@ def test_posterior_start_is_checked_against_receiving_fit(backend):
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
+def test_a_refused_posterior_gives_no_starts():
+    """A draw by weights that are not numbers takes the first one every time.
+
+    Fails if: chains start side by side at one draw, or a fit starts at the draw whose
+    density is not a number and not at the best one.
+    """
+    fit = _fit(Normal(0.0, 1.0))
+    post = _cloud(fit, n=8)
+    key = jax.random.key(0)
+    assert len(np.unique(np.asarray(start_points(fit, post, key, 8)))) > 1
+    for weight in (jnp.nan, -jnp.inf):
+        refused = replace(post, log_weights=jnp.full(8, weight))
+        with pytest.raises(Exception, match="refused"):
+            start_points(fit, refused, key, 8)
+    target = jnp.arange(8.0).at[2].set(jnp.nan)
+    start = MAP(init=replace(post, log_target=target))._start(fit, key)
+    best = jax.tree.map(lambda leaf: leaf[7], post.samples)
+    assert eqx.tree_equal(start, best)
+
+
+@vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_schema_follows_an_edited_free_entry():
     """Editing a free entry in place changes the draw schema with it.
 

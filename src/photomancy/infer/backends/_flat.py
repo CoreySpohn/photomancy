@@ -139,7 +139,8 @@ def start_points(fit, init, key, n):
         init: ``None`` for prior draws; one constrained draw ``x`` (an entry dict with
             leaf shapes, repeated ``n`` times); an entry dict whose every leaf has one
             extra leading axis of length ``n`` (one explicit start each, in order);
-            or a :class:`Posterior` (``n`` draws by its weights).
+            or a :class:`Posterior` (``n`` draws by its weights, an error if it was
+            refused).
         key: PRNG key (unused for a single draw).
         n: Number of starts.
 
@@ -149,7 +150,14 @@ def start_points(fit, init, key, n):
     if init is None:
         return fit.to_flat(fit.sample_prior(key, (n,)))
     if isinstance(init, Posterior):
-        index = jax.random.categorical(key, init.log_weights, shape=(n,))
+        # The draw below takes the first index if no weight is a finite number.
+        weights = eqx.error_if(
+            init.log_weights,
+            jnp.any(jnp.isnan(init.log_weights))
+            | ~jnp.any(jnp.isfinite(init.log_weights)),
+            "init is a posterior that was refused: its weights are not numbers",
+        )
+        index = jax.random.categorical(key, weights, shape=(n,))
         x = jax.tree.map(lambda a: a[index], init.samples)
     else:
         x = init
