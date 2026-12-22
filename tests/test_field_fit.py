@@ -48,7 +48,6 @@ def _scene_with_field():
     )
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 @pytest.mark.medium(reason="renders and differentiates a scene, 11 s cold")
 def test_an_image_fit_frees_a_field_source_offset_and_flux():
     """Fails if a field source's offset or flux cannot be freed by path.

@@ -25,8 +25,6 @@ from photomancy.infer import (
 from photomancy.infer.backends.grid import midpoint_rule
 from photomancy.infer.likelihoods import gaussian_loglike
 
-pytestmark = pytest.mark.float64_only(reason="float64 Fit coordinates")
-
 SIGMA = 0.4
 
 

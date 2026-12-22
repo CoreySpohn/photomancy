@@ -26,7 +26,6 @@ LAMBDA = 0.3 * Rearth2AU**2
 KEY = jax.random.key(0)
 
 
-@pytest.mark.float64_only(reason="posterior weights and covariance require float64")
 def test_geometric_eig_matches_analytic_gaussian_update():
     """The log-det shrinkage equals the 1-D conjugate-Gaussian information gain."""
     eig, cov_new = eig_geometric(jnp.array([[4.0]]), jnp.array([[1.0]]), 1.0)
@@ -119,7 +118,6 @@ def _score(posterior, epochs, curve):
     )
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 @pytest.mark.medium(reason="the scene model and the EIG forward compile, 8 s cold")
 def test_predictions_are_the_orbit_at_the_total_mass(one_mode):
     """Fails if the EIG forward drops the planet mass, the scale or the epoch axis.
@@ -143,7 +141,6 @@ def test_predictions_are_the_orbit_at_the_total_mass(one_mode):
     np.testing.assert_array_equal(result.eig.detectability, jnp.ones((2, 1)))
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 @pytest.mark.medium(reason="three EIG evaluations on the shared posterior")
 def test_the_contrast_curve_decides_each_report(one_mode):
     """Fails if a planet outside the curve scores, or a repeat call keeps a stale curve.

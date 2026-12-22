@@ -80,7 +80,7 @@ def test_likelihoods_from_float32_data_hold_one_working_precision():
 
     Truth source: the leaf rule (check_tree) and the active float dtype. In a
     float64 process the observations stay float32 and every other floating leaf
-    is float64; in a float32 process the whole tree is float32.
+    is float64.
     Tolerance basis: exact dtype comparisons.
     """
     data = np.arange(6.0, dtype=np.float32).reshape(2, 3)

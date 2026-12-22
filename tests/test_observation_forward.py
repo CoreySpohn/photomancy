@@ -363,8 +363,8 @@ def test_the_compiled_gradient_of_a_one_row_batch_needs_less_scratch_than_the_gr
     """The scratch of the compiled value and gradient scales with the batch.
 
     Truth source: XLA's compiled ``temp_size_in_bytes`` of the same loss on the two
-    rows of one group, evaluated together and one at a time (measured 0.23 of the
-    group in float32 on CPU; the bound is 0.5, the ideal for two rows).
+    rows of one group, evaluated together and one at a time. The bound of 0.5
+    is the ideal ratio for two rows.
     Fails if: the batched path keeps every row's intermediates alive, as a map
     without remat does for the reverse pass.
     """
@@ -423,7 +423,6 @@ PERMUTED = (
 )
 
 
-@pytest.mark.float64_only(reason="float64 per-row comparison at 16 ulp")
 @vv.case("scene-fits", "code-verification", basis="floating-point")
 @pytest.mark.parametrize("families", PERMUTED, ids="+".join)
 def test_permuting_records_independently_of_exposures_changes_nothing(families):
@@ -462,7 +461,6 @@ def _si_by_the_epoch_key(self, model, row):
 _ORIGINAL_ROW = ObservationForward._row
 
 
-@pytest.mark.float64_only(reason="float64 per-row comparison at 16 ulp")
 @pytest.mark.parametrize(
     ("mutant", "families"),
     [
@@ -756,7 +754,6 @@ def test_a_forward_that_shares_one_value_across_different_states_fails(monkeypat
     assert np.max(np.abs(got[1, 0] - want)) > 1e-3 * np.max(np.abs(want))
 
 
-@pytest.mark.float64_only(reason="an epoch shift is added in binary64")
 @vv.case("scene-fits", "code-verification", basis="floating-point")
 def test_the_exposure_time_is_stated_on_the_scene_epoch(monkeypatch):
     """A scene on a later epoch sees the same instant as the same orbit rebased.
@@ -798,7 +795,6 @@ def _leaf_paths(n_epoch=2):
 
 
 @pytest.mark.medium(reason="one Fit, a gradient and a MAP run, 10 s cold")
-@pytest.mark.float64_only(reason="Fit requires x64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_a_fit_update_moves_exactly_the_records_its_rows_key():
     """One Fit update: gradients are nonzero for the keyed records and zero elsewhere.
@@ -852,7 +848,6 @@ def test_a_fit_update_moves_exactly_the_records_its_rows_key():
     assert all(moved[path] > 0.0 for path in keyed), moved
 
 
-@pytest.mark.float64_only(reason="Fit requires x64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_a_free_baseline_surface_beside_epoch_records_is_refused_when_the_fit_is_built(
     monkeypatch,
@@ -882,7 +877,6 @@ def test_a_free_baseline_surface_beside_epoch_records_is_refused_when_the_fit_is
         Fit(model, free, (term,))
 
 
-@pytest.mark.float64_only(reason="Fit requires x64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 @pytest.mark.parametrize(
     "path, shape",
@@ -917,7 +911,6 @@ def test_a_placement_coordinate_the_optics_do_not_qualify_is_refused_at_fit(
     Fit(model, {"states[0].placement.shift_m": Normal(jnp.zeros(2), 0.05)}, (term,))
 
 
-@pytest.mark.float64_only(reason="Fit requires x64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_the_refused_placement_paths_follow_what_the_optics_qualify():
     """A qualified clock is free; an unqualified edge offset is refused.
@@ -950,7 +943,6 @@ def _huber_closed_form(residual, sigma, delta):
     return float(np.sum(-rho - np.log(sigma) - math.log(norm)))
 
 
-@pytest.mark.float64_only(reason="float64 closed-form likelihood")
 @vv.case("scene-fits", "code-verification", basis="floating-point")
 def test_an_outlier_pixel_is_scored_by_the_huber_density_at_the_runs_delta(monkeypatch):
     """The term scores a 10 sigma pixel as ``huber_loglike`` does, at delta = 1.0.

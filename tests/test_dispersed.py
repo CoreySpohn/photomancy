@@ -71,7 +71,6 @@ def _world(*, seed=3):
     return data, _Render(jnp.asarray(template)), template, variance, valid
 
 
-@pytest.mark.float64_only(reason="inference log density")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_the_dispersed_term_is_the_gaussian_of_the_frame_and_its_gradient_is_analytic():
     """Fails if the term reads the wrong plane, scale or mask, or its gradient drifts.
@@ -205,7 +204,6 @@ def test_the_dispersed_term_uses_static_read_and_footprint_fallbacks():
     )
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_a_fit_refuses_a_read_resolved_by_the_dispersed_render():
     """Fails if a fit can free a path frozen only in the render's resolved reads."""
     data, render, *_ = _world(seed=0)

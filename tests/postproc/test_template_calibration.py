@@ -145,17 +145,13 @@ class TestBackgroundInvarianceComposed:
         positions = _candidate_ring(101, N_PER_IMAGE, k_pos)
         baseline = est(image, positions)
         shifted = est(image + 50.0, positions)
-        # NOTE: rtol=1e-4, atol=1e-4 (not the tighter 1e-5 of a single-position
-        # check) -- the zero-mean patch step subtracts a large ~50 mean from
-        # every pixel before the two-sample t-test's own mean/std pass, and
-        # that catastrophic-cancellation error scales with the background
-        # magnitude (float32): observed max abs difference ~4e-5 at +50 and
-        # ~7e-5 at +100 background, vs ~4e-6 at +5, confirmed across 20 seeds.
+        # Subtracting the background of 50 before two more reductions
+        # amplifies double-precision roundoff. Allow 1e-12 in the statistic.
         np.testing.assert_allclose(
             np.asarray(shifted.statistic),
             np.asarray(baseline.statistic),
-            rtol=1e-4,
-            atol=1e-4,
+            rtol=1e-12,
+            atol=1e-12,
         )
 
 

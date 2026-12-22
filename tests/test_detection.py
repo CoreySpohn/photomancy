@@ -34,7 +34,7 @@ from photomancy.detection import (
     profile_amplitude,
 )
 from photomancy.image import ImageTerm
-from photomancy.infer import ForwardTerm, stationary_point, widths
+from photomancy.infer import ForwardTerm, stationary_point
 from photomancy.infer.fit import AbstractTerm, Fit
 from photomancy.infer.likelihoods import (
     gaussian_loglike,
@@ -272,24 +272,21 @@ def test_unresolved_huber_profile_has_nan_significance():
     assert np.isnan(float(found.z[0]))
 
 
-@pytest.mark.float32_only(reason="exercises the float32 objective resolution limit")
 @vv.case("scene-fits", "code-verification", basis="mutation")
-def test_float32_profile_three_sigma_off_a_large_objective_is_unresolved():
-    """A float32 quadratic objective of size 1e7 left 3 standard errors off its peak.
+def test_profile_three_sigma_off_a_large_objective_is_unresolved():
+    """A quadratic objective is three standard errors off its peak.
 
-    Truth source: for -1e7 - (a - 3)^2 / 2 at a = 0 the slope over the root
-    curvature is exactly 3 standard errors.
-    Tolerance basis: mutation; the float32 rounding allowance is
-    sqrt(eps * 1e7) = 1.09 standard errors here, and the summation bound
-    (8 eps per reduction level) would admit 3.09 and resolve this point.
+    At a = 0 the slope is 3 and the curvature is 1. Choose the constant
+    so sqrt(eps * abs(score)) is about 1.12 standard errors. A tolerance
+    based on eight epsilons would exceed 3 and falsely resolve the peak.
     Fails if: the resolution tolerance admits an amplitude error of several
     standard errors on a large objective.
     """
 
     def objective(a):
-        return jnp.float32(-1e7) - 0.5 * (a - 3) ** 2
+        return -1.25 / np.finfo(np.float64).eps - 0.5 * (a - 3) ** 2
 
-    _, _, curvature, resolved = detection._profile(objective, 0, jnp.float32)
+    _, _, curvature, resolved = detection._profile(objective, 0, jnp.float64)
     assert float(curvature) == 1.0
     assert not bool(resolved)
 
@@ -313,7 +310,6 @@ def test_profile_resolves_at_a_rounded_gaussian_maximum():
     )
 
 
-@pytest.mark.float32_only(reason="float32 significance at the objective rounding floor")
 @vv.case("scene-fits", "code-verification", basis="floating-point")
 @pytest.mark.parametrize(
     ("build", "expected_z"),
@@ -328,14 +324,15 @@ def test_profile_resolves_at_a_rounded_gaussian_maximum():
         ),
     ],
 )
-def test_float32_map_resolves_source_on_bright_background(build, expected_z):
+def test_map_resolves_source_on_bright_background(build, expected_z):
     """Two pixels have excess counts of 10 and 0.5 background standard deviations.
 
     Truth source: the Gaussian z is the projection onto the unit-norm template.
     At the source the Huber fit leaves both residuals in the quadratic core.
     At the neighbor the bright pixel stays in the linear tail, so it adds a
     constant 0.1 * delta to the slope from the other pixel.
-    Tolerance basis: rounding a 1e4 count prediction costs about 1e-5 sigma.
+    Tolerance basis: allow 1e-12 sigma for the fit and rounding a 1e4 count
+    prediction at a noise scale of 100 counts.
     Fails if: roundoff in the fitted slope makes either significance NaN.
     """
     base = jnp.full((1, 2), 1e4)
@@ -347,7 +344,7 @@ def test_float32_map_resolves_source_on_bright_background(build, expected_z):
     found = likelihood_ratio_map(
         ((like, base, template),), jnp.arange(2), batch_size=None
     )
-    np.testing.assert_allclose(found.z, expected_z, rtol=0, atol=2e-5)
+    np.testing.assert_allclose(found.z, expected_z, rtol=0, atol=1e-12)
 
 
 @vv.case("scene-fits", "code-verification", basis="floating-point")
@@ -431,17 +428,6 @@ def test_laplace_likelihood_is_rejected():
         profile_amplitude(like, base, template)
     with pytest.raises(ValueError, match="Laplace"):
         likelihood_ratio_map(((like, base, lambda x: template),), jnp.zeros(1))
-
-
-@pytest.mark.float32_only(reason="curvature requires float64")
-def test_curvature_entries_refuse_before_evaluation():
-    """A float32 process refuses curvature before evaluating the model."""
-    with pytest.raises(PrecisionError, match=r"measure.*Enable x64"):
-        measure(None, {})
-    with pytest.raises(PrecisionError, match=r"curvature_block.*Enable x64"):
-        curvature_block(None, jnp.ones(1), lambda x: x)
-    with pytest.raises(PrecisionError, match=r"widths.*Enable x64"):
-        widths(None, {}, of="a")
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
@@ -577,7 +563,6 @@ def test_batched_map_equals_the_unbatched_map():
         )
 
 
-@pytest.mark.float64_only(reason="a float64 likelihood beside float32 predictions")
 @vv.case("scene-fits", "code-verification", basis="floating-point")
 def test_float32_predictions_narrow_a_float64_likelihood_once():
     """Float32 base and template profile a float64-factor likelihood in float32.
@@ -668,7 +653,6 @@ def test_white_noise_gives_unit_variance_z():
     assert abs(np.mean(z)) < 4.0 / np.sqrt(2000)
 
 
-@pytest.mark.float64_only(reason="curvature requires float64")
 @vv.case("scene-fits", "code-verification", basis="floating-point")
 def test_curvature_block_matches_closed_form_and_finite_difference():
     """The block is ``-d2 logp`` over the chosen leaves, the rest held fixed.
@@ -722,7 +706,6 @@ def test_curvature_block_matches_closed_form_and_finite_difference():
     np.testing.assert_allclose(single, [[a_mat[2, 2]]], rtol=1e-12)
 
 
-@pytest.mark.float64_only(reason="float64 curvature of selected coordinates")
 def test_curvature_block_checks_only_selected_coordinates():
     """A float32 metadata leaf has no effect on a unit quadratic in a wide leaf."""
     params = {"value": jnp.float64(1), "metadata": jnp.float32(2)}
@@ -866,7 +849,6 @@ class _RenderedTrial(eqx.Module):
 
 
 @vv.case("scene-fits", "code-verification", basis="spike", srq="detection z score")
-@pytest.mark.float64_only(reason="precision_pair needs x64")
 @pytest.mark.medium(reason="cold compilation of the image render in both precisions")
 @pytest.mark.parametrize(
     ("amplitude", "target_z", "amplitude_bound"),
@@ -917,7 +899,6 @@ def test_detect_with_float32_rendered_images(amplitude, target_z, amplitude_boun
     )
 
 
-@pytest.mark.float64_only(reason="formal errors require a float64 image forward")
 def test_detect_checks_the_nested_image_owner():
     """The wrapper checks its held image instrument even with a wide sky model."""
     detector = make_detector("constant")
@@ -936,7 +917,6 @@ def test_detect_checks_the_nested_image_owner():
         detect(fit, {"pa_deg": _PAS}, amplitude="amplitude")
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 @pytest.mark.slow(
     reason="compiles unchunked and chunked profiles through a detector image, 16 s "
@@ -984,7 +964,6 @@ def test_detect_equals_the_linear_matched_filter_on_a_synthetic_frame(
     np.testing.assert_allclose(batched.z, out.z, rtol=1e-9, atol=1e-9)
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_detect_refuses_a_bad_amplitude_path_or_trial_keys(constant_image_problem):
     """The amplitude must be a free one-element leaf law; trials cover the rest."""
     fit, _, _ = constant_image_problem
@@ -996,7 +975,6 @@ def test_detect_refuses_a_bad_amplitude_path_or_trial_keys(constant_image_proble
         measure(fit, {"amplitude": jnp.asarray(1.0)})
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 @vv.case("scene-fits", "code-verification", basis="monte-carlo")
 @pytest.mark.slow(
     reason="compiles two Newton depths and a nested-derivative control through a "
@@ -1077,7 +1055,6 @@ class _Templates(eqx.Module):
 
 @vv.case("scene-fits", "code-verification", basis="monte-carlo")
 @pytest.mark.slow(reason="12800 null trials, past the 2000-draw unit limit")
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_detect_false_alarms_match_the_poisson_null():
     """On planet-free Poisson frames ``z`` and the pull are unit normals.
 
@@ -1155,7 +1132,6 @@ def test_detect_false_alarms_match_the_poisson_null():
     np.testing.assert_allclose(mapped.z**2, z**2, rtol=0, atol=1e-7)
 
 
-@pytest.mark.float64_only(reason="curvature requires float64")
 @vv.case("scene-fits", "code-verification", basis="floating-point")
 @pytest.mark.slow(
     reason="second-order autodiff through the renderer, about 350 programs, 45 s cold"
@@ -1261,7 +1237,6 @@ def _spd(n, seed, cond):
     return (q * np.geomspace(1.0, cond, n)) @ q.T
 
 
-@pytest.mark.float64_only(reason="curvature requires float64")
 @vv.case("scene-fits", "code-verification", basis="floating-point")
 @pytest.mark.parametrize("span", [1e6, 1e8])
 def test_correlation_form_inverse_recovers_a_known_covariance_at_condition_1e12(span):
@@ -1300,7 +1275,6 @@ def test_correlation_form_inverse_recovers_a_known_covariance_at_condition_1e12(
     )
 
 
-@pytest.mark.float64_only(reason="curvature requires float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_regular_is_false_at_a_saddle_and_true_at_a_maximum():
     """The flag is the sign of the information's eigenvalues, with finite output.
@@ -1342,7 +1316,6 @@ class _P(eqx.Module):
     p: jax.Array
 
 
-@pytest.mark.float64_only(reason="curvature requires float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_measure_flags_a_saddle_and_stays_there():
     """``measure`` at a stationary saddle stays, reports ``regular == False``.
@@ -1405,7 +1378,6 @@ def _counted_measure(likelihood, prior, point, n_newton, *, n_steps=0):
     return count, estimate, info
 
 
-@pytest.mark.float64_only(reason="curvature requires float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 @pytest.mark.parametrize("n_newton", [1, 4])
 def test_measure_stops_evaluating_after_the_first_newton_refusal(n_newton):
@@ -1429,7 +1401,6 @@ def test_measure_stops_evaluating_after_the_first_newton_refusal(n_newton):
     assert not bool(estimate.stopped_early)
 
 
-@pytest.mark.float64_only(reason="curvature requires float64")
 @vv.case("scene-fits", "code-verification", basis="floating-point")
 @pytest.mark.parametrize(
     "n_newton, calls, point, curvature, variance, moved, regular",
@@ -1461,7 +1432,6 @@ def test_measure_reuses_newton_curvature_only_at_the_final_point(
     assert not bool(estimate.stopped_early)
 
 
-@pytest.mark.float64_only(reason="curvature requires float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_measure_builds_stored_curvature_for_a_bounded_fit():
     """A refused Newton step on bounded support still needs the stored Hessian.
@@ -1486,7 +1456,6 @@ def test_measure_builds_stored_curvature_for_a_bounded_fit():
     assert not bool(estimate.stopped_early)
 
 
-@pytest.mark.float64_only(reason="curvature requires float64")
 @vv.case("scene-fits", "code-verification", basis="floating-point")
 def test_measure_run_with_both_stages_uses_fewer_evaluations():
     """A complete measure run keeps the estimate with fewer likelihood calls.
@@ -1510,7 +1479,6 @@ def test_measure_run_with_both_stages_uses_fewer_evaluations():
     assert not bool(estimate.stopped_early)
 
 
-@pytest.mark.float64_only(reason="curvature requires float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_the_newton_polish_accepts_a_step_only_where_the_likelihood_rises():
     """A full Newton step that overshoots is backtracked; an indefinite point stays.
@@ -1560,7 +1528,6 @@ class _TwoBumps(eqx.Module):
         return jnp.log(0.7 * bump(-2.0) + 0.3 * bump(2.0))
 
 
-@pytest.mark.float64_only(reason="curvature requires float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_measure_is_not_converged_when_the_last_iterate_is_below_the_best_reached(
     monkeypatch,
@@ -1598,7 +1565,6 @@ def test_measure_is_not_converged_when_the_last_iterate_is_below_the_best_reache
     assert bool(bad.finite) and not bool(bad.converged) and not bool(bad.regular)
 
 
-@pytest.mark.float64_only(reason="curvature requires float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_measure_needs_signed_support_for_a_faint_source_and_sizes_itself():
     """Positive support is not regular at a negative estimate; signed support is.
@@ -1674,7 +1640,6 @@ class _SquareNoSplit(ForwardTerm):
         return AbstractTerm.split(self, model)
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 @pytest.mark.slow(
     reason="compiles the linear-render and nested-derivative detection paths, 5 s "
@@ -1763,7 +1728,6 @@ class _Assuming(ForwardTerm):
         return self.named
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_the_detection_results_copy_the_fit_assumptions():
     """Fails if ``detect``, ``measure`` or a ``SheetSum`` loses the fit's assumptions.
 
@@ -1800,7 +1764,6 @@ def test_the_detection_results_copy_the_fit_assumptions():
     assert Fit(held, free, (sheets,)).assumptions == sheets.assumptions
 
 
-@pytest.mark.float64_only(reason="curvature requires float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 @pytest.mark.medium(reason="forward-mode tangents through the renderer, two kinds")
 @pytest.mark.parametrize("kind", ["poisson", "constant"])

@@ -51,8 +51,6 @@ from photomancy.measurements import (
 )
 from photomancy.orbit.sheets import SheetSum
 
-pytestmark = pytest.mark.float64_only(reason="float64 Fit coordinates")
-
 YEAR_D = 365.25
 PM_HOST = (100.0, -50.0)  # mas/yr, east and north
 FIELD_FLUX = 2e-3  # ph s^-1 m^-2 nm^-1 of the field source at unit amplitude

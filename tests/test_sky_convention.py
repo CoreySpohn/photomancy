@@ -30,7 +30,6 @@ _FORWARD_TIMES = np.array([-120.0, 0.0, 137.0, 690.0])
 _ECCENTRIC_ELEMENTS = (2.7, 0.6, 0.4, 1.1, 0.6, 0.8, -43.0)
 
 
-@pytest.mark.float64_only(reason="stored float64 V&V reference values")
 @pytest.mark.parametrize(
     "elements, mass_ratio, relative, stellar, anomaly",
     [
@@ -164,7 +163,6 @@ def test_forward_predictors_keep_their_values(
         np.testing.assert_allclose(actual, expected, rtol=1e-11, atol=atol)
 
 
-@pytest.mark.float64_only(reason="float64 central differences at relative step 1e-5")
 @pytest.mark.parametrize("cos_i", [0.4, 1.0, -1.0])
 def test_relative_astrometry_element_gradients(cos_i):
     """Compare independent element derivatives to x64 central differences.
@@ -427,7 +425,7 @@ def test_standard_lambert_phase(predictor, case):
 
 
 def test_resolved_lambert_crescent_stays_above_the_dark_ceiling(precision):
-    """The same representable phase resolves its positive crescent in both lanes.
+    """The same representable phase resolves its positive crescent.
 
     The oracle uses the first three nonzero Taylor terms in the angle from pi.
     Pi is subtracted at decimal precision. The next term changes the magnitude

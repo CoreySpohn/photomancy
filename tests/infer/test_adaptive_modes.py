@@ -21,10 +21,6 @@ from photomancy.infer import (
     khat_threshold,
 )
 
-pytestmark = pytest.mark.float64_only(
-    reason="float64 posterior coordinates and log weights"
-)
-
 HALF = 6.0
 CENTERS = jnp.array([[-2.0, 0.0, 0.0], [2.0, 0.0, 0.0]])
 LOG_MASS = jnp.log(jnp.array([0.8, 0.2]))

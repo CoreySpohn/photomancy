@@ -158,7 +158,6 @@ class _Float32Backend(AbstractBackend):
         )
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates")
 def test_run_stores_native_backend_samples_at_schema_precision():
     """New posterior coordinates have the schema dtype, including block entries."""
     model = _Written(jnp.zeros(()), jnp.zeros(()), jnp.zeros(()))
@@ -196,7 +195,6 @@ def split_cloud():
     )
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 def test_posterior_checks_its_fields(split_cloud):
     """Wrong kind, keys, dtype and shapes are refused; batch axes are draw axes."""
     post = split_cloud
@@ -228,7 +226,6 @@ def test_posterior_checks_its_fields(split_cloud):
         Posterior(**{**fields, "samples": {KEY: post.samples[KEY][:-1]}})
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 @pytest.mark.slow(
     reason="compiles a Laplace fit with a leaf and an orbit block, 31.23 s on CI"
 )
@@ -249,7 +246,6 @@ def test_ravel_samples_round_trips_a_block_fit():
     assert only.shape == (8, 1)
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 def test_cluster_to_mixture_follows_the_modes(split_cloud):
     """Two separated radii give their exact means and 1:3 mass ratio.
 
@@ -266,7 +262,6 @@ def test_cluster_to_mixture_follows_the_modes(split_cloud):
     )
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 def test_cluster_to_mixture_takes_init_centers_and_checks_their_shape(split_cloud):
     """``init`` fixes the starting centers; a wrong count is refused.
 
@@ -296,7 +291,6 @@ class _SinusoidForward(eqx.Module):
         return p.K * jnp.sin(2 * jnp.pi * self.t / 10.0**p.logP + p.phi)
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 @pytest.mark.slow(
     reason="fits three sinusoid aliases with Laplace and clusters four clouds from "
     "its modes, 9 s projected on CI"
@@ -351,7 +345,6 @@ def test_cluster_to_mixture_recovers_period_aliases_from_the_laplace_modes():
 # ----- backends on the one-leaf fit with a closed-form evidence ------------------
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 def test_grid_is_quadrature_with_the_exact_evidence():
     """The 48-cell midpoint rule meets the evidence and moment tolerances.
 
@@ -377,7 +370,6 @@ def test_grid_is_quadrature_with_the_exact_evidence():
         run(fit, Grid({"x": midpoint_rule(0.0, 1.0, 3)}), None)
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 def test_laplace_corrects_the_gaussian_with_importance_weights():
     """Weighted draws and evidence are right though the real-line target is skewed."""
     fit = _leaf_fit()
@@ -416,7 +408,6 @@ def _mode_radii(fit, post):
     return np.asarray(x[KEY])[:, 0]
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 @pytest.mark.parametrize("backend", [Laplace, Pathfinder])
 @pytest.mark.slow(
     reason="compiles two optimizer initializations at distinct and repeated mode "
@@ -437,7 +428,6 @@ def test_explicit_starts_land_on_distinct_modes(backend):
     assert np.all(np.abs(_mode_radii(fit, one) - 1.0) < 0.15)
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 def test_laplace_merges_starts_that_reach_the_same_mode():
     """Three starts on two bumps keep two modes and map the duplicate to its mode.
 
@@ -477,7 +467,6 @@ def test_laplace_merges_starts_that_reach_the_same_mode():
     np.testing.assert_array_equal(again.info.mode_index, info.mode_index)
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 def test_merge_distance_wraps_on_periodic_coordinates():
     """Two modes on either side of the period boundary are one mode."""
     means = jnp.array([[0.02, 0.0], [5.98, 0.0], [3.0, 0.0]])
@@ -494,7 +483,6 @@ def test_merge_distance_wraps_on_periodic_coordinates():
     assert np.asarray(index).tolist() == [0, -1, 2]
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 def test_explicit_starts_refuse_a_wrong_leading_length():
     """The leading axis must match the number of starts."""
     with pytest.raises(ValueError, match="one start each"):
@@ -521,7 +509,6 @@ def block_starts():
     }
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 @pytest.mark.parametrize("with_leaf", [False, True], ids=["block_only", "block_leaf"])
 def test_stacked_starts_pass_through_for_a_block_fit(with_leaf, block_starts):
     """Stacked starts of a block fit become ``(n, d)`` flat starts, one per start.
@@ -541,7 +528,6 @@ def test_stacked_starts_pass_through_for_a_block_fit(with_leaf, block_starts):
     np.testing.assert_allclose(single, jnp.broadcast_to(fit.to_flat(one), flat.shape))
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 def test_mixed_rank_starts_name_the_entry(block_starts):
     """One entry stacked and another not raises, and the message names an entry."""
     fit, starts = block_starts[True]
@@ -551,7 +537,6 @@ def test_mixed_rank_starts_name_the_entry(block_starts):
     assert KEY in str(err.value)
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 def test_nuts_has_no_evidence_and_the_right_moments():
     """NUTS draws match the known mean; the evidence is NaN; chains are in info."""
     fit = _leaf_fit()
@@ -575,7 +560,6 @@ def _chain_mesh(max_devices=4):
     return jax.make_mesh((size,), ("chain",))
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 @pytest.mark.medium(reason="compiles both single-device and partitioned NUTS")
 @pytest.mark.skipif(
     not hasattr(jax.sharding, "no_collectives"), reason="needs JAX no_collectives"
@@ -631,7 +615,6 @@ def test_nuts_shards_independent_chains_in_order():
         assert abs(statistic(samples) - statistic(chains)) < 5 * max(se, 0.01)
 
 
-@pytest.mark.float64_only(reason="float64 fit coordinates")
 @pytest.mark.skipif(
     not hasattr(jax.sharding, "no_collectives"), reason="needs JAX no_collectives"
 )
@@ -663,7 +646,6 @@ def _radius_albedo_fit():
     )
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 @pytest.mark.medium(reason="compile and repeat eager partitioned NUTS")
 @pytest.mark.skipif(
     not hasattr(jax.sharding, "no_collectives"), reason="needs JAX no_collectives"
@@ -681,7 +663,6 @@ def test_sharded_scoring_reuses_compilation(caplog):
     assert sum("_sharded_draws" in msg for msg in compiles) == 1
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 @pytest.mark.skipif(
     not hasattr(jax.sharding, "no_collectives"), reason="needs JAX no_collectives"
 )
@@ -722,7 +703,6 @@ def test_sharded_draws_preserve_diagnostic_order(monkeypatch, sampler):
         np.testing.assert_array_equal(actual, expected)
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 @pytest.mark.medium(reason="trace the orbit gradients through BlackJAX adaptation")
 @pytest.mark.skipif(
     not hasattr(jax.sharding, "no_collectives"), reason="needs JAX no_collectives"
@@ -739,7 +719,6 @@ def test_sharded_orbit_log_target(sampler):
     assert post.log_target.sharding.spec[0] == "chain"
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 @pytest.mark.medium(reason="compile partitioned adaptation and chunked scoring")
 @pytest.mark.skipif(
     not hasattr(jax.sharding, "no_collectives"), reason="needs JAX no_collectives"
@@ -778,7 +757,6 @@ def test_sharded_fit_built_in_mesh(sampler, make_fit):
         assert np.isin(starts, fit.to_flat(replicated.samples)).all()
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 def test_mclmc_recovers_the_mean():
     """MCLMC (two or more dimensions) matches the known mean and has no evidence."""
     fit = _radius_albedo_fit()
@@ -790,7 +768,6 @@ def test_mclmc_recovers_the_mean():
     assert abs(ag.mean() - 0.55) < 0.05
 
 
-@pytest.mark.float64_only(reason="float64 prior starts")
 def test_chain_key_is_fresh_after_prior_starts(monkeypatch):
     """Fails if NUTS or MCLMC sends the prior draw key to the chains.
 
@@ -825,7 +802,6 @@ def test_chain_key_is_fresh_after_prior_starts(monkeypatch):
             run(fit, backend, jax.random.key(0))
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 def test_pathfinder_importance_weights_target_the_fit():
     """Pathfinder's mixture proposal is corrected to the fit's density."""
     fit = _leaf_fit()
@@ -834,7 +810,6 @@ def test_pathfinder_importance_weights_target_the_fit():
     assert abs(_moments(post)[0] - 1.5) < 0.02
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 def test_map_finds_the_mode():
     """MAP returns one draw at the optimum.
 
@@ -903,7 +878,6 @@ def _badly_scaled_fit(rootless=False):
     return fit, {"mu": jnp.asarray(truth * [0.5, 3.0, 5.0, 2.0, 0.1, 1.0])}, best
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 @pytest.mark.slow(
     reason="runs scaled and unscaled L-BFGS and Newton polishing on an "
     "ill-conditioned fit, 19 s projected on CI"
@@ -981,7 +955,6 @@ def test_map_scales_its_coordinates_by_the_information(monkeypatch):
     assert abs(top_r - float(est.log_likelihood)) < 1e-9 and bool(est.regular)
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 @pytest.mark.medium(
     reason="three short MAP runs and a measure with its information matrix, 7 s cold"
 )
@@ -1012,7 +985,6 @@ def test_map_refuses_a_capped_default_stage_and_measure_does_not():
     assert int(est.n_steps) == 2
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 @pytest.mark.medium(reason="three default MAP runs with their scale passes, 8 s cold")
 def test_a_stalled_default_stage_restarts_once_with_a_new_scale(monkeypatch):
     """A stall of the scaled default stage is rescaled and run again, once.
@@ -1090,7 +1062,6 @@ def test_a_stalled_default_stage_restarts_once_with_a_new_scale(monkeypatch):
     assert err.trace is err.result.stages[1] and err.trace.start == 3
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 @pytest.mark.medium(
     reason="a Laplace and a MAP run of at most 200 steps and two scale passes"
 )
@@ -1123,7 +1094,6 @@ def test_laplace_finds_the_mode_with_the_default_map_stage():
     )
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 @pytest.mark.slow(
     reason="compiles two Laplace programs under patched stall and gradient "
     "thresholds, 9 s projected on CI"
@@ -1163,7 +1133,6 @@ def test_laplace_stops_on_a_stall_only_when_the_gradient_gate_is_met(monkeypatch
         jax.clear_caches()
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 @pytest.mark.slow(
     reason="compiles two jaxns runs with different stopping outcomes, 26 s "
     "projected on CI"
@@ -1230,7 +1199,6 @@ _WORLD_BACKENDS = {
 }
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 @pytest.mark.parametrize(
     "name",
     [
@@ -1299,7 +1267,6 @@ class _NanAbove(_Gauss):
         return jnp.where(r > 2.2, jnp.nan, super().__call__(model))
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 def test_a_nan_term_refuses_the_slice_instead_of_zero_weight():
     """NaN values of a term make the whole slice NaN, in weights and evidence.
 
@@ -1322,7 +1289,6 @@ def _prior_only_orbit_fit():
     return Fit(_scene(), {"dynamics.orbits": _block()}, ())
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 @pytest.mark.slow(
     reason="runs eight Laplace draws on a wrapped orbit and checks their aggregate "
     "evidence, 17 s projected on CI"
@@ -1356,7 +1322,6 @@ def test_laplace_prior_only_evidence_on_an_orbit_block_is_zero():
     assert np.all(np.isnan(published[~passes]))
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 @pytest.mark.slow(
     reason="fits the orbit with Laplace and compiles adaptive importance on its "
     "wrapped cloud, 30 s projected on CI"
@@ -1387,7 +1352,6 @@ def test_adaptive_importance_seeded_from_the_laplace_cloud_is_consistent():
     assert float(pareto_khat(post.log_weights)) < 0.7
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 @pytest.mark.parametrize(
     "sequence",
     [
@@ -1416,7 +1380,6 @@ def test_prior_importance_prior_only_evidence_is_exactly_zero(sequence):
     assert float(post.log_evidence_se) < 1e-8
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 @pytest.mark.parametrize("sequence", ["random", "roberts"])
 def test_prior_importance_recovers_the_conjugate_evidence(sequence):
     """Prior-sampling importance on the one-leaf fit recovers the exact evidence.
@@ -1433,7 +1396,6 @@ def test_prior_importance_recovers_the_conjugate_evidence(sequence):
     assert abs(float(post.log_evidence) - _exact_log_z()) < 3 * se
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 @pytest.mark.slow(
     reason="compiles short and full adaptive tempering ladders, 5 s projected on CI"
 )
@@ -1472,7 +1434,6 @@ def test_a_ladder_that_stops_short_of_one_refuses_the_slice():
     assert abs(float(full.log_evidence) - _exact_log_z()) < 3 * se
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 def test_a_seeded_adaptive_run_starts_at_temperature_one():
     """A proposal other than the prior is a seed: every round is at temperature one.
 
@@ -1499,7 +1460,6 @@ def test_a_seeded_adaptive_run_starts_at_temperature_one():
     assert float(post.info.temperatures[0]) == 1.0
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 def test_importance_evidence_is_the_importance_mean_of_its_weights():
     """The backend evidence equals ``importance_evidence`` on the same weights.
 
@@ -1543,7 +1503,6 @@ def _unravel_leaf(fit):
     return ravel_pytree(fit.to_real(fit.sample_prior(jax.random.key(0))))[1]
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 @pytest.mark.parametrize(
     "backend",
     [NUTS(n_warmup=30, n_draws=20, n_chains=2)],
@@ -1574,7 +1533,6 @@ class _AlwaysNan(_Gauss):
         return super().__call__(model) * jnp.nan
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 def test_laplace_with_no_surviving_mode_returns_a_nan_slice():
     """A fit whose only mode fails the guard gives NaN weights and evidence.
 
@@ -1588,26 +1546,6 @@ def test_laplace_with_no_surviving_mode_returns_a_nan_slice():
     assert int(post.info.n_modes_kept) == 0
     assert np.all(np.isnan(np.asarray(post.log_weights)))
     assert np.isnan(float(post.log_evidence))
-
-
-@pytest.mark.float32_only(reason="the proposal is a float64 inference object")
-def test_mixture_proposal_refuses_float32_instead_of_returning_float32():
-    """Fails if a float32 process builds a mixture whose leaves are silently float32.
-
-    Truth source: contract. The float64 boundary raises ``PrecisionError`` where it
-    previously returned float32 with a truncation warning.
-    """
-    with pytest.raises(PrecisionError, match="float64"):
-        MixtureProposal(jnp.zeros((2, 3)), jnp.eye(3))
-
-
-@pytest.mark.float32_only(reason="posterior sampling requires float64")
-def test_run_refuses_when_float64_is_unavailable():
-    """A fit created under x64 refuses to start a backend in a float32 process."""
-    with jax.enable_x64():
-        fit = _leaf_fit()
-    with pytest.raises(PrecisionError, match=r"run.*enable_x64"):
-        run(fit, MAP(n_steps=1), jax.random.key(0))
 
 
 def _golden_fit():
@@ -1642,7 +1580,6 @@ def _chain_features(post, n_chains, n_draws):
 GOLDEN_LOG_Z = -19.04
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 @pytest.mark.slow
 def test_adaptive_importance_on_the_golden_orbit_converges_or_refuses():
     """Adaptive importance from the prior returns the converged evidence or NaN.
@@ -1693,7 +1630,6 @@ def test_adaptive_importance_on_the_golden_orbit_converges_or_refuses():
     assert converged >= 1
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 @pytest.mark.slow
 def test_nuts_and_mclmc_agree_on_the_golden_orbit():
     """Two independent gradient samplers give the same posterior feature means.

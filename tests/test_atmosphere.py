@@ -103,7 +103,6 @@ def test_default_abundance_prior_is_uniform_over_range():
     assert tuple(only) == abundance_paths(pm)[:1]
 
 
-@pytest.mark.float64_only(reason="stored float64 V&V reference values")
 def test_fit_density_matches_the_legacy_density_up_to_the_gaussian_constant():
     """The fit density minus the Gaussian normalization is the stored legacy density.
 
@@ -130,7 +129,6 @@ def test_fit_density_matches_the_legacy_density_up_to_the_gaussian_constant():
         )
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 @pytest.mark.parametrize("backend", ["map", "laplace"])
 def test_fit_recovers_abundances(backend):
     """MAP and Laplace recover the two abundances from a noisy toy spectrum.

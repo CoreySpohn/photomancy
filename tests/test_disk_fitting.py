@@ -145,7 +145,6 @@ def make_system():
     return build
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_the_disk_has_no_orientation_leaf_to_free(make_system):
     """Fails if a disk grows an orientation leaf a fit can free but a read never uses.
 
@@ -159,7 +158,6 @@ def test_the_disk_has_no_orientation_leaf_to_free(make_system):
             Fit(system, {f"disk.{leaf}": Normal(jnp.asarray(50.0), 5.0)})
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 @pytest.mark.slow(
     reason="differentiates a rendered disk fit through six free coordinates, 11 s "
     "projected on CI"
@@ -186,7 +184,6 @@ def test_disk_fit_is_finite_and_differentiable(make_system):
     assert float(fit.model_at(x0).disk.vertical.height_radius_AU) == 50.0
 
 
-@pytest.mark.float64_only(reason="stored float64 V&V reference values")
 @pytest.mark.slow(
     reason="renders the six-coordinate disk fit at three reference points, 7 s "
     "projected on CI"
@@ -222,7 +219,6 @@ def test_fit_density_matches_the_prior_adjusted_golden(make_system):
         )
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 @pytest.mark.slow
 def test_map_and_laplace_recover_disk_shape_and_orientation(make_system):
     """MAP and Laplace recover the truth disk shape and orientation from noise.
@@ -280,7 +276,6 @@ def test_map_and_laplace_recover_disk_shape_and_orientation(make_system):
 @pytest.mark.slow(
     reason="renders the disk at multiple equivalent orientations, 9 s projected on CI"
 )
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_disk_aliases_have_equal_likelihood_and_equal_or_zero_prior(make_system):
     """The forward and physical-coordinate prior respect the disk symmetries.
 
@@ -335,7 +330,6 @@ class _Scaled(eqx.Module):
 
 # Medium: this consumer can pay for the deferred scene-stack import.
 @pytest.mark.medium
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_forward_is_swappable(make_system):
     """A swapped forward module fits end to end, and a closure is refused."""
     system = make_system()

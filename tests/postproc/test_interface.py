@@ -73,7 +73,7 @@ class TestGetFWHM:
     def test_fwhm_equals_diffraction_scale(self, unit):
         """Fails if nm, radians, arcsec or the Frame diameter are misread.
 
-        Basis: typed SI/angle constants with parity checks; 8 float32 eps
+        Basis: typed SI/angle constants with parity checks; 8 float64 eps
         bounds conversion rounding. The grid and primary Frames differ.
         """
         nm_to_m = 1e-9
@@ -95,7 +95,7 @@ class TestGetFWHM:
         np.testing.assert_allclose(
             get_fwhm(grid, frame, wavelength_nm),
             expected,
-            rtol=8 * np.finfo(np.float32).eps,
+            rtol=8 * np.finfo(np.float64).eps,
         )
 
     def test_fwhm_scales_with_wavelength(self):
@@ -267,8 +267,8 @@ def test_plain_photomancy_import_does_not_load_postproc(fresh_imports):
 def test_rotated_observed_image_sky_position(parity):
     """Fails if sky PA, parity, row/column or a half-pixel center is wrong.
 
-    Basis: PA=90 degrees gives x=-parity*N, y=E analytically; 2e-6 px
-    is float32 rounding and rejects a 0.5-pixel mutant by >100000 times.
+    Basis: PA=90 degrees gives x=-parity*N, y=E analytically; 2e-13 px
+    covers the rotation and grid inversion at double precision.
     A skew basis and nongeometric center also exercise the grid inverse.
     """
     grid = PixelGrid(
@@ -285,7 +285,7 @@ def test_rotated_observed_image_sky_position(parity):
     # E=0.09, N=0.08 -> dy=3, dx=(-parity*0.08-0.01*3)/0.02.
     expected = np.array([11.75, 10.25 + (-parity * 0.08 - 0.03) / 0.02])
     np.testing.assert_allclose(
-        sky_offset_to_position(observed, 0.09, 0.08), expected, atol=2e-6, rtol=0
+        sky_offset_to_position(observed, 0.09, 0.08), expected, atol=2e-13, rtol=0
     )
 
 

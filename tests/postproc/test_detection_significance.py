@@ -23,7 +23,6 @@ def _samples(values, n_pad=8):
     return samples, mask
 
 
-@pytest.mark.float64_only(reason="Float32 closure is traced with x64 available.")
 @pytest.mark.parametrize("test_class", [TwoSampleTTest, AnnulusSigmaTest, GrubbsTest])
 def test_significance_is_closed_on_float32_responses(test_class):
     """Fails if float32 responses produce any float64 intermediate or result."""

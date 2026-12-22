@@ -78,7 +78,6 @@ def report_case():
     return model, term
 
 
-@pytest.mark.float64_only(reason="measurement log densities require float64")
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
 def test_normalization(dtype):
     """Fails if selection is conditioned twice or the null uses the wrong tail.
@@ -122,7 +121,7 @@ def test_normalization(dtype):
             ReportRule(**kwargs)
 
 
-def test_sampler_law(report_case, precision):
+def test_sampler_law(report_case):
     """Fails if counts selection or observable-dependent covariance is wrong.
 
     n=2000 draws resolve fraction errors of about 0.045 at four binomial
@@ -190,11 +189,10 @@ def test_sampler_law(report_case, precision):
         np.testing.assert_array_equal(
             np.asarray(getattr(samples, name))[:, 0][~detected], 0.0
         )
-    if precision == np.float64:
-        assert np.isfinite(term.draw(keys[0], model)(model))
+    assert np.isfinite(term.draw(keys[0], model)(model))
 
 
-def test_surrogate_and_routing(report_case, precision):
+def test_surrogate_and_routing(report_case):
     """Fails if the surrogate changes the rule, data, units or mode/planet routing.
 
     Identical predictors agree exactly (0 ulp); independent rate arithmetic
@@ -216,9 +214,8 @@ def test_surrogate_and_routing(report_case, precision):
     np.testing.assert_array_equal(
         exact.predict(model).counts, surrogate.predict(model).counts
     )
-    if precision == np.float64:
-        np.testing.assert_array_equal(exact(model), surrogate(model))
-        np.testing.assert_array_equal(exact.log_ratio(model, surrogate), 0.0)
+    np.testing.assert_array_equal(exact(model), surrogate(model))
+    np.testing.assert_array_equal(exact.log_ratio(model, surrogate), 0.0)
     prediction = surrogate.predict(model)
     east = 0.15 + 0.01 * np.asarray(term.data.time_d)
     rates = [
@@ -296,7 +293,6 @@ def test_surrogate_and_routing(report_case, precision):
     )
 
 
-@pytest.mark.float64_only(reason="measurement log densities require float64")
 def test_variance_log_ratio(report_case):
     """Fails if log ratios use the other data or silently omit extra variance.
 
@@ -342,7 +338,6 @@ def test_variance_log_ratio(report_case):
     assert np.all(np.abs(expected) > 0)
 
 
-@pytest.mark.float64_only(reason="measurement log densities require float64")
 def test_masks_and_edges(report_case):
     """Fails if padding leaks, null NaNs disappear, or the rate leaks past a grid.
 
@@ -408,7 +403,6 @@ def test_masks_and_edges(report_case):
     assert jnp.isnan(term.draw(jax.random.key(0), broken)(model))
 
 
-@pytest.mark.float64_only(reason="measurement log densities require float64")
 def test_transformations_and_gradient(report_case):
     """Fails if JIT, vmap key routing or a null/detection gradient is unsafe.
 
@@ -462,7 +456,7 @@ def test_transformations_and_gradient(report_case):
     np.testing.assert_allclose(gradient, central, rtol=1e-6)
 
 
-def test_epoch_mismatch_raises(report_case, precision):
+def test_epoch_mismatch_raises(report_case):
     """Fails if a table is paired with a model on a different time origin."""
     model, term = report_case
     other = Epoch(2460000.5)
@@ -471,10 +465,9 @@ def test_epoch_mismatch_raises(report_case, precision):
         term.predict(bad)
     same = _Scene(model.contrast, Epoch())
     np.testing.assert_array_equal(term.predict(same).counts, term.predict(model).counts)
-    if precision == np.float64:
-        with pytest.raises(ValueError, match="epoch"):
-            term(bad)
-        assert float(term(same)) == float(term(model))
+    with pytest.raises(ValueError, match="epoch"):
+        term(bad)
+    assert float(term(same)) == float(term(model))
 
 
 def test_report_draw_uses_the_common_threshold_grid(monkeypatch, precision):
@@ -513,25 +506,5 @@ def test_report_draw_uses_the_common_threshold_grid(monkeypatch, precision):
             np.testing.assert_array_equal(sampled.is_detected, [detected])
             if detected:
                 np.testing.assert_array_equal(sampled.counts, jnp.atleast_1d(count))
-            if precision == np.float64:
-                scored = eqx.tree_at(lambda t: t.data, term, sampled)
-                assert np.isfinite(scored(count))
-
-
-@pytest.mark.float32_only(
-    reason="report log densities and proposal weights require float64"
-)
-def test_report_inference_refuses_single_precision(report_case):
-    """The report rule, likelihood ratio and leaf proposal require float64."""
-    from hwoutils.precision import PrecisionError
-
-    model, term = report_case
-    for call in (
-        lambda: term(model),
-        lambda: term.log_ratio(model, term),
-        lambda: term.leaf_proposal(model),
-        lambda: term.rule.log_counts_density(None, None, None),
-        lambda: term.rule.log_null_probability(None, None),
-    ):
-        with pytest.raises(PrecisionError, match="Enable x64"):
-            call()
+            scored = eqx.tree_at(lambda t: t.data, term, sampled)
+            assert np.isfinite(scored(count))

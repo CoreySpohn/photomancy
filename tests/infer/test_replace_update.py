@@ -30,10 +30,6 @@ from photomancy.infer import (
 from photomancy.infer.backends.grid import midpoint_rule
 from photomancy.measurements import RadialVelocityData, RadialVelocityTerm
 
-pytestmark = pytest.mark.float64_only(
-    reason="float64 posterior coordinates and log weights"
-)
-
 N_DRAWS = 512
 LAPLACE = Laplace(n_draws=N_DRAWS)
 GATE = {"min_n_eff": N_DRAWS / 8, "max_khat": 0.7}

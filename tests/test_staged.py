@@ -174,7 +174,6 @@ def _toy_transforms():
     return {"a": optax.adam(0.05), "b": optax.adam(0.02)}
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_hold_leaves_frozen_leaves_and_moments_bitwise_unchanged():
     """A group that is not free keeps its values and Adam moments, bit for bit.
@@ -228,7 +227,6 @@ def test_hold_leaves_frozen_leaves_and_moments_bitwise_unchanged():
     assert not np.array_equal(both.params.a, mid.params.a)
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="floating-point")
 def test_map_fit_does_not_consume_init_and_reaches_the_optimum():
     """``init`` stays valid after a fit and a long fit lands on the toy maximum.
@@ -302,7 +300,6 @@ def _hand_written_loop(init, policy):
     return params, np.asarray(losses)
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="floating-point")
 @pytest.mark.parametrize("policy", ["zero_gradient", "drop_update"])
 def test_legacy_freeze_policies_match_a_hand_written_optax_loop(policy):
@@ -336,7 +333,6 @@ def test_legacy_freeze_policies_match_a_hand_written_optax_loop(policy):
     np.testing.assert_array_equal(again.params.b, got.params.b)
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_freeze_policies_differ_where_they_should():
     """A later stage that frees ``b`` moves ``a`` only under ``zero_gradient``.
@@ -399,7 +395,6 @@ def _q_init():
 _Q_GROUPS = {"x": lambda t: t.x}
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_closed_form_sees_the_pre_step_aux_and_runs_after_the_update():
     """``closed_form`` receives the aux scored before the step, on updated params.
@@ -433,7 +428,6 @@ class _SqrtLoss(eqx.Module):
         return -jnp.sum(jnp.sqrt(p.x))
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_early_stopping_ends_a_stage_at_the_expected_step():
     """Patience 3 on a one-step quadratic stops after step 5, or 6 with a 3-step check.
@@ -526,7 +520,6 @@ class _Parabola(eqx.Module):
         return -0.5 * jnp.sum(p.x**2)
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_a_stage_reports_the_loss_at_the_point_it_returns():
     """The last step is evaluated: a rise is ``regressed`` and a NaN is ``failed``.
@@ -570,7 +563,6 @@ def test_a_stage_reports_the_loss_at_the_point_it_returns():
     assert left.failed and not left.stopped_early
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_callbacks_metrics_scale_and_stage_logdensity():
     """Callbacks get pre-step device copies; metrics, scale and stage densities apply.
@@ -638,7 +630,6 @@ def test_callbacks_metrics_scale_and_stage_logdensity():
     assert [r.step for r in predicate] == [1, 3]
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @pytest.mark.parametrize("solver_stage", [False, True])
 def test_prepare_uses_current_host_parameters_and_reuses_the_step(
     monkeypatch, solver_stage
@@ -700,7 +691,6 @@ def test_prepare_uses_current_host_parameters_and_reuses_the_step(
     )
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="floating-point")
 def test_first_step_group_rates_match_the_analytic_adam_step():
     """The first Adam step of each group is ``-lr g / (|g| + eps)``, rescaled or not.
@@ -731,7 +721,6 @@ def test_first_step_group_rates_match_the_analytic_adam_step():
     np.testing.assert_allclose(got.params.y, want_y, rtol=1e-12)
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_one_compile_per_stage_configuration_and_fresh_transforms():
     """Four stages over three configurations trace six times; fresh transforms restart.
@@ -827,7 +816,6 @@ def _bowl_backend(stage):
     )
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_map_resumes_at_the_last_completed_stage(tmp_path):
     """Fails if resume repeats steps, resets Adam or misses a changed start or stage.
 
@@ -906,7 +894,6 @@ def _scalar_fit(density, tx, path=None, *, stages=1, **kwargs):
     )
 
 
-@pytest.mark.float64_only(reason="float64 MAP coordinates")
 @pytest.mark.parametrize("kind", ["static", "weak", "changed"])
 def test_checkpoint_refuses_lossy_optimizer_state(tmp_path, kind):
     """Fails if a counter, weak type or shape can change on reload."""
@@ -947,7 +934,6 @@ def test_checkpoint_refuses_lossy_optimizer_state(tmp_path, kind):
     assert not path.exists()
 
 
-@pytest.mark.float64_only(reason="float64 MAP coordinates")
 @pytest.mark.parametrize("optimizer", ["noisy", "adam"])
 def test_checkpoint_restores_optimizer(tmp_path, optimizer):
     """Fails if donation destroys the transform key or resume loses state."""
@@ -980,7 +966,6 @@ def test_checkpoint_restores_optimizer(tmp_path, optimizer):
         _assert_same_checkpoint(result.stages, reference.stages)
 
 
-@pytest.mark.float64_only(reason="float64 MAP coordinates")
 @pytest.mark.parametrize("field", ["parameters", "optimizer state"])
 def test_checkpoint_refuses_unsupported_dtype_before_stepping(tmp_path, field):
     """Fails if a float8 leaf reaches a step before its reload fails."""
@@ -1001,7 +986,6 @@ def test_checkpoint_refuses_unsupported_dtype_before_stepping(tmp_path, field):
         )
 
 
-@pytest.mark.float64_only(reason="float64 MAP coordinates")
 @pytest.mark.parametrize("field", ["parameters", "optimizer state"])
 def test_checkpoint_preserves_last_readable_stage(tmp_path, field):
     """Fails if a shape change replaces a checkpoint the loader can read."""
@@ -1043,7 +1027,6 @@ def test_checkpoint_preserves_last_readable_stage(tmp_path, field):
     assert seen == [1]
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_map_stage_fit_view_equals_a_hand_restriction():
     """A stage ``Fit`` over one term runs the fit that holds only that term.
@@ -1074,7 +1057,6 @@ def test_map_stage_fit_view_equals_a_hand_restriction():
     )
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_map_refuses_a_stage_fit_with_a_different_free_set():
     """A stage ``Fit`` whose free entries differ from the run fit raises on the host.
@@ -1094,7 +1076,6 @@ def test_map_refuses_a_stage_fit_with_a_different_free_set():
         run(fit, _bowl_backend(_fixed(2, ("x",), prepare=lambda p: other)), key)
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_map_refuses_a_stage_density_that_is_not_a_fit():
     """A stage density other than a ``Fit`` raises ``TypeError`` before any step.
@@ -1116,7 +1097,6 @@ def test_map_refuses_a_stage_density_that_is_not_a_fit():
         )
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_map_closed_form_receives_the_pre_step_predictions():
     """``closed_form`` gets ``aux = (term predictions,)`` from before the step.
@@ -1176,7 +1156,6 @@ def _optax_lbfgs_loop(x, n_steps):
     return np.asarray(x)
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="mutation")
 def test_solver_stage_reaches_the_mode_of_an_ill_conditioned_coupled_quadratic():
     """An L-BFGS stage over two groups reaches the mode; per-group Adam does not.
@@ -1261,7 +1240,6 @@ def _scaled_norm(tree):
     )
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="mutation")
 def test_a_capped_stage_is_refused_and_its_numbers_are_those_of_the_returned_point():
     """Three scaled L-BFGS steps end ``step_cap`` and raise; enough steps converge.
@@ -1323,7 +1301,6 @@ def test_a_capped_stage_is_refused_and_its_numbers_are_those_of_the_returned_poi
     assert at_cap.exit == "converged" and at_cap.n_steps == at_cap.max_steps
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="mutation")
 def test_an_unconverged_stage_is_refused_before_the_next_stage_runs():
     """The error comes at the stage boundary and carries a result that resumes.
@@ -1370,7 +1347,6 @@ def test_an_unconverged_stage_is_refused_before_the_next_stage_runs():
     np.testing.assert_allclose(got, _MODE, rtol=0, atol=1e-8)
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="mutation")
 def test_a_loss_stall_alone_is_refused_and_an_opted_out_warm_up_is_not():
     """A rule without a gradient gate ends ``stalled``; a fixed warm-up may precede.
@@ -1406,7 +1382,6 @@ def test_a_loss_stall_alone_is_refused_and_an_opted_out_warm_up_is_not():
     assert [t.exit for t in warmed.stages] == ["step_cap", "converged"]
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 def test_a_rule_met_only_at_the_cap_did_not_stop_early():
     """A loss stall read only at the last step ends ``stalled``, not stopped early.
 
@@ -1429,7 +1404,6 @@ def test_a_rule_met_only_at_the_cap_did_not_stop_early():
     assert not trace.stopped_early
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 def test_a_zero_step_stage_is_not_refused_and_the_error_pickles():
     """A stage of zero steps passes through; an ``UnconvergedStageError`` pickles.
 
@@ -1470,7 +1444,6 @@ def _two_wells(shallow):
     return logdensity
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="mutation")
 @pytest.mark.parametrize("objective_scale", [1.0, 1e-3])
 @pytest.mark.parametrize(
@@ -1527,7 +1500,6 @@ def test_a_certified_point_above_an_earlier_iterate_is_regressed_beyond_the_boun
     assert trace.exit == status
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_solver_stage_leaves_other_groups_and_their_transform_states_untouched():
     """A solver stage moves only its free groups; the group transforms resume after it.
@@ -1574,7 +1546,6 @@ def test_solver_stage_leaves_other_groups_and_their_transform_states_untouched()
     assert int(resumed.opt_states["a"][0].count) == 15
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 def test_solver_stage_rejects_a_closed_form_transforms_or_an_unknown_group():
     """Fails if incompatible stage options or unknown groups are silently accepted."""
     with pytest.raises(ValueError, match="either prepare or fit"):
@@ -1710,7 +1681,6 @@ def _ripple_stage(logdensity, stopping, n_steps=60):
     )
 
 
-@pytest.mark.float64_only(reason="float64 rounding-scale perturbation")
 @vv.case("scene-fits", "code-verification", basis="mutation")
 def test_subroundoff_wolfe_errors_do_not_stall_and_a_rising_step_ends_the_stage():
     """Subroundoff Wolfe errors are no stall; a step that rose ends the stage.
@@ -1752,7 +1722,6 @@ def test_subroundoff_wolfe_errors_do_not_stall_and_a_rising_step_ends_the_stage(
         )
 
 
-@pytest.mark.float64_only(reason="float64 rounding-scale perturbation")
 def test_stall_with_a_small_gradient_stops_the_gated_stage_as_converged():
     """A resolved failed search ends at the same step on either side of the gate.
 
@@ -1771,7 +1740,6 @@ def test_stall_with_a_small_gradient_stops_the_gated_stage_as_converged():
         assert trace.n_steps == 8 and trace.stopped_early == converged
 
 
-@pytest.mark.float64_only(reason="float64 rounding-scale perturbation")
 @vv.case("scene-fits", "code-verification", basis="mutation")
 def test_stalled_line_search_far_from_the_optimum_reports_not_converged():
     """A stall away from the optimum ends the stage and the gradient gate says no.
@@ -1812,7 +1780,6 @@ def test_stalled_line_search_far_from_the_optimum_reports_not_converged():
     assert distance > 1e-3
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 def test_solver_stage_without_a_stall_runs_as_before():
     """A smooth quadratic reports no failed search, so the stage runs to the rule."""
     x0 = jnp.concatenate([_toy_init().a, _toy_init().b])
@@ -1860,62 +1827,61 @@ def test_zoom_at_a_tiny_step_still_reports_a_curvature_failure(precision):
         assert _zoom_stalled(state)
         assert not bool(_step_rose(state, jnp.asarray(1, dtype=precision)))
 
-    if precision == np.float64:
-        init = {"x": jnp.zeros(1)}
-        labels = group_labels(init, {"x": lambda p: p["x"]})
-        result = map_fit(
-            lambda p: -objective(p["x"][0]),
-            init,
-            labels,
-            {"x": optax.identity()},
-            [
-                _fixed(
-                    5,
-                    ("x",),
-                    solver=optax.lbfgs(linesearch=zoom),
-                    early_stopping=EarlyStopping(
-                        2,
-                        check_every=1,
-                        grad_tol=0.5,
-                        grad_scale={"x": (1.0,)},
-                    ),
-                )
-            ],
-        )
-        trace = result.stages[0]
-        assert trace.n_steps == 1 and not trace.stopped_early and not trace.failed
-        assert float(trace.step_norm) > 0.0 and float(result.params["x"][0]) < 0.0
+    init = {"x": jnp.zeros(1)}
+    labels = group_labels(init, {"x": lambda p: p["x"]})
+    result = map_fit(
+        lambda p: -objective(p["x"][0]),
+        init,
+        labels,
+        {"x": optax.identity()},
+        [
+            _fixed(
+                5,
+                ("x",),
+                solver=optax.lbfgs(linesearch=zoom),
+                early_stopping=EarlyStopping(
+                    2,
+                    check_every=1,
+                    grad_tol=0.5,
+                    grad_scale={"x": (1.0,)},
+                ),
+            )
+        ],
+    )
+    trace = result.stages[0]
+    assert trace.n_steps == 1 and not trace.stopped_early and not trace.failed
+    assert float(trace.step_norm) > 0.0 and float(result.params["x"][0]) < 0.0
 
-        # A slope reported with the wrong sign sends every trial uphill, so the
-        # step the search applies rose and the stage undoes it.
-        @jax.custom_jvp
-        def lying(x):
-            return x
+    # A slope reported with the wrong sign sends every trial uphill, so the
+    # step the search applies rose and the stage undoes it.
+    @jax.custom_jvp
+    def lying(x):
+        return x
 
-        @lying.defjvp
-        def _lying_jvp(primals, tangents):
-            return primals[0], -tangents[0]
+    @lying.defjvp
+    def _lying_jvp(primals, tangents):
+        return primals[0], -tangents[0]
 
-        uphill = map_fit(
-            lambda p: -lying(p["x"][0]),
-            init,
-            labels,
-            {"x": optax.identity()},
-            [
-                MAPStage(
-                    5,
-                    ("x",),
-                    solver=optax.lbfgs(),
-                    early_stopping=EarlyStopping(
-                        2, check_every=1, grad_tol=0.5, grad_scale={"x": (1.0,)}
-                    ),
-                    require_converged=False,
-                )
-            ],
-        )
-        undone = uphill.stages[0]
-        assert undone.exit == "stalled" and float(undone.step_norm) == 0.0
-        assert float(uphill.params["x"][0]) == 0.0
+    uphill = map_fit(
+        lambda p: -lying(p["x"][0]),
+        init,
+        labels,
+        {"x": optax.identity()},
+        [
+            MAPStage(
+                5,
+                ("x",),
+                solver=optax.lbfgs(),
+                early_stopping=EarlyStopping(
+                    2, check_every=1, grad_tol=0.5, grad_scale={"x": (1.0,)}
+                ),
+                require_converged=False,
+            )
+        ],
+    )
+    undone = uphill.stages[0]
+    assert undone.exit == "stalled" and float(undone.step_norm) == 0.0
+    assert float(uphill.params["x"][0]) == 0.0
 
 
 def _one_step_stage(objective, solver):
@@ -1940,7 +1906,6 @@ def _one_step_stage(objective, solver):
     )
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="mutation")
 def test_the_undo_follows_the_step_the_search_applied():
     """A failed search's downhill safe step is kept; an accepted rising step is undone.
@@ -1981,7 +1946,6 @@ def test_the_undo_follows_the_step_the_search_applied():
     assert float(accepted.params["x"][0]) == 0.0 and float(undone.step_norm) == 0.0
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 def test_stall_read_ignores_group_names_and_other_line_searches():
     """A group called ``info`` and a backtracking line search both run unharmed.
 
@@ -2030,14 +1994,6 @@ def test_stall_read_ignores_group_names_and_other_line_searches():
         assert _zoom_stalled(make_state(0.0, above))
 
 
-@pytest.mark.float32_only(reason="MAP coordinates require float64")
-def test_map_fit_refuses_float32_coordinates_when_float64_is_unavailable():
-    """Fails if a staged fit begins evaluating a float32 density."""
-    init = _toy_init()
-    with pytest.raises(PrecisionError, match=r"map_fit.*float64"):
-        map_fit(_toy_logdensity, init, group_labels(init, _TOY_GROUPS), {}, ())
-
-
 def _wants_aux(callback):
     """``callback`` as a function that declares it reads ``StepRecord.aux``."""
 
@@ -2079,7 +2035,6 @@ def _lbfgs_run(logdensity, solver, n_steps, **kwargs):
     )
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="floating-point")
 @pytest.mark.parametrize("scaled", [False, True])
 def test_reusing_the_line_search_gradient_keeps_the_fit_and_saves_a_pass_per_step(
@@ -2126,7 +2081,6 @@ def test_reusing_the_line_search_gradient_keeps_the_fit_and_saves_a_pass_per_ste
         np.testing.assert_array_equal(reused.params.b, fresh.params.b)
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_steps_that_read_the_predictions_evaluate_afresh_and_scalar_callbacks_do_not():
     """A callback that reads ``aux`` costs a fresh pass on its steps; a scalar one none.
@@ -2181,7 +2135,6 @@ def test_steps_that_read_the_predictions_evaluate_afresh_and_scalar_callbacks_do
     np.testing.assert_array_equal(seen_aux[0], _toy_init().a)
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="floating-point")
 def test_reused_line_search_values_survive_a_failing_zero_step_search():
     """A line search that fails or takes no step still gives the fresh values.
@@ -2215,7 +2168,6 @@ def test_reused_line_search_values_survive_a_failing_zero_step_search():
     np.testing.assert_allclose(reused.params.b, fresh.params.b, rtol=0, atol=1e-9)
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_a_solver_without_a_gradient_marker_evaluates_afresh_every_step():
     """Only the unwrapped L-BFGS and a marked wrapper reuse the line-search values.

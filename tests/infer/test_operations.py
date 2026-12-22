@@ -34,10 +34,6 @@ from photomancy.infer import (
 )
 from photomancy.infer.backends.grid import midpoint_rule
 
-pytestmark = pytest.mark.float64_only(
-    reason="float64 posterior coordinates and log weights"
-)
-
 norm = jax.scipy.stats.norm
 
 

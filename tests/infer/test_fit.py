@@ -233,7 +233,6 @@ def offsets():
     return {}
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_golden_fixed_mass_astrometry(offsets):
     """Fixed mass, relative astrometry: same density up to the chart constant."""
     fit = Fit(_scene(), {"dynamics.orbits": _block()}, (_relative(),))
@@ -246,7 +245,6 @@ def test_golden_fixed_mass_astrometry(offsets):
     )
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_golden_free_mass_kinematics(offsets):
     """Free planet mass with stellar astrometry, RV and proper-motion anomaly.
 
@@ -283,7 +281,6 @@ def test_golden_free_mass_kinematics(offsets):
     )
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_golden_free_radius_albedo_photometry(offsets):
     """Free radius and albedo with astrometry and photometry on scene leaves."""
     rp = LogUniform(RADIUS_BOUNDS[0] / Rearth2AU, RADIUS_BOUNDS[1] / Rearth2AU)
@@ -317,7 +314,6 @@ def test_golden_free_radius_albedo_photometry(offsets):
     offsets["g3"] = _check_against_old(fit, golden, entries, jacobian)
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_golden_prior_offset_is_zero(offsets):
     """The old chart prior was already normalized: no constant separates the two.
 
@@ -348,7 +344,6 @@ class _ReadsRadius(AbstractTerm):
         return self
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_refuses_a_free_key_that_meets_term_reads():
     """A free path inside a term's read set is refused, naming path and term."""
     with pytest.raises(ValueError, match=r"Rp_Rearth.*_ReadsRadius"):
@@ -360,7 +355,6 @@ def test_refuses_a_free_key_that_meets_term_reads():
     Fit(_scene(), {}, (_ReadsRadius(),))
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_refuses_a_block_write_that_meets_term_reads():
     """A block whose write overlaps a read is refused, as a free leaf is."""
 
@@ -377,7 +371,6 @@ def test_refuses_a_block_write_that_meets_term_reads():
         Fit(_scene(), {"dynamics.orbits": _block()}, (Orbits(),))
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_refuses_two_writers():
     """A leaf law on a path a block writes, and a block not keyed by its node."""
     from orbix.system import ThieleInnesBlock
@@ -397,7 +390,6 @@ def test_refuses_two_writers():
         Fit(_scene(), {"dynamics.orbit": _block()})
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_refuses_unknown_paths_and_bad_entries():
     """A path the model lacks, a node that is not an array leaf, a wrong kind."""
     with pytest.raises(ValueError, match="unknown model path"):
@@ -412,7 +404,6 @@ def test_refuses_unknown_paths_and_bad_entries():
         )
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_with_priors_raises_on_a_malformed_path():
     """A malformed replacement path raises its hint, not "not free".
 
@@ -437,14 +428,12 @@ def test_with_priors_raises_on_a_malformed_path():
         fit.hold("planets[0].physical_model.Ag")
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_refuses_an_index_into_an_array_leaf():
     """``leaf[0]`` into an array is not a path: refused as an unknown path."""
     with pytest.raises(ValueError, match="unknown model path"):
         Fit(_scene(), {"planets[0].Rp_Rearth[0]": LogUniform(0.5, 4.0)})
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_refuses_a_changed_free_set():
     """with_priors keeps the free set and the layout of a block.
 
@@ -482,7 +471,6 @@ def test_refuses_a_changed_free_set():
     )
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_refuses_a_term_that_is_not_an_abstract_term():
     """A term on the old protocol cannot enter a fit: TypeError names the index."""
     with pytest.raises(TypeError, match=r"terms\[1\] is a _LegacyTerm"):
@@ -517,7 +505,6 @@ class _RadiusReading(AbstractTerm):
         return self
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_a_caller_defined_term_adds_only_its_own_value():
     """Fails if a caller-defined term gains a hidden factor or two terms share data.
 
@@ -538,13 +525,6 @@ def test_a_caller_defined_term_adds_only_its_own_value():
     assert np.min(np.abs(densities[0] - densities[1])) > 1e-6
 
 
-@pytest.mark.float32_only(reason="Fit must refuse a float32 process")
-def test_refuses_without_x64():
-    """Construction on the host refuses when float64 is off."""
-    with pytest.raises(PrecisionError, match="enable_x64"):
-        Fit(_scene(), {})
-
-
 @pytest.fixture(scope="module")
 def mixed_draws():
     """One mixed leaf/orbit fit and draws with two distinct batch extents."""
@@ -562,7 +542,6 @@ def mixed_draws():
     return fit, draws
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 @pytest.mark.slow(
     reason="traces the real-coordinate density and gradient on a mixed orbit and "
     "leaf fit, 21 s projected on CI"
@@ -592,7 +571,6 @@ def test_real_round_trip_and_density(mixed_draws):
     assert all(np.all(np.isfinite(g)) for g in jax.tree.leaves(grad))
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 @pytest.mark.parametrize(
     "law",
     [
@@ -655,7 +633,6 @@ def _cut_round_trip_excess(law, ulps=4.0, cut_ulps=32.0):
     return jnp.abs(law.cdf(value) - unit) - bound
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 @pytest.mark.medium(reason="mixed fit batch compile, 6 s cold")
 def test_density_is_normalized_prior_draws_agree(mixed_draws):
     """Prior draws have finite log_prior and the batch shapes hold."""
@@ -678,7 +655,6 @@ def test_density_is_normalized_prior_draws_agree(mixed_draws):
     assert off == -jnp.inf
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_prior_draws_do_not_depend_on_the_insertion_order_of_free():
     """A pytree round trip sorts the free keys; the draws must not change."""
     free = {
@@ -695,7 +671,6 @@ def test_prior_draws_do_not_depend_on_the_insertion_order_of_free():
         np.testing.assert_array_equal(value, crossed.sample_prior(key, (3,))[name])
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 @pytest.mark.slow(
     reason="compiles prior draws and coordinate volume on a periodic orbit, 6 s "
     "projected on CI"
@@ -708,7 +683,6 @@ def test_from_real_volume_has_the_batch_shape_for_a_block_only_fit():
     assert volume.shape == (3,)
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 @pytest.mark.slow(
     reason="compiles and counts the block chain across several density entry "
     "points, 5 s projected on CI"
@@ -740,7 +714,6 @@ def test_the_block_chain_is_traced_once_per_density():
 # ----- an orbit fit through a block on a real Scene ------------------------------
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 @pytest.mark.slow(
     reason="runs orbit inference over the astrometric scene and compares the "
     "recovered physical coordinates, 12 s projected on CI"
@@ -805,7 +778,6 @@ def _two_planet_scene():
     )
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_thiele_innes_fit_exposes_the_written_star_mass_in_model_at():
     """The star mass a Thiele-Innes block writes is the enclosed mass minus planets.
 
@@ -837,7 +809,6 @@ def test_thiele_innes_fit_exposes_the_written_star_mass_in_model_at():
     np.testing.assert_allclose(held_gm / GM_SUN_AU3_PER_D2, total, rtol=1e-10)
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_a_free_star_mass_rates_the_held_row_and_the_freed_row():
     """A freed star mass moves the mean motion of the held row, not its geometry.
 
@@ -879,7 +850,6 @@ def _mean_ratio(old_fit, new_fit, n=40000):
     return ratio.mean(), ratio.std() / np.sqrt(n)
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 @pytest.mark.parametrize(
     "kind",
     [
@@ -940,7 +910,6 @@ def _orbit_leaf_laws(system):
     }
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 @pytest.mark.parametrize("prefix", ["dynamics", ""], ids=["scene", "root-system"])
 def test_refuses_a_leaf_law_inside_a_stored_orbit_or_a_lone_mass(prefix):
     """Fails if a fit can return orbits that break Kepler's third law.
@@ -969,7 +938,6 @@ def test_refuses_a_leaf_law_inside_a_stored_orbit_or_a_lone_mass(prefix):
             Fit(model, {path(key): law})
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 @pytest.mark.parametrize("prefix", ["dynamics", ""], ids=["scene", "root-system"])
 @pytest.mark.slow(
     reason="compiles joint mass and orbit writes on a two-planet model, "
@@ -1039,7 +1007,6 @@ def walled_fits():
     }
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_gradient_samplers_refuse_a_fit_with_walls(walled_fits):
     """Fails if NUTS or MCLMC samples a density with walls, or refuses one without.
 
@@ -1075,7 +1042,6 @@ def _stack_two(fit):
     return eqx.combine(jax.tree.map(lambda a: jnp.stack([a, a]), arrays), static)
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_walls_are_evaluated_once_and_survive_stacking_jit_and_edits(walled_fits):
     """Fails if a stacked, jitted or edited fit reports walls its source did not have.
 
@@ -1109,7 +1075,6 @@ def test_walls_are_evaluated_once_and_survive_stacking_jit_and_edits(walled_fits
         assert seen == {"jit": fit.walls, "vmap": fit.walls, "edit": fit.walls}, name
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_walls_follow_a_law_edited_in_place_and_survive_replace(walled_fits):
     """Fails if an edit that skips ``__init__`` leaves ``Fit.walls`` stale.
 
@@ -1181,7 +1146,6 @@ def test_walls_follow_a_law_edited_in_place_and_survive_replace(walled_fits):
         assert replaced.terms == (_ReadsNothing(),)
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 @pytest.mark.slow(reason="two-world NUTS compile, about 560 programs, 37 s cold")
 def test_nuts_maps_over_a_stack_of_wall_free_fits_and_refuses_a_walled_stack(
     walled_fits,
@@ -1212,7 +1176,6 @@ def test_nuts_maps_over_a_stack_of_wall_free_fits_and_refuses_a_walled_stack(
         ).log_weights.block_until_ready()
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_refuses_a_static_detector_field_as_static_structure():
     """Fails if the pixel scale is reported as a node to free through a block.
 
@@ -1242,7 +1205,6 @@ class _Leaves(eqx.Module):
     pixel_scale: float = eqx.field(static=True, default=0.1)
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_free_accepts_a_float_leaf_and_refuses_a_static_field_and_an_integer_leaf():
     """Freeing a static field, an integer leaf and a float leaf: refuse, refuse, accept.
 
@@ -1282,7 +1244,6 @@ def _holder(value, rate, weak):
     return table, _Holder(_Curve(table, value, rate, weak))
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_fit_converts_numpy_python_and_weak_leaves_to_strong_arrays():
     """The model a user builds is converted at the door; ``fit.model`` is the result.
 
@@ -1319,7 +1280,6 @@ class _Counted(eqx.Module):
     mode: _Mode = _Mode.B
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_fit_keeps_python_int_and_bool_scalars_as_compile_time_constants():
     """A Python ``int`` or ``bool`` field survives ``Fit`` and drives a jitted model.
 
@@ -1433,7 +1393,6 @@ class _PayloadBlock(_FloatWritingBlock):
         return {"u": model.a.fields["value"] / 2}
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_block_node_replacement_matches_destination_by_path():
     """Updated nodes keep matched array widths and carry their own static metadata.
 
@@ -1466,7 +1425,6 @@ def test_block_node_replacement_matches_destination_by_path():
     assert gradient.dtype == jnp.float64 and gradient == -1.0
 
 
-@pytest.mark.float64_only(reason="curvature and MAP use float64 coordinates")
 @pytest.mark.parametrize(
     "operation", ["observed", "fisher", "MAP", "detect", "measure", "Laplace"]
 )
@@ -1521,7 +1479,6 @@ class _LayerBlock(_FloatWritingBlock):
         return {"u": model.a.weight[0, 0]}
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_block_node_replacement_preserves_foreign_layer_weight_dtype():
     """A whole-layer write assigns the sampled weight at its destination width."""
     layer = eqx.nn.Linear(1, 1, key=jax.random.key(0), dtype=jnp.float32)
@@ -1532,7 +1489,6 @@ def test_block_node_replacement_preserves_foreign_layer_weight_dtype():
     np.testing.assert_array_equal(updated.bias, layer.bias)
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 @pytest.mark.parametrize("dtype", [jnp.float64, jnp.float32])
 def test_values_written_by_a_block_enter_the_model_as_strong_float_arrays(dtype):
     """Each block sees the dtypes of the leaves the preceding block replaced.
@@ -1573,7 +1529,6 @@ class _InverseProbeBlock(_FloatWritingBlock):
         return False
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_a_support_swap_maps_block_writes_through_the_conversion():
     """The prior swap of a posterior re-expresses a draw through converted writes.
 
@@ -1595,7 +1550,6 @@ def test_a_support_swap_maps_block_writes_through_the_conversion():
     assert seen and all(row == (jnp.float64, False) for row in seen), seen
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_fit_refuses_what_the_conversion_missed(monkeypatch):
     """With the conversion removed the postcondition refuses a NumPy leaf by path.
 
@@ -1612,7 +1566,6 @@ def test_fit_refuses_what_the_conversion_missed(monkeypatch):
         Fit(model, {})
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_fit_enters_an_owned_module_but_not_a_foreign_one():
     """The interpolator inside an owned Module is kept as the same object.
 
@@ -1684,7 +1637,6 @@ class _FirstX(eqx.Module):
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_named_and_numeric_free_paths_constrain_the_same_model():
     """One model and two spellings give the same density and model, at zero ULPs."""
     model = named_model()
@@ -1730,7 +1682,6 @@ def test_named_and_numeric_free_paths_constrain_the_same_model():
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_numeric_free_path_preserves_released_digest_layout_and_draw():
     """Preserve the numeric-path fixture and its seeded log-uniform draw.
 
@@ -1756,7 +1707,6 @@ def test_numeric_free_path_preserves_released_digest_layout_and_draw():
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_free_aliases_are_two_writers():
     """Exactly one writer may select the first element's x leaf."""
     law = Normal(0.0, 1.0)
@@ -1765,7 +1715,6 @@ def test_free_aliases_are_two_writers():
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_block_ownership_and_overlap_follow_canonical_paths():
     """One node owns its descendants, and its two spellings select that same node."""
     model = named_model()
@@ -1783,7 +1732,6 @@ def test_block_ownership_and_overlap_follow_canonical_paths():
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_named_term_reads_overlap_an_indexed_free_leaf():
     """The cached first element contains its x leaf, including after term edits."""
     model, free = named_model(), {"els[0].x": Normal(0.0, 1.0)}
@@ -1799,7 +1747,6 @@ def test_named_term_reads_overlap_an_indexed_free_leaf():
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_block_forward_respects_instance_write_paths():
     """Only descendants of the first element may change, with no alias duplicates."""
     model = named_model()
@@ -1816,7 +1763,6 @@ def test_block_forward_respects_instance_write_paths():
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_named_ancestor_enforces_its_relative_tied_fields():
     """The declared derived subtree forbids writing just one of its leaves."""
     model = named_model()
@@ -1828,7 +1774,6 @@ def test_named_ancestor_enforces_its_relative_tied_fields():
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_path_shaped_latent_identifier_does_not_bind_to_model():
     """A marginalized latent can have any identifier, including an absent path."""
     term = _IndexedLatentTerm()
@@ -1837,7 +1782,6 @@ def test_path_shaped_latent_identifier_does_not_bind_to_model():
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_named_footprint_checks_indexed_leaf_prior_endpoints():
     """An unbounded x prior moves the first element's footprint and is refused."""
     with pytest.raises(ValueError, match=r"els\[0\]\.x.*unbounded end"):

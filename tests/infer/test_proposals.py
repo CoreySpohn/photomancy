@@ -36,10 +36,6 @@ from photomancy.infer import (
 )
 from photomancy.infer.diagnostics import kish_temperature
 
-pytestmark = pytest.mark.float64_only(
-    reason="float64 posterior coordinates and log weights"
-)
-
 TWO_PI = 2.0 * math.pi
 
 

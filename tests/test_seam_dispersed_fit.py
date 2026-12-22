@@ -12,7 +12,6 @@ import ineedvalidation as vv
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 from coronachrome import IFSRenderer, build_ir, observe, spectral_grid
 from hwoutils.epoch import Epoch
 from optixstuff import Exposure, Pointing
@@ -23,8 +22,6 @@ from optixstuff.grids import Image, Measure, PixelGrid
 from optixstuff.spectral import Band
 
 from photomancy import DispersedTerm
-
-pytestmark = pytest.mark.float64_only(reason="photomancy scores in float64")
 
 BAND = Band(600.0, 700.0)
 TRUE_AMPLITUDE = 30.0

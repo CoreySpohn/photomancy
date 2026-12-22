@@ -5,7 +5,6 @@ import ineedvalidation as vv
 import numpy as np
 import pytest
 from hwoutils.epoch import Epoch
-from hwoutils.precision import PrecisionError
 from hwoutils.testing import ulps
 from optixstuff.spectral import Band, Transmission
 from test_terms import _ELEMENTS, _system
@@ -127,12 +126,7 @@ def test_target_routing_and_composition(tmp_path, precision):
     terms = loaded.terms(system=model.system, system_path="system", transmissions=bands)
     assert len(terms) == 2
     assert all(np.all(np.isfinite(term.predict(model))) for term in terms)
-    if precision == np.float64:
-        assert all(np.isfinite(term(model)) for term in terms)
-    else:
-        for term in terms:
-            with pytest.raises(PrecisionError, match="enable_x64"):
-                term(model)
+    assert all(np.isfinite(term(model)) for term in terms)
     pending = load_target(path, epoch=_EPOCH, include_pending=True, transmissions=bands)
     assert pending.band_names == ("L'", "H")
     assert pending.relative_astrometry.time_d.size == 2
@@ -175,7 +169,7 @@ def test_target_guards_and_empty(tmp_path):
 
 @vv.case("scene-fits", "code-verification", basis="equivalence")
 @pytest.mark.parametrize("include_pending", [False, True])
-def test_target_epoch_invariance(tmp_path, include_pending, precision):
+def test_target_epoch_invariance(tmp_path, include_pending):
     """Fails if dates reach a device before subtraction or terms mix time origins.
 
     Two split epochs differ by exactly 100.25 days. Time differences are exact;
@@ -205,10 +199,5 @@ def test_target_epoch_invariance(tmp_path, include_pending, precision):
         system = _system(elements, epoch=data.epoch)
         assert system.epoch is data.epoch
         terms = data.terms(system=system)
-        if precision == np.float32:
-            with pytest.raises(PrecisionError, match="enable_x64"):
-                terms[0](system)
-        else:
-            values.append([term(system) for term in terms])
-    if values:
-        np.testing.assert_allclose(values[0], values[1], rtol=1e-10, atol=0)
+        values.append([term(system) for term in terms])
+    np.testing.assert_allclose(values[0], values[1], rtol=1e-10, atol=0)

@@ -80,7 +80,6 @@ def _fit_draws(fit, counts):
     return fit.replace_term(0, term)
 
 
-@pytest.mark.float64_only(reason="binding EMCCD counts requires float64")
 def test_simulated_exposures_enforce_count_support():
     """A simulated exposure with more counts than frames fails before fitting."""
     fit, detector, rates, plan, _ = _experiment()
@@ -93,7 +92,6 @@ def test_simulated_exposures_enforce_count_support():
 
 
 @pytest.mark.slow(reason="fits 2000 independent EMCCD exposures")
-@pytest.mark.float64_only(reason="observed flux curvature requires float64")
 @vv.case("scene-fits", "code-verification", basis="monte-carlo")
 def test_emccd_flux_coverage(request):
     """Verify the central 68 percent Laplace interval at fixed true flux.
