@@ -8,5 +8,5 @@ skyscapes @ git+https://github.com/CoreySpohn/skyscapes@fbbea4332d45a71fd1c5a65d
 jaxedith @ git+https://github.com/CoreySpohn/jaxEDITH@e755737b2236e45e789de59ed7232a7f388283ee
 physicaloptix @ git+https://github.com/CoreySpohn/physicaloptix@20f049dd8869848a6694c3648ca0e5a8ed5a8028
 coronachrome @ git+https://github.com/CoreySpohn/coronachrome@5672a5a637a38c36535b4d06c6ef99f5b90538f4
-coronagraphoto @ git+https://github.com/CoreySpohn/coronagraphoto@3703a98d07d04c47147a5ca9179525b75c44ef3b
+coronagraphoto @ git+https://github.com/CoreySpohn/coronagraphoto@301f71ca4311394ab4954478dec1aade52b572b3
 chargedup @ git+https://github.com/CoreySpohn/chargedup@2611b253b39ec050ac240cda42df6d371dcad3e0
