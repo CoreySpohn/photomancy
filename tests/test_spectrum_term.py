@@ -191,3 +191,33 @@ def test_a_level_that_the_data_leave_open_is_refused():
     )
     with pytest.raises(ValueError, match="open"):
         SpectrumTerm(Spectrum((one,)))
+
+
+def test_a_drawn_copy_holds_data_of_the_model():
+    """Fails if a draw leaves the data, misses the model or has another scatter."""
+    rule = BandRule.from_band(BAND)
+    rows = np.array([[2.0, 1.0], [0.0, 3.0]])
+    factor = Factor(("a.flux[0]", "dust"), [0.5, 0.0], rows, [7.0, 7.0], 0.0)
+    responses = np.ones((2, rule.nodes_nm.size)) / rule.nodes_nm.size
+    one = Measurement(
+        "a",
+        factor,
+        rule,
+        responses,
+        [600.0, 720.0],
+        [[0.0, 1.0]],
+        ("one",),
+        responses[0],
+    )
+    term = SpectrumTerm(Spectrum((one,)))
+
+    def model(nm):
+        return 4.0 + 0.0 * nm
+
+    def data(key):
+        return term.draw(key, model).spectrum.measurements[0].factor.rhs
+
+    drawn = jax.vmap(data)(jax.random.split(jax.random.key(0), 20000))
+    due = rows @ (np.asarray(term.predict(model)) - [0.5, 0.0])
+    np.testing.assert_allclose(drawn.mean(0), due, atol=0.03)
+    np.testing.assert_allclose(np.cov(drawn.T), np.eye(2), atol=0.04)
