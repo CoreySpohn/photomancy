@@ -2613,7 +2613,9 @@ class MAP(AbstractBackend):
         if self.init is None:
             x = fit.sample_prior(key)
         elif isinstance(self.init, Posterior):
-            best = jnp.argmax(self.init.log_target)
+            target = self.init.log_target
+            # argmax returns the place of a NaN.
+            best = jnp.argmax(jnp.where(jnp.isnan(target), -jnp.inf, target))
             x = jax.tree.map(lambda a: a[best], self.init.samples)
         else:
             x = self.init
