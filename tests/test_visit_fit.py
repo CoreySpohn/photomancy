@@ -23,7 +23,7 @@ from skyscapes.disk import AYOExozodi
 from skyscapes.physical_model import GridPhysicalModel
 from skyscapes.scene import FlatStar, Planet, Scene
 
-from photomancy.visit_fit import Fit, Free, Point
+from photomancy.visit_fit import Fit, Free, Point, _form
 
 pytestmark = pytest.mark.float64_only(reason="log densities of millions of electrons")
 BAND = Band(3300.0, 3500.0)
@@ -241,7 +241,7 @@ def test_a_trial_changes_the_light_and_nothing_else(linear):
     covariance = covariance.reshape(record.size, record.size)
     prior = Gaussian(
         fit.windows,
-        pixels.belief.mean[linear._windows] + linear.tilt.drift_nm,
+        pixels.belief.mean[linear._windows] + linear.shift[linear._windows],
         pixels.belief.root[linear._windows],
     )
 
@@ -253,12 +253,50 @@ def test_a_trial_changes_the_light_and_nothing_else(linear):
         noise = np.diag(np.asarray(noise + pixels.noise.after).ravel())
         miss = np.asarray(data - light - added).ravel()
         score = multivariate_normal.logpdf(miss, cov=covariance + noise)
-        away = point.x - linear.tilt.x
+        away = point.x - linear.tilt
         return score + prior.log_prob(point.drift_nm) - away @ away / 2
 
     held = by_hand(second, False) - by_hand(first, False)
     np.testing.assert_allclose(gain, held, rtol=1e-8)
     assert abs(by_hand(second, True) - by_hand(first, True) - held) > 1
+
+
+@pytest.mark.medium(reason="one law about a point, compiled")
+def test_the_tilt_and_the_damping_follow_a_correlation():
+    """Fails if only the window means move, where other unknowns go with them.
+
+    A shared pointing error and the drift are known with a correlation of 0.8. The tilt
+    shifts the prior of the window means, and a damping ties them to the point. Both
+    have to move the pointing too, as the dense formulas do.
+    """
+    shared = [Shared("error", lambda _, o: o.telescope.pointing_error_mas, 1.0)]
+    observatory = telescope()
+    state = settled(SKY, observatory, shared)
+    widths = jnp.diag(state.belief.root)
+    correlation = jnp.eye(widths.size).at[0, -1].set(0.8).at[-1, 0].set(0.8)
+    root = widths[:, None] * jnp.linalg.cholesky(correlation)
+    state = replace(state, belief=replace(state.belief, root=root))
+    free = [PLANET[0]]
+    fit = make_fit(free, exposures=TWO_ROLLS, observatory=observatory, state=state)
+
+    @eqx.filter_jit
+    def laws(fit, x):
+        linear = fit.linearize(*fit.start(x))
+        return linear, linear._restate().belief, linear._restate(damping=3.0).belief
+
+    linear, tilted, damped = laws(fit, jnp.ones(1))
+    belief, at = linear.pixels.belief, linear._windows
+    covariance = belief.root @ belief.root.T
+    across, within = covariance[:, at], covariance[at, at]
+    shift = linear.shift
+    np.testing.assert_allclose(shift, across @ jnp.linalg.solve(within, shift[at]))
+    assert jnp.max(jnp.abs(shift[:2] / jnp.sqrt(jnp.diag(covariance))[:2])) > 1e-4
+    np.testing.assert_allclose(tilted.mean, belief.mean + shift)
+    gain = 3.0 / 4.0 * jnp.linalg.solve(within, across.T).T
+    mean = tilted.mean + gain @ (linear.at.drift_nm - tilted.mean[at])
+    np.testing.assert_allclose(damped.mean, mean, rtol=1e-8)
+    narrower = covariance - gain @ across.T
+    np.testing.assert_allclose(damped.root @ damped.root.T, narrower, atol=1e-10)
 
 
 @pytest.mark.slow(reason="one program with three solves")
@@ -271,14 +309,15 @@ def test_the_three_solves_give_one_answer(linear):
 
     @eqx.filter_jit
     def solve(linear):
-        slopes = linear.slopes(), linear.slopes(1), None
-        steps = [linear.step(some, damping=0.1, tol=1e-6) for some in slopes]
+        formed = [_form(linear.slopes(n), linear.scored) for n in (None, 1)]
+        coarse = *formed, None
+        steps = [linear.step(some, damping=0.1, tol=1e-6) for some in coarse]
         return steps, linear.curvature()
 
-    ((formed, gain, few), *others), curvature = solve(linear)
+    ((formed, gain, _, few), *others), curvature = solve(linear)
     width = jnp.sqrt(jnp.diag(jnp.linalg.inv(curvature)))
     assert jnp.max(jnp.abs(formed.x - linear.at.x) / width) > 5
-    for there, other_gain, _ in others:
+    for there, other_gain, *_ in others:
         np.testing.assert_allclose(other_gain, gain, rtol=1e-8)
         np.testing.assert_allclose((there.x - formed.x) / width, 0, atol=1e-3)
     products = [few, *(count for *_, count in others)]

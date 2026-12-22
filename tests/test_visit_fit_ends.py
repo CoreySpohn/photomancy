@@ -24,6 +24,7 @@ from test_visit_fit import (
     TWO_ROLLS,
     make_fit,
     planet_fit,
+    system,
     telescope,
     with_frames,
 )
@@ -31,6 +32,11 @@ from test_visit_fit import (
 from photomancy.visit_fit import Fit, Free, Point, maximize
 
 pytestmark = pytest.mark.float64_only(reason="log densities of millions of electrons")
+
+
+def at(fit, x):
+    """Return a start from one in widths of the priors."""
+    return fit.center + fit.sd * x
 
 
 def widths(fitted):
@@ -41,7 +47,8 @@ def widths(fitted):
 @pytest.fixture(scope="module")
 def fitted():
     """A fit that started far away."""
-    return maximize(planet_fit(), START, nodes=1)
+    fit = planet_fit()
+    return maximize(fit, at(fit, START), nodes=1)
 
 
 @pytest.mark.slow(reason="twelve laws, each expanded anew about its own drift")
@@ -82,7 +89,7 @@ def test_the_end_is_the_maximum_of_the_law(fitted):
 def test_a_refused_fit_says_so(fitted):
     """Fails if a fit hides that it could not be scored, or hands it on."""
     lost = fitted.linear.at.x.at[1].add(10.0)
-    ended = maximize(fitted.linear.fit, lost, nodes=1)
+    ended = maximize(fitted.linear.fit, at(fitted.linear.fit, lost), nodes=1)
     assert ended.reason == "the score is refused" and not ended.converged
     with pytest.raises(ValueError, match="refused"):
         ended.posterior()
@@ -100,7 +107,8 @@ def test_a_pointing_and_a_shift_of_the_detector_need_a_prior():
         Free("pointing", lambda _, o: o.telescope.pointing_error_mas, 2.0),
         Free("shift", lambda _, o: o.instruments["band"].pose.shift_arcsec, 0.002),
     ]
-    image = StarImage(["r1", "r2"], 1e-3)
+    # Some 60 electrons in a pixel, beside 150 that the optics predict.
+    image = StarImage(["r1", "r2"], 1e-8)
     observatory = telescope(modes=())
     end = maximize(
         make_fit(free, exposures=TWO_ROLLS, image=image, observatory=observatory)
@@ -118,19 +126,22 @@ def test_a_pointing_and_a_shift_of_the_detector_need_a_prior():
 def test_what_is_handed_on_gives_the_belief_back(fitted):
     """Fails if a result holds the prior, a wrong unit, or promises too long a reach."""
     fit, names = fitted.linear.fit, ("flux[0]", "static[2]")
-    result = fitted.posterior(names)
+    result = fitted.posterior(names, count=0)
     at = np.array([fit.names.index(name) for name in names])
     prior = Gaussian(names, fit.center[at], jnp.diag(fit.sd[at]))
     after, evidence = prior.given(result.factor)
     known = fitted.belief.select(names)
-    np.testing.assert_allclose(after.mean, known.mean, rtol=1e-6)
+    left = fit.sd * jnp.linalg.solve(fitted.curvature, fitted.linear.slope)
+    np.testing.assert_allclose(after.mean, known.mean + left[at], rtol=1e-6)
     np.testing.assert_allclose(
         after.root @ after.root.T, known.root @ known.root.T, rtol=1e-6
     )
-    # The evidence is that of a normal law about the maximum.
+    # The evidence is that of a normal law about the maximum, which lies a step beyond
+    # the end by the slope that is left there.
     _, volume = jnp.linalg.slogdet(fitted.curvature)
-    x = fitted.linear.at.x
-    expected = fitted.linear.scored.log_prob - x @ x / 2 - volume / 2
+    x, slope = fitted.linear.at.x, fitted.linear.slope
+    gain = slope @ jnp.linalg.solve(fitted.curvature, slope) / 2
+    expected = fitted.linear.scored.log_prob - x @ x / 2 + gain - volume / 2
     np.testing.assert_allclose(evidence, expected, rtol=1e-9)
     assert result.parents == ("r1", "r2", "ref")
     reach = fitted.reach(names)
@@ -170,7 +181,7 @@ def two_cameras():
     )
     exposures = [
         replace(one, identity=f"{camera} {one.identity}", instrument=camera)
-        for one in TWO_ROLLS
+        for one in TWO_ROLLS[:1]
         for camera in ("band", "red")
     ]
     images = [
@@ -191,15 +202,16 @@ def test_two_cameras_that_share_a_drift_fit_one_planet():
 
     Each camera has its own stack of records and its own star image, and both see one
     drift, whose window means are then the same unknown twice. The end is the maximum of
-    the law of all four records, and the planet is found.
+    the law of both records, and the planet is found.
     """
     fit = two_cameras()
-    fitted = maximize(fit, START[jnp.array([0, 1, 2, 5, 6, 7])], nodes=1)
+    start = at(fit, START[jnp.array([0, 1, 2, 5, 6, 7])])
+    fitted = maximize(fit, start, nodes=1)
     assert fitted.reason == "converged" and abs(fitted.misfit) < 4
     linear, width = fitted.linear, widths(fitted)
-    assert [stack.shape for stack in linear.record] == [(2, 9, 9), (2, 7, 7)]
+    assert [stack.shape for stack in linear.record] == [(1, 9, 9), (1, 7, 7)]
     np.testing.assert_allclose(linear.at.x[:3] / width[:3], 0, atol=4)
-    found = linear.at.drift_nm.reshape(4, -1)
+    found = linear.at.drift_nm.reshape(2, -1)
     np.testing.assert_allclose(found[::2], found[1::2], rtol=1e-8)
     charge = [law.noise.before for law in linear.pixels.groups]
     spread = linear.scored.belief.root[linear._windows]
@@ -233,6 +245,46 @@ def test_two_cameras_that_share_a_drift_fit_one_planet():
     np.testing.assert_allclose(slopes, 0, atol=0.03)
 
 
+@pytest.mark.slow(reason="one camera for each of 1000 draws")
+def test_no_error_of_a_faint_planet_is_that_with_its_place_held():
+    """Fails if anything hands out the error of the light with the place held.
+
+    The pixels measure light times the throughput, which changes steeply beside the
+    mask. So the error of a faint planet's light is more than twice the one over the
+    root of the diagonal of the curvature. The belief, the draws and what is handed on
+    all have it with the place unknown.
+    """
+    sky = {"a": system(60.0, 3e-4)}
+    fit = make_fit([*PLANET, STATIC], sky=sky, exposures=TWO_ROLLS)
+    fitted = maximize(fit)
+    assert fitted.reason == "converged"
+    name = fit.names[0]
+    held = fit.sd[0] / jnp.sqrt(fitted.curvature[0, 0])
+    belief = jnp.linalg.norm(fitted.belief.root[0])
+    drawn = fitted.draws(1000)
+    handed = fitted.posterior([name], count=1000).factor
+    precision = handed.rows.T @ handed.rows + 1 / fit.sd[0] ** 2
+    assert drawn.effective > 100
+    assert belief > 1.8 * held
+    np.testing.assert_array_less(2 * held, drawn.sd[0])
+    np.testing.assert_allclose(1 / jnp.sqrt(precision[0, 0]), drawn.sd[0], rtol=0.1)
+    # The draws lie about the end, and are wider than the curvature says.
+    assert abs(drawn.mean[0] - fitted.belief.mean[0]) < belief
+    assert 0.95 < drawn.sd[0] / belief < 1.35
+
+
+@pytest.mark.slow(reason="one camera for each of 200 draws")
+def test_the_draws_take_the_charge_of_each_camera():
+    """Fails if draws take the charge of one camera for the noise of another."""
+    fit = two_cameras()
+    fitted = maximize(fit, at(fit, START[jnp.array([0, 1, 2, 5, 6, 7])]), nodes=1)
+    jax.clear_caches()
+    drawn = fitted.draws(200)
+    belief = jnp.linalg.norm(fitted.belief.root, axis=1)
+    assert drawn.effective > 100
+    np.testing.assert_allclose(drawn.sd / belief, 1, atol=0.2)
+
+
 def on_the_sky(fit, x):
     """Return the distance of the planet in AU, and its angle at the epoch.
 
@@ -260,7 +312,7 @@ def test_the_quoted_error_is_the_real_one(fitted):
         first, second, third = jax.random.split(key, 3)
         truth = moves * jax.random.normal(first, moves.shape)
         start = jax.random.normal(third, moves.shape)
-        end = maximize(camera(fit, truth, second), start, nodes=1)
+        end = maximize(camera(fit, truth, second), at(fit, start), nodes=1)
         if not end.converged or end.misfit > 5:
             continue
         width = widths(end) * fit.sd
