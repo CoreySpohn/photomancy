@@ -5,6 +5,10 @@ photomancy reimplements no atmosphere physics: ``contrast_forward`` wraps a skys
 the fit sees a plain ``pm -> spectrum`` callable. It is forward-strategy agnostic -- the
 fixed-T precomputed ``for_retrieval`` and the live-recompute ``from_default_setup``
 both expose ``contrast_cube`` -- so swapping the strategy never touches the fit.
+
+How the atmosphere is lit is the model's ``directions``, which its caller chooses when
+building it: a number of directions, where colors and band depths change with the phase
+angle, or ``"column"``, one column in even light times Lambert's curve.
 """
 
 import equinox as eqx
