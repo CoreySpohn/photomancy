@@ -916,15 +916,12 @@ _STOP = "coronagraph.core_path.stages[0].op.transmission"
 @pytest.mark.medium(reason="builds a path coronagraph and resolves its reads")
 @pytest.mark.parametrize("spelling", ["imager", "0"])
 @pytest.mark.parametrize("zodi", [True, False])
-def test_the_frozen_sky_map_is_a_read_only_when_the_scene_has_local_zodi(
-    spelling, zodi
-):
-    """The coronagraph reads follow the scene components, in either path spelling.
+def test_a_live_stop_can_be_freed_with_and_without_local_zodi(spelling, zodi):
+    """The star, planet and sky readers all follow a live stop, in either spelling.
 
-    Truth source: the cached sky map is read only for a scene with local zodi; the
-    star and planet readers are live. Tolerance basis: exact (a refusal and a pass).
-    Fails if the blanket refusal returns, the zodi read is dropped, or a name key
-    and a numeric index are treated as different owners.
+    Tolerance basis: exact (a construction that must pass). Fails if a scene with
+    local zodi freezes the path again, or if a name key and a numeric index are
+    treated as different owners.
     """
     from skyscapes import AYOZodi
 
@@ -946,21 +943,8 @@ def test_the_frozen_sky_map_is_a_read_only_when_the_scene_has_local_zodi(
     leaf = f"observatory.instruments[{spelling}].{_STOP}"
     prior = Uniform(0.5 * jnp.ones((16, 16)), 1.5 * jnp.ones((16, 16)))
     reads = term.resolved_reads(model)
-    stop_read = [r for r in reads if "core_path" in r]
-    assert bool(stop_read) is zodi
-    if zodi:
-        with pytest.raises(ValueError, match="froze it"):
-            Fit(
-                model,
-                {leaf: prior},
-                (term,),
-            )
-    else:
-        Fit(
-            model,
-            {leaf: prior},
-            (term,),
-        )
+    assert not any("core_path" in r for r in reads)
+    Fit(model, {leaf: prior}, (term,))
 
 
 def test_the_recorded_stamps_use_the_shared_labels_and_full_digests():
@@ -1042,18 +1026,12 @@ def _relay_hardware():
 
 
 @pytest.mark.medium(reason="builds a relay coronagraph and resolves its reads")
-def test_a_relay_sky_map_reads_the_telescope_pupil_and_not_the_surface():
-    """The relay's cached sky map reads the telescope pupil, and not the surface.
+def test_a_relay_sky_map_freezes_no_part_of_the_telescope():
+    """The relay's sky map is a live read, so a fit may write what it passes through.
 
-    Truth source: the relay declares its cached reads as the relay path and the
-    telescope pupil; the consumer must bind the telescope owner. The sky map is
-    measured at the build surface and is not claimed to follow it (the decision
-    that left the surface out of the reads and the stamps), so a fit may write a
-    surface coefficient: the live render follows it and the cached map does not.
-    Tolerance basis: exact (path strings and a construction that must pass).
-    Fails if the consumer binds only the coronagraph owner (a ValueError naming
-    the unknown owner 'telescope'), drops the telescope pupil, lists the surface
-    as frozen again, or refuses the surface coefficient as a fit parameter.
+    Tolerance basis: exact (path strings and a construction that must pass). Fails
+    if the pupil, the relay path or the surface is listed as frozen, or if a surface
+    coefficient is refused as a fit parameter.
     """
     from skyscapes import AYOZodi
 
@@ -1074,8 +1052,6 @@ def test_a_relay_sky_map_reads_the_telescope_pupil_and_not_the_surface():
         **_PATHS,
     )
     reads = term.resolved_reads(model)
-    assert "observatory.telescope.pupil" in reads
-    assert "observatory.instruments[0].coronagraph.relay_path" in reads
-    assert not any("telescope.surface" in read for read in reads)
+    assert not any("telescope" in read or "relay_path" in read for read in reads)
     leaf = "observatory.telescope.surface.basis.coeffs"
     Fit(model, {leaf: Uniform(-jnp.ones(3), jnp.ones(3))}, (term,))
