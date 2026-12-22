@@ -10,6 +10,7 @@ from typing import ClassVar, Self
 
 import equinox as eqx
 import jax
+import jax.numpy as jnp
 from optixstuff.spectrum import Spectrum
 
 from photomancy.infer.fit import AbstractTerm
@@ -39,6 +40,18 @@ class SpectrumTerm(AbstractTerm):
 
     spectrum: Spectrum
     forward: eqx.Module | None = None
+
+    def __check_init__(self):
+        """Refuse a level that the data leave open.
+
+        The integral over it has no end, and every model would score plus infinity.
+        """
+        factor = self.spectrum.likelihood(lambda nm: 0.0 * nm)
+        if factor.names and jnp.isposinf(factor.marginalize(()).constant):
+            raise ValueError(
+                f"the data leave a level of {factor.names} open: hold it when the "
+                "spectrum is measured"
+            )
 
     def _flux(self, model):
         return model if self.forward is None else self.forward(model)

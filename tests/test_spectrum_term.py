@@ -24,10 +24,11 @@ from coronagraphoto.visit import law
 from hwoutils.constants import Mearth2kg, Msun2kg
 from hwoutils.epoch import Epoch
 from optixstuff import FramePlan, Pointing
-from optixstuff.light import Pose
+from optixstuff.light import BandRule, Pose
 from optixstuff.spectral import Band, Transmission
+from optixstuff.spectrum import Measurement, Spectrum
 from optixstuff.toy_optics import ToyCoronagraph
-from priorities import Uniform
+from priorities import Factor, Uniform
 from skyscapes.disk.ayo_exozodi import AYOExozodi
 from skyscapes.physical_model import GridPhysicalModel
 from skyscapes.scene import AYOZodi, FlatStar, Planet, Scene
@@ -169,3 +170,24 @@ def test_a_depth_and_its_error_from_a_scene():
     assert 0 < sd < 0.2
     np.testing.assert_allclose(mean, DEPTH, atol=0.3 * sd)
     assert abs(found["held"][0] - DEPTH) > 3 * sd
+
+
+def test_a_level_that_the_data_leave_open_is_refused():
+    """Fails if a fit may score plus infinity."""
+    rule = BandRule.from_band(BAND)
+    factor = Factor(
+        ("a.flux[0]", "dust"), np.zeros(2), np.diag([1.0, 0.0]), [1.0, 0.0], 0.0
+    )
+    responses = np.zeros((2, rule.nodes_nm.size))
+    one = Measurement(
+        "a",
+        factor,
+        rule,
+        responses,
+        [600.0, 720.0],
+        [[0.0, 1.0]],
+        ("one",),
+        responses[0],
+    )
+    with pytest.raises(ValueError, match="open"):
+        SpectrumTerm(Spectrum((one,)))
