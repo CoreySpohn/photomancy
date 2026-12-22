@@ -51,7 +51,7 @@ def system(star, contrast, disk=None):
     )
 
 
-def telescope(modes=MODES, drift_nm=3.0, pixels=9, order=28):
+def telescope(modes=MODES, pixels=9, order=28, nodes=2):
     """36 nm of static error behind a coronagraph, and modes that drift."""
     optic = ToyCoronagraph(
         BAND, 6.5, 1.4, stop=0.6, order=order, wavefront_nm=[0.0, 20.0, 30.0]
@@ -61,9 +61,9 @@ def telescope(modes=MODES, drift_nm=3.0, pixels=9, order=28):
         pixel_scale_arcsec=0.05, shape=(pixels, pixels), qe=0.8, **noise
     )
     size = len(modes)
-    drift = Process(modes, jnp.full(size, drift_nm), jnp.full(size, 3000.0))
+    drift = Process(modes, jnp.full(size, 3.0), jnp.full(size, 3000.0))
     rule, gain = (
-        BandRule.from_band(BAND, order=2),
+        BandRule.from_band(BAND, order=nodes),
         Transmission([3300, 3500], [0.5, 0.5]),
     )
     return Observatory(
@@ -160,7 +160,7 @@ def test_the_slope_and_its_transpose_are_those_of_the_camera():
         Free("mask", lambda _, o: optic(o).period_arcsec, 0.01),
     ]
     image = StarImage(["r1", "r2"], 1e-8)
-    small = telescope(pixels=5, order=24)
+    small = telescope(pixels=5, order=24, nodes=1)
     fit = make_fit(free, sky=sky, exposures=TWO_ROLLS, observatory=small, image=image)
     size = len(fit.names)
     first, second = jax.random.split(jax.random.key(1))
@@ -266,21 +266,21 @@ def test_the_three_solves_give_one_answer(linear):
     """Fails if the preconditioner changes the answer, or does not help.
 
     One step from a distant point, preconditioned on both nodes, on one of them, and not
-    at all. Each solve ends at a hundredth of its slope.
+    at all.
     """
 
     @eqx.filter_jit
     def solve(linear):
         slopes = linear.slopes(), linear.slopes(1), None
-        steps = [linear.step(some, damping=0.1, max_products=500) for some in slopes]
+        steps = [linear.step(some, damping=0.1, tol=1e-6) for some in slopes]
         return steps, linear.curvature()
 
     ((formed, gain, few), *others), curvature = solve(linear)
     width = jnp.sqrt(jnp.diag(jnp.linalg.inv(curvature)))
-    size = jnp.abs((formed.x - linear.at.x) / width).max()
+    assert jnp.max(jnp.abs(formed.x - linear.at.x) / width) > 5
     for there, other_gain, _ in others:
-        np.testing.assert_allclose(other_gain, gain, rtol=0.01)
-        np.testing.assert_allclose((there.x - formed.x) / width / size, 0, atol=0.02)
+        np.testing.assert_allclose(other_gain, gain, rtol=1e-8)
+        np.testing.assert_allclose((there.x - formed.x) / width, 0, atol=1e-3)
     products = [few, *(count for *_, count in others)]
     assert 0 < products[0] <= products[1] < products[2] / 2
 

@@ -42,6 +42,7 @@ from coronagraphoto.observation import collect, read
 from coronagraphoto.observatory import Observatory
 from coronagraphoto.visit import FrameLaw, StarImage, State, law
 from hwoutils.leaves import as_float_leaf, is_concrete
+from hwoutils.numerics import roundoff
 from hwoutils.precision import float_dtype, require_float64
 from hwoutils.status import is_unknown
 from jax import Array
@@ -61,6 +62,7 @@ _WORTH = 1e-3  # tol: algorithm, share of the promised gain that a step has to g
 _GROW = 10.0  # factor by which the damping changes
 _LEAST = 1e-2  # tol: algorithm, damping that counts as none, in prior widths
 _TRIES = 12  # dampings that one step may try
+_BATCH = 32  # images that are pushed or solved for at a time
 
 REASONS = (
     "it has not ended",
@@ -343,7 +345,12 @@ def _misfit(fit: Fit, pixels: SetLaw) -> Array:
 
 def _form(slopes: Array, scored: Scored) -> Array:
     """Return the information about the values that the slopes belong to."""
-    formed = jnp.einsum("eyxi,eyxj->ij", slopes, scored.solve(slopes))
+
+    def against(image):
+        return jnp.tensordot(slopes, scored.solve(image[..., None])[..., 0], 3)
+
+    # A solve holds several copies of its images, and there may be thousands.
+    formed = jax.lax.map(against, slopes, batch_size=min(_BATCH, len(slopes)))
     return (formed + formed.T) / 2
 
 
@@ -400,17 +407,15 @@ class Linear(eqx.Module):
 
         return jax.vjp(record, self.at.x)[1](images)[0]
 
-    def slopes(self, nodes: int | None = None, batch_size: int = 32) -> Array:
-        """Return the change of the records along each free value, ``(E, ny, nx, n)``.
+    def slopes(self, nodes: int | None = None) -> Array:
+        """Return the change of the records along each free value, ``(n, E, ny, nx)``.
 
         Args:
             nodes: Wavelength nodes, or None for all.
-            batch_size: Number of values to push at a time.
         """
         units = jnp.eye(self.at.x.size)
         push = partial(self.push, nodes=nodes)
-        columns = jax.lax.map(push, units, batch_size=min(batch_size, len(units)))
-        return jnp.moveaxis(columns, 0, -1)
+        return jax.lax.map(push, units, batch_size=min(_BATCH, len(units)))
 
     def curvature(self, nodes: int | None = None) -> Array:
         """Return the curvature of the negative log probability, ``(n, n)``.
@@ -483,7 +488,12 @@ class Linear(eqx.Module):
         return self._value(scored, at.x, self.at.drift_nm), held
 
     def step(
-        self, slopes: Array | None, damping: ArrayLike = 0.0, max_products: int = 200
+        self,
+        slopes: Array | None,
+        damping: ArrayLike = 0.0,
+        *,
+        tol: float = _SOLVED,
+        max_products: int = 200,
     ) -> tuple[Point, Array, Array]:
         """Solve for the point where the line through the camera has its maximum.
 
@@ -492,6 +502,7 @@ class Linear(eqx.Module):
                 None. The products of the solve take all nodes in any case.
             damping: Added to the information of each prior, the drift's too, about the
                 point.
+            tol: Residual of the solve over the slope, both preconditioned.
             max_products: Most products of the solve.
 
         Returns:
@@ -512,7 +523,7 @@ class Linear(eqx.Module):
             return solve_triangular(root, back + (1 + damping) * v, lower=True)
 
         rhs = solve_triangular(root, self._slope(tight, scored), lower=True)
-        y, count, _, capped, _ = _cg(product, rhs, _SOLVED, max_products)
+        y, count, _, capped, _ = _cg(product, rhs, tol, max_products)
         new = x + solve_triangular(root.T, y)
 
         light = self.push(new - x)
@@ -659,7 +670,7 @@ class Fitted(eqx.Module):
         names = tuple(names or fit.names)
         values, vectors = jnp.linalg.eigh(self.curvature - jnp.eye(len(self.curvature)))
         # At the maximum the slope of the frames balances that of the prior, which is x.
-        seen = values > 1e-9  # tol: algorithm, information over that of the prior
+        seen = values > roundoff(jnp.max(values), n_ops=len(values))
         root = jnp.sqrt(jnp.where(seen, values, 1.0))
         rhs = jnp.where(seen, vectors.T @ linear.at.x / root, 0.0)
         rows = jnp.where(seen, root, 0.0)[:, None] * vectors.T / fit.sd
@@ -713,6 +724,7 @@ def maximize(
         nodes: Wavelength nodes on which the preconditioner of each step is formed. None
             takes all of them, and a step is then solved at once. Zero forms nothing,
             for a problem with more values than can be formed. The answer is the same.
+            A spectrograph has no fewer nodes, and needs None or zero.
         tol: Gain in log probability that is not worth a step. A gain of 0.005 is a
             tenth of a width.
         max_steps: Most steps.
@@ -735,7 +747,9 @@ def maximize(
         def attempt(carry):
             tries, damping, *_ = carry
             damping = jnp.where(tries == 0, damping, jnp.maximum(damping * _GROW, 1.0))
-            there, promised, products = linear.step(slopes, damping, max_products)
+            there, promised, products = linear.step(
+                slopes, damping, max_products=max_products
+            )
             # Every curvature is at least one, so damping hides no more than this.
             left = jnp.where(products < 0, jnp.inf, (1 + damping) * promised)
             small = left < tol
