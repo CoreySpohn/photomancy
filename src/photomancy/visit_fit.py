@@ -586,9 +586,10 @@ class Fitted(eqx.Module):
         """How much worse the frames fit than the law expects, in standard deviations.
 
         Chi square of all frames in the covariance of the law, less its mean, over its
-        scatter. Above about 3 the fit sits on a wrong maximum, or the frames hold
+        scatter. Above about 5 the fit sits on a wrong maximum, or the frames hold
         something that neither the model nor the law knows. Then every width is too
-        small.
+        small. It does not see a second maximum that fits as well, such as a static
+        error of the other sign, which the frames cannot tell apart.
         """
         linear = self.linear
         _, status = linear.fit.data
@@ -692,7 +693,7 @@ class Fitted(eqx.Module):
         width = jnp.linalg.norm(known.root, axis=1) * self.reach(names)
         low, high = known.mean - width, known.mean + width
         ranges = {name: (low[i], high[i]) for i, name in enumerate(names)}
-        explained = self.misfit < 3.0  # tol: statistical, standard deviations
+        explained = self.misfit < 5.0  # tol: statistical, standard deviations
         validity = Validity(ranges, seen_fixed=True, misfit_included=explained)
         parents = [e.identity for e in fit.exposures] if parents is None else parents
         return Posterior(parents=tuple(parents), factor=factor, validity=validity)
@@ -715,8 +716,8 @@ def maximize(
 
     **It has converged** when a step promises less than ``tol``, the law is taken anew
     at the same place, and a step still promises less. Any other end has a ``reason``.
-    From a distant start a fit can converge on a wrong maximum, which only its
-    ``misfit`` tells. Try other starts then.
+    Light is quadratic in a wavefront, and a fit from a distant start often converges on
+    a wrong maximum. Its ``misfit`` tells. Start again then, first at the centers.
 
     Args:
         fit: The fit.
