@@ -7,11 +7,20 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from chargedup import IntegratingDetector as Hardware
+from chargedup.integration import IntegratingDetector
+from coronagraphoto.exposure import Frame
+from coronagraphoto.observatory import Instrument, Observatory
 from coronagraphoto.visit import StarImage
+from optixstuff.light import BandRule, Pose
+from optixstuff.spectral import Band, Transmission
+from optixstuff.toy_optics import ToyCoronagraph
 from priorities import Gaussian
 from test_visit_fit import (
     PLANET,
+    SKY,
     START,
+    STATIC,
     TWO_ROLLS,
     make_fit,
     planet_fit,
@@ -19,7 +28,7 @@ from test_visit_fit import (
     with_frames,
 )
 
-from photomancy.visit_fit import Free, Point, maximize
+from photomancy.visit_fit import Fit, Free, Point, maximize
 
 pytestmark = pytest.mark.float64_only(reason="log densities of millions of electrons")
 
@@ -131,6 +140,97 @@ def test_what_is_handed_on_gives_the_belief_back(fitted):
     high = result.validity.high[jnp.array(order)]
     np.testing.assert_allclose(high, (known.mean + reach * width)[jnp.array(order)])
     assert bool(result.validity.misfit_included)
+
+
+def two_cameras():
+    """Two cameras of other shapes and colors that expose at the same seconds."""
+    first = telescope()
+    band = Band(3500.0, 3580.0)
+    optic = ToyCoronagraph(
+        band, 6.5, 1.4, stop=0.6, order=28, wavefront_nm=[0.0, -15.0, 25.0]
+    )
+    hardware = Hardware(
+        pixel_scale_arcsec=0.05,
+        shape=(7, 7),
+        qe=0.8,
+        dark_current_e_per_pixel_s=0.01,
+        read_noise_e_rms=2.0,
+    )
+    red = Instrument(
+        optic,
+        "small",
+        BandRule.from_band(band, order=2),
+        Transmission([band.low_nm, band.high_nm], [0.5, 0.5]),
+        Pose([0.0, 0.0]),
+    )
+    observatory = Observatory(
+        first.telescope,
+        {**first.detectors, "small": IntegratingDetector(hardware)},
+        {**first.instruments, "red": red},
+    )
+    exposures = [
+        replace(one, identity=f"{camera} {one.identity}", instrument=camera)
+        for one in TWO_ROLLS
+        for camera in ("band", "red")
+    ]
+    images = [
+        StarImage([e.identity for e in exposures if e.instrument == camera], 1e-8)
+        for camera in ("band", "red")
+    ]
+    blank = [
+        Frame(e.identity, jnp.zeros((9, 9) if e.instrument == "band" else (7, 7)), 0)
+        for e in exposures
+    ]
+    fit = Fit(SKY, observatory, exposures, blank, [*PLANET, STATIC], image=images)
+    return with_frames(fit, jnp.zeros(len(fit.names)), jax.random.key(0))
+
+
+@pytest.mark.slow(reason="a program with the fit built in, and one more for the law")
+def test_two_cameras_that_share_a_drift_fit_one_planet():
+    """Fails if a fit drops a camera, or cannot take exposures of the same seconds.
+
+    Each camera has its own stack of records and its own star image, and both see one
+    drift, whose window means are then the same unknown twice. The end is the maximum of
+    the law of all four records, and the planet is found.
+    """
+    fit = two_cameras()
+    fitted = maximize(fit, START[jnp.array([0, 1, 2, 5, 6, 7])], nodes=1)
+    assert fitted.reason == "converged" and abs(fitted.misfit) < 4
+    linear, width = fitted.linear, widths(fitted)
+    assert [stack.shape for stack in linear.record] == [(2, 9, 9), (2, 7, 7)]
+    np.testing.assert_allclose(linear.at.x[:3] / width[:3], 0, atol=4)
+    found = linear.at.drift_nm.reshape(4, -1)
+    np.testing.assert_allclose(found[::2], found[1::2], rtol=1e-8)
+    charge = [law.noise.before for law in linear.pixels.groups]
+    spread = linear.scored.belief.root[linear._windows]
+    images = [law.image for law in linear.pixels.groups]
+
+    def score(x):
+        at, held = Point(x, linear.at.drift_nm), linear.fresh
+        held = replace(held, spread_nm=spread)
+        for _ in range(3):
+            joint = fit.law(at, held)
+            laws = [
+                replace(law, image=image, noise=replace(law.noise, before=before))
+                for law, image, before in zip(
+                    joint.pixels.groups, images, charge, strict=True
+                )
+            ]
+            scored = replace(joint.pixels, groups=tuple(laws)).given(
+                *fit._data(joint.groups)
+            )
+            at = replace(at, drift_nm=scored.belief.mean[linear._windows])
+        return scored.log_prob - x @ x / 2
+
+    # The fit and its frames are built in, so that the law knows the times.
+    score = eqx.filter_jit(score)
+    covariance = jnp.linalg.inv(fitted.curvature)
+    slopes = []
+    for i in (0, 1, 4):
+        along = covariance[i] / width[i]
+        up, down = (score(linear.at.x + h * along) for h in (0.3, -0.3))
+        slopes.append((up - down) / 0.6)
+    np.testing.assert_allclose(slopes, 0, atol=0.03)
 
 
 def on_the_sky(fit, x):

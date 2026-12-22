@@ -53,7 +53,7 @@ from jax import Array
 from jax.scipy.linalg import solve_triangular
 from jax.typing import ArrayLike
 from optixstuff.light import Wavefront
-from priorities import Factor, Gaussian, Scored, SetLaw
+from priorities import Factor, Gaussian, GroupedLaw, Scored, SetLaw
 from skyscapes.scene import Scene
 
 from photomancy.infer._cg import _cg
@@ -125,6 +125,47 @@ class Held(eqx.Module):
     spread_nm: Array
 
 
+# The law of a visit keeps one stack of images for each group of its pixels, which is
+# one detector and one star image. Data, status, records and images of them are an array
+# for one group and a tuple for several. So they are read and written as trees.
+
+
+def _laws(pixels: SetLaw | GroupedLaw) -> tuple[SetLaw, ...]:
+    """Return the law of each group of pixels."""
+    return pixels.groups if isinstance(pixels, GroupedLaw) else (pixels,)
+
+
+def _changed(pixels: SetLaw | GroupedLaw, **fields) -> SetLaw | GroupedLaw:
+    """Return a law with other fields, each given with one entry for each group."""
+    if not isinstance(pixels, GroupedLaw):
+        return replace(pixels, **fields)
+    laws = [
+        replace(law, **{name: value[g] for name, value in fields.items()})
+        for g, law in enumerate(pixels.groups)
+    ]
+    return GroupedLaw(laws, pixels.belief)
+
+
+def _images(pixels: SetLaw | GroupedLaw):
+    """Return the star image of each group, as ``_changed`` takes it."""
+    if not isinstance(pixels, GroupedLaw):
+        return pixels.image
+    return tuple(law.image for law in pixels.groups)
+
+
+def _solve(scored: Scored, images):
+    """Apply the inverse covariance of the data to one image of each exposure."""
+    back = scored.solve(jax.tree.map(lambda image: image[..., None], images))
+    return jax.tree.map(lambda image: image[..., 0], back)
+
+
+def _stacked(images: list) -> Array | tuple[Array, ...]:
+    """Stack one image per exposure, if they have one shape, as the law holds charge."""
+    if len({image.shape for image in images}) == 1:
+        return jnp.stack(images)
+    return tuple(images)
+
+
 def _photograph(item, modes, options):
     """Return the record of one exposure at one wavefront, its status and charge."""
     ready, nm = item
@@ -146,7 +187,7 @@ class Fit(eqx.Module):
         state: The state in which the exposures find the observatory, with the shared
             values, from ``coronagraphoto.visit.settled``. None for one that has settled
             and shares nothing.
-        image: Star image that exposures share, or None.
+        image: Star image that exposures share, or several of them, or None.
         time_bins: As for ``coronagraphoto.observation.collect``.
     """
 
@@ -156,7 +197,7 @@ class Fit(eqx.Module):
     frames: tuple[Frame, ...] = eqx.field(converter=tuple)
     free: tuple[Free, ...] = eqx.field(converter=tuple)
     state: State | None = None
-    image: StarImage | None = None
+    image: StarImage | tuple[StarImage, ...] | None = None
     time_bins: int = eqx.field(static=True, default=1)
 
     def __check_init__(self):
@@ -220,10 +261,16 @@ class Fit(eqx.Module):
     @property
     def data(self) -> tuple[Array, Array]:
         """Records and their status, in the order of the exposures."""
+        return self._data(None)
+
+    def _data(self, groups: tuple[tuple[int, ...], ...] | None) -> tuple:
+        """Return records and status as a law with these ``groups`` takes them."""
         frames = {frame.exposure: frame for frame in self.frames}
         ordered = [frames[exposure.identity] for exposure in self.exposures]
-        records = jnp.stack([frame.data for frame in ordered])
-        return records, jnp.stack([frame.status for frame in ordered])
+        return tuple(
+            _arrange([getattr(frame, name) for frame in ordered], groups)
+            for name in ("data", "status")
+        )
 
     def model(self, x: Array) -> tuple[Mapping[str, Scene], Observatory]:
         """Return the sky and the observatory with the free values filled in.
@@ -263,7 +310,12 @@ class Fit(eqx.Module):
             time_bins=self.time_bins,
         )
 
-    def camera(self, at: Point, nodes: int | None = None) -> tuple[Array, Array, Array]:
+    def camera(
+        self,
+        at: Point,
+        nodes: int | None = None,
+        groups: tuple[tuple[int, ...], ...] | None = None,
+    ) -> tuple:
         """Return the record at a point, its status, and its charge, from the camera.
 
         The wavefront holds still in each window. The light that its scatter adds is in
@@ -272,12 +324,33 @@ class Fit(eqx.Module):
         Args:
             at: The point.
             nodes: Wavelength nodes, for a preconditioner. None takes all of them.
+            groups: The ``groups`` of a law of these exposures: the places of the
+                exposures of each. None for one group of all of them.
+
+        Returns:
+            Record and status arranged as that law takes data, and the charge of the
+            exposures: a stack, or a tuple where the detectors differ in shape.
         """
         prepared = prepare_all(*self.model(at.x), self.exposures)
         wavefronts_nm = at.drift_nm.reshape(len(prepared), len(self.modes))
         items = list(zip(prepared, wavefronts_nm, strict=True))
         options = dict(nodes=nodes, time_bins=self.time_bins)
-        return for_each(_photograph, items, self.modes, options)
+        if groups is None or len(groups) == 1:
+            return for_each(_photograph, items, self.modes, options)
+        # Detectors differ in shape, so each one is a stack of its own.
+        detectors = [
+            self.observatory.instruments[exposure.instrument].detector
+            for exposure in self.exposures
+        ]
+        results = [None] * len(items)
+        for name in dict.fromkeys(detectors):
+            places = [i for i, other in enumerate(detectors) if other == name]
+            some = [items[i] for i in places]
+            out = for_each(_photograph, some, self.modes, options)
+            for k, i in enumerate(places):
+                results[i] = jax.tree.map(lambda x, k=k: x[k], out)
+        record, status, charge = map(list, zip(*results, strict=True))
+        return _arrange(record, groups), _arrange(status, groups), _stacked(charge)
 
     def start(self, x: Array) -> tuple[Point, Held]:
         """Return the point at some free values and the predicted drift.
@@ -287,10 +360,10 @@ class Fit(eqx.Module):
         """
         joint = self.law(Point(x, jnp.zeros(0)))
         rows = _rows(joint, self)
-        at, charge = Point(x, joint.belief.mean[rows]), joint.charge
-        scored = joint.pixels.given(*self.data)
-        charge = charge + self._seen(at, joint.pixels, scored, charge)
-        return at, Held(charge, joint.pixels.image, joint.belief.root[rows])
+        at = Point(x, joint.belief.mean[rows])
+        scored = joint.pixels.given(*self._data(joint.groups))
+        charge = self._seen(at, joint.groups, joint.pixels, scored, joint.charge)
+        return at, Held(charge, _images(joint.pixels), joint.belief.root[rows])
 
     def linearize(self, at: Point, held: Held) -> "Linear":
         """Return the law about a point, ready for steps away from it.
@@ -302,8 +375,8 @@ class Fit(eqx.Module):
 
         def log_volume(at):
             joint = self.law(at, held)
-            pixels = replace(joint.pixels, image=held.image)
-            scored = pixels.given(*self.data)
+            pixels = _changed(joint.pixels, image=held.image)
+            scored = pixels.given(*self._data(joint.groups))
             if not self.windows:
                 return 0.0, (joint, pixels, scored)
             middle = jnp.zeros(len(self.windows))
@@ -315,25 +388,47 @@ class Fit(eqx.Module):
         slope, (joint, pixels, scored) = jax.grad(log_volume, has_aux=True)(at)
         prior = pixels.belief.root[_rows(joint, self)]
         tilt = Point(slope.x, prior @ (prior.T @ slope.drift_nm))
-        record, _, charge = self.camera(at)
-        fresh = Held(joint.charge - charge, joint.pixels.image, held.spread_nm)
-        linear = Linear(self, at, pixels, scored, tilt, record, fresh, scored.log_prob)
-        here = linear._restate().given(*self.data)
+        record, _, charge = self.camera(at, groups=joint.groups)
+        scatter = jax.tree.map(jnp.subtract, joint.charge, charge)
+        fresh = Held(scatter, _images(joint.pixels), held.spread_nm)
+        value, groups = scored.log_prob, joint.groups
+        linear = Linear(self, at, pixels, scored, tilt, record, fresh, value, groups)
+        here = linear._restate().given(*linear.data)
         return replace(linear, value=linear._value(here, at.x, at.drift_nm))
 
-    def _seen(self, at, pixels, scored, charge) -> Array | float:
-        """Return the charge of the star image that the frames show."""
-        if pixels.image is None:
-            return 0.0
-        back = scored.solve(_misfit(self, pixels)[..., None])[..., 0]
-        light, total = [], 0.0
-        for i, one in enumerate(prepare_all(*self.model(at.x), self.exposures)):
-            _, pull = jax.vjp(partial(one.detector.read_out, plan=one.plan), charge[i])
-            # The response is one of the record, and an electron may add less than one.
-            each = jnp.max(pull(jnp.ones_like(back[i]))[0])
-            light.append(pixels.image[i] / each)
-            total = total + light[-1] * pull(back[i])[0]
-        return jnp.stack(light) * total
+    def _seen(self, at, groups, pixels, scored, charge) -> Array | tuple[Array, ...]:
+        """Return the charge with that of the star image that the frames show."""
+        if all(law.image is None for law in _laws(pixels)):
+            return charge
+        back = _solve(scored, _misfit(self, groups, pixels))
+        backs = back if isinstance(pixels, GroupedLaw) else (back,)
+        prepared = prepare_all(*self.model(at.x), self.exposures)
+        seen = [jnp.zeros_like(image) for image in charge]
+        for each_law, places, back in zip(_laws(pixels), groups, backs, strict=True):
+            if each_law.image is None:
+                continue
+            light, pulls, total = [], [], 0.0
+            for k, i in enumerate(places):
+                one = prepared[i]
+                read = partial(one.detector.read_out, plan=one.plan)
+                _, pull = jax.vjp(read, charge[i])
+                # The response is one of the record, and an electron may add less than
+                # one.
+                each = jnp.max(pull(jnp.ones_like(back[k]))[0])
+                light.append(each_law.image[k] / each)
+                pulls.append(pull)
+                total = total + light[-1] * pull(back[k])[0]
+            for i, image in zip(places, light, strict=True):
+                seen[i] = image * total
+        return jax.tree.map(jnp.add, charge, _stacked(seen))
+
+
+def _arrange(images: list, groups) -> Array | tuple[Array, ...]:
+    """Stack one image per exposure as the law with these groups takes them."""
+    if groups is None:
+        groups = (range(len(images)),)
+    stacks = tuple(jnp.stack([images[i] for i in places]) for places in groups)
+    return stacks if len(stacks) > 1 else stacks[0]
 
 
 def _rows(joint: FrameLaw, fit: Fit) -> np.ndarray:
@@ -341,20 +436,27 @@ def _rows(joint: FrameLaw, fit: Fit) -> np.ndarray:
     return np.array([joint.names.index(name) for name in fit.windows], dtype=int)
 
 
-def _misfit(fit: Fit, pixels: SetLaw) -> Array:
+def _misfit(fit: Fit, groups, pixels: SetLaw | GroupedLaw):
     """Return the data less their mean, and zero where there is no data."""
-    data, status = fit.data
-    return jnp.where(is_unknown(status | pixels.status), 0.0, data - pixels.center)
+    data, status = fit._data(groups)
+
+    def left(data, status, word, center):
+        return jnp.where(is_unknown(status | word), 0.0, data - center)
+
+    return jax.tree.map(left, data, status, pixels.status, pixels.center)
 
 
-def _form(slopes: Array, scored: Scored) -> Array:
+def _form(slopes, scored: Scored) -> Array:
     """Return the information about the values that the slopes belong to."""
 
     def against(image):
-        return jnp.tensordot(slopes, scored.solve(image[..., None])[..., 0], 3)
+        back = _solve(scored, image)
+        products = jax.tree.map(lambda a, b: jnp.tensordot(a, b, 3), slopes, back)
+        return sum(jax.tree.leaves(products))
 
     # A solve holds several copies of its images, and there may be thousands.
-    formed = jax.lax.map(against, slopes, batch_size=min(_BATCH, len(slopes)))
+    size = len(jax.tree.leaves(slopes)[0])
+    formed = jax.lax.map(against, slopes, batch_size=min(_BATCH, size))
     return (formed + formed.T) / 2
 
 
@@ -364,7 +466,9 @@ class Linear(eqx.Module):
     Attributes:
         fit: The fit.
         at: The point.
-        pixels: The law of the records, with the noise and the star image held.
+        pixels: The law of the records, with the noise and the star image held. With
+            several groups of pixels it is a ``GroupedLaw``, and records and images are
+            tuples with one stack for each group.
         scored: The score of the frames in it. Its ``solve`` applies the inverse
             covariance.
         tilt: Shift of the prior centers of the free values and the drift, for the
@@ -373,16 +477,27 @@ class Linear(eqx.Module):
         fresh: What the next law takes from this one: the charge that the scatter of the
             drift adds, and the star image.
         value: Log probability of the point, as :meth:`trial` gives it for others.
+        groups: The places of the exposures of each group of pixels.
     """
 
     fit: Fit
     at: Point
-    pixels: SetLaw
+    pixels: SetLaw | GroupedLaw
     scored: Scored
     tilt: Point
-    record: Array
+    record: Array | tuple[Array, ...]
     fresh: Held
     value: Array
+    groups: tuple[tuple[int, ...], ...] = eqx.field(static=True)
+
+    @property
+    def data(self) -> tuple:
+        """Records of the frames and their status, as ``pixels`` takes them."""
+        return self.fit._data(self.groups)
+
+    def _camera(self, at: Point, nodes: int | None = None) -> tuple:
+        """Return the camera's record, status and charge at a point."""
+        return self.fit.camera(at, nodes, self.groups)
 
     @property
     def _windows(self) -> slice:
@@ -399,7 +514,7 @@ class Linear(eqx.Module):
         """
 
         def record(x):
-            return self.fit.camera(replace(self.at, x=x), nodes)[0]
+            return self._camera(replace(self.at, x=x), nodes)[0]
 
         return jax.jvp(record, (self.at.x,), (v,))[1]
 
@@ -407,7 +522,7 @@ class Linear(eqx.Module):
         """Apply the transpose of :meth:`push` to images of the shape of the records."""
 
         def record(x):
-            return self.fit.camera(replace(self.at, x=x))[0]
+            return self._camera(replace(self.at, x=x))[0]
 
         return jax.vjp(record, self.at.x)[1](images)[0]
 
@@ -438,10 +553,10 @@ class Linear(eqx.Module):
         return self._slope(self._restate(), self.scored)
 
     def _slope(self, pixels, scored) -> Array:
-        back = scored.solve(_misfit(self.fit, pixels)[..., None])[..., 0]
+        back = _solve(scored, _misfit(self.fit, self.groups, pixels))
         return self.pull(back) - (self.at.x - self.tilt.x)
 
-    def _restate(self, light=0.0, step_nm=0.0, damping=0.0) -> SetLaw:
+    def _restate(self, light=None, step_nm=0.0, damping=0.0) -> SetLaw | GroupedLaw:
         """Return the held law with some light added, about a drift that has moved.
 
         Its unknown is the drift less the step. So the law stays a line through the
@@ -453,8 +568,10 @@ class Linear(eqx.Module):
         mean = (mean + damping * self.at.drift_nm) / (1 + damping)
         root = belief.root[at] / jnp.sqrt(1 + damping)
         mean, root = belief.mean.at[at].set(mean), belief.root.at[at].set(root)
-        belief = Gaussian(belief.names, mean, root)
-        return replace(self.pixels, mean=self.pixels.mean + light, belief=belief)
+        pixels = self.pixels
+        if light is not None:
+            pixels = _changed(pixels, mean=jax.tree.map(jnp.add, pixels.mean, light))
+        return replace(pixels, belief=Gaussian(belief.names, mean, root))
 
     def _drift(self, scored) -> Gaussian:
         """Return the belief about the window means after the frames."""
@@ -481,13 +598,15 @@ class Linear(eqx.Module):
             Its log probability, which compares with others of this object only, and
             what the law at that point holds.
         """
-        record, status, charge = self.fit.camera(at)
+        record, status, charge = self._camera(at)
         step_nm = at.drift_nm - self.at.drift_nm
-        pixels = self._restate(record - self.record, step_nm)
-        pixels = replace(pixels, status=pixels.status | status)
-        scored = pixels.given(*self.fit.data)
-        charge = charge + self.fresh.charge
-        charge = charge + self.fit._seen(at, pixels, scored, charge)
+        light = jax.tree.map(jnp.subtract, record, self.record)
+        pixels = self._restate(light, step_nm)
+        words = jax.tree.map(jnp.bitwise_or, pixels.status, status)
+        pixels = _changed(pixels, status=words)
+        scored = pixels.given(*self.data)
+        charge = jax.tree.map(jnp.add, charge, self.fresh.charge)
+        charge = self.fit._seen(at, self.groups, pixels, scored, charge)
         held = Held(charge, self.fresh.image, scored.belief.root[self._windows])
         return self._value(scored, at.x, self.at.drift_nm), held
 
@@ -513,7 +632,7 @@ class Linear(eqx.Module):
             The new point, the gain that the line promises, and the number of products,
             which is negative if the solve did not end.
         """
-        x, (data, status) = self.at.x, self.fit.data
+        x, (data, status) = self.at.x, self.data
         tight = self._restate(damping=damping)
         scored = tight.given(data, status)
         coarse = (1 + damping) * jnp.eye(x.size)
@@ -523,7 +642,7 @@ class Linear(eqx.Module):
 
         def product(y):
             v = solve_triangular(root.T, y)
-            back = self.pull(scored.solve(self.push(v)[..., None])[..., 0])
+            back = self.pull(_solve(scored, self.push(v)))
             return solve_triangular(root, back + (1 + damping) * v, lower=True)
 
         rhs = solve_triangular(root, self._slope(tight, scored), lower=True)
@@ -531,7 +650,8 @@ class Linear(eqx.Module):
         new = x + solve_triangular(root.T, y)
 
         light = self.push(new - x)
-        drift_nm = self._drift(tight.given(data - light, status)).mean
+        shifted = jax.tree.map(jnp.subtract, data, light)
+        drift_nm = self._drift(tight.given(shifted, status)).mean
         line = self._restate(light).given(data, status)
         gain = self._value(line, new, drift_nm) - self.value
         return Point(new, drift_nm), gain, jnp.where(capped, -count, count)
@@ -596,12 +716,15 @@ class Fitted(eqx.Module):
         error of the other sign, which the frames cannot tell apart.
         """
         linear = self.linear
-        _, status = linear.fit.data
-        miss = _misfit(linear.fit, linear.pixels)[..., None]
-        used = jnp.sum(~is_unknown(status | linear.pixels.status))
+        _, status = linear.data
+        miss = _misfit(linear.fit, linear.groups, linear.pixels)
+        words = jax.tree.map(jnp.bitwise_or, status, linear.pixels.status)
+        used = sum(jnp.sum(~is_unknown(word)) for word in jax.tree.leaves(words))
         fitted = len(self.curvature) - jnp.trace(jnp.linalg.inv(self.curvature))
         expected = used - fitted
-        chi_square = jnp.sum(miss * linear.scored.solve(miss))
+        back = _solve(linear.scored, miss)
+        products = jax.tree.map(jnp.vdot, miss, back)
+        chi_square = sum(jax.tree.leaves(products))
         return (chi_square - expected) / jnp.sqrt(2 * expected)
 
     def held_by_prior(self, share: float = 0.1) -> list[dict[str, float]]:
@@ -643,10 +766,11 @@ class Fitted(eqx.Module):
         at = np.array([fit.names.index(name) for name in names or fit.names])
         covariance = jnp.linalg.inv(self.curvature)[:, at]
         along = covariance / jnp.sqrt(covariance[at, np.arange(len(at))])
-        data, status = fit.data
+        data, status = linear.data
 
         def miss(step):
-            moved = linear._restate().given(data - linear.push(step), status)
+            shifted = jax.tree.map(jnp.subtract, data, linear.push(step))
+            moved = linear._restate().given(shifted, status)
             there = Point(linear.at.x + step, linear._drift(moved).mean)
             return jnp.abs(linear.trial(there)[0] - linear.value + out_to**2 / 2)
 
@@ -703,7 +827,20 @@ class Fitted(eqx.Module):
         return Posterior(parents=tuple(parents), factor=factor, validity=validity)
 
 
-@eqx.filter_jit
+def _cameras_overlap(fit: Fit) -> bool:
+    """Say whether exposures of two detectors run at the same time."""
+    detectors = {
+        fit.observatory.instruments[exposure.instrument].detector
+        for exposure in fit.exposures
+    }
+    if len(detectors) < 2 or not is_concrete(fit):
+        return False
+    prepared = prepare_all(fit.sky, fit.observatory, fit.exposures)
+    spans = sorted((float(one.start_s), float(one.stop_s)) for one in prepared)
+    ends = np.maximum.accumulate([stop for _, stop in spans])
+    return any(start < end for (start, _), end in zip(spans[1:], ends, strict=False))
+
+
 def maximize(
     fit: Fit,
     x: ArrayLike | None = None,
@@ -735,11 +872,26 @@ def maximize(
         max_steps: Most steps.
         max_products: Most products of one solve, each one push and one pull through the
             camera.
+
+    One program serves every fit of the same shapes. **Cameras that expose at the same
+    time** are an exception: the law then has to know the times as numbers, so the fit
+    is built into the program, and each call compiles.
     """
+    settings = dict(
+        nodes=nodes, tol=tol, max_steps=max_steps, max_products=max_products
+    )
+    if _cameras_overlap(fit):
+        return eqx.filter_jit(lambda x: _ascend(fit, x, **settings))(x)
+    return _compiled(fit, x, **settings)
+
+
+def _ascend(fit, x, *, nodes, tol, max_steps, max_products) -> Fitted:
+    """Run the steps of :func:`maximize`."""
     x = jnp.zeros(len(fit.names)) if x is None else jnp.asarray(x, float_dtype())
     if nodes is not None:
-        instrument = fit.observatory.instruments[fit.exposures[0].instrument]
-        nodes = min(nodes, instrument.rule.nodes_nm.size)
+        instruments = fit.observatory.instruments
+        sizes = [instruments[e.instrument].rule.nodes_nm.size for e in fit.exposures]
+        nodes = min(nodes, *sizes)
     count, no = jnp.zeros((), jnp.int32), jnp.zeros((), bool)
     names = ("gain", "promised", "left", "damping", "tries", "products")
     trace = {name: jnp.full(max_steps, jnp.nan, float_dtype()) for name in names}
@@ -797,3 +949,6 @@ def maximize(
     )
     linear = replace(linear, fit=fit)
     return Fitted(linear, linear.curvature(), stop, left, trace)
+
+
+_compiled = eqx.filter_jit(_ascend)
