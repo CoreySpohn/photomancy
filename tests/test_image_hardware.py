@@ -48,8 +48,6 @@ _PATHS = {
 }
 _STAR = "scenes[0].star.flux_phot_per_nm_m2"
 
-pytestmark = pytest.mark.float64_only(reason="float64 image log densities")
-
 
 def _model(observatory=None, scene=None, *, keep_reads=False, **kwargs):
     """A model holding the event: ``(model, exposure)``."""
@@ -257,7 +255,7 @@ def test_a_tie_writes_one_value_to_two_configurations_and_sums_their_gradients(
     Truth source: the sum of the gradients of each term on its own leaf, and the
     central finite difference of the tied score.
     Tolerance basis: 8 ulps for the sum (one free value, two reads); rtol 1e-6 for the
-    difference, step 1e-5, measured on the float64 lane.
+    difference, step 1e-5, measured in float64.
     Fails if: an unbounded law on a field-of-view leaf is accepted, the value is
     written to one path only, the gradient misses a read, a
     second entry on a tied path is accepted, or the coordinates of a model with
@@ -438,7 +436,7 @@ def test_a_node_prior_on_a_table_free_scene_has_the_central_difference_gradient(
     """The quadrature nodes may be free when no scene table fixed them.
 
     Truth source: the central finite difference of the score over one node.
-    Tolerance basis: rtol 1e-6, measured on the float64 lane (step 1e-4 nm).
+    Tolerance basis: rtol 1e-6, measured in float64 (step 1e-4 nm).
     Fails if: the path sampling is not read from the model, so the nodes are ignored.
     """
     band = Band(500.0, 600.0)

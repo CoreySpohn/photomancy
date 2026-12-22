@@ -39,8 +39,6 @@ from photomancy.infer import (
 from photomancy.infer.likelihoods import gaussian_loglike
 from photomancy.infer.widths import CG_RTOL, _widths
 
-pytestmark = pytest.mark.float64_only(reason="widths are float64-only inference")
-
 _C = np.sqrt(2.5)
 _S = np.array([1.0, 0.0, 0.0, 0.0])
 _B = np.array([[_C, 0.0], [1.0, 0.0], [0.0, 1.0], [0.0, 0.0]])

@@ -11,7 +11,6 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 from hwoutils.testing import PeakUlps, stored_reference, ulps
 from priorities import Normal
 
@@ -58,7 +57,6 @@ def _draws():
     return x, log_w, values
 
 
-@pytest.mark.float64_only(reason="posterior log weights and float64 Fit coordinates")
 def test_batched_densities_and_diagnostics_match_stored_values(precision):
     """Fit densities and weight diagnostics over batch axes equal stored values.
 
@@ -107,7 +105,7 @@ def _row_sum(row):
     return jnp.sum(row * row)
 
 
-def test_map_batch_chunks_the_outer_axis_as_a_scan(precision):
+def test_map_batch_chunks_the_outer_axis_as_a_scan():
     """With ``batch_size`` the jaxpr scans over chunks of that size; without, no scan.
 
     Truth source: the contract that ``batch_size`` bounds memory by running the outer
@@ -132,7 +130,7 @@ def test_map_batch_chunks_the_outer_axis_as_a_scan(precision):
     assert not _scan_eqns(jax.make_jaxpr(unchunked)(x).jaxpr)
 
 
-def test_map_batch_with_two_batch_axes_scans_only_the_outer_one(precision):
+def test_map_batch_with_two_batch_axes_scans_only_the_outer_one():
     """``ndim=2`` with ``batch_size`` scans the outer axis and vmaps the inner."""
     x = jnp.arange(48.0).reshape(6, 2, 4)
     jaxpr = jax.make_jaxpr(lambda a: map_batch(_row_sum, 2, a, batch_size=3))(x).jaxpr
@@ -143,7 +141,7 @@ def test_map_batch_with_two_batch_axes_scans_only_the_outer_one(precision):
     assert out.shape == (6, 2)
 
 
-def test_map_batch_without_batch_axes_calls_the_function(precision):
+def test_map_batch_without_batch_axes_calls_the_function():
     """``ndim=0`` is a plain call, with or without a ``batch_size``."""
     x = jnp.arange(4.0)
     expected = _row_sum(x)
@@ -154,7 +152,7 @@ def test_map_batch_without_batch_axes_calls_the_function(precision):
     np.testing.assert_array_equal(map_batch(_row_sum, 0, x), expected)
 
 
-def test_map_batch_ragged_last_chunk_with_several_arguments(precision):
+def test_map_batch_ragged_last_chunk_with_several_arguments():
     """Five rows in chunks of two over three arguments equal the unchunked call.
 
     Truth source: the unchunked ``vmap`` of the same function; the last chunk holds

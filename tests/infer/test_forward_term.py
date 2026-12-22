@@ -5,7 +5,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from hwoutils.precision import PrecisionError
 from priorities import Normal
 
 from photomancy.infer import AbstractTerm, Fit, ForwardTerm
@@ -65,7 +64,6 @@ class _Built(eqx.Module):
         return self.weights
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_reads_are_the_forwards_reads_and_a_fit_refuses_freeing_them():
     """The term reports what its forward's build read; ``Fit`` refuses freeing it.
 
@@ -83,7 +81,6 @@ def test_reads_are_the_forwards_reads_and_a_fit_refuses_freeing_them():
         Fit(_Model(jnp.ones(3)), {"mu": law}, (built,))
 
 
-@pytest.mark.float64_only(reason="inference log density")
 def test_value_and_prediction_follow_the_forward():
     """The value is the likelihood of the forward and predict returns the forward.
 
@@ -111,7 +108,6 @@ def test_refuses_a_forward_that_is_not_a_module():
         ForwardTerm(lambda model: model.mu, gaussian_loglike(jnp.zeros(3), 1.0))
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_residuals_come_from_the_likelihood_and_a_fit_names_a_term_without_one():
     """``Fit.residuals`` gives each term's residual at ``model_at(x)``.
 
@@ -140,7 +136,6 @@ def test_residuals_come_from_the_likelihood_and_a_fit_names_a_term_without_one()
         ForwardTerm(_Scale(weights), _Drawable(data)).residual(_Model(mu))
 
 
-@pytest.mark.float64_only(reason="float64 custom residual with float32 operands")
 def test_custom_residual_preserves_sub_spacing_difference():
     """Both a scorer and its residual see the exact difference 1 + 2**-25."""
     forward = _Scale(jnp.ones(1, jnp.float32))
@@ -182,7 +177,6 @@ def test_a_closure_likelihood_is_refused():
         _term(lambda predicted: -0.5 * jnp.sum(predicted**2))
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_fit_density_adds_the_prior_to_the_term_value():
     """A Fit over the term is the prior plus the term value, whatever the likelihood.
 
@@ -202,12 +196,3 @@ def test_fit_density_adds_the_prior_to_the_term_value():
         fit = Fit(model, {"mu": prior}, (ForwardTerm(_Scale(jnp.ones(3)), likelihood),))
         expected = float(prior.log_prob(x["mu"]).sum()) + float(likelihood(x["mu"]))
         np.testing.assert_allclose(float(fit.log_density(x)), expected, rtol=1e-12)
-
-
-@pytest.mark.float32_only(reason="inference log densities require float64")
-def test_forward_term_refuses_before_evaluating_the_forward():
-    """A custom likelihood obeys the term's precision boundary as well."""
-    term = _term(_GaussianResidual(jnp.zeros(3)))
-    for call in (term, term.residual):
-        with pytest.raises(PrecisionError, match=r"ForwardTerm.*enable_x64"):
-            call(None)

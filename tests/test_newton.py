@@ -87,7 +87,6 @@ def _newton_stage(n_steps, scale=None, **kwargs):
     )
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_one_step_on_a_linear_gaussian_model_reaches_the_closed_form_map():
     """Fisher scoring is exact on a linear Gaussian model: one step lands on the MAP.
@@ -133,7 +132,6 @@ def _Exp_factory(matrix):
     return _Exp(matrix)
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="floating-point")
 def test_nonlinear_fit_matches_lbfgs_and_the_stage_ends_on_the_rule():
     """On a nonlinear model the Newton stage reaches L-BFGS's optimum and stops itself.
@@ -172,7 +170,6 @@ def test_nonlinear_fit_matches_lbfgs_and_the_stage_ends_on_the_rule():
     assert np.all(np.diff(trace.loss) <= 1e-12)
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_rescaled_newton_equals_unscaled_on_a_linear_model():
     """A rescaled Newton stage reaches the same MAP: the curvature callables are scaled.
@@ -200,7 +197,6 @@ def test_rescaled_newton_equals_unscaled_on_a_linear_model():
     )
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_a_curvature_solver_refuses_a_plain_density():
     """``map_fit`` on a callable density with ``newton_cg`` raises a ``TypeError``.
@@ -222,7 +218,6 @@ def test_a_curvature_solver_refuses_a_plain_density():
         )
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_cg_flags_a_truncated_or_indefinite_solve():
     """``_cg`` reports the iteration guard and non-positive curvature separately.
@@ -245,7 +240,6 @@ def test_cg_flags_a_truncated_or_indefinite_solve():
     assert bool(bad) and float(jnp.max(jnp.abs(d))) == 0.0
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_a_truncated_solve_never_reports_converged():
     """With ``max_cg=1`` a huge ``tol`` does not make the solver declare convergence.
@@ -269,7 +263,6 @@ def test_a_truncated_solve_never_reports_converged():
     assert np.all(np.asarray(met["newton_bad_curvature"]) == 0.0)
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_a_poor_accepted_undamped_step_starts_the_damping():
     """An accepted step whose model agreement is under 0.25 leaves a positive damping.
@@ -289,7 +282,6 @@ def test_a_poor_accepted_undamped_step_starts_the_damping():
     assert met["newton_damping"][0] == 1.0
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_the_callback_receives_the_solver_statistics_of_every_step():
     """A ``MAP`` callback sees every ``newton_cg`` statistic of the step it follows.
@@ -330,7 +322,6 @@ class _CountedLinear(eqx.Module):
         return self.matrix @ model.mu
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_the_map_objective_renders_each_term_once_and_matches_real_log_prob():
     """``value_and_aux`` renders once per term and returns exactly ``real_log_prob``.
@@ -388,7 +379,6 @@ def _solve(fit, start, **kwargs):
     return post, trace
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_irls_curvature_root_gives_the_reweighted_gauss_newton_curvature():
     """``J^T J`` of the IRLS root is ``A^T diag(w / s^2) A``, ``w = min(1, d / |z|)``.
@@ -426,7 +416,6 @@ def test_irls_curvature_root_gives_the_reweighted_gauss_newton_curvature():
     )
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="floating-point")
 @pytest.mark.parametrize("seed", [0, 1, 2])
 def test_irls_curvature_reaches_the_same_optimum_in_fewer_steps_and_products(seed):
@@ -461,7 +450,6 @@ def test_irls_curvature_reaches_the_same_optimum_in_fewer_steps_and_products(see
     assert gap(irls_trace) < gap(base_trace)
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_adaptive_forcing_follows_the_eisenstat_walker_rule_with_its_safeguards():
     """The adaptive tolerance is Eisenstat-Walker choice 2 with its floor and clip.
@@ -499,7 +487,6 @@ def test_adaptive_forcing_follows_the_eisenstat_walker_rule_with_its_safeguards(
     assert float(clipped) == 0.3
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="floating-point")
 @pytest.mark.parametrize("seed", [0, 1])
 def test_adaptive_forcing_cannot_declare_convergence_on_a_loose_solve(seed):
@@ -557,7 +544,6 @@ def test_newton_cg_checks_its_forcing_bounds_and_gives_adaptive_a_working_cap():
         newton_cg(eta_min=0.5, eta_converge=1.0, eta_max=0.1)
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 def test_fisher_root_refuses_an_unknown_curvature_and_the_laplace_irls():
     """Fails if a misspelled curvature is read as the Student-t or expected branch."""
     likelihood = huber_loglike(np.zeros(3), 1.0, np.ones(3, bool), delta=1.0)
@@ -576,7 +562,6 @@ def test_fisher_root_refuses_an_unknown_curvature_and_the_laplace_irls():
     )
 
 
-@pytest.mark.float64_only(reason="MAP coordinates and log densities require float64")
 def test_a_step_record_holds_the_metric_names_of_its_stage_trace():
     """A callback sees only the statistics of the stage it runs in.
 

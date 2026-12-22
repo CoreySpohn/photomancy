@@ -28,11 +28,10 @@ FWHM = 5.0
 MAX_APERTURES = 200
 EXCLUSION_BUFFER = 0.5
 
-# For low-SNR candidates in _scene(4) and _scene(9), 2D versus flat float32
-# annulus reductions shift means near 10 by up to two ULPs. Their std is > 0.2, so
-# cancellation in (signal - mean) / std needs 2 * spacing(10) / 0.2 absolute
-# tolerance. Keep the relative tolerance for std/division rounding unchanged.
-MATCHED_FILTER_SCENE_ATOL = 2 * float(np.spacing(np.float32(10.0))) / 0.2
+# Near the background of 10, subtraction in (signal - mean) / std
+# amplifies annulus reduction error. Allow 64 roundings at this scale
+# for the two layouts, divided by a conservative noise scale of 0.2.
+MATCHED_FILTER_SCENE_ATOL = 64 * float(np.spacing(10.0)) / 0.2
 
 
 def _gaussian_psf(n: int, fwhm: float = FWHM) -> jnp.ndarray:
@@ -68,12 +67,12 @@ def _positions(n: int = 101) -> jnp.ndarray:
     )
 
 
-def _assert_parity(actual, expected, *, atol=1e-6):
+def _assert_parity(actual, expected, *, atol=1e-12):
     """Bitwise equality first, then allow documented arithmetic roundoff."""
     actual = np.asarray(actual)
     expected = np.asarray(expected)
     if not np.array_equal(actual, expected, equal_nan=True):
-        np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=atol)
+        np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=atol)
 
 
 class TestMawetParity:

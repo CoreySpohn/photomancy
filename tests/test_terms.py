@@ -156,7 +156,7 @@ def test_sep_pa_covariance(max_n):
 
 @vv.case("scene-fits", "code-verification", basis="equivalence")
 @vv.seam("skyscapes", "photomancy")
-def test_system_element_parity(precision):
+def test_system_element_parity():
     """Truth source: element-based relative astrometry scored by the same likelihood.
 
     Floating-point basis: 64 eps of apparent semimajor axis for the independent
@@ -184,13 +184,11 @@ def test_system_element_parity(precision):
     np.testing.assert_allclose(
         prediction, expected_positions, rtol=0, atol=float(ulps(64, a / 10.0))
     )
-    if precision == np.float64:
-        expected = loglike_relative_astrom(*expected_positions, data)
-        np.testing.assert_allclose(term(system), expected, rtol=1e-9, atol=0)
+    expected = loglike_relative_astrom(*expected_positions, data)
+    np.testing.assert_allclose(term(system), expected, rtol=1e-9, atol=0)
 
 
 @vv.case("scene-fits", "code-verification", basis="floating-point")
-@pytest.mark.float64_only(reason="float64 central differences at relative step 1e-5")
 @pytest.mark.parametrize(
     "padding",
     [
@@ -294,7 +292,6 @@ def test_planet_and_epoch_routing():
     np.testing.assert_array_equal(prediction, [east, -2 * east])
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_mixed_terms_sum_in_a_fit():
     """Truth source: separately evaluated image and astrometry terms and one prior.
@@ -328,7 +325,7 @@ def test_mixed_terms_sum_in_a_fit():
 @vv.case("scene-fits", "code-verification", basis="equivalence")
 @vv.seam("skyscapes", "photomancy")
 @pytest.mark.parametrize("kind", ["stellar", "rv", "pma"])
-def test_reflex_system_element_parity(kind, precision):
+def test_reflex_system_element_parity(kind):
     """Truth source: existing element-array predictors with the same finite mass.
 
     Floating-point basis: 64 eps of peak observable for mean anomaly, the
@@ -343,8 +340,7 @@ def test_reflex_system_element_parity(kind, precision):
     args = _element_args()
     if kind == "stellar":
         prediction = jnp.stack(predict_stellar_astrometry(data.time_d, **args))
-        if precision == np.float64:
-            expected = loglike_stellar_astrom(*prediction, data)
+        expected = loglike_stellar_astrom(*prediction, data)
     elif kind == "rv":
         a, e, _, inc, peri, mean, epoch = _ELEMENTS
         motion = np.sqrt(G * (Msun2kg + _MASS * Mearth2kg) / a**3)
@@ -359,16 +355,15 @@ def test_reflex_system_element_parity(kind, precision):
             epoch - mean / motion,
             Mp=_MASS * Mearth2kg,
         ) * (AU2m / d2s)
-        if precision == np.float64:
-            expected = loglike_rv_marginalized(
-                data.rv,
-                prediction,
-                data.rv_err,
-                data.inst_ids,
-                data.n_inst,
-                term.jitters,
-                data.valid,
-            )
+        expected = loglike_rv_marginalized(
+            data.rv,
+            prediction,
+            data.rv_err,
+            data.inst_ids,
+            data.n_inst,
+            term.jitters,
+            data.valid,
+        )
     else:
         prediction = predict_pm_anomaly(
             data.t_hip,
@@ -377,8 +372,7 @@ def test_reflex_system_element_parity(kind, precision):
             data.n_epochs,
             **args,
         )
-        if precision == np.float64:
-            expected = loglike_pm_anomaly(prediction, data)
+        expected = loglike_pm_anomaly(prediction, data)
     scale = jnp.max(jnp.abs(prediction))
     if kind == "pma":
         reflex = args["a"] / args["dist_pc"] * args["Mp"] / (args["Mp"] + args["Ms"])
@@ -387,8 +381,7 @@ def test_reflex_system_element_parity(kind, precision):
     np.testing.assert_allclose(
         term.predict(system), prediction, rtol=0, atol=float(ulps(64, scale))
     )
-    if precision == np.float64:
-        np.testing.assert_allclose(term(system), expected, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(term(system), expected, rtol=1e-12, atol=1e-12)
 
 
 def _element_args():
@@ -411,13 +404,12 @@ def _element_args():
 
 @vv.case("scene-fits", "code-verification", basis="equivalence")
 @pytest.mark.parametrize("n_epochs", [2, 25])
-def test_pm_anomaly_shared_ephemeris(n_epochs, monkeypatch, precision):
+def test_pm_anomaly_shared_ephemeris(n_epochs, monkeypatch):
     """Fails if sharing a solve changes the PM anomaly or solves more than once.
 
     Truth is three independent scene calls: window, Hipparcos and Gaia.
-    For the 25-sample float32 window, four ULPs allow for rounding differences
-    between the batched and singleton ephemeris solves. Predictions agree exactly
-    in the other cases. The relative 1e-12 score tolerance allows float64 roundoff in
+    Both windows must reproduce the predictions exactly.
+    The relative 1e-12 score tolerance allows float64 roundoff in
     the ephemeris and covariance reduction. Two samples and the standard window
     cover slice endpoints.
     """
@@ -434,10 +426,9 @@ def test_pm_anomaly_shared_ephemeris(n_epochs, monkeypatch, precision):
         patch.setattr(Scene, "ephemeris", record)
         prediction = term.predict(system)
         assert len(calls) == 1
-        if precision == np.float64:
-            calls.clear()
-            score = term(system)
-            assert len(calls) == 1
+        calls.clear()
+        score = term(system)
+        assert len(calls) == 1
     data = term.data
     ts = jnp.linspace(
         data.t_gaia - 0.5 * data.gaia_window,
@@ -448,16 +439,9 @@ def test_pm_anomaly_shared_ephemeris(n_epochs, monkeypatch, precision):
     p_hip = system.star_reflex(time_d=jnp.atleast_1d(data.t_hip))[:, 0]
     p_gaia = system.star_reflex(time_d=jnp.atleast_1d(data.t_gaia))[:, 0]
     expected_prediction = mu_gaia - (p_gaia - p_hip) / (data.t_gaia - data.t_hip)
-    if precision == np.float32 and n_epochs == 25:
-        assert prediction.shape == expected_prediction.shape
-        assert jnp.all(
-            jnp.abs(prediction - expected_prediction) <= ulps(4, expected_prediction)
-        )
-    else:
-        np.testing.assert_array_equal(prediction, expected_prediction)
-    if precision == np.float64:
-        expected = loglike_pm_anomaly(expected_prediction, data)
-        np.testing.assert_allclose(score, expected, rtol=1e-12, atol=0)
+    np.testing.assert_array_equal(prediction, expected_prediction)
+    expected = loglike_pm_anomaly(expected_prediction, data)
+    np.testing.assert_allclose(score, expected, rtol=1e-12, atol=0)
 
 
 @eqx.filter_jit
@@ -471,7 +455,6 @@ def _new_term_value_grad(term, parameters):
 
 
 @vv.case("scene-fits", "code-verification", basis="floating-point")
-@pytest.mark.float64_only(reason="float64 central differences at relative step 1e-5")
 @pytest.mark.parametrize("kind", ["stellar", "rv", "pma", "photometry"])
 def test_new_term_gradients_and_padding(kind):
     """Truth source: central differences in all seven elements and planet mass.
@@ -544,7 +527,6 @@ def _band_contrasts(system, rule, times, transmission):
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
-@pytest.mark.float64_only(reason="measurement log densities require float64")
 def test_contrast_detection_and_limits():
     """Truth source: Gaussian density in contrast at the system band prediction.
 
@@ -684,7 +666,6 @@ def test_dmag_contrast_error_propagation():
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
-@pytest.mark.float64_only(reason="measurement log densities require float64")
 def test_rv_default_jitter_and_selection():
     """Truth source: explicit zero jitters versus the default with a model path.
 
@@ -704,7 +685,6 @@ def test_rv_default_jitter_and_selection():
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
-@pytest.mark.float64_only(reason="measurement log densities require float64")
 def test_rv_marginal_integrates_to_one_over_the_contrast():
     """Truth source: the flat-offset marginal is a density of the data modulo a shift.
 
@@ -770,7 +750,7 @@ class _SamplingSystem(eqx.Module):
 
 
 @pytest.mark.parametrize("kind", ["relative", "stellar", "rv", "pma", "photometry"])
-def test_term_sampling_laws(kind, precision):
+def test_term_sampling_laws(kind):
     """Fails if sampling loses masks, padding, jitter, covariance or censoring.
 
     Each of five measurement types needs its own sampler structure. With n=2000
@@ -818,8 +798,7 @@ def test_term_sampling_laws(kind, precision):
         else:
             np.testing.assert_array_equal(a, b)
 
-    if precision == np.float64:
-        assert np.isfinite(one(model))
+    assert np.isfinite(one(model))
     np.testing.assert_array_equal(one.data.valid, term.data.valid)
     for a, b in zip(jax.tree.leaves(one.data), jax.tree.leaves(term.data), strict=True):
         assert a.shape == b.shape
@@ -877,7 +856,7 @@ def test_term_sampling_laws(kind, precision):
     assert np.all(np.abs(z.var(axis=0, ddof=1) - 1) < 4 * np.sqrt(2 / 1999))
 
 
-def test_a_valid_row_selecting_a_missing_planet_is_refused_by_check(precision):
+def test_a_valid_row_selecting_a_missing_planet_is_refused_by_check():
     """Planet 1 or -1 on a one-planet system raises in ``check`` for both selectors.
 
     Truth: the system has one planet, so valid selectors are ``[0, 1)``; negative
@@ -891,9 +870,8 @@ def test_a_valid_row_selecting_a_missing_planet_is_refused_by_check(precision):
         row = eqx.tree_at(lambda d: d.planet, astrometry, jnp.full(4, planet))
         with pytest.raises(ValueError, match="planet"):
             RelativeAstrometryTerm(row).check(system)
-        if precision == np.float64:
-            with pytest.raises(ValueError, match="planet"):
-                Fit(system, {}, (RelativeAstrometryTerm(row),))
+        with pytest.raises(ValueError, match="planet"):
+            Fit(system, {}, (RelativeAstrometryTerm(row),))
         data = eqx.tree_at(lambda d: d.planet, photometry.data, jnp.full(4, planet))
         with pytest.raises(ValueError, match="planet"):
             eqx.tree_at(lambda t: t.data, photometry, data).check(system)
@@ -907,9 +885,7 @@ def test_a_valid_row_selecting_a_missing_planet_is_refused_by_check(precision):
     RelativeAstrometryTerm(padded).check(system)
 
 
-def test_selector_checks_skip_traced_inputs_and_a_band_only_model_is_accepted(
-    precision,
-):
+def test_selector_checks_skip_traced_inputs_and_a_band_only_model_is_accepted():
     """Traced selectors skip ``check``; a model with only ``band_contrasts`` fits.
 
     Truth: under ``jit`` the indices are unknown, so no check can run and none may
@@ -941,14 +917,13 @@ def test_selector_checks_skip_traced_inputs_and_a_band_only_model_is_accepted(
 
     model = BandOnly(jnp.asarray(1e-10))
     photometry.check(model)
-    if precision == np.float64:
-        Fit(model, {}, (photometry,))
+    Fit(model, {}, (photometry,))
     bad = eqx.tree_at(lambda d: d.planet, photometry.data, jnp.ones(4, int))
     with pytest.raises(ValueError, match="planet"):
         eqx.tree_at(lambda t: t.data, photometry, bad).check(model)
 
 
-def test_a_valid_band_id_outside_the_quadrature_is_refused_by_check(precision):
+def test_a_valid_band_id_outside_the_quadrature_is_refused_by_check():
     """Band -1 or 1 with one band raises; band 0 and padded rows pass.
 
     Truth: one band, so valid indices are ``[0, 1)``; JAX would clamp -1 and 1 to
@@ -962,9 +937,8 @@ def test_a_valid_band_id_outside_the_quadrature_is_refused_by_check(precision):
         bad = eqx.tree_at(lambda t: t.data, term, data)
         with pytest.raises(ValueError, match="band"):
             bad.check(system)
-        if precision == np.float64:
-            with pytest.raises(ValueError, match="band"):
-                Fit(system, {}, (bad,))
+        with pytest.raises(ValueError, match="band"):
+            Fit(system, {}, (bad,))
     padded = eqx.tree_at(
         lambda d: (d.band_id, d.valid),
         term.data,
@@ -973,7 +947,7 @@ def test_a_valid_band_id_outside_the_quadrature_is_refused_by_check(precision):
     eqx.tree_at(lambda t: t.data, term, padded).check(system)
 
 
-def test_a_traced_planet_count_and_a_late_epoch_model_pass_check(precision):
+def test_a_traced_planet_count_and_a_late_epoch_model_pass_check():
     """A traced ``n_planets`` skips the check; a model covering only later days fits.
 
     Truth: under ``jit`` the count is unknown, so nothing can be tested and nothing may
@@ -1015,14 +989,12 @@ def test_a_traced_planet_count_and_a_late_epoch_model_pass_check(precision):
     )
     term = eqx.tree_at(lambda t: t.data, photometry, late)
     term.check(Late(jnp.asarray(1e-10)))
-    if precision == np.float64:
-        Fit(Late(jnp.asarray(1e-10)), {}, (term,))
+    Fit(Late(jnp.asarray(1e-10)), {}, (term,))
     unused = eqx.tree_at(lambda d: d.valid, late, jnp.zeros(4, bool))
     eqx.tree_at(lambda t: t.data, term, unused).check(Late(jnp.asarray(1e-10)))
     assert system is not None
 
 
-@pytest.mark.float64_only(reason="float64 density of float32 measurement operands")
 @pytest.mark.parametrize("kind", ["relative", "stellar", "pma"])
 def test_narrow_bivariate_measurement_density(kind):
     """The east residual 1 + 2**-25 rounds to 1 if subtracted in float32.
@@ -1064,7 +1036,6 @@ def test_narrow_bivariate_measurement_density(kind):
     np.testing.assert_allclose(value, expected, rtol=0, atol=float(ulps(8, expected)))
 
 
-@pytest.mark.float64_only(reason="float64 density of float32 measurement operands")
 def test_narrow_rv_series_are_centered_in_float64():
     """For two equal-noise velocities only the normalized contrast is observed.
 
@@ -1084,7 +1055,6 @@ def test_narrow_rv_series_are_centered_in_float64():
     np.testing.assert_allclose(value, expected, rtol=0, atol=float(ulps(8, expected)))
 
 
-@pytest.mark.float64_only(reason="float64 density of float32 measurement operands")
 @pytest.mark.parametrize("upper", [False, True])
 def test_narrow_photometric_measurement_density(upper):
     """Compare the density and censored mass to SciPy at the float64 residual.
@@ -1115,7 +1085,6 @@ def test_narrow_photometric_measurement_density(upper):
     np.testing.assert_allclose(value, expected, rtol=0, atol=float(ulps(8, expected)))
 
 
-@pytest.mark.float64_only(reason="float64 density of float32 measurement operands")
 @pytest.mark.parametrize("detected", [False, True])
 def test_narrow_magnitude_measurement_density(detected):
     """The null interpolates the limiting magnitude and scores in flux space.
@@ -1143,35 +1112,6 @@ def test_narrow_magnitude_measurement_density(detected):
         expected = stats.norm.logcdf(5.0 * (1 - 10.0 ** (-0.4 * (1 - limit_mag))))
     assert value.dtype == np.float64
     np.testing.assert_allclose(value, expected, rtol=0, atol=float(ulps(16, expected)))
-
-
-@pytest.mark.float32_only(reason="measurement densities require float64")
-def test_measurement_densities_refuse_single_precision():
-    """Each measurement score refuses before the forward model is evaluated."""
-    relative = RelativeAstrometryTerm(_data())
-    rv = _new_term("rv")
-    pma = _new_term("pma")
-    magnitude = DMagTerm(DMagData.zeros(1))
-    for term in (
-        relative,
-        _new_term("stellar"),
-        rv,
-        pma,
-        magnitude,
-        _new_term("photometry"),
-    ):
-        with pytest.raises(PrecisionError, match="Enable x64"):
-            term(None)
-    for call in (
-        lambda: loglike_relative_astrom(None, None, None),
-        lambda: loglike_stellar_astrom(None, None, None),
-        lambda: loglike_pm_anomaly(None, None),
-        lambda: loglike_rv_marginalized(None, None, None, None, 1, None, None),
-        lambda: loglike_dmag(None, None, None),
-        lambda: relative.linear_gaussian(None),
-    ):
-        with pytest.raises(PrecisionError, match="Enable x64"):
-            call()
 
 
 def test_narrow_proper_motion_draw_keeps_the_covariance_dtype():
@@ -1231,7 +1171,6 @@ def test_photometry_draw_uses_the_common_threshold_grid(monkeypatch, precision):
             )
 
 
-@pytest.mark.float64_only(reason="curvature checks forward owners in float64")
 def test_measurement_curvature_owners_exclude_data_and_include_band_response():
     """Narrow measurements are admissible when the model and calibrations are wide."""
     terms = (

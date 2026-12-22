@@ -167,7 +167,6 @@ def _check_scores(name, actual, expected, components):
     assert np.all(errors <= floors), (name, errors, floors)
 
 
-@pytest.mark.float64_only(reason="stored float64 V&V reference values")
 @pytest.mark.medium(reason="compiles every channel's term on one scene")
 def test_every_channel_scores_the_frozen_factors(data):
     """Fails if an observable, its multiplicity or a channel's normalization changes.
@@ -269,7 +268,6 @@ def two_planets(data):
     return data, pairs, scene
 
 
-@pytest.mark.float64_only(reason="stored float64 V&V reference values")
 def test_independent_pair_scores(two_planets):
     """Fails if the multi-planet terms use the outer pair's wrong mass or origin.
 
@@ -354,7 +352,6 @@ def test_jacobi_predictions(two_planets):
             _lit(term.data).predict(_Lit(jacobi, jnp.asarray(1e-8)))
 
 
-@pytest.mark.float64_only(reason="measurement log densities require float64")
 def test_radiative_padding_and_dark_limit(data):
     """Fails if invalid curves affect gradients, or a dark planet yields infinite dMag.
 
@@ -423,7 +420,7 @@ def test_planet_flux_scale_shifts_predicted_dmag_exactly(area):
     )
 
 
-def test_dark_reflector_has_a_finite_magnitude_in_both_precisions():
+def test_dark_reflector_has_a_finite_magnitude():
     """A zero contrast reaches the 750 magnitude reporting ceiling exactly."""
     orbit = jax.tree.map(lambda x: x[0], _orbits(23.0))
     scene = _scene(orbit, mass_Mearth=23.0, radius_AU=0.00012, albedo=0.32)

@@ -128,13 +128,8 @@ class TestComposedProperties:
         batched = jax.vmap(lambda img: est(img, positions).statistic)(images)
         assert batched.shape == (3, 5)
         single = est(images[1], positions).statistic
-        # NOTE: rtol/atol (not assert_array_equal) -- vmap over a batch axis
-        # recompiles a different-shaped XLA program than the single-image
-        # call, and XLA's fusion/kernel selection is not guaranteed bit-exact
-        # across differently-shaped compiled programs (float32 FP
-        # non-associativity); observed here as a 1-ULP (1.1920929e-07)
-        # difference in 2/5 elements, deterministic across repeated runs.
-        # Same tolerance convention as tests/test_detection_parity.py:80.
+        # XLA can fuse the batched and single reductions differently.
+        # Allow 1e-12 for accumulated float64 rounding in the statistic.
         np.testing.assert_allclose(
-            np.asarray(batched[1]), np.asarray(single), rtol=1e-6, atol=1e-6
+            np.asarray(batched[1]), np.asarray(single), rtol=1e-12, atol=1e-12
         )

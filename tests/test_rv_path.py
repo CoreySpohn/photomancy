@@ -35,7 +35,6 @@ def _circular_system(periods, masses_kg, cos_i=0.0):
 
 
 @pytest.mark.parametrize("n_planets", [1, 2])
-@pytest.mark.float64_only(reason="measurement log densities require float64")
 @pytest.mark.slow(
     reason="compiles RV propagation and marginalized likelihood at three amplitudes, "
     "6 s per case projected on CI"
@@ -68,7 +67,6 @@ def test_rv_likelihood_prefers_true_amplitude_in_m_per_s(n_planets):
 
 
 @pytest.mark.parametrize("invalid_value", [float("nan"), float("inf")])
-@pytest.mark.float64_only(reason="measurement log densities require float64")
 def test_invalid_rv_rows_have_finite_likelihood_and_gradient(invalid_value):
     """Invalid observations, predictions, errors, and jitters cannot poison sums."""
     from photomancy.measurements import loglike_rv_marginalized
@@ -109,7 +107,6 @@ def test_invalid_rv_rows_have_finite_likelihood_and_gradient(invalid_value):
         assert float(gradient[1]) == 0.0
 
 
-@pytest.mark.float64_only(reason="measurement log densities require float64")
 def test_single_rv_observation_integrates_to_one():
     """Integrating the sole observation's flat offset leaves log likelihood zero."""
     from photomancy.measurements import loglike_rv_marginalized
@@ -127,7 +124,6 @@ def test_single_rv_observation_integrates_to_one():
 
 
 @pytest.mark.parametrize("n_inst", [2, 3])
-@pytest.mark.float64_only(reason="measurement log densities require float64")
 def test_rv_offset_marginalization_matches_quadrature(n_inst):
     """Three observations match integrating both populated instrument offsets.
 
@@ -248,7 +244,7 @@ def test_predict_rv_matches_orbit_radial_velocity():
     )
 
 
-def test_rv_term_uses_total_mass(precision):
+def test_rv_term_uses_total_mass():
     """The RV term uses the planet's true mass in both a and K.
 
     Fails if the semi-major axis or the semi-amplitude drops the planet mass: a
@@ -287,17 +283,16 @@ def test_rv_term_uses_total_mass(precision):
         rtol=0,
         atol=float(ulps(32, K * (AU2m / d2s))),
     )
-    if precision == np.float64:
-        expected = loglike_rv_marginalized(
-            data.rv,
-            data.rv,
-            data.rv_err,
-            data.inst_ids,
-            1,
-            jnp.array([0.01]),
-            data.valid,
-        )
-        assert float(term(system)) == pytest.approx(float(expected), abs=1e-10)
+    expected = loglike_rv_marginalized(
+        data.rv,
+        data.rv,
+        data.rv_err,
+        data.inst_ids,
+        1,
+        jnp.array([0.01]),
+        data.valid,
+    )
+    assert float(term(system)) == pytest.approx(float(expected), abs=1e-10)
 
 
 def test_reflex_orbit_closes_at_total_mass_period():
@@ -503,7 +498,6 @@ def _rv_row_term(times, rvs, ids, instruments, jitters=None, max_n=None):
     )
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_rv_offset_is_one_latent_per_instrument_and_merged_terms_score_the_union():
     """Two terms of one instrument are refused; their merge scores the joint rows.
 
@@ -534,7 +528,6 @@ def test_rv_offset_is_one_latent_per_instrument_and_merged_terms_score_the_union
     assert Fit(_Ramp(jnp.asarray(0.0)), {}, (merged,)).terms == (merged,)
 
 
-@pytest.mark.float64_only(reason="measurement log densities require float64")
 def test_rv_merge_joins_instruments_by_name_and_remaps_ids():
     """Terms of ``("a",)`` and ``("b", "a")`` merge to ``("a", "b")`` without mixing.
 
@@ -651,7 +644,6 @@ def test_rv_merge_of_traced_terms_names_the_host_requirement():
         jax.jit(lambda term: first.merged(term))(second)
 
 
-@pytest.mark.float64_only(reason="measurement log densities require float64")
 def test_rv_score_is_unchanged_by_a_large_common_offset():
     """Two velocities 0.002 m/s apart score the same with 1e5 m/s added to both.
 
@@ -691,7 +683,6 @@ def test_rv_score_is_unchanged_by_a_large_common_offset():
         np.testing.assert_allclose([value, actual], expected, rtol=0, atol=1e-7)
 
 
-@pytest.mark.float64_only(reason="measurement log densities require float64")
 def test_a_single_row_instrument_scores_zero_whatever_its_offset(precision):
     """One row of 90000 m/s with a tiny error contributes exactly nothing.
 
@@ -702,9 +693,7 @@ def test_a_single_row_instrument_scores_zero_whatever_its_offset(precision):
     """
     from photomancy.measurements import loglike_rv_marginalized
 
-    err, atol = (
-        (5.5979819791232904e-12, 1e-12) if precision == jnp.float64 else (1e-3, 1e-4)
-    )
+    err, atol = (5.5979819791232904e-12, 1e-12)
     args = (
         jnp.array([9.0e4], precision),
         jnp.zeros(1, precision),
@@ -782,7 +771,7 @@ def test_rv_residual_anchors_observation_and_model_separately(precision):
         def star_radial_velocity(self, *, time_d):
             return jnp.broadcast_to(self.velocity, time_d.shape)
 
-    origin = float(2**54 if precision == np.float64 else 2**25)
+    origin = float(2**54)
     data = _rv_row_term([0, 1], [origin, origin - 2], [0, 0], ("a",)).data
     model = ConstantVelocity(jnp.asarray(origin, dtype=precision))
 
@@ -797,13 +786,12 @@ def test_rv_residual_anchors_observation_and_model_separately(precision):
 
     for evaluate in (residual, jax.jit(residual)):
         np.testing.assert_array_equal(evaluate(data, model), [0, -2])
-    if precision == np.float64:
-        term = RadialVelocityTerm(data)
-        expected = -0.5 * (np.log(2 * np.pi) + 2)
-        for evaluate in (term, eqx.filter_jit(term)):
-            np.testing.assert_allclose(
-                evaluate(model), expected, rtol=0, atol=float(ulps(8, abs(expected)))
-            )
+    term = RadialVelocityTerm(data)
+    expected = -0.5 * (np.log(2 * np.pi) + 2)
+    for evaluate in (term, eqx.filter_jit(term)):
+        np.testing.assert_allclose(
+            evaluate(model), expected, rtol=0, atol=float(ulps(8, abs(expected)))
+        )
 
 
 def test_rv_construction_accepts_traced_rows():
@@ -835,45 +823,31 @@ def test_rv_construction_accepts_traced_rows():
         jax.jit(from_host)(jnp.zeros(2, dtype=int))
 
 
-@pytest.mark.float32_only(reason="overflow on narrowing host observations")
 def test_rv_refuses_unrepresentable_storage():
-    """A finite host velocity or offset cannot become infinite in stored data."""
-    largest = float(np.finfo(np.float32).max)
-    for velocities in ([largest * 2], [largest, -largest], [largest, 1.5 * largest]):
-        n = len(velocities)
-        with pytest.raises(ValueError, match="do not fit"):
-            _rv_row_term(range(n), velocities, [0] * n, ("a",))
+    """Finite velocities must not overflow on subtraction or reconstruction."""
+    largest = float(np.finfo(np.float64).max)
 
     def build(values):
         n = len(values)
         return _rv_row_term(range(n), values, [0] * n, ("a",)).data.rv
 
-    just_above = np.nextafter(largest, np.inf)
     for evaluate in (lambda f: f, jax.jit):
-        np.testing.assert_array_equal(
-            evaluate(lambda: build([just_above]))(), [largest]
-        )
+        np.testing.assert_array_equal(evaluate(lambda: build([largest]))(), [largest])
         with pytest.raises(ValueError, match="offsets overflow"):
             evaluate(lambda: build([1e308, -1e308]))()
-        with pytest.raises(ValueError, match="do not fit"):
-            evaluate(lambda: build([largest, -largest]))()
-        with pytest.raises(ValueError, match="do not fit"):
-            evaluate(
-                lambda: (
-                    RadialVelocityData(
-                        time_d=[0],
-                        rv_offset=[largest * 2],
-                        rv_reference=(0.0,),
-                        rv_err=[1.0],
-                        inst_ids=[0],
-                        valid=[True],
-                        instruments=("a",),
-                    ).rv_offset
-                )
-            )()
+
+    with pytest.raises(ValueError, match="Absolute RVs do not fit float64"):
+        RadialVelocityData(
+            time_d=[0],
+            rv_offset=[1e308],
+            rv_reference=(1e308,),
+            rv_err=[1.0],
+            inst_ids=[0],
+            valid=[True],
+            instruments=("a",),
+        )
 
 
-@pytest.mark.float64_only(reason="narrowing a float64 data object to float32")
 def test_absolute_rv_reconstruction_checks_the_host_origin_after_narrowing():
     """An origin kept on the host can exceed the precision of narrowed offsets."""
     from hwoutils.leaves import canonical

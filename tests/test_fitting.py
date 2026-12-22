@@ -366,7 +366,6 @@ class TestPredictPhotometry:
 # ============================================================================
 
 
-@pytest.mark.float64_only(reason="measurement log densities require float64")
 class TestLoglikeRV:
     """Tests for the RV marginalized likelihood."""
 
@@ -436,7 +435,6 @@ class TestLoglikeRV:
         assert jnp.all(jnp.isfinite(g))
 
 
-@pytest.mark.float64_only(reason="measurement log densities require float64")
 class TestLoglikeAstrom:
     """Tests for the astrometry likelihood."""
 

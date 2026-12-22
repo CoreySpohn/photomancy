@@ -104,7 +104,7 @@ class TestDiskOrientation:
 
         # The projected width is >= 2 pixels and the image extends > 12
         # radial sigmas beyond the ring. A 0.1-degree tolerance allows pixel
-        # sampling and float32 roundoff while resolving the mirrored angles.
+        # sampling and roundoff while resolving the mirrored angles.
         assert abs(error_deg) < 0.1, (
             f"PA={pa_deg}: measured sky PA={measured_pa:.6f}, "
             f"error={error_deg:.6f} degrees"

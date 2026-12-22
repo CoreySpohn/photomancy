@@ -229,10 +229,6 @@ def test_bound_variance_and_count_support():
         valid=jnp.array([[[True, False]]]),
         quantity="electron/s",
     )
-    if not jax.config.jax_enable_x64:
-        with pytest.raises(PrecisionError, match="Observation binding"):
-            ImageTerm(data, **hardware, variance_source="delivered")
-        return
     reference = detector.bind(data, exposure.plan, variance_source="delivered")
     term = ImageTerm(data, **hardware, variance_source="delivered")
     np.testing.assert_array_equal(term.observed_e, reference.observed)
@@ -242,7 +238,6 @@ def test_bound_variance_and_count_support():
         ImageTerm(data, **hardware, variance_source="model")
 
 
-@pytest.mark.float64_only(reason="binding calibrated data requires float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_surface_brightness_binding_keeps_the_zero_point():
     """Rate and variance carry the gain used to convert the measured exposure."""
@@ -345,7 +340,6 @@ class _IndependentDetector(PoissonDetector):
         return self.pixel_log_prob(observation, rates, offset=offset).sum()
 
 
-@pytest.mark.float64_only(reason="joint log densities require float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_joint_detector_whitens_residual_and_reads_both_status_words(monkeypatch):
     """Compare the score to a two-pixel Gaussian and exercise both trial walls."""
@@ -421,7 +415,6 @@ def test_residual_keeps_masked_ipc_neighbor(monkeypatch, source):
         pytest.param(
             Detector,
             True,
-            marks=pytest.mark.float64_only(reason="wide data and a float32 forward"),
         ),
     ],
 )
@@ -467,7 +460,6 @@ def test_independent_residual_bitwise(monkeypatch, cls, narrow):
     assert np.asarray(term.residual(model)).tobytes() == np.asarray(expected).tobytes()
 
 
-@pytest.mark.float64_only(reason="pixel log masses require float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_masked_bright_pixel_does_not_move_independent_rate_wall(monkeypatch):
     """The valid negative rate is below the floor for every excluded brightness."""
@@ -482,7 +474,6 @@ def test_masked_bright_pixel_does_not_move_independent_rate_wall(monkeypatch):
         assert np.isnan(term.residual(_Model())).all()
 
 
-@pytest.mark.float64_only(reason="the expected information requires float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 @pytest.mark.parametrize("draws", [(), (2, 3)])
 def test_correlated_head_product_pulls_back_without_a_factor(monkeypatch, draws):
@@ -526,7 +517,6 @@ def test_correlated_head_product_pulls_back_without_a_factor(monkeypatch, draws)
     )
 
 
-@pytest.mark.float64_only(reason="joint information requires float64")
 @pytest.mark.parametrize("bad_head", [False, True])
 def test_information_product_respects_trial_status(monkeypatch, bad_head):
     """A finite constant precision cannot give information outside the trial domain."""
@@ -555,7 +545,6 @@ def test_information_product_respects_trial_status(monkeypatch, bad_head):
     assert np.isnan(action(jnp.array(1.0)))
 
 
-@pytest.mark.float64_only(reason="binding and scoring require float64")
 def test_split_score_preserves_observed_band(monkeypatch):
     """Changing only the wavelength labels cannot make another band scoreable."""
     detector = PoissonDetector(pixel_scale_arcsec=1, shape=(1, 2))
@@ -570,7 +559,6 @@ def test_split_score_preserves_observed_band(monkeypatch):
         score(Rates((Band(600, 700),), "electron", planet=plane))
 
 
-@pytest.mark.float64_only(reason="binding and scoring require float64")
 def test_bound_plan_agrees_under_jit(monkeypatch):
     """Changing a traced frame time must trigger the same refusal as on the host."""
     detector = PoissonDetector(pixel_scale_arcsec=1, shape=(1, 2))
@@ -613,7 +601,6 @@ def _plan_term(monkeypatch, plan):
     return term, exposure, score
 
 
-@pytest.mark.float64_only(reason="plan values are compared at double precision")
 def test_a_bound_plan_is_checked_without_leaking_or_tracing_a_constant(monkeypatch):
     """A closed-over plan, a traced plan and a plan of another dtype all pass."""
     _, exposure, score = _plan_term(monkeypatch, FramePlan(1, 1))

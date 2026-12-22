@@ -176,7 +176,6 @@ def fit():
     return build_fit()
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 @pytest.mark.slow(
     reason="compiles three report-fit density programs with distinct static "
     "proposal settings, 17 s projected on CI"
@@ -197,7 +196,6 @@ def test_the_leaf_record_never_enters_the_fit_density(fit):
     np.testing.assert_array_equal(on, other)
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 def test_unproposed_free_entries_are_refused_by_name():
     """Fails if a free leaf no term proposes is drawn, or few_epoch takes a free leaf.
 
@@ -215,7 +213,6 @@ def test_unproposed_free_entries_are_refused_by_name():
         bare.append_term(sheet_sum(report_term(leaf=None)))
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 @pytest.mark.slow(
     reason="compiles screened report completion over live and dead orbit shapes, 11 "
     "s projected on CI"
@@ -249,7 +246,6 @@ def test_a_pool_with_no_live_constant_weighs_zero_without_nan(fit):
     assert not np.any(np.isnan(np.asarray(log_density)))
 
 
-@pytest.mark.float64_only(reason="float64 posterior coordinates and log weights")
 @pytest.mark.slow(
     reason="compiles the completed report under filter_vmap and a loop, 36.17 s on CI"
 )
@@ -327,7 +323,6 @@ def _golden_null_shift(rows, counts, variance):
     return np.sum(np.where(rows.valid & ~rows.is_detected, change, 0.0), axis=-1)
 
 
-@pytest.mark.float64_only(reason="stored float64 V&V reference values")
 @pytest.mark.medium(reason="one compiled scorer for three reports at six draws, 9 s")
 @pytest.mark.parametrize("name", list(REPORTS))
 def test_report_term_matches_the_stored_golden(fit, name):
@@ -393,7 +388,7 @@ def test_report_term_matches_the_stored_golden(fit, name):
     assert np.any(peaks) if name in ("fixture", "positions") else not np.any(peaks)
 
 
-def test_report_planet_and_sheet_sum_planet_outside_the_model_are_refused(precision):
+def test_report_planet_and_sheet_sum_planet_outside_the_model_are_refused():
     """Planet 1 or -1 of a one-planet model raises for the report and the sheet sum.
 
     Truth: the scene has one planet and one orbit row, so valid indices are
@@ -410,15 +405,13 @@ def test_report_planet_and_sheet_sum_planet_outside_the_model_are_refused(precis
     )
     with pytest.raises(ValueError, match="planet"):
         bad.check(model)
-    if precision == np.float64:
-        with pytest.raises(ValueError, match="planet"):
-            Fit(model, {}, (bad,))
+    with pytest.raises(ValueError, match="planet"):
+        Fit(model, {}, (bad,))
     for planet in (1, -1):
         with pytest.raises(ValueError, match="SheetSum planet"):
             SheetSum((good,), ORBITS, planet).check(model)
-        if precision == np.float64:
-            with pytest.raises(ValueError, match="SheetSum planet"):
-                Fit(model, {}, (SheetSum((good,), ORBITS, planet),))
+        with pytest.raises(ValueError, match="SheetSum planet"):
+            Fit(model, {}, (SheetSum((good,), ORBITS, planet),))
 
 
 def test_report_planet_check_holds_under_jit_and_a_late_epoch_model_passes():
@@ -458,7 +451,7 @@ def test_report_planet_check_holds_under_jit_and_a_late_epoch_model_passes():
         far.check(Late(model))
 
 
-def test_sheet_sum_requires_a_resolvable_path_and_counts_the_last_axis(precision):
+def test_sheet_sum_requires_a_resolvable_path_and_counts_the_last_axis():
     """An unresolvable ``orbit_path`` refuses at fit setup; planets index the last axis.
 
     Truth: reflection indexes the last batch axis of the quaternions, so orbits of
@@ -473,9 +466,8 @@ def test_sheet_sum_requires_a_resolvable_path_and_counts_the_last_axis(precision
     for path in ("dynamics.orbit", "planets[99].orbits"):
         with pytest.raises(ValueError, match="does not resolve"):
             SheetSum((good,), path, 0).check(model)
-        if precision == np.float64:
-            with pytest.raises(ValueError, match="does not resolve"):
-                Fit(model, {}, (SheetSum((good,), path, 0),))
+        with pytest.raises(ValueError, match="does not resolve"):
+            Fit(model, {}, (SheetSum((good,), path, 0),))
     orbits = resolve(model, ORBITS)
     for shape, planet, accepted in (((2, 1, 4), 1, False), ((1, 2, 4), 1, True)):
         stacked = eqx.tree_at(lambda o: o.quat, orbits, jnp.zeros(shape))

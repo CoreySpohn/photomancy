@@ -56,7 +56,6 @@ class _ToyScene(eqx.Module):
     mu: jnp.ndarray
 
 
-@pytest.mark.float64_only(reason="inference log density")
 @vv.case("scene-fits", "code-verification", basis="floating-point")
 @pytest.mark.parametrize(
     ("name", "logpdf"),
@@ -80,7 +79,6 @@ def test_closed_forms_match_scipy_logpdf_sums(name, logpdf):
     assert mask.sum() < mask.size
 
 
-@pytest.mark.float64_only(reason="inference log density")
 @vv.case("scene-fits", "code-verification", basis="floating-point")
 def test_scalar_sigma_and_no_mask_match_scipy():
     """A scalar sigma with no mask sums every element (Student-t, nu=2.5).
@@ -94,7 +92,6 @@ def test_scalar_sigma_and_no_mask_match_scipy():
     np.testing.assert_allclose(ours, expected, rtol=1e-12, atol=0.0)
 
 
-@pytest.mark.float64_only(reason="inference log density")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_gaussian_prediction_broadcasts_only_to_the_observation():
     """The two observations determine the number of Gaussian densities scored.
@@ -119,7 +116,6 @@ def _huber_at(delta, sigma=1.0, data=0.0):
 
 
 @vv.case("scene-fits", "code-verification", basis="floating-point")
-@pytest.mark.float64_only(reason="finite differences and a 1e-9 Huber join probe")
 @pytest.mark.parametrize("delta", [0.5, 1.345, 3.0])
 def test_huber_pieces_and_smooth_join(delta):
     """Huber is quadratic inside delta, linear outside, and C1 at the join.
@@ -150,7 +146,6 @@ def test_huber_pieces_and_smooth_join(delta):
     np.testing.assert_allclose(df(outside), -delta, atol=1e-12)
 
 
-@pytest.mark.float64_only(reason="inference log density")
 @vv.case("scene-fits", "code-verification", basis="floating-point")
 @pytest.mark.parametrize("delta", [0.5, 1.345, 3.0])
 def test_huber_density_integrates_to_one(delta):
@@ -174,7 +169,6 @@ def test_huber_density_integrates_to_one(delta):
     np.testing.assert_allclose(total, 1.0, rtol=1e-9, atol=0.0)
 
 
-@pytest.mark.float64_only(reason="inference log density")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 @pytest.mark.parametrize("name", [*BUILDERS, "low_rank"])
 def test_masked_elements_are_inert_even_when_nan(name):
@@ -212,7 +206,6 @@ def test_masked_elements_are_inert_even_when_nan(name):
     assert float(like(moved)) == float(value)
 
 
-@pytest.mark.float64_only(reason="inference log density")
 @vv.case("scene-fits", "code-verification", basis="floating-point")
 @pytest.mark.parametrize("name", [*BUILDERS, "low_rank"])
 def test_jit_equals_eager(name):
@@ -243,7 +236,6 @@ def test_jit_equals_eager(name):
         assert not jax.make_jaxpr(lambda lk, p: lk(p))(like, predicted).consts
 
 
-@pytest.mark.float64_only(reason="finite differences at eps=1e-4")
 @vv.case("scene-fits", "code-verification", basis="floating-point")
 @pytest.mark.parametrize("name", [*BUILDERS, "low_rank"])
 def test_gradients_match_finite_differences(name):
@@ -330,7 +322,6 @@ def test_shape_parameters_must_be_positive(name):
         BUILDERS[name](np.zeros(2), 1.0, **{key: 0.0})
 
 
-@pytest.mark.float64_only(reason="inference log density")
 @pytest.mark.parametrize("storage", ["float32", "float64", "wide_to_narrow"])
 def test_low_rank_dense_density_and_conditional_mean(storage, monkeypatch):
     """Fails if the determinant, inverse covariance, or conditional mean is wrong."""
@@ -380,7 +371,6 @@ def test_low_rank_dense_density_and_conditional_mean(storage, monkeypatch):
     )
 
 
-@pytest.mark.float64_only(reason="inference normalization requires float64")
 @pytest.mark.parametrize("narrow_copy", [False, True])
 def test_masked_normalization_is_prepared_from_stored_noise(monkeypatch, narrow_copy):
     """A Gaussian scored at its mean equals the sum of its log normalizers.
@@ -420,7 +410,6 @@ def test_masked_normalization_is_prepared_from_stored_noise(monkeypatch, narrow_
     np.testing.assert_array_max_ulp(like(like.data), expected, maxulp=4)
 
 
-@pytest.mark.float64_only(reason="inference log density")
 def test_low_rank_zero_is_diagonal_gaussian():
     """Fails if rank zero changes the Gaussian density, precision, or residual mean."""
     data, sigma, predicted, mask = (v[:2] for v in _problem())
@@ -435,7 +424,6 @@ def test_low_rank_zero_is_diagonal_gaussian():
     )
 
 
-@pytest.mark.float32_only(reason="float32 Gram factorization and cancellation")
 @pytest.mark.parametrize(
     ("data", "basis"),
     [([2e4, 0], [[1e4], [0]]), ([0, 0], [[1e4, 1e4], [0, 0]])],
@@ -452,9 +440,10 @@ def test_low_rank_float32_large_aligned_residual(data, basis):
     sigma = np.ones(2, dtype=np.float32)
     like = low_rank_gaussian_loglike(data, sigma, basis)
     value = like.detection_score(np.zeros_like(data))
+    assert value.dtype == np.float64
     variance = 1 + np.sum(basis.astype(float) ** 2, axis=1)
     expected = stats.norm.logpdf(data, scale=np.sqrt(variance)).sum()
-    np.testing.assert_allclose(value, expected, rtol=1e-6)
+    np.testing.assert_allclose(value, expected, rtol=1e-12)
 
 
 def test_low_rank_amplitude_statistics():
@@ -534,7 +523,6 @@ class _Mu(eqx.Module):
         return scene.mu
 
 
-@pytest.mark.float64_only(reason="inference log density")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_forward_term_scores_the_builder_on_the_forward():
     """A ForwardTerm is the builder applied to the forward, mask and sigma included.
@@ -558,22 +546,20 @@ def test_forward_term_scores_the_builder_on_the_forward():
     assert float(masked(moved)) == float(masked(scene))
 
 
-@pytest.mark.float32_only(reason="inference log density requires float64")
 @pytest.mark.parametrize("name", [*BUILDERS, "low_rank"])
-def test_log_density_refuses_in_float32(name):
-    """Detection objectives remain finite where inference densities refuse."""
+def test_detection_score_matches_log_density_at_zero_residual(name):
+    """At zero residual both paths must return the same finite normalization."""
     data = np.zeros(2)
     like = (
         low_rank_gaussian_loglike(data, 1.0, np.zeros((2, 1)))
         if name == "low_rank"
         else BUILDERS[name](data, 1.0)
     )
-    assert np.isfinite(like.detection_score(data))
-    with pytest.raises(PrecisionError, match=r"log density.*enable_x64"):
-        like(data)
+    score = like.detection_score(data)
+    assert np.isfinite(score) and score.dtype == np.float64
+    np.testing.assert_array_equal(score, like(data))
 
 
-@pytest.mark.float64_only(reason="precision_pair and jaxpr audit require x64")
 @pytest.mark.parametrize("low_rank", [False, True])
 def test_detection_score_uses_the_precision_of_the_factors(low_rank):
     """A two-pixel Gaussian objective follows its factors inside an x64 process.
@@ -620,7 +606,6 @@ def test_detection_score_uses_the_precision_of_the_factors(low_rank):
     )
 
 
-@pytest.mark.float64_only(reason="Fit requires float64")
 def test_fit_keeps_term_factors_at_their_built_precision():
     """A Fit stores its terms as given, so no cast reaches a likelihood's factors.
 
@@ -642,7 +627,6 @@ def test_fit_keeps_term_factors_at_their_built_precision():
     assert fit.terms[1].likelihood.log_norm.dtype == np.float32
 
 
-@pytest.mark.float64_only(reason="MAP uses float64 coordinates and log densities")
 @vv.case("scene-fits", "code-verification", basis="floating-point")
 def test_map_with_a_float32_forward():
     """An identity forward rounds once at mu, with unit slope back to the coordinate.
@@ -751,8 +735,6 @@ def test_laws_from_data_refuse_what_they_cannot_score():
         MaskedLogLikelihood.from_exposure_data(data, kind="cauchy")
     with pytest.raises(ValueError, match="takes no shape_param"):
         MaskedLogLikelihood.from_exposure_data(data, shape_param=2.0)
-    if not jax.config.jax_enable_x64:  # the low-rank density needs float64
-        return
     flat = LowRankGaussianLogLikelihood.from_exposure_data(
         data, np.zeros((data.valid.size, 0))
     )

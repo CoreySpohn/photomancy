@@ -43,7 +43,6 @@ from photomancy.infer.backends.staged import (
 )
 from photomancy.infer.likelihoods import gaussian_loglike
 
-fit_precision = pytest.mark.float64_only(reason="Fit and MAP stages require float64")
 RADIUS = 1 / 64
 # Values of the fixture on the base without the stage reaction (identical bits).
 GOLDEN_PARAMS = np.array([0.12447051536351815, 0.2059500201861079, 0.285361874952009])
@@ -213,7 +212,6 @@ def rebuilt_run():
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
-@fit_precision
 def test_rejects_total_displacement_and_reaches_mode(rebuilt_run):
     """A capped gradient proposes 0.6 R twice. Its second step must halve."""
     trace = rebuilt_run.stages[0]
@@ -231,7 +229,6 @@ def test_rejects_total_displacement_and_reaches_mode(rebuilt_run):
     )
 
 
-@fit_precision
 def test_rebuild_centers_and_stamps():
     """Replacing the tangent preserves the exact density at the rebuild point."""
     fit = _fit()
@@ -252,7 +249,6 @@ def test_rebuild_centers_and_stamps():
 
 
 @pytest.mark.parametrize("required", [False, True])
-@fit_precision
 def test_boundary_without_rebuild(required):
     """An exhausted range is visible in both the optional and required traces."""
     fit = _fit(hook=False)
@@ -270,7 +266,6 @@ def test_boundary_without_rebuild(required):
 
 @pytest.mark.parametrize("solver", [None, "newton"])
 @pytest.mark.parametrize("unverified", ["reject", "allow"])
-@fit_precision
 def test_a_nonfinite_word_fails_without_a_rebuild(unverified, solver):
     """A NaN field beyond the radius is broken, not out of range.
 
@@ -308,7 +303,6 @@ class _SplitWord(_Tangent):
     ],
     ids=["nonfinite", "no-bound", "allow-calibration"],
 )
-@fit_precision
 def test_a_broken_held_point_is_not_rebuilt(unverified, left, target):
     """A stage held at a broken point fails, even when its trials were refused cleanly.
 
@@ -340,7 +334,6 @@ def test_a_broken_held_point_is_not_rebuilt(unverified, left, target):
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
-@fit_precision
 def test_exact_reduction_and_gap():
     """An exponential overshoots its data on the full tangent step."""
     fit = _fit(1.5, hook=False)
@@ -376,7 +369,6 @@ def test_exact_reduction_and_gap():
 
 
 @pytest.mark.parametrize("solver", ["lbfgs", "newton"])
-@fit_precision
 def test_joint_solver_rebuilds(solver):
     """A range-limited line search resumes on the rebuilt likelihood."""
     fit = _fit()
@@ -389,7 +381,6 @@ def test_joint_solver_rebuilds(solver):
     )
 
 
-@fit_precision
 def test_map_checks_displacement_after_the_coordinate_map():
     """A real-coordinate trial of 1.2 R moves only 0.6 R on the bounded leaf."""
     fit = _fit(hook=False).with_priors({"x": Uniform(-1.0, 1.0)})
@@ -418,7 +409,6 @@ def test_map_checks_displacement_after_the_coordinate_map():
         run(fit, backend(_stage()), jax.random.key(0))
 
 
-@fit_precision
 def test_unbounded_record_at_the_start_is_a_boundary_exit():
     """An unbounded tangent rejects even zero displacement without a rebuild."""
     fit = _fit(hook=False)
@@ -431,7 +421,6 @@ def test_unbounded_record_at_the_start_is_a_boundary_exit():
     np.testing.assert_array_equal(result.params["x"], fit.model.x)
 
 
-@fit_precision
 def test_capped_rebuild_persists_to_next_stage():
     """The next stage starts with the last rebuilt tangent in stored coordinates."""
     fit = _fit()
@@ -497,7 +486,6 @@ def _square_run(unverified, *, hook, term_type=_Tangent):
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 @pytest.mark.parametrize("unverified", ["allow", "reject"])
-@fit_precision
 def test_a_stationary_tangent_is_not_converged(unverified):
     """The tangent at 0 is stationary at x = 1, where the exact gradient is -4.
 
@@ -516,7 +504,6 @@ def test_a_stationary_tangent_is_not_converged(unverified):
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 @pytest.mark.parametrize("unverified", ["allow", "reject"])
-@fit_precision
 def test_rebuilding_at_a_stationary_tangent_reaches_the_exact_root(unverified):
     """Rebuilds at each stationary tangent end at the root of 2 x**3 - 5 x - 1.
 
@@ -539,7 +526,6 @@ class _KinkedAtOne(_Tangent):
         return super().exact_call(model) + 0 * jnp.sqrt(jnp.abs(model.x[0] - 1))
 
 
-@fit_precision
 def test_a_non_finite_exact_gradient_fails_the_stage():
     """A finite exact value with a NaN gradient at the check is a failure.
 
@@ -553,7 +539,6 @@ def test_a_non_finite_exact_gradient_fails_the_stage():
     assert np.isfinite(trace.exact_gap) and np.isnan(trace.exact_grad_norm)
 
 
-@fit_precision
 def test_a_rebuilt_run_objective_outlives_a_later_stage_view():
     """A stage without a view after a one-stage view fits the rebuilt run objective.
 
@@ -585,7 +570,6 @@ class _ZeroCounts(_Tangent):
         return -jnp.exp(prediction[0])
 
 
-@fit_precision
 def test_an_overflowing_tangent_at_the_boundary_still_rebuilds():
     """Zero counts at log rate tanh(x): the tangent at 0 overflows at x = 1000.
 
@@ -649,7 +633,6 @@ def _worded_fit(always, *, hook=True):
 @pytest.mark.parametrize(
     "word", [fit_module.NO_LINEAR_BOUND, OUT_OF_CALIBRATION_DOMAIN]
 )
-@fit_precision
 def test_no_linear_bound_fails_without_rebuild(word):
     """No step and no rebuild cures a linear model without a remainder bound.
 
@@ -665,7 +648,6 @@ def test_no_linear_bound_fails_without_rebuild(word):
 
 
 @pytest.mark.parametrize("solver", [None, "newton"])
-@fit_precision
 def test_allow_waives_only_linear_bits(solver):
     """An exact-checking stage waives the two linear bits and nothing else.
 
@@ -688,7 +670,6 @@ def test_allow_waives_only_linear_bits(solver):
     assert np.all(trace.metrics["rejected_trials"] > 0)
 
 
-@fit_precision
 def test_an_exact_term_ignores_the_range_policy():
     """A term without a trial word takes ``unverified`` and ignores it.
 
@@ -727,7 +708,6 @@ def _newton_fixture():
     return np.asarray(result.params["x"]), np.asarray(result.stages[0].loss)
 
 
-@fit_precision
 def test_exact_newton_regression():
     """Compare the Fisher stage at every loss evaluation with the base export."""
     params, loss = _newton_fixture()
@@ -735,7 +715,6 @@ def test_exact_newton_regression():
     np.testing.assert_array_max_ulp(loss, GOLDEN_LOSS, maxulp=1)
 
 
-@fit_precision
 def test_exact_term_defaults():
     """An existing forward term has no boundary, host rebuild, or exact override."""
     fit = _exact_fit()
@@ -748,7 +727,6 @@ def test_exact_term_defaults():
     assert "while[" not in str(jax.make_jaxpr(_RealLogProb(fit).__call__)(point))
 
 
-@fit_precision
 def test_posterior_target_follows_the_rebuilt_expansion():
     """A mode beyond the original range reports its exact density, not -inf."""
     fit = _fit()
@@ -768,7 +746,6 @@ def test_posterior_target_follows_the_rebuilt_expansion():
     )
 
 
-@fit_precision
 def test_replacing_a_rebuilt_tangent_by_its_exact_forward_keeps_the_weights():
     """The old term of a replacement is scored exactly where its range has ended."""
     fit = _fit()
@@ -787,7 +764,6 @@ def test_replacing_a_rebuilt_tangent_by_its_exact_forward_keeps_the_weights():
     np.testing.assert_allclose(again.log_target, posterior.log_target, rtol=1e-12)
 
 
-@fit_precision
 def test_replacing_a_rebuilt_tangent_by_itself_keeps_the_weights():
     """Fails if an identity swap on an exact target scores the new term linearly.
 
@@ -821,7 +797,6 @@ class _Opaque(_Tangent):
 
 @pytest.mark.parametrize("unverified", ["allow", "reject"])
 @pytest.mark.parametrize("term_type", [_BoundedOnly, _Opaque])
-@fit_precision
 def test_a_linearized_stage_needs_a_differentiable_exact_evaluator(
     term_type, unverified
 ):
@@ -854,7 +829,6 @@ class _FlaggedTangent(_Tangent):
         return self(model, unverified="allow")
 
 
-@fit_precision
 def test_the_exact_check_keeps_python_model_leaves_static():
     """A Python flag of the model is a static branch in the entry check too.
 
@@ -898,7 +872,6 @@ def map_term_replacement():
     return tangent_fit, exact_fit, backend
 
 
-@fit_precision
 def test_update_with_map_replaces_a_tangent_by_its_exact_forward(map_term_replacement):
     """Fails if removing the last tangent makes MAP reject the term replacement."""
     tangent_fit, exact_fit, backend = map_term_replacement
@@ -921,7 +894,6 @@ def test_update_with_map_replaces_a_tangent_by_its_exact_forward(map_term_replac
     )
 
 
-@fit_precision
 def test_update_with_map_replaces_an_exact_forward_by_a_tangent(map_term_replacement):
     """Fails if adding a tangent breaks MAP update or keeps its linear score."""
     tangent_fit, exact_fit, backend = map_term_replacement
@@ -944,7 +916,6 @@ def test_update_with_map_replaces_an_exact_forward_by_a_tangent(map_term_replace
     )
 
 
-@fit_precision
 def test_append_to_an_exact_target_refuses_a_trial_term_without_exact_call():
     """Fails if an exact-target append accepts a tangent with no exact score."""
     fit = _fit()
@@ -959,7 +930,6 @@ def test_append_to_an_exact_target_refuses_a_trial_term_without_exact_call():
         posterior.append_term(term, min_n_eff=1, max_khat=np.inf)
 
 
-@fit_precision
 def test_an_exact_checked_result_keeps_its_exact_target():
     """A point accepted beyond the tangent range is scored by the exact forward."""
     fit = _fit(1.5, hook=False)
@@ -972,7 +942,6 @@ def test_an_exact_checked_result_keeps_its_exact_target():
     )
 
 
-@fit_precision
 def test_a_stage_view_neither_sets_the_target_nor_outlives_its_stage():
     """The run fit gives the target and the objective of a stage with no view."""
     fit = _exact_fit()
@@ -990,7 +959,6 @@ def test_a_stage_view_neither_sets_the_target_nor_outlives_its_stage():
     )
 
 
-@fit_precision
 def test_a_prepared_expansion_is_stamp_checked_at_stage_entry():
     """A host-prepared fit with a stale product is refused before it is used."""
     fit = _fit(0.51)
@@ -1006,7 +974,6 @@ def test_a_prepared_expansion_is_stamp_checked_at_stage_entry():
         map_fit(fit, start, {"x": "x"}, {"x": optax.sgd(0.1)}, (stage,))
 
 
-@fit_precision
 def test_a_late_checkpoint_neither_hides_a_nan_nor_spends_the_budget():
     """The boundary is acted on at the step that finds it, and a NaN stays a failure."""
 
@@ -1037,7 +1004,6 @@ def test_a_late_checkpoint_neither_hides_a_nan_nor_spends_the_budget():
     np.testing.assert_allclose(positions[1], positions[0], rtol=1e-12)
 
 
-@fit_precision
 def test_a_rebuild_from_an_out_of_range_start_is_not_a_failure():
     """Range sentinels before a rebuild do not fail the stage that recovers."""
     fit = _fit()
@@ -1064,7 +1030,6 @@ class _QuadraticTerm(AbstractTerm):
         raise NotImplementedError
 
 
-@fit_precision
 def test_append_to_a_map_posterior_scores_the_new_term_exactly():
     """Fails if appending the first trial-status term drops its exact offset."""
 
@@ -1085,7 +1050,6 @@ def test_append_to_a_map_posterior_scores_the_new_term_exactly():
     )
 
 
-@fit_precision
 def test_a_zero_score_optimum_converges_like_any_other():
     """The exact-checked ratio gate admits a zero update at a zero objective."""
     exits = []
@@ -1099,7 +1063,6 @@ def test_a_zero_score_optimum_converges_like_any_other():
     assert exits == ["converged", "converged"]
 
 
-@fit_precision
 def test_a_step_with_a_negative_predicted_reduction_is_halved():
     """A proposal the linear model says gets worse does not pass the roundoff floor."""
     fit = _fit(-1.5, hook=False)
@@ -1110,7 +1073,6 @@ def test_a_step_with_a_negative_predicted_reduction_is_halved():
     assert result.stages[0].metrics["rejected_trials"][0] == 1
 
 
-@fit_precision
 def test_status_words_of_several_terms_combine_by_bitwise_or():
     """A domain error and a range error at one point both stay in the word."""
 
@@ -1134,7 +1096,6 @@ def test_status_words_of_several_terms_combine_by_bitwise_or():
     )
 
 
-@fit_precision
 def test_a_weak_exact_ratio_is_halved_and_every_candidate_is_scored_exactly():
     """A candidate at a ratio of 0.06 is halved; each trial costs one exact call."""
     target = np.expm1(1.5)
@@ -1158,7 +1119,6 @@ def test_a_weak_exact_ratio_is_halved_and_every_candidate_is_scored_exactly():
     np.testing.assert_array_equal(trace.metrics["exact_evaluations"], 2 + rejected)
 
 
-@fit_precision
 def test_an_accepted_zoom_step_survives_the_stopping_rule():
     """The rollback never judges a step the stage scaled after the search."""
 

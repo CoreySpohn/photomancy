@@ -28,8 +28,6 @@ from photomancy.infer import MAP, AbstractTerm, Fit, MAPStage, run
 from photomancy.infer.backends.newton import SolverCapability, newton_cg
 from photomancy.infer.backends.staged import EarlyStopping
 
-pytestmark = pytest.mark.float64_only(reason="fit coordinates require double precision")
-
 
 class _NoInformationDetector(PoissonDetector):
     has_information: ClassVar[bool] = False

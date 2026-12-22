@@ -68,7 +68,6 @@ def _fit(matrix, likelihood, prior_sigma=3.0):
     return Fit(_Model(jnp.zeros(n_param)), {"mu": prior}, (term,))
 
 
-@pytest.mark.float64_only(reason="curvature requires float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 @pytest.mark.parametrize("shape", [(40, 5), (3, 5)], ids=["forward", "reverse"])
 @pytest.mark.parametrize("batch_size", [None, 1, 2])
@@ -151,7 +150,6 @@ def test_information_streams_scan_columns(kind, batch_size):
     assert growth < (128 - 8) * grid.nbytes
 
 
-@pytest.mark.float64_only(reason="curvature requires float64")
 @pytest.mark.parametrize("kind", ["fisher", "observed"])
 def test_information_reuses_the_primal_across_a_remainder_batch(kind):
     """Fails if the last column repeats the forward pass or uses a stale derivative."""
@@ -183,7 +181,6 @@ def test_information_reuses_the_primal_across_a_remainder_batch(kind):
         np.testing.assert_allclose(got, want, rtol=1e-12, atol=1e-13)
 
 
-@pytest.mark.float64_only(reason="curvature requires float64")
 @vv.case("scene-fits", "code-verification", basis="floating-point")
 def test_observed_equals_jax_hessian_of_the_negative_log_density():
     """The column-by-column observed matrix is ``jax.hessian`` of the density.
@@ -227,7 +224,6 @@ def _score_variance_constant(kind, shape_param):
     return half(lambda z: float(psi(z)) ** 2 * density(z)) / half(density)
 
 
-@pytest.mark.float64_only(reason="curvature requires float64")
 @vv.case("scene-fits", "code-verification", basis="floating-point")
 @pytest.mark.parametrize(
     ("builder", "kind", "shape_param"),
@@ -257,7 +253,6 @@ def test_robust_fisher_is_a_constant_times_the_gaussian_one(builder, kind, shape
     np.testing.assert_allclose(got, want, rtol=1e-9)
 
 
-@pytest.mark.float64_only(reason="curvature requires float64")
 def test_a_fit_with_a_term_that_has_no_root_refuses_fisher_and_names_it():
     """One term without a root makes ``kind="fisher"`` unavailable for the whole fit."""
     matrix, sigma, data, _ = _problem(10, 3)
@@ -273,7 +268,6 @@ def test_a_fit_with_a_term_that_has_no_root_refuses_fisher_and_names_it():
     assert fit.information(x, kind="observed").shape == (3, 3)
 
 
-@pytest.mark.float64_only(reason="curvature requires float64")
 def test_a_callable_likelihood_has_no_root():
     """A ForwardTerm whose likelihood is not a masked kernel has no Fisher root."""
 
@@ -286,7 +280,6 @@ def test_a_callable_likelihood_has_no_root():
         fit.information({"mu": jnp.ones(3)}, kind="fisher")
 
 
-@pytest.mark.float64_only(reason="curvature requires float64")
 def test_an_unknown_kind_is_refused():
     """``kind`` is one of the two names."""
     fit = _fit(np.eye(3), gaussian_loglike(np.zeros(3), 1.0))
@@ -294,7 +287,6 @@ def test_an_unknown_kind_is_refused():
         fit.information({"mu": jnp.ones(3)}, kind="expected")
 
 
-@pytest.mark.float64_only(reason="float64 curvature from narrower coordinates")
 def test_information_widens_narrow_coordinates():
     """Float32 coordinates on a float64 fit give float64 curvature."""
     fit = _fit(np.eye(3), gaussian_loglike(np.zeros(3), 1.0))
@@ -302,16 +294,6 @@ def test_information_widens_narrow_coordinates():
     assert fit.information(point, kind="observed").dtype == jnp.float64
 
 
-@pytest.mark.float32_only(reason="curvature requires float64")
-def test_information_refuses_when_float64_is_unavailable():
-    """A valid fit brought into the float32 lane refuses curvature at entry."""
-    with jax.enable_x64():
-        fit = _fit(np.eye(3), gaussian_loglike(np.zeros(3), 1.0))
-    with pytest.raises(PrecisionError, match=r"Fit\.information.*enable_x64"):
-        fit.information({"mu": jnp.ones(3)}, kind="observed")
-
-
-@pytest.mark.float64_only(reason="curvature requires float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_information_refuses_what_does_not_fit_max_bytes():
     """The closed-form estimate is checked before anything is built.
@@ -360,7 +342,6 @@ class _TwoForward(eqx.Module):
         return jnp.stack([model.flux * self.s1, model.faint * self.s2])
 
 
-@pytest.mark.float64_only(reason="curvature requires float64")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_information_scale_is_the_root_norm_in_unconstrained_coordinates():
     """The scale of a coordinate is ``1 / sqrt(root norm + |prior curvature|)``.
@@ -413,7 +394,6 @@ def test_information_scale_is_the_root_norm_in_unconstrained_coordinates():
     assert information_scale(rootless, u, include_prior=True) is None
 
 
-@pytest.mark.float64_only(reason="float64 coordinates with a float32 forward owner")
 @pytest.mark.parametrize(
     ("owner", "path"),
     [
@@ -442,7 +422,6 @@ def test_curvature_names_the_narrow_owner(operation, evaluate, owner, path):
         evaluate(fit, {"mu": jnp.ones(3)})
 
 
-@pytest.mark.float64_only(reason="float64 curvature checks held forward objects")
 @pytest.mark.parametrize(
     "wrapper", ["partial", "eqx_partial", "unbound", "closure", "opaque_method"]
 )
@@ -478,7 +457,6 @@ def test_curvature_block_checks_wrapped_density(wrapper):
         curvature_block(density, {"mu": jnp.ones(2)}, lambda p: p["mu"], owner=owner)
 
 
-@pytest.mark.float64_only(reason="float64 curvature checks bound forward arguments")
 @pytest.mark.parametrize("wrap", [partial, eqx.Partial])
 @pytest.mark.parametrize("argument", ["module", "explicit_array", "unused_metadata"])
 def test_curvature_block_checks_partial_arguments(wrap, argument):
@@ -514,7 +492,6 @@ def test_curvature_block_checks_partial_arguments(wrap, argument):
         curvature_block(density, params, lambda model: model.mu, owner=owner)
 
 
-@pytest.mark.float64_only(reason="float64 information with narrow observations")
 @pytest.mark.parametrize("forward_dtype", [jnp.float32, jnp.float64])
 def test_nested_term_declares_owners_through_module(forward_dtype):
     """Only the forward response of a nested term controls curvature precision."""
@@ -543,7 +520,6 @@ def test_nested_term_declares_owners_through_module(forward_dtype):
         )
 
 
-@pytest.mark.float64_only(reason="float64 curvature checks declared forward arrays")
 def test_term_can_declare_raw_array_as_forward_owner():
     """An array outside a module may set the working precision of a custom forward."""
 
@@ -561,7 +537,6 @@ def test_term_can_declare_raw_array_as_forward_owner():
         fit.information({"mu": jnp.ones(1)}, kind="observed")
 
 
-@pytest.mark.float64_only(reason="MAP Fisher scaling requires float64")
 @pytest.mark.parametrize("phase", ["shape", "derivative"])
 def test_map_propagates_fisher_root_precision_error(phase):
     """A refusal in the wide Fisher root or its derivative must reach the caller."""

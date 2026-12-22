@@ -106,7 +106,6 @@ def _run(fit, **stage):
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
-@pytest.mark.float64_only(reason="Fit and MAP stages require float64")
 def test_a_physicaloptix_linearization_rebuilds_and_converges_on_the_exact_gradient(
     fit,
 ):

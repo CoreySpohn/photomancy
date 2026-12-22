@@ -21,10 +21,6 @@ from test_fit import _block, _FloatWritingBlock, _scene, _Written
 from photomancy.infer import AbstractTerm, Fit, Posterior
 from photomancy.infer.evidence import importance_evidence
 
-pytestmark = pytest.mark.float64_only(
-    reason="float64 posterior coordinates and log weights"
-)
-
 KEY = "dynamics.orbits"
 N = 512
 GATE = dict(min_n_eff=0.0, max_khat=jnp.inf)

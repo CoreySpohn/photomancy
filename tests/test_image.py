@@ -134,21 +134,6 @@ def poisson_image():
     return model, exposure, _mean(model, exposure)
 
 
-@pytest.mark.float32_only(reason="image log densities require float64")
-def test_image_log_density_refuses_float32():
-    """Both the direct term and the reusable scorer refuse float32 reductions."""
-    model, exposure = _setup()
-    shape = (1, *_det(model).shape)
-    term = ImageTerm(
-        jnp.zeros(shape), jnp.ones(shape, bool), exposure=exposure, **_PATHS
-    )
-    with pytest.raises(PrecisionError, match=r"image log likelihood.*Enable x64"):
-        term(model)
-    rates, score = term.split(model)
-    with pytest.raises(PrecisionError, match=r"image log likelihood.*Enable x64"):
-        score(rates)
-
-
 def test_fisher_root_names_its_curvatures(poisson_image):
     """An unknown curvature raises ``ValueError`` and a known unsupported one does not.
 
@@ -168,7 +153,6 @@ def test_fisher_root_names_its_curvatures(poisson_image):
         term.fisher_root(model, curvature="irls")
 
 
-@pytest.mark.float64_only(reason="float64 image log-density reduction")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_poisson_value_is_the_summed_pmf_of_the_expected_counts(
     poisson_image, monkeypatch
@@ -209,7 +193,6 @@ def test_poisson_value_is_the_summed_pmf_of_the_expected_counts(
     assert all(np.all(np.isfinite(x)) for x in jax.tree.leaves(grad))
 
 
-@pytest.mark.float64_only(reason="float64 image log-density reduction")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_gaussian_value_is_the_summed_density_of_the_detector_moments():
     """A read-noise detector scores the Gaussian of its own mean and variance.
@@ -234,7 +217,6 @@ def test_gaussian_value_is_the_summed_density_of_the_detector_moments():
     np.testing.assert_allclose(term(model), want, rtol=1e-12)
 
 
-@pytest.mark.float64_only(reason="Fit residuals and image log densities require x64")
 def test_subpixel_count_difference_survives_a_float32_detector(monkeypatch):
     """One pixel differs by one electron, a quarter of a float32 spacing.
 
@@ -269,11 +251,8 @@ def test_subpixel_count_difference_survives_a_float32_detector(monkeypatch):
     (residual,) = fit.residuals(point)
     assert residual.dtype == jnp.float64
     np.testing.assert_array_max_ulp(residual[pixel], 4 / np.sqrt(3), 4)
-    with jax.enable_x64(False), pytest.raises(PrecisionError, match=r"Fit.residuals"):
-        fit.residuals(point)
 
 
-@pytest.mark.float64_only(reason="float64 image log-density reduction")
 @vv.case("scene-fits", "code-verification", basis="floating-point")
 @pytest.mark.parametrize("kind", ["constant", "read", "poisson"])
 def test_excluded_nonfinite_rates_do_not_enter_the_score_gradient(kind):
@@ -322,7 +301,6 @@ def test_excluded_nonfinite_rates_do_not_enter_the_score_gradient(kind):
         score_frame(Rates(BANDS, "electron", planet=rates.planet, variance=rates))
 
 
-@pytest.mark.float64_only(reason="float64 image log-density reduction")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_exclusion_removes_the_invalid_pixel_from_the_detector_floor():
     """Only valid components set the roundoff floor for a negative total.
@@ -364,7 +342,6 @@ def _contrast(model):
 
 @vv.case("scene-fits", "code-verification", basis="floating-point")
 @pytest.mark.parametrize("kind", ["poisson", "read"])
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_residual_is_the_offset_in_detector_standard_deviations(kind):
     """The residual returns the injected offsets in units of the detector's sigma.
 
@@ -546,18 +523,16 @@ def test_residual_domain_agrees_with_detector_density(kind, monkeypatch, precisi
         }[kind]
         for evaluate in (residual_valid, eqx.filter_jit(residual_valid)):
             np.testing.assert_array_equal(evaluate(rates).ravel(), expected)
-        if kind == "custom" or precision == np.float64:
-            _, score = term.split(rates)
-            log_mass = score.map_observations(
-                lambda obs, r=rates: detector.pixel_log_prob(obs, r), BANDS
-            )
-            variance = detector.mean_and_variance(rates.floor()[0], plan)[1]
-            np.testing.assert_array_equal(
-                (jnp.isfinite(log_mass) & (variance > 0)).ravel(), expected
-            )
+        _, score = term.split(rates)
+        log_mass = score.map_observations(
+            lambda obs, r=rates: detector.pixel_log_prob(obs, r), BANDS
+        )
+        variance = detector.mean_and_variance(rates.floor()[0], plan)[1]
+        np.testing.assert_array_equal(
+            (jnp.isfinite(log_mass) & (variance > 0)).ravel(), expected
+        )
 
 
-@pytest.mark.float64_only(reason="float64 image log-density reduction")
 def test_the_value_peaks_at_the_true_model(poisson_image):
     """Noise-free counts are likelier at the truth than at 5 percent off."""
     model, exposure, mean = poisson_image
@@ -591,7 +566,6 @@ def test_draw_gives_counts_consistent_with_the_expectation_and_keeps_masked_pixe
     assert abs(z.std() - 1.0) < 0.2 and abs(z.mean()) < 0.25
 
 
-@pytest.mark.float64_only(reason="float64 image log-density reduction")
 @pytest.mark.slow(
     reason="compiles scoring and Poisson draws on a batch of images, 9 s projected "
     "on CI"
@@ -612,7 +586,6 @@ def test_batched_frames_are_scored_jointly(poisson_image):
     assert not np.array_equal(drawn[0], drawn[1])
 
 
-@pytest.mark.float64_only(reason="float64 image log-density reduction")
 def test_exposure_comes_from_the_model_by_path_or_the_term_not_both(poisson_image):
     """A path exposure equals a held one; giving both or neither fails."""
     model, exposure, mean = poisson_image
@@ -644,7 +617,6 @@ def test_exposure_comes_from_the_model_by_path_or_the_term_not_both(poisson_imag
         )
 
 
-@pytest.mark.float64_only(reason="float64 image log-density reduction")
 def test_the_term_runs_on_a_scene_rooted_model_with_a_held_instrument(poisson_image):
     """The model may be the scene itself, with the instrument held by the term.
 
@@ -685,7 +657,6 @@ def test_the_term_declares_no_reads():
     assert _scored(model, exposure, observed).reads == ()
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_an_observed_image_is_checked_against_the_held_detector_and_roll():
     """An ``Image`` from ``observe`` scores as its data; foreign data are refused.
 
@@ -764,7 +735,6 @@ def test_an_observed_image_is_checked_against_the_held_detector_and_roll():
 _CONTRAST = "scenes[0].planets[0].physical_model.contrast_grid"
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_an_image_fit_frees_a_scene_leaf_and_gradients_flow(poisson_image):
     """``Fit`` accepts the term over a scene leaf: finite density and gradient."""
     model, exposure, mean = poisson_image
@@ -778,7 +748,6 @@ def test_an_image_fit_frees_a_scene_leaf_and_gradients_flow(poisson_image):
     assert fit.log_likelihood(x) > fit.log_likelihood(worse)
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_a_scene_rooted_fit_frees_a_leaf_of_the_scene(poisson_image):
     """A held-instrument term on ``Fit(scene, ...)`` scores like the record model."""
     model, exposure, mean = poisson_image
@@ -795,7 +764,6 @@ def test_a_scene_rooted_fit_frees_a_leaf_of_the_scene(poisson_image):
     np.testing.assert_allclose(on_scene, on_record, rtol=1e-12)
 
 
-@pytest.mark.float64_only(reason="float64 image log-density reduction")
 def test_a_count_where_the_mean_is_zero_is_minus_infinity_not_nan():
     """An impossible Poisson count on a covered pixel gives ``-inf``.
 
@@ -825,7 +793,6 @@ def _wide(kind="poisson", n=48):
     return _built(make_observatory(wide))
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 @pytest.mark.medium(reason="renders on two detector sizes, 8 s cold")
 def test_a_mask_on_unsupported_pixels_is_refused_at_fit_setup():
@@ -1009,7 +976,6 @@ def test_source_domain_uses_fractional_center_with_integer_nodes(nodes):
             assert not bool(evaluate(outside, exposure, sampling))
 
 
-@pytest.mark.float64_only(reason="float64 image log-density reduction")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_score_keeps_the_reference_footprint_as_wavelength_nodes_move():
     """Wavelength changes must keep the 400 reference pixels in the density.
@@ -1139,7 +1105,6 @@ def test_multiband_check_counts_lit_planets_outside_the_second_component():
             term.check(make_scene(separation_arcsec=separation))
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_a_free_leaf_that_moves_the_field_of_view_is_checked_at_both_ends():
     """Fails if a fit frees the band nodes and scores pixels uncovered at an end.
 
@@ -1256,7 +1221,6 @@ def _support_counts(model, exposure):
     return int((~static).sum()), int((static & ~strict).sum())
 
 
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 @pytest.mark.slow(
     reason="compiles three speckle and static image renders and a Newton estimate, "
@@ -1382,7 +1346,6 @@ def test_static_light_beyond_the_speckle_field_is_scored_only_under_the_option()
             loose.check(wide)
 
 
-@pytest.mark.float64_only(reason="MAP uses float64 coordinates with a narrow detector")
 @pytest.mark.slow(
     reason="compiles MAP through wide and narrow image detectors, 21 s projected on CI"
 )
@@ -1475,19 +1438,15 @@ def _displaced(model):
 
 
 def _values(term, model):
-    """The residual everywhere, and the score where float64 is available."""
-    out = [np.asarray(term.residual(model))]
-    if jax.config.jax_enable_x64:
-        out.append(np.asarray(term(model)))
-    return out
+    """The residual and the log likelihood."""
+    return np.asarray(term.residual(model)), np.asarray(term(model))
 
 
 def _finite_where_scored(term, values):
     """The residual is finite on the scored pixels and the score is finite."""
-    residual, *score = values
+    residual, score = values
     return bool(
-        np.isfinite(residual[np.asarray(term.mask)]).all()
-        and all(np.isfinite(x) for x in score)
+        np.isfinite(residual[np.asarray(term.mask)]).all() and np.isfinite(score)
     )
 
 
@@ -1511,10 +1470,6 @@ def test_a_term_built_from_exposure_data_is_the_released_term(measured):
         sampling=model.samplings[0],
         scene_path="scenes[0]",
     )
-    if not jax.config.jax_enable_x64:
-        with pytest.raises(PrecisionError, match="Observation binding"):
-            ImageTerm(data, **spec)
-        return
     supported = np.asarray(ImageTerm(data, **spec).supported_mask(model))
     assert not supported.all()
     np.testing.assert_array_equal(data.valid, supported)
@@ -1534,8 +1489,7 @@ def test_a_term_built_from_exposure_data_is_the_released_term(measured):
         assert new.built_at and new.layout is not None
         for at in (model, _displaced(model)):
             assert eqx.tree_equal(new.split(at)[0], old.split(at)[0])
-            if jax.config.jax_enable_x64:
-                np.testing.assert_array_equal(new.fisher_root(at), old.fisher_root(at))
+            np.testing.assert_array_equal(new.fisher_root(at), old.fisher_root(at))
             got, want = _values(new, at), _values(old, at)
             assert all(_nan_equal(a, b) for a, b in zip(got, want, strict=True))
             assert _finite_where_scored(new, got)
@@ -1649,7 +1603,7 @@ def test_the_electrons_rate_of_a_dark_only_scene_is_the_dark_rate():
     prediction is 0.01 at every pixel, over a plan of four frames of 2500 s: 100
     electrons and 0.01 electron per second. Dividing by the 2500 s frame gives 0.04;
     dropping the dark term gives zero.
-    Tolerance basis: ``rtol=1e-5``, float32 accumulation over the quadrature.
+    Tolerance basis: ``rtol=1e-12``, float64 accumulation over the quadrature.
     """
     grid = GaussianCoronagraph().grid
     pitch = float(grid.frame.lod_to_arcsec(550.0)) * 0.3
@@ -1676,11 +1630,10 @@ def test_the_electrons_rate_of_a_dark_only_scene_is_the_dark_rate():
         )
         support = forward.supported_mask(model)
         assert support.any()
-        np.testing.assert_allclose(forward(model)[support], want, rtol=1e-5)
+        np.testing.assert_allclose(forward(model)[support], want, rtol=1e-12)
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
-@pytest.mark.float64_only(reason="image log densities require float64")
 def test_the_exposure_path_takes_precedence_over_the_data(measured):
     """Fails if the data's exposure wins over the model's, or both exposures are held.
 
@@ -1721,7 +1674,6 @@ def test_the_exposure_path_takes_precedence_over_the_data(measured):
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
-@pytest.mark.float64_only(reason="binding observed data requires float64")
 def test_the_data_mask_is_scored_and_combined_with_an_explicit_mask(measured):
     """Fails if ``valid`` is ignored, alone or beside ``mask``, or draws are mixed.
 
@@ -1778,7 +1730,6 @@ def test_the_data_mask_is_scored_and_combined_with_an_explicit_mask(measured):
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
-@pytest.mark.float64_only(reason="binding observed data requires float64")
 def test_data_the_detector_law_cannot_score_is_refused(measured):
     """Fails if a variance is ignored, an event axis accepted or a grid unchecked.
 
@@ -1884,7 +1835,6 @@ def _calibrated_term(model, exposure):
 
 
 @vv.case("scene-fits", "code-verification", basis="floating-point")
-@pytest.mark.float64_only(reason="ForwardTerm log densities require float64")
 def test_a_calibrated_rate_image_scores_as_the_gaussian_density(poisson_image):
     """Fails if the forward and the law disagree on quantity, mask or scale.
 
@@ -1929,7 +1879,6 @@ def test_a_calibrated_rate_image_scores_as_the_gaussian_density(poisson_image):
 
 
 @vv.case("scene-fits", "code-verification", basis="floating-point")
-@pytest.mark.float64_only(reason="float64 central differences")
 def test_the_calibrated_term_has_the_flux_gradient(poisson_image):
     """Fails if the forward or law breaks differentiation with respect to flux.
 
@@ -1954,7 +1903,6 @@ def test_the_calibrated_term_has_the_flux_gradient(poisson_image):
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
-@pytest.mark.float64_only(reason="float64 Fit coordinates")
 def test_a_forward_term_reports_the_forwards_footprint_and_check(poisson_image):
     """Fails if ``ForwardTerm`` drops the forward's footprint, check or assumptions.
 
@@ -2055,9 +2003,6 @@ def test_a_term_holding_an_unverifiable_event_warns_and_is_silent_when_staged():
         "on_support",
         pytest.param(
             "term_from_data",
-            marks=pytest.mark.float64_only(
-                reason="binding observed data requires float64"
-            ),
         ),
         "forward",
         "from_exposure_data",
@@ -2117,8 +2062,7 @@ def test_disk_node_flux_density_matches_an_equal_flux_point_source(step_arcsec):
     emission line (4 nm sigma) that lies between nodes, so the node-effective value
     differs from the point sample.
     The cell centres lie 0.05 arcsec or more inside the patch edge, so the cell count
-    carries no rounding. The tolerance is 1e-5 relative in float32 (a few ulps of
-    the summed cells) and 1e-12 in float64.
+    carries no rounding. The tolerance is 1e-12 relative for summing the cells.
     """
     from skyscapes.disk import AbstractDisk
     from skyscapes.scene import Scene
@@ -2163,7 +2107,7 @@ def test_disk_node_flux_density_matches_an_equal_flux_point_source(step_arcsec):
         * scene.sources(rule, sampling.resolution, 0.0).star[..., 0]
     )
     assert nodes.shape == rule.nodes_nm.shape + grid.shape
-    rtol = 1e-12 if jax.config.jax_enable_x64 else 1e-5
+    rtol = 1e-12
     np.testing.assert_allclose(nodes.sum((-2, -1)), point, rtol=rtol)
 
 
@@ -2172,7 +2116,7 @@ def test_the_disk_node_flux_fails_when_the_node_star_is_dropped(monkeypatch):
 
     Truth: with ``star=`` removed from the disk read, the radiance follows the star
     sampled at the node wavelength; the 530 nm line between nodes makes that differ
-    from the node-effective star by far more than the 1e-5 relative bound of the
+    from the node-effective star by far more than the 1e-12 relative bound of the
     oracle test, so the oracle fails.
     """
     from skyscapes.scene import Scene

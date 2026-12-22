@@ -51,8 +51,8 @@ jobs:
     name: Quick tier (py${{ matrix.python-version }}, ${{ matrix.precision }})
     if: github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.tier != 'slow')
     runs-on: ubuntu-latest
-    # Runaway guard only: three times the cold median job time per lane (float64 590 s, float32 190 s).
-    timeout-minutes: ${{ matrix.precision == 'float64' && 30 || 10 }}
+    # Runaway guard only: three times the cold median job time (590 s).
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -124,7 +124,6 @@ jobs:
             --junitxml=junit-quick.xml
 
       - name: Check chain sharding on four CPU devices
-        if: matrix.precision == 'float64'
         env:
           JAX_NUM_CPU_DEVICES: "4"
           PHOTOMANCY_REQUIRE_FOUR_DEVICES: "1"
