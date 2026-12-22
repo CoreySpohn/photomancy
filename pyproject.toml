@@ -64,6 +64,7 @@ docs = [
 # Include the plotting and sampler dependencies directly so their tests run without
 # a recursive self-version constraint, including in shallow VCS checkouts.
 test = [
+    "chargedup>=0.1.0",
     "pytest>=9.0",
     "pytest-xdist>=3.8.0",
     "hypothesis>=6.79.1",
@@ -152,7 +153,7 @@ library = "photomancy"
 [tool.pytest.ini_options]
 strict = true
 addopts = "-p hwoutils.testing.precision"
-default_precision = "float32"
+default_precision = "float64"
 precision_guard_enforce = true
 filterwarnings = [
     "error",
