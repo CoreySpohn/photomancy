@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
+from hwoutils.conversions import mas_to_arcsec
 from hwoutils.epoch import Epoch
 from optixstuff.spectral import Band, Quadrature, Resolution
 
@@ -210,9 +211,9 @@ def load_target(
     if rows:
         astrometry = AstrometryData.from_separation_pa(
             time_d=epoch.days(jd=np.asarray([r["jd"] for r in rows], dtype=np.float64)),
-            separation_arcsec=[r["sep_mas"] / 1000.0 for r in rows],
+            separation_arcsec=[mas_to_arcsec(r["sep_mas"]) for r in rows],
             separation_err_arcsec=[
-                _mean_error(r["sep_err_mas"]) / 1000.0 for r in rows
+                mas_to_arcsec(_mean_error(r["sep_err_mas"])) for r in rows
             ],
             pa_deg=[r["pa_deg"] for r in rows],
             pa_err_deg=[_mean_error(r["pa_err_deg"]) for r in rows],
