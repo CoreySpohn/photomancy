@@ -234,6 +234,7 @@ def test_two_cameras_that_share_a_drift_fit_one_planet():
             at = replace(at, drift_nm=scored.belief.mean[linear._windows])
         return scored.log_prob - x @ x / 2
 
+    jax.clear_caches()
     # The fit and its frames are built in, so that the law knows the times.
     score = eqx.filter_jit(score)
     covariance = jnp.linalg.inv(fitted.curvature)
