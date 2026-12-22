@@ -1494,8 +1494,8 @@ def _nan_equal(a, b):
 def test_a_term_built_from_exposure_data_is_the_released_term(measured):
     """Binding preserves the measured values and the score on valid pixels.
 
-    Truth source: the array term on the same electrons (``observe``'s array, an
-    all-True mask, the instrument and the exposure). Tolerance basis: exact-algebra,
+    Truth source: the array term on the same electrons and render footprint,
+    with and without an additional mask. Tolerance basis: exact-algebra,
     bitwise agreement of measured pixels, predicted rates, residuals, scores and
     Fisher roots at the truth and at a displaced model. Binding requires float64.
     """
@@ -1512,19 +1512,20 @@ def test_a_term_built_from_exposure_data_is_the_released_term(measured):
         return
     supported = np.asarray(ImageTerm(data, **spec).supported_mask(model))
     assert not supported.all()
-    for mask in (None, supported):
-        ones = jnp.ones(counts.shape, bool) if mask is None else mask
+    np.testing.assert_array_equal(data.valid, supported)
+    for mask in (None, data.valid.at[0, 5, 5].set(False)):
+        used = supported if mask is None else supported & mask
         new = ImageTerm(data, mask, **spec)
         old = ImageTerm(
             counts,
-            ones,
+            used,
             model.observatory,
             exposure,
             "scenes[0]",
             sampling=model.samplings[0],
         )
         np.testing.assert_array_equal(new.mask, old.mask)
-        np.testing.assert_array_equal(new.observed_e[ones], old.observed_e[ones])
+        np.testing.assert_array_equal(new.observed_e[used], old.observed_e[used])
         assert new.built_at and new.layout is not None
         for at in (model, _displaced(model)):
             assert eqx.tree_equal(new.split(at)[0], old.split(at)[0])
@@ -1532,8 +1533,7 @@ def test_a_term_built_from_exposure_data_is_the_released_term(measured):
                 np.testing.assert_array_equal(new.fisher_root(at), old.fisher_root(at))
             got, want = _values(new, at), _values(old, at)
             assert all(_nan_equal(a, b) for a, b in zip(got, want, strict=True))
-            if mask is not None:
-                assert _finite_where_scored(new, got)
+            assert _finite_where_scored(new, got)
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
@@ -1567,13 +1567,19 @@ def test_the_forward_is_the_term_prediction_in_either_quantity(measured):
             data.image.data, data.valid, exposure=exposure, **held
         ).predict(model)
         if plan_exposure is exposure:
+            want = np.where(data.valid, want, np.nan)
             np.testing.assert_array_equal(electrons(model), want)
         else:
             want = electrons(model)
         live = float(plan_exposure.plan.live_time_s)
         assert live == 1.0e4
         back = np.asarray(rate(model)) * live
-        assert np.all(np.abs(back - np.asarray(want)) <= np.asarray(ulps(2, want)))
+        valid = np.asarray(data.valid)
+        assert np.all(np.isnan(back[~valid]))
+        assert np.all(
+            np.abs(back[valid] - np.asarray(want)[valid])
+            <= np.asarray(ulps(2, want[valid]))
+        )
     image = rate.image(model)
     assert (image.quantity, image.measure, image.leading_axes) == (
         "electron/s",
@@ -1611,8 +1617,10 @@ def test_the_forward_passes_static_beyond_speckle_to_the_renderer():
         exposure_path="exposures[0]", static_beyond_speckle=True, **_PATHS
     )
     assert not np.array_equal(plain(model), kept(model))
-    np.testing.assert_array_equal(kept(model), term.predict(model))
-    np.testing.assert_array_equal(by_path(model), term.predict(model))
+    np.testing.assert_array_equal(
+        kept(model), jnp.where(kept.supported_mask(model), term.predict(model), jnp.nan)
+    )
+    np.testing.assert_array_equal(by_path(model), kept(model))
     assert (kept.assumptions, plain.assumptions) == (("static_beyond_speckle",), ())
 
 
@@ -1650,7 +1658,9 @@ def test_the_electrons_rate_of_a_dark_only_scene_is_the_dark_rate():
             scene_path="scenes[0]",
             quantity=quantity,
         )
-        np.testing.assert_allclose(forward(model), want, rtol=1e-5)
+        support = forward.supported_mask(model)
+        assert support.any()
+        np.testing.assert_allclose(forward(model)[support], want, rtol=1e-5)
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
@@ -1826,15 +1836,16 @@ def test_ramp_rates_use_the_fitted_span():
 
 def _calibrated(model, exposure, scale=1.05):
     """A rate image with a stated variance and one masked pixel, near the model."""
-    rate = ImageForward(
+    forward = ImageForward(
         observatory=model.observatory,
         sampling=model.samplings[0],
         exposure=exposure,
         scene_path="scenes[0]",
         quantity="electron/s",
-    )(model)
-    values = rate * scale + 1e-3
-    valid = np.ones(values.shape, bool)
+    )
+    rate = forward(model)
+    valid = np.array(forward.supported_mask(model))
+    values = jnp.where(valid, rate * scale + 1e-3, 0.0)
     valid[0, 5, 5] = False
     return make_data(
         model.observatory,
@@ -1867,7 +1878,7 @@ def test_a_calibrated_rate_image_scores_as_the_gaussian_density(poisson_image):
     for the forward's rates (divided by the live time), the data and the variance:
     ``-(d - p)^2 / (2 v) - log(v) / 2 - log(2 pi) / 2``. The law equals
     ``gaussian_loglike`` of the same arrays exactly. Tolerance basis:
-    floating-point, ``ulps(64, expected)`` (a sum over 575 pixels of terms of
+    floating-point, ``ulps(64, expected)`` (a sum over the covered pixels of terms of
     order one to ten).
     """
     model, exposure, _ = poisson_image
@@ -1879,6 +1890,17 @@ def test_a_calibrated_rate_image_scores_as_the_gaussian_density(poisson_image):
     variance = np.asarray(cal.variance, np.float64)
     used = np.asarray(cal.valid)
     assert not used.all()
+    term.check(model)
+    unsafe = ForwardTerm(
+        term.forward,
+        gaussian_loglike(
+            cal.image.data, jnp.sqrt(cal.variance), jnp.ones_like(cal.valid)
+        ),
+    )
+    assert not rates.supported.all()
+    with pytest.raises(ValueError, match="unsupported pixels"):
+        unsafe.check(model)
+    assert jnp.isnan(eqx.filter_jit(unsafe)(model))
     density = (
         -((data - predicted) ** 2) / (2 * variance)
         - 0.5 * np.log(variance)
@@ -1939,7 +1961,9 @@ def test_a_forward_term_reports_the_forwards_footprint_and_check(poisson_image):
     )
     shape = (1, *_det(model).shape)
     forward = ImageForward(**paths)
-    law = gaussian_loglike(jnp.zeros(shape), jnp.ones(shape))
+    law = gaussian_loglike(
+        jnp.zeros(shape), jnp.ones(shape), forward.supported_mask(model)
+    )
     term = ForwardTerm(forward, law)
     released = ImageTerm.on_support(model, jnp.zeros(shape), **paths)
     assert term.footprint_paths == released.footprint_paths != ()

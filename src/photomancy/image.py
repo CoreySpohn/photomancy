@@ -485,6 +485,28 @@ class _Sources:
             _held_or_resolved(model, self.sampling, self.sampling_path),
         )
 
+    def supported_mask(self, model) -> jax.Array:
+        """Return the detector pixels the coronagraph data cover, shape ``(W, ny, nx)``.
+
+        It is ``coronagraphoto.expected(...).supported`` at ``model``, or its
+        ``static_supported`` when ``static_beyond_speckle`` is set, all True when the
+        rates carry no flag. AND it into ``mask`` (it broadcasts over leading frame
+        axes) to score only pixels the model can speak for; ``check`` passes then.
+
+        Args:
+            model: The model PyTree holding the scene, and the observatory, exposure
+                and sampling at their paths when they are not held by the term.
+
+        Returns:
+            Boolean array of shape ``(W, ny, nx)``, true where the coronagraph data
+            cover the pixel.
+        """
+        observatory, exposure, sampling = self._hardware(model)
+        strict, static = _flags(
+            _resolve_or_explain(model, self.scene_path), observatory, exposure, sampling
+        )
+        return static if self.static_beyond_speckle else strict
+
     def observers(self, model) -> tuple:
         """The observatory's observer, read where the render reads it.
 
@@ -1769,28 +1791,6 @@ class ImageTerm(_Sources, AbstractTerm):
             plan = self.bound_plan
         return detector, rates, plan
 
-    def supported_mask(self, model) -> jax.Array:
-        """Return the detector pixels the coronagraph data cover, shape ``(W, ny, nx)``.
-
-        It is ``coronagraphoto.expected(...).supported`` at ``model``, or its
-        ``static_supported`` when ``static_beyond_speckle`` is set, all True when the
-        rates carry no flag. AND it into ``mask`` (it broadcasts over leading frame
-        axes) to score only pixels the model can speak for; ``check`` passes then.
-
-        Args:
-            model: The model PyTree holding the scene, and the observatory, exposure
-                and sampling at their paths when they are not held by the term.
-
-        Returns:
-            Boolean array of shape ``(W, ny, nx)``, true where the coronagraph data
-            cover the pixel.
-        """
-        observatory, exposure, sampling = self._hardware(model)
-        strict, static = _flags(
-            _resolve_or_explain(model, self.scene_path), observatory, exposure, sampling
-        )
-        return static if self.static_beyond_speckle else strict
-
     def check(self, model) -> None:
         """Raise when the term would score light the coronagraph data do not hold.
 
@@ -2272,23 +2272,31 @@ class ImageForward(_Sources, eqx.Module):
             model: The model PyTree, as for :meth:`rates`.
 
         Returns:
-            The mean detector prediction in ``quantity``.
+            The mean detector prediction in ``quantity``, with NaN outside
+            the render support or for a trial with nonzero status.
         """
         detector, rates, plan = self.rates(model)
         variance = self.variance if "model" not in detector.variance_sources else None
         mean = detector.mean_and_variance(rates, plan, variance=variance)[0]
+        # The likelihood consumes an array without the rate record. A fixed
+        # mask must never score a zero-filled pixel if trial coverage shrinks.
+        support = _scored_flag(rates, self.static_beyond_speckle)
+        usable = rates.status == 0
+        if support is not None:
+            usable = usable & support
         quantity = (
             "electron" if self.quantity in ELECTRON_COUNT_QUANTITIES else self.quantity
         )
         if quantity == detector.observable:
-            return mean
+            return jnp.where(usable, mean, jnp.nan)
         if (
             quantity == "electron/s"
             and detector.observable == "electron"
             and isinstance(plan, FramePlan)
         ):
             span = plan.live_time_s * detector.effective_time_fraction
-            return mean / jnp.atleast_1d(span)[:, None, None]
+            rate = mean / jnp.atleast_1d(span)[:, None, None]
+            return jnp.where(usable, rate, jnp.nan)
         raise ValueError(
             f"cannot predict {quantity!r} from observable {detector.observable!r}"
         )
@@ -2323,8 +2331,8 @@ class ImageForward(_Sources, eqx.Module):
     def check(self, model) -> None:
         """Raise when a lit planet lies outside the coronagraph's source domain.
 
-        Call it where ``model`` is concrete. The forward scores no pixels, so the
-        coverage of a mask is the likelihood's to state.
+        Call it where ``model`` is concrete. A ForwardTerm also checks its
+        likelihood mask against ``supported_mask(model)``.
 
         Args:
             model: The concrete model PyTree, as for :meth:`rates`.

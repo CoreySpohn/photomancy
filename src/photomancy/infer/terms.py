@@ -138,6 +138,13 @@ class ForwardTerm(AbstractTerm):
         check = getattr(self.forward, "check", None)
         if check is not None:
             check(model)
+        support = getattr(self.forward, "supported_mask", None)
+        mask = getattr(self.likelihood, "mask", None)
+        if support is not None and mask is not None and jnp.any(mask & ~support(model)):
+            raise ValueError(
+                "the likelihood scores unsupported pixels; intersect the fixed "
+                "mask with forward.supported_mask(model) or crop the data"
+            )
 
     def check_block(self, block, model) -> None:
         """Run the forward's ``check_block`` when it has one.

@@ -1087,6 +1087,7 @@ def _bounded_fit(
             exposure,
             data.image.data,
             variance=data.image.data + 1.0,
+            valid=data.valid,
         )
         forward = ImageForward.from_exposure_data(
             measured,
