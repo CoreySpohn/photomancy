@@ -24,6 +24,10 @@ the camera and not of the line that the law draws through it.
 one wavefront. With the point of expansion held, moving light from one to the other
 looks like a misfit of second order, and a fit creeps.
 
+**Where the line lies.** The law is linear in the drift. It is taken anew after every
+accepted step, about the drift that the fit found, and its mean is averaged over the
+width that the last score left to each window mean.
+
 **The tilt.** The most probable ``x`` and ``w`` together are not the most probable
 ``x``. How much room the frames leave to the drift depends on ``x`` too, and the
 derivative of the log of that volume shifts the centers of the priors.
