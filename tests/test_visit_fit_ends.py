@@ -1,0 +1,159 @@
+"""Where fits end: at the maximum of the law, with errors that are the real ones."""
+
+from dataclasses import replace
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from coronagraphoto.visit import StarImage
+from priorities import Gaussian
+from test_visit_fit import (
+    PLANET,
+    START,
+    TWO_ROLLS,
+    make_fit,
+    planet_fit,
+    telescope,
+    with_frames,
+)
+
+from photomancy.visit_fit import Free, Point, maximize
+
+pytestmark = pytest.mark.float64_only(reason="log densities of millions of electrons")
+
+
+def widths(fitted):
+    """Quoted errors in widths of the priors."""
+    return jnp.sqrt(jnp.diag(jnp.linalg.inv(fitted.curvature)))
+
+
+@pytest.fixture(scope="module")
+def fitted():
+    """A fit that started far away."""
+    return maximize(planet_fit(), START, nodes=1)
+
+
+@pytest.mark.slow(reason="twelve laws, each expanded anew about its own drift")
+def test_the_end_is_the_maximum_of_the_law(fitted):
+    """Fails without the volume of the drift, or if a fit stops too early.
+
+    The law is expanded about the drift that it finds itself, at points beside the end,
+    with the noise held. Its slope there is zero, and the volume alone would move one
+    of the values by more than the slope that is left.
+    """
+    assert fitted.reason == "converged" and abs(fitted.misfit) < 4
+    linear, fit, width = fitted.linear, fitted.linear.fit, widths(fitted)
+    charge = linear.pixels.noise.before
+
+    @eqx.filter_jit
+    def score(x):
+        at, held = Point(x, linear.at.drift_nm), linear.fresh
+        held = replace(held, charge=charge, spread_nm=spread)
+        for _ in range(3):
+            joint = fit.law(at, held)
+            noise = replace(joint.pixels.noise, before=charge)
+            pixels = replace(joint.pixels, image=linear.pixels.image, noise=noise)
+            scored = pixels.given(*fit.data)
+            at = replace(at, drift_nm=scored.belief.mean[linear._windows])
+        return scored.log_prob - x @ x / 2
+
+    spread = linear.scored.belief.root[linear._windows]
+    covariance = jnp.linalg.inv(fitted.curvature)
+    slopes = []
+    for i in (0, 6, 7):
+        along = covariance[i] / width[i]
+        up, down = (score(linear.at.x + h * along) for h in (0.3, -0.3))
+        slopes.append((up - down) / 0.6)
+    np.testing.assert_allclose(slopes, 0, atol=0.03)
+
+
+@pytest.mark.medium(reason="one fit of a compiled program that ends at once")
+def test_a_refused_fit_says_so(fitted):
+    """Fails if a fit hides that it could not be scored, or hands it on."""
+    lost = fitted.linear.at.x.at[1].add(10.0)
+    ended = maximize(fitted.linear.fit, lost, nodes=1)
+    assert ended.reason == "the score is refused" and not ended.converged
+    with pytest.raises(ValueError, match="refused"):
+        ended.posterior()
+
+
+@pytest.mark.slow(reason="one more program of a fit")
+def test_a_pointing_and_a_shift_of_the_detector_need_a_prior():
+    """Fails if a fit quotes a small error for what only a prior decides.
+
+    With an unknown star image the frames see a common pointing plus a common shift.
+    The planet shows their sum, and the star, whose image could be anything, no more.
+    """
+    free = [
+        PLANET[0],
+        Free("pointing", lambda _, o: o.telescope.pointing_error_mas, 2.0),
+        Free("shift", lambda _, o: o.instruments["band"].pose.shift_arcsec, 0.002),
+    ]
+    image = StarImage(["r1", "r2"], 1e-3)
+    observatory = telescope(modes=())
+    end = maximize(
+        make_fit(free, exposures=TWO_ROLLS, image=image, observatory=observatory)
+    )
+    assert end.reason == "converged"
+    directions = end.held_by_prior()
+    for axis in (0, 1):
+        pair = f"pointing[{axis}]", f"shift[{axis}]"
+        apart = [d for d in directions if set(pair) <= set(d) and len(d) == 2]
+        assert len(apart) == 1
+        assert apart[0][pair[0]] * apart[0][pair[1]] < -0.3
+
+
+@pytest.mark.slow(reason="trials along two values")
+def test_what_is_handed_on_gives_the_belief_back(fitted):
+    """Fails if a result holds the prior, a wrong unit, or promises too long a reach."""
+    fit, names = fitted.linear.fit, ("flux[0]", "static[2]")
+    result = fitted.posterior(names)
+    at = np.array([fit.names.index(name) for name in names])
+    prior = Gaussian(names, fit.center[at], jnp.diag(fit.sd[at]))
+    after, evidence = prior.given(result.factor)
+    known = fitted.belief.select(names)
+    np.testing.assert_allclose(after.mean, known.mean, rtol=1e-6)
+    np.testing.assert_allclose(
+        after.root @ after.root.T, known.root @ known.root.T, rtol=1e-6
+    )
+    # The evidence is that of a normal law about the maximum.
+    _, volume = jnp.linalg.slogdet(fitted.curvature)
+    x = fitted.linear.at.x
+    expected = fitted.linear.scored.log_prob - x @ x / 2 - volume / 2
+    np.testing.assert_allclose(evidence, expected, rtol=1e-9)
+    assert result.parents == ("r1", "r2", "ref")
+    reach = fitted.reach(names)
+    assert jnp.all((reach > 1) & (reach <= 5))
+    width = jnp.linalg.norm(known.root, axis=1)
+    order = [names.index(name) for name in result.validity.names]
+    high = result.validity.high[jnp.array(order)]
+    np.testing.assert_allclose(high, (known.mean + reach * width)[jnp.array(order)])
+    assert bool(result.validity.misfit_included)
+
+
+@pytest.mark.slow(reason="24 fits of one program, on frames of the camera")
+def test_the_quoted_error_is_the_real_one(fitted):
+    """Fails if fits from far away are lost in silence, or errors come out too small.
+
+    The static error of each visit is drawn from its prior, and every fit starts at
+    another draw. 24 fits know a scatter to 1/sqrt(48), so the ratio of the real to the
+    quoted error of the planet's flux and place, together, is one to 0.085 at one
+    standard deviation, and the bounds are three.
+    """
+    fit = fitted.linear.fit
+    moves = jnp.ones(len(fit.names)).at[:3].set(0.0)
+
+    camera, away, reached = eqx.filter_jit(with_frames), [], 0
+    for key in jax.random.split(jax.random.key(0), 24):
+        first, second, third = jax.random.split(key, 3)
+        truth = moves * jax.random.normal(first, moves.shape)
+        start = jax.random.normal(third, moves.shape)
+        end = maximize(camera(fit, truth, second), start, nodes=1)
+        assert end.reason in ("converged", "too many steps")
+        if end.converged and end.misfit < 5:
+            reached += 1
+            away.append((end.linear.at.x - truth)[:3] / widths(end)[:3])
+    assert reached >= 20
+    assert 0.74 < np.sqrt(np.mean(np.square(away))) < 1.26

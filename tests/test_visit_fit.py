@@ -1,0 +1,309 @@
+"""Fits of one visit: the camera, its transpose, the solve, and frames it made."""
+
+from dataclasses import replace
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from chargedup import IntegratingDetector as Hardware
+from chargedup.integration import IntegratingDetector
+from coronagraphoto.exposure import Exposure, Frame
+from coronagraphoto.frames import simulate
+from coronagraphoto.observatory import Instrument, Observatory, Telescope
+from coronagraphoto.visit import Shared, StarImage, settled
+from optixstuff import FramePlan, Pointing
+from optixstuff.light import BandRule, Pose
+from optixstuff.spectral import Band, Transmission
+from optixstuff.toy_optics import ToyCoronagraph
+from priorities import Gaussian, Process
+from scipy.stats import multivariate_normal
+from skyscapes.disk import AYOExozodi
+from skyscapes.physical_model import GridPhysicalModel
+from skyscapes.scene import FlatStar, Planet, Scene
+
+from photomancy.visit_fit import Fit, Free, Point
+
+pytestmark = pytest.mark.float64_only(reason="log densities of millions of electrons")
+BAND = Band(3300.0, 3500.0)
+MODES = ("astigmatism",)
+
+
+def system(star, contrast, disk=None):
+    """A star at 10 pc, and a planet at 2.1 lambda/D that is due north at the epoch."""
+    nodes_nm, angles_deg = jnp.linspace(3200, 3600, 4), jnp.array([0.0, 90, 180])
+    model = GridPhysicalModel(nodes_nm, angles_deg, jnp.full((1, 4, 3), contrast))
+    return Scene.from_classical(
+        FlatStar(star, 0.001),
+        Planet(jnp.ones(1), model),
+        star_mass_Msun=1.0,
+        planet_mass_Msun=0.0,
+        dist_pc=10.0,
+        a_AU=jnp.array([2.2]),
+        e=0.0,
+        i_rad=0.0,
+        W_rad=0.0,
+        w_rad=0.0,
+        M0_rad=0.0,
+        disk=disk,
+        order=(0,),
+    )
+
+
+def telescope(modes=MODES, drift_nm=3.0, pixels=9, order=28):
+    """36 nm of static error behind a coronagraph, and modes that drift."""
+    optic = ToyCoronagraph(
+        BAND, 6.5, 1.4, stop=0.6, order=order, wavefront_nm=[0.0, 20.0, 30.0]
+    )
+    noise = dict(dark_current_e_per_pixel_s=0.01, read_noise_e_rms=2.0)
+    hardware = Hardware(
+        pixel_scale_arcsec=0.05, shape=(pixels, pixels), qe=0.8, **noise
+    )
+    size = len(modes)
+    drift = Process(modes, jnp.full(size, drift_nm), jnp.full(size, 3000.0))
+    rule, gain = (
+        BandRule.from_band(BAND, order=2),
+        Transmission([3300, 3500], [0.5, 0.5]),
+    )
+    return Observatory(
+        Telescope(25.4, drift if modes else None),
+        {"array": IntegratingDetector(hardware, offset_e=3.0)},
+        {"band": Instrument(optic, "array", rule, gain, Pose([0.0, 0.0]))},
+    )
+
+
+def visit(name, start_s, roll_deg, target="a"):
+    """One frame of 1000 s."""
+    return Exposure(
+        name,
+        target=target,
+        instrument="band",
+        start_s=start_s,
+        pointing=Pointing(float(roll_deg)),
+        plan=FramePlan(1000.0, 1),
+    )
+
+
+def optic(observatory):
+    """Return the optic of the one instrument."""
+    return observatory.instruments["band"].optics
+
+
+TWO_ROLLS = (visit("r1", 0.0, 70), visit("r2", 1100.0, 110))
+EXPOSURES = (*TWO_ROLLS, visit("ref", 2300.0, 0, "ref"))
+SKY = {"a": system(3e3, 1e-4), "ref": system(6e3, 0.0)}
+PLANET = (
+    Free("flux", lambda sky, _: sky["a"].planets[0].flux_scale, 1.0),
+    Free("distance", lambda sky, _: sky["a"].dynamics.orbits.a_AU, 0.5),
+    Free("time", lambda sky, _: sky["a"].dynamics.orbits.epoch_d, 100.0),
+)
+STATIC = Free("static", lambda _, o: optic(o).wavefront_nm, 5.0)
+
+
+def with_frames(fit, x, key, windows=4):
+    """Fill in frames that the camera takes of the model at ``x``."""
+    frames = simulate(
+        *fit.model(x), fit.exposures, key, image=fit.image, windows=windows
+    )
+    return eqx.tree_at(lambda fit: fit.frames, fit, frames)
+
+
+def make_fit(free, key=0, sky=SKY, exposures=EXPOSURES, observatory=None, **parts):
+    """A fit whose frames are those of the model at the centers of the priors."""
+    observatory = telescope() if observatory is None else observatory
+    pixels = observatory.detectors["array"].grid.shape
+    blank = [Frame(e.identity, jnp.zeros(pixels), 0) for e in exposures]
+    fit = Fit(sky, observatory, exposures, blank, free, **parts)
+    return with_frames(fit, jnp.zeros(len(fit.names)), jax.random.key(key))
+
+
+START = jnp.array([1.0, -0.5, 0.5, 1.0, -1.0, 0.0, 1.0, -1.0])
+
+
+def planet_fit():
+    """A planet, the static error and both stars are free, with a star image."""
+    stars = [
+        Free("star", lambda sky, _: sky["a"].star.flux_scale, 0.02),
+        Free("ref", lambda sky, _: sky["ref"].star.flux_scale, 0.02),
+    ]
+    image = StarImage([exposure.identity for exposure in EXPOSURES], 1e-8)
+    return make_fit([*PLANET, *stars, STATIC], image=image)
+
+
+@pytest.fixture(scope="module")
+def linear():
+    """The law about a point far from the maximum, with a star image and two stars."""
+    fit = planet_fit()
+
+    @eqx.filter_jit
+    def linearize(fit, x):
+        return fit.linearize(*fit.start(x))
+
+    return linearize(fit, START)
+
+
+@pytest.mark.slow(reason="a law, its derivatives and 40 trials with a disk, compiled")
+def test_the_slope_and_its_transpose_are_those_of_the_camera():
+    """Fails if a slope misses a sign, a unit or the drift that follows a value.
+
+    At a point away from the maximum: the change of the score equals differences in the
+    drift, a disk, a planet's place and the period of the mask, and the slope that a
+    step uses is the one with the drift following as the law has it.
+    """
+    disk = AYOExozodi(30.0, inner_radius_AU=1.0)
+    sky = {**SKY, "a": system(3e3, 1e-4, disk)}
+    free = [
+        *PLANET,
+        STATIC,
+        Free("disk", lambda sky, _: sky["a"].disk.flux_scale, 0.5),
+        Free("mask", lambda _, o: optic(o).period_arcsec, 0.01),
+    ]
+    image = StarImage(["r1", "r2"], 1e-8)
+    small = telescope(pixels=5, order=24)
+    fit = make_fit(free, sky=sky, exposures=TWO_ROLLS, observatory=small, image=image)
+    size = len(fit.names)
+    first, second = jax.random.split(jax.random.key(1))
+    x = 0.2 * jax.random.normal(first, (size,))
+
+    @eqx.filter_jit
+    def measure(fit, x):
+        at, held = fit.start(x)
+        at = replace(at, drift_nm=at.drift_nm + 1.0)
+        linear = fit.linearize(at, held)
+        v = jax.random.normal(second, (size,))
+        images = jax.random.normal(first, linear.record.shape)
+        there = jnp.vdot(images, linear.push(v)), linear.pull(images) @ v
+
+        def score(point):
+            return linear.trial(point)[0]
+
+        slope = jax.grad(score)(at)
+        flat, unflatten = jax.flatten_util.ravel_pytree(at)
+
+        def difference(unit):
+            step = 1e-4 * unit
+            up, down = score(unflatten(flat + step)), score(unflatten(flat - step))
+            return (up - down) / 2e-4
+
+        differences = unflatten(jax.lax.map(difference, jnp.eye(flat.size)))
+
+        def follow(v):
+            law = linear._restate()
+            data, status = fit.data
+            scored = law.given(data - linear.push(v), status)
+            return linear._drift(scored).mean
+
+        follows = jax.jacfwd(follow)(jnp.zeros(size))
+        reduced = slope.x + follows.T @ slope.drift_nm
+        return there, slope, differences, reduced, linear.slope
+
+    (pushed, pulled), slope, differences, reduced, used = measure(fit, x)
+    np.testing.assert_allclose(pushed, pulled, rtol=1e-10)
+    for a, b in zip(jax.tree.leaves(slope), jax.tree.leaves(differences), strict=True):
+        np.testing.assert_allclose(a, b, rtol=1e-5, atol=1e-4)
+    np.testing.assert_allclose(reduced, used, rtol=2e-3, atol=1e-3 * abs(used).max())
+
+
+@pytest.mark.slow(reason="one law, and a dense covariance")
+def test_a_trial_changes_the_light_and_nothing_else(linear):
+    """Fails if a trial gains by its own noise, or is scored by the line of the law.
+
+    Two far points against a normal density by hand: the camera at each point, one
+    covariance for both, a prior for the drift and one for the values. With the noise
+    of each point's own light the difference would be another one.
+    """
+    fit = linear.fit
+    first = linear.at
+    step = jnp.arange(len(fit.windows)) - 2.0
+    second = Point(first.x.at[0].add(3.0).at[6].add(1.0), first.drift_nm + step)
+    trial = eqx.filter_jit(lambda linear, at: linear.trial(at)[0])
+    gain = trial(linear, second) - trial(linear, first)
+
+    pixels, record = linear.pixels, np.asarray(linear.record)
+    size, exposures = record[0].size, len(record)
+    data = np.asarray(fit.data[0])
+    assert not jnp.any(pixels.status)
+    added = (
+        pixels.mean
+        + pixels._respond(
+            pixels.belief.mean.at[linear._windows].set(first.drift_nm)[:, None]
+        )[..., 0]
+        - record
+    )
+    star = np.asarray(pixels.image).reshape(exposures, size)
+    shared = np.einsum("ip,jp->ijp", star, star)
+    covariance = np.zeros((exposures, size, exposures, size))
+    at = np.arange(size)
+    for i in range(exposures):
+        for j in range(exposures):
+            covariance[i, at, j, at] = shared[i, j]
+    covariance = covariance.reshape(record.size, record.size)
+    prior = Gaussian(
+        fit.windows,
+        pixels.belief.mean[linear._windows] + linear.tilt.drift_nm,
+        pixels.belief.root[linear._windows],
+    )
+
+    def by_hand(point, own_noise):
+        light, _, charge = fit.camera(point)
+        noise = pixels.noise.before
+        if own_noise:
+            noise = noise + charge - fit.camera(first)[2]
+        noise = np.diag(np.asarray(noise + pixels.noise.after).ravel())
+        miss = np.asarray(data - light - added).ravel()
+        score = multivariate_normal.logpdf(miss, cov=covariance + noise)
+        away = point.x - linear.tilt.x
+        return score + prior.log_prob(point.drift_nm) - away @ away / 2
+
+    held = by_hand(second, False) - by_hand(first, False)
+    np.testing.assert_allclose(gain, held, rtol=1e-8)
+    assert abs(by_hand(second, True) - by_hand(first, True) - held) > 1
+
+
+@pytest.mark.slow(reason="one program with three solves")
+def test_the_three_solves_give_one_answer(linear):
+    """Fails if the preconditioner changes the answer, or does not help.
+
+    One step from a distant point, preconditioned on both nodes, on one of them, and not
+    at all. Each solve ends at a hundredth of its slope.
+    """
+
+    @eqx.filter_jit
+    def solve(linear):
+        slopes = linear.slopes(), linear.slopes(1), None
+        steps = [linear.step(some, damping=0.1, max_products=500) for some in slopes]
+        return steps, linear.curvature()
+
+    ((formed, gain, few), *others), curvature = solve(linear)
+    width = jnp.sqrt(jnp.diag(jnp.linalg.inv(curvature)))
+    size = jnp.abs((formed.x - linear.at.x) / width).max()
+    for there, other_gain, _ in others:
+        np.testing.assert_allclose(other_gain, gain, rtol=0.01)
+        np.testing.assert_allclose((there.x - formed.x) / width / size, 0, atol=0.02)
+    products = [few, *(count for *_, count in others)]
+    assert 0 < products[0] <= products[1] < products[2] / 2
+
+
+@pytest.mark.medium(reason="one trial of a law that is compiled already")
+def test_a_refused_trial_scores_minus_infinity(linear):
+    """Fails if a point gains by predicting fewer pixels.
+
+    The planet is moved to where the optic cannot place it.
+    """
+    lost = replace(linear.at, x=linear.at.x.at[1].add(10.0))
+    score, _ = eqx.filter_jit(lambda linear, at: linear.trial(at))(linear, lost)
+    assert score == -jnp.inf
+
+
+def test_what_cannot_be_fitted_is_refused():
+    """Fails if one array gets two priors, or a width of the drift becomes free."""
+    observatory = telescope(pixels=3)
+    state = settled(SKY, observatory, [Shared("planet", PLANET[0].where, 0.1)])
+    with pytest.raises(ValueError, match="used twice"):
+        make_fit(PLANET[:1], observatory=observatory, state=state)
+    width = Free("width", lambda _, o: o.telescope.drift.sigma, 1.0)
+    with pytest.raises(ValueError, match="law of the drift"):
+        make_fit([width], observatory=observatory)
+    with pytest.raises(ValueError, match="one frame"):
+        Fit(SKY, observatory, EXPOSURES, (), PLANET)
