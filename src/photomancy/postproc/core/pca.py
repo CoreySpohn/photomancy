@@ -9,6 +9,7 @@ import functools
 
 import jax
 import jax.numpy as jnp
+from hwoutils import linalg
 
 
 @functools.partial(jax.jit, static_argnames=["n_modes"])
@@ -40,7 +41,7 @@ def get_pca_basis(
     cov = jnp.dot(centered, centered.T)
 
     # Eigen Decomposition (Symmetric/Hermitian)
-    vals, vecs = jnp.linalg.eigh(cov)
+    vals, vecs = linalg.eigh(cov)
 
     # Sort and Truncate (eigh returns ascending order)
     vals = vals[: -n_modes - 1 : -1]

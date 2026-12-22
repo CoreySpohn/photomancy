@@ -13,6 +13,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import optax
+from hwoutils import linalg
 from hwoutils.leaves import as_float_leaf
 from jax.flatten_util import ravel_pytree
 
@@ -120,7 +121,7 @@ def _laplace_mode(logdensity, init, n_steps, min_eigenvalue):
     flat_scale = None if scale is None else ravel_pytree(scale)[0]
     z_map = _map_optimize(neg, init, n_steps, flat_scale)
     grad = jax.grad(neg)(z_map)
-    eigvals, eigvecs = jnp.linalg.eigh(observed_hessian(neg, z_map, batch_size=1))
+    eigvals, eigvecs = linalg.eigh(observed_hessian(neg, z_map, batch_size=1))
     floored = jnp.maximum(eigvals, min_eigenvalue)
     cov = (eigvecs / floored) @ eigvecs.T
     d = z_map.shape[0]
