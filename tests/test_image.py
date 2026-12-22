@@ -3,6 +3,7 @@
 import warnings
 from dataclasses import replace
 
+import chargedup as cu
 import coronagraphoto as cp
 import equinox as eqx
 import ineedvalidation as vv
@@ -1811,7 +1812,6 @@ def test_ramp_rates_use_the_fitted_span():
     Unit dark current with no photon yield gives one electron/s exactly.
     Two ramps have an 80 s effective exposure on the recorded frames.
     """
-    cu = pytest.importorskip("chargedup")
     detector = cu.IntegratingDetector(
         pixel_scale_arcsec=0.002,
         shape=(4, 4),
