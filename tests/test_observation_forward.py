@@ -638,6 +638,20 @@ def test_a_star_row_is_the_zero_point_algebra_of_its_node_images():
     model, measured = fx.build()
     got = np.asarray(fx.forwards(model, measured)[1](model))[0, 0]
     want = np.asarray(_expected_star_row(model, 2))
+    # Signed electronic charge enters once, downstream of the optical gain.
+    selected = model.observatory.select(NAME)
+    scale = selected.zero_point(model.exposures[2].bands[0]).data_per_electron_rate
+    forward = fx.forwards(model, measured)[1]
+    for level in (-0.25, 0.25):
+        changed = eqx.tree_at(
+            lambda m: m.exposures[2].pedestal_e_per_s, model, jnp.asarray(level)
+        )
+        np.testing.assert_allclose(
+            forward(changed)[0, 0],
+            want + level * scale,
+            rtol=0,
+            atol=ulps(64, np.max(np.abs(want))),
+        )
     np.testing.assert_allclose(got, want, rtol=0, atol=ulps(64, np.max(np.abs(want))))
 
 

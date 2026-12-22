@@ -2472,8 +2472,8 @@ def _row_image(
     The offsets reach ``node_fractions`` in the detector frame; the optics own the
     map from there to their evaluator's frame. The node images come
     on ``grid.refined(q, detector.margin_px())``; the detector turns the electron
-    rate into the charge rate of the crop (``detector.native_rate``), and the zero
-    point converts it to the data unit.
+    rate into the charge rate of the crop (``detector.native_rate``). The electronic
+    pedestal enters once before the zero point converts to the data unit.
     """
     scene, exposure, surface, state, reference_fractions, si_coeffs, si_drift_coeffs = (
         row
@@ -2511,7 +2511,7 @@ def _row_image(
             state=state,
         )
         native = selected.detector.native_rate(rate, grid, origin_yx=origin_yx)
-        images.append(live.to_data(native.data))
+        images.append(live.to_data(native.data + exposure.pedestal_e_per_s))
     return jnp.stack(images)
 
 
