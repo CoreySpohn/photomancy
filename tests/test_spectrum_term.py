@@ -117,6 +117,7 @@ def observatory():
     )
 
 
+@pytest.mark.medium
 def test_a_depth_and_its_error_from_a_scene():
     """The depth comes back with dust that is 5 percent off, as long as it is free.
 
