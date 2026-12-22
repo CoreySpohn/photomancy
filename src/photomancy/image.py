@@ -1390,6 +1390,7 @@ def _check_row(model, row):
             f"{epoch.instrument!r}, not {optics.name!r}"
         )
     selected = model.observatory.select(exposure.instrument)
+    selected.require_imager()
     unverified = sampling.check_event(exposure, selected=selected, scene=scene)
     if is_concrete(model.observatory, exposure, sampling):
         warn_unverified(
@@ -2478,6 +2479,7 @@ def _row_image(
     scene, exposure, surface, state, reference_fractions, si_coeffs, si_drift_coeffs = (
         row
     )
+    selected.require_imager()
     exposure = exposure.on_epoch(scene.epoch)
     quadrature = sampling.quadrature
     flux, offsets = _row_sources(scene, sampling, exposure, optics, observer, sky_grid)
