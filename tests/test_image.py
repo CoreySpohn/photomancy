@@ -30,6 +30,8 @@ from image_scene import (
     make_scene,
 )
 from optixstuff import (
+    NO_LINEAR_BOUND,
+    OUT_OF_LINEAR_RANGE,
     AbstractSpeckleField,
     Detector,
     ExposureData,
@@ -1181,9 +1183,11 @@ class _Patch(AbstractSpeckleField):
     data: jax.Array
     epoch: Epoch = eqx.field(static=True, default=EPOCH)
     epoch_d: float = eqx.field(static=True, converter=float, default=0.0)
+    word: jax.Array
 
-    def __init__(self, n=6, step=0.3):
+    def __init__(self, n=6, step=0.3, word=0):
         """Build the field on an ``n`` cell grid of ``step`` lambda/D."""
+        self.word = jnp.int32(word)
         self.grid = PixelGrid.focal(n, step, GaussianCoronagraph().grid.frame)
         x, y = self.grid.coordinates()
         modulation = 1 + 0.5 * jnp.cos(0.8 * x + 0.2) * jnp.cos(0.6 * y - 0.1)
@@ -1198,7 +1202,7 @@ class _Patch(AbstractSpeckleField):
         image = Image(
             self.data, self.grid, (), Measure.integral(), "stellar_flux_fraction"
         )
-        return SpeckleRealization(image, 0)
+        return SpeckleRealization(image, self.word)
 
 
 def _speckle_setup(table_n, detector_n, field=True):
@@ -1600,7 +1604,9 @@ def test_the_forward_passes_static_beyond_speckle_to_the_renderer():
     than the speckle field, where the default render is exactly zero outside the
     field and the optioned render is the static scene (``predict`` of the term).
     Tolerance basis: exact-algebra, bitwise. The forward names the option in its
-    ``assumptions`` and is the held observatory or the one at a model path.
+    ``assumptions`` and is the held observatory or the one at a model path. The
+    check passes on a verified field and names the bits of an unverified one,
+    whose prediction is NaN.
     """
     model, exposure = _speckle_setup(24, 12)
     model = ImageModel(model.scenes, model.observatory, (exposure,), model.samplings)
@@ -1622,6 +1628,15 @@ def test_the_forward_passes_static_beyond_speckle_to_the_renderer():
         kept(model), jnp.where(kept.supported_mask(model), term.predict(model), jnp.nan)
     )
     np.testing.assert_array_equal(by_path(model), kept(model))
+    kept.check(model)
+    flagged = eqx.tree_at(
+        lambda m: m.observatory.instruments[0].speckle.word,
+        model,
+        jnp.int32(OUT_OF_LINEAR_RANGE | NO_LINEAR_BOUND),
+    )
+    assert np.isnan(kept(flagged)).all()
+    with pytest.raises(ValueError, match="OUT_OF_LINEAR_RANGE, NO_LINEAR_BOUND"):
+        kept.check(flagged)
     assert (kept.assumptions, plain.assumptions) == (("static_beyond_speckle",), ())
 
 

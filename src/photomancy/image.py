@@ -100,6 +100,7 @@ from optixstuff import (
     check_epoch_records,
     check_node_images,
     check_zero_point,
+    status_names,
     surface_stamp,
 )
 from optixstuff.coronagraph import MultiBandCoronagraph
@@ -286,7 +287,7 @@ def _scored_flag(rates, static_beyond_speckle):
 
 @eqx.filter_jit
 def _flags(scene, observatory, exposure, sampling):
-    """The ``(W, ny, nx)`` support flags ``(supported, static_supported)``.
+    """The ``(W, ny, nx)`` flags ``(supported, static_supported)`` and the trial word.
 
     The flags of the default render, which the option does not change. Each is all
     True when the rates carry no flag, and ``static_supported`` is ``supported`` when
@@ -297,7 +298,7 @@ def _flags(scene, observatory, exposure, sampling):
     if strict is None:
         strict = jnp.ones(rates.planet.shape, bool)
     static = rates.static_supported
-    return strict, strict if static is None else static
+    return strict, strict if static is None else static, rates.status
 
 
 def _lit_planets_outside(scene, observatory, exposure, sampling):
@@ -502,7 +503,7 @@ class _Sources:
             cover the pixel.
         """
         observatory, exposure, sampling = self._hardware(model)
-        strict, static = _flags(
+        strict, static, _ = _flags(
             _resolve_or_explain(model, self.scene_path), observatory, exposure, sampling
         )
         return static if self.static_beyond_speckle else strict
@@ -1819,7 +1820,8 @@ class ImageTerm(_Sources, AbstractTerm):
         shape = (len(exposure.bands), *detector.shape)
         _check_score_shape(self.mask, self.observed_e, shape)
         strict, static = (
-            np.asarray(flag) for flag in _flags(scene, observatory, exposure, sampling)
+            np.asarray(flag)
+            for flag in _flags(scene, observatory, exposure, sampling)[:2]
         )
         scored = np.asarray(self.mask)
         no_static = int((scored & ~static).sum())
@@ -2329,9 +2331,11 @@ class ImageForward(_Sources, eqx.Module):
         return _assumptions(self.static_beyond_speckle)
 
     def check(self, model) -> None:
-        """Raise when a lit planet lies outside the coronagraph's source domain.
+        """Raise when the prediction at ``model`` is NaN for a trial-wide reason.
 
-        Call it where ``model`` is concrete. A ForwardTerm also checks its
+        That is a lit planet outside the coronagraph's source domain, or a render
+        with a nonzero status word (a speckle field outside its verified range,
+        say). Call it where ``model`` is concrete. A ForwardTerm also checks its
         likelihood mask against ``supported_mask(model)``.
 
         Args:
@@ -2339,10 +2343,21 @@ class ImageForward(_Sources, eqx.Module):
 
         Raises:
             ValueError: When the event read by path differs from the recorded
-                layout, or a lit planet lies outside the coronagraph's source domain
-                at a band centre.
+                layout, a lit planet lies outside the coronagraph's source domain
+                at a band centre, or the render has a nonzero status word, whose
+                bits the message names.
         """
         _check_sources(model, self)
+        word = _flags(
+            _resolve_or_explain(model, self.scene_path), *self._hardware(model)
+        )[2]
+        if word:
+            raise ValueError(
+                f"the render reports {', '.join(status_names(word))}, so the "
+                "prediction is NaN at every pixel; a ForwardTerm has no policy "
+                "that admits it: use a speckle field or model inside its "
+                "verified range"
+            )
 
 
 def _stack_arrays(trees):
