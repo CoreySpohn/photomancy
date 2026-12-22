@@ -861,10 +861,12 @@ class Fitted(eqx.Module):
         ``planet <target>.<i>`` is that of the pixels within 1.5 wavelengths over the
         diameter of a planet with a free value.
 
-        A number beyond 5 in either direction says that the fit sits on a wrong maximum,
-        or that the frames hold something that neither the model nor the law knows, or
-        less noise than it says. They do not see a second maximum that fits as well,
-        such as a static error of the other sign, which the frames cannot tell apart.
+        A number above 5 says that the fit sits on a wrong maximum, or that the frames
+        hold something that neither the model nor the law knows, or less noise than it
+        says: see :attr:`fits`. A number below -5 says that the frames scatter less
+        than the law allows: see :attr:`errors_too_large`. They do not see a second
+        maximum that fits as well, such as a static error of the other sign, which the
+        frames cannot tell apart.
         """
         if _cameras_overlap(self.linear.fit):
             return _asked(self.linear, self.curvature)
@@ -872,9 +874,25 @@ class Fitted(eqx.Module):
 
     @property
     def fits(self) -> Array:
-        """Whether the fit has converged and no number of :meth:`misfits` objects."""
+        """Whether the fit has converged and no number of :meth:`misfits` is above 5.
+
+        Above it the frames hold something that the model does not have, and the values
+        can be anywhere.
+        """
         numbers = jnp.stack(list(self.misfits().values()))
-        return self.converged & jnp.all(jnp.abs(numbers) < _MISFIT)
+        return self.converged & jnp.all(numbers < _MISFIT)
+
+    @property
+    def errors_too_large(self) -> Array:
+        """Whether a number of :meth:`misfits` is below -5.
+
+        Then the frames scatter less than the stated errors allow, so the values hold
+        and their quoted errors are too large: state a smaller error of the star in its
+        :class:`~coronagraphoto.visit.StarImage`, and fit again. It says nothing about
+        :attr:`fits`.
+        """
+        numbers = jnp.stack(list(self.misfits().values()))
+        return jnp.any(numbers < -_MISFIT)
 
     def held_by_prior(self, share: float = 0.1) -> list[dict[str, float]]:
         """Return the directions in which the prior knows more than the frames.
@@ -1047,7 +1065,7 @@ class Fitted(eqx.Module):
         low, high = known.mean - width, known.mean + width
         ranges = {name: (low[i], high[i]) for i, name in enumerate(names)}
         numbers = jnp.stack(list(self.misfits().values()))
-        explained = jnp.all(jnp.abs(numbers) < _MISFIT)
+        explained = jnp.all(numbers < _MISFIT)
         validity = Validity(ranges, seen_fixed=True, misfit_included=explained)
         parents = [e.identity for e in fit.exposures] if parents is None else parents
         return Posterior(parents=tuple(parents), factor=factor, validity=validity)

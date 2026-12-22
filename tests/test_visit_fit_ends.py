@@ -17,6 +17,7 @@ from optixstuff.spectral import Band, Transmission
 from optixstuff.toy_optics import ToyCoronagraph
 from priorities import Gaussian
 from test_visit_fit import (
+    EXPOSURES,
     PLANET,
     SKY,
     START,
@@ -323,3 +324,22 @@ def test_the_quoted_error_is_the_real_one(fitted):
         away.append((flux, *place))
     assert len(away) >= 18
     assert 0.73 < np.sqrt(np.mean(np.square(away))) < 1.27
+
+
+@pytest.mark.slow(reason="a fit with a star image on frames of 24 x 24 pixels")
+def test_a_star_error_stated_too_large_is_no_misfit():
+    """Fails if a generous star image turns a right fit down, or passes in silence.
+
+    The frames hold no error of the star beyond the static one, so they scatter less
+    than the stated image allows. The values are right and the quoted errors are too
+    large, which is another word than a wrong fit.
+    """
+    bare = make_fit([*PLANET, STATIC], observatory=telescope(pixels=24))
+    image = StarImage([exposure.identity for exposure in EXPOSURES], 5e-9)
+    fit = eqx.tree_at(lambda f: f.image, bare, image, is_leaf=lambda x: x is None)
+    end = maximize(fit, nodes=1)
+    assert end.converged and end.misfit < -5
+    assert bool(end.errors_too_large) and bool(end.fits)
+    assert bool(end.posterior(count=0).validity.misfit_included)
+    away = (end.belief.mean - fit.center) / jnp.linalg.norm(end.belief.root, axis=1)
+    assert jnp.all(jnp.abs(away) < 3)
