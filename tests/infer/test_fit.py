@@ -1685,16 +1685,16 @@ def test_named_and_numeric_free_paths_constrain_the_same_model():
 def test_numeric_free_path_preserves_released_digest_layout_and_draw():
     """Preserve the numeric-path fixture and its seeded log-uniform draw.
 
-    The digest was re-recorded for the v4 scene structure: the scene and the
-    sky frame gained optional slots that are None here, which changes the
-    structural digest and nothing else. The layout and the prior draw are the
+    The digest was re-recorded for the present scene structure: the scene lost an
+    optional slot that is None here, which changes the structural digest and
+    nothing else. The layout and the prior draw are the
     values recorded from the released fixture.
     """
     fit = _simple_fit()
     path = "planets[0].Rp_Rearth"
     assert (
         fit.digest()
-        == "08c3fa5282592be421cc696862225238773ad4834632494397aac405327d0ef1"
+        == "3bb94ba9dfcef51af021e3fa020c03bfd14b24bf9e5d0c2aa13aa7ec80631974"
     )
     assert fit.flat_layout() == (((path, None),), (1,))
     draw = fit.sample_prior(jax.random.key(0))
