@@ -247,7 +247,9 @@ to the events' own, and an `epoch` that conflicts with it is refused. By default
 share one roll (equal modulo 360 degrees to a millionth of a degree), which suits
 frames to be coadded; an angular-differential series passes `rolls="per_frame"`. An exposure that
 accumulates several frames into one measurement is not split or repeated: the default refuses it,
-and `accumulated="coadd"` makes it one frame whose duration is the whole live time.
+and `accumulated="coadd"` makes it one frame. For a ramp recorded by `observe`, the duration
+used for rate conversion is the span between the first and last group centres summed over
+integrations. Ordinary coadds use the whole live time.
 
 ---
 

@@ -168,7 +168,8 @@ class FrameSet(eqx.Module):
                 series needs. A traced roll is not checked.
             accumulated: ``"refuse"`` (default) requires every event to be a single
                 frame (``plan.n_frames == 1``); ``"coadd"`` makes each event one frame
-                of duration ``plan.live_time_s``. An accumulated event is never
+                of duration ``plan.live_time_s`` times the recorded effective
+                fraction (one for ordinary coadds). An accumulated event is never
                 repeated or divided into frames.
             tau_c_s: Optional speckle decorrelation time, seconds.
 
@@ -229,6 +230,10 @@ class FrameSet(eqx.Module):
             frame_time_s = _per_event(plan.frame_time_s, n_events, "plan.frame_time_s")
         else:
             frame_time_s = _per_event(plan.live_time_s, n_events, "plan.live_time_s")
+        # A ramp slope spans only the interval between the end group centres.
+        fraction = dict(data.built_at).get("effective_time_fraction")
+        if fraction is not None:
+            frame_time_s = frame_time_s * float.fromhex(fraction.removeprefix("f64:"))
         grid = replace(image.grid, orientation=None)
         offset = exposure.pointing.offset_mas
         if offset is not None:

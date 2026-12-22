@@ -2160,8 +2160,8 @@ class ImageForward(_Sources, eqx.Module):
         sampling_path: Model path of the sampling, or ``None`` when it is held.
         quantity: Output units. A native electron rate or counted-frame mean is
             returned directly. An electron count can also be expressed in electron/s
-            using the frame plan's live time. The electron and electrons spellings
-            are both accepted and preserved in :meth:`image`.
+            using the effective integration time of the detector readout. Both
+            electron and electrons are accepted and preserved in :meth:`image`.
         static_beyond_speckle: The option of :class:`ImageTerm`.
         layout: The static layout of the recorded event, or ``None``.
         variance: Delivered variance passed to a head that requires it.
@@ -2287,7 +2287,8 @@ class ImageForward(_Sources, eqx.Module):
             and detector.observable == "electron"
             and isinstance(plan, FramePlan)
         ):
-            return mean / jnp.atleast_1d(plan.live_time_s)[:, None, None]
+            span = plan.live_time_s * detector.effective_time_fraction
+            return mean / jnp.atleast_1d(span)[:, None, None]
         raise ValueError(
             f"cannot predict {quantity!r} from observable {detector.observable!r}"
         )

@@ -60,6 +60,7 @@ from photomancy.infer import MAP, Fit, run
 from photomancy.infer.likelihoods import MaskedLogLikelihood, gaussian_loglike
 from photomancy.infer.terms import ForwardTerm
 from photomancy.orbit.sheets import SheetSum
+from photomancy.postproc.contracts import FrameSet
 
 _PATHS = {
     "scene_path": "scenes[0]",
@@ -1792,6 +1793,35 @@ def test_data_the_detector_law_cannot_score_is_refused(measured):
         ImageForward.from_exposure_data(flux, **spec)
     with pytest.raises(ValueError, match="quantity must be one of"):
         ImageForward(exposure=exposure, quantity="photons", **spec)
+
+
+def test_ramp_rates_use_the_fitted_span():
+    """Five equally spaced groups in 50 s span 40 s per ramp.
+
+    Unit dark current with no photon yield gives one electron/s exactly.
+    Two ramps have an 80 s effective exposure on the recorded frames.
+    """
+    cu = pytest.importorskip("chargedup")
+    detector = cu.IntegratingDetector(
+        pixel_scale_arcsec=0.002,
+        shape=(4, 4),
+        qe=0.0,
+        dark_current_e_per_pixel_s=1.0,
+        readout=cu.RampReadout(5),
+    )
+    scene = make_scene(contrast=1e-10)
+    obs = make_observatory(detector)
+    event = make_exposure(plan=FramePlan(50.0, 2))
+    sampling = make_sampling(obs, event, scene)
+    forward = ImageForward(
+        observatory=obs, exposure=event, sampling=sampling, quantity="electron/s"
+    )
+    np.testing.assert_array_equal(forward(scene), 1.0)
+    data = cp.observe(jax.random.key(0), scene, obs, event, sampling=sampling)
+    frames = FrameSet.from_exposure_data(
+        stack_exposure_data([data]), fwhm_px=3.0, accumulated="coadd"
+    )
+    np.testing.assert_array_equal(frames.frame_time_s, [80.0])
 
 
 def _calibrated(model, exposure, scale=1.05):
