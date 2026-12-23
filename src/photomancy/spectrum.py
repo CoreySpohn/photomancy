@@ -42,11 +42,17 @@ class SpectrumTerm(AbstractTerm):
     forward: eqx.Module | None = None
 
     def __check_init__(self):
-        """Refuse a level that the data leave open.
+        """Refuse a likelihood that is not finite, and a level that the data leave open.
 
-        The integral over it has no end, and every model would score plus infinity.
+        A law that refused the score leaves minus infinity, and the integral over an
+        open level has no end.
         """
         factor = self.spectrum.likelihood(lambda nm: 0.0 * nm)
+        if not jnp.isfinite(factor.constant):
+            raise ValueError(
+                "the likelihood of a measurement is not finite: the law refused the "
+                "score or holds NaN, and law.given(data, status).status says why"
+            )
         if factor.names and jnp.isposinf(factor.marginalize(()).constant):
             raise ValueError(
                 f"the data leave a level of {factor.names} open: hold it when the "
@@ -65,10 +71,7 @@ class SpectrumTerm(AbstractTerm):
         Returns:
             Scalar log likelihood, with the unknown levels integrated out.
         """
-        factor = self.spectrum.likelihood(self._flux(model))
-        if factor.names:
-            return factor.marginalize(()).constant
-        return factor.constant - factor.rhs @ factor.rhs / 2
+        return self.spectrum.likelihood(self._flux(model)).marginalize(()).constant
 
     def predict(self, model):
         """Return what the data expect at ``model``, as ``Spectrum.expected``.
