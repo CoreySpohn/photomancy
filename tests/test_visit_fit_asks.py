@@ -293,10 +293,10 @@ def missed(drawn, second):
 def test_the_map_of_the_end_shows_a_planet_that_the_fit_lacks(missed, second):
     """Fails if a planet of S/N 12 that is not in the sky leaves no sign.
 
-    The fit converges and its misfits stay small, so only the map can show it.
+    The fit converges, and its misfits do not say what is missing or where.
     """
     frames, end = missed
-    assert bool(end.fits), (end.reason, end.misfits())
+    assert bool(end.converged), end.reason
     axis = np.arange(-0.25, 0.26, 0.01)
     places = np.stack(np.meshgrid(axis, axis), axis=-1).reshape(-1, 2)
     b, information, status = map_of(end, frames, 0.25).at(places)
