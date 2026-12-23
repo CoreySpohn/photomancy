@@ -1,11 +1,13 @@
 """ForwardTerm: a likelihood of the forward of a model, as a term of a Fit."""
 
+from types import SimpleNamespace
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from priorities import Normal
+from priorities import Normal, Uniform
 
 from photomancy.infer import AbstractTerm, Fit, ForwardTerm
 from photomancy.infer.likelihoods import (
@@ -214,13 +216,16 @@ def test_footprint_check_and_assumptions_of_the_forward_are_the_terms():
     term = ForwardTerm(_Reporting(jnp.ones(3)), law)
     assert term.footprint_paths == ("mu",)
     assert term.assumptions == ("static_speckle",)
-    assert Fit(_Model(jnp.ones(3)), {"mu": Normal(1.0, 1.0)}, (term,)).assumptions == (
-        "static_speckle",
-    )
+    model = _Model(jnp.ones(3))
+    with pytest.raises(ValueError, match="unbounded"):
+        Fit(model, {"mu": Normal(1.0, 1.0)}, (term,))
+    fit = Fit(model, {"mu": Uniform(0.0, 2.0)}, (term,))
+    assert fit.assumptions == ("static_speckle",)
     from photomancy.orbit.sheets import SheetSum
 
-    held = SheetSum((term,), orbit_path="mu")
+    held = SheetSum((term,), orbit_path="orbits")
+    orbits = SimpleNamespace(quat=np.zeros((1, 4)))
     for wrapped in (term, held):
-        wrapped.check(_Model(jnp.ones(3)))
+        wrapped.check(SimpleNamespace(mu=jnp.ones(3), orbits=orbits))
         with pytest.raises(ValueError, match="outside the source"):
-            wrapped.check(_Model(3.0 * jnp.ones(3)))
+            wrapped.check(SimpleNamespace(mu=3.0 * jnp.ones(3), orbits=orbits))
