@@ -769,7 +769,9 @@ def test_the_source_domain_check_reads_the_scene_day_of_the_event(epoch_shift_d)
     """
     phases = jnp.array([0.0, 85.0, 90.0, 95.0, 180.0])
     values = jnp.broadcast_to(jnp.array([0.0, 0.0, 1e-10, 0.0, 0.0]), (1, 4, 5))
-    planet = GridPhysicalModel(jnp.array([400.0, 500.0, 600.0, 700.0]), phases, values)
+    planet = GridPhysicalModel(
+        jnp.array([400.0, 500.0, 600.0, 700.0]), phases, values, held="linear"
+    )
     observatory = make_observatory(make_detector(), coronagraph=_TwoLod())
     scene = make_scene(
         sky_pa_deg=40.0,
