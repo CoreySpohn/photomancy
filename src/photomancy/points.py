@@ -10,16 +10,18 @@ of the law integrated out: the drift of the wavefront, the star image and the sh
 values. So the two maps hold all that the visit says about any one planet, and nothing
 that is read from them needs the frames again::
 
-    table = Responses.tabulate(ready, star_flux, reach_arcsec=0.8)
+    table = Responses.tabulate(ready, star_flux, reach_arcsec=0.4)
     visit = point_evidence(law, table, planet, frames, reach_arcsec=0.4)
     visit.log_ratio(offset_arcsec, contrast)
 
 The law has to be one **without** the planet.
 
-**What the maps leave out.** The planet stands still and does not move within an
-exposure, its own photons are not in the noise, and there is one planet. Two planets
-closer than about two wavelengths over the diameter in some visit are not covered, nor
-is a planet that moves by more than 0.3 of that within the exposures of one law.
+**What the maps leave out.** They hold one planet that stands still. Its own photons
+are not in the noise, and neither is what a drift does to its light, which the law of
+a sky with the planet would hold. Both are small beside the noise of the star. Its
+motion within an exposure is left out too. Two planets closer than about two
+wavelengths over the diameter in some visit are not covered, nor is a planet that
+moves by more than 0.3 of that within the exposures of one law.
 """
 
 import math

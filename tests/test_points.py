@@ -255,7 +255,7 @@ def test_error_of_a_flux_behind_a_round_pupil(width, pixels, overlap, known):
     # halves as n doubles, so two drawings say what the round pupil gives.
     coarse, fine = (_errors(width, pixels, samples) for samples in (64, 128))
     # tol: physical, what the two drawings leave after that
-    np.testing.assert_allclose(2 * fine - coarse, known * NOISE_E, rtol=1e-3)
+    np.testing.assert_allclose(2 * fine - coarse, known * NOISE_E, rtol=3e-4)
 
 
 def _errors(width, pixels, samples):
@@ -318,7 +318,7 @@ def test_maps_are_the_whole_law_of_a_planet_that_stands_still(steady):
         whole = steady.law(flux, noise_charge=steady.null.charge)
         ratio = whole.given(steady.frames)[0].log_prob - steady.scored.log_prob
         # tol: physical, a read between the points is right to 1e-7 of the largest A
-        np.testing.assert_allclose(maps.log_ratio(steady.place, flux), ratio, rtol=2e-6)
+        np.testing.assert_allclose(maps.log_ratio(steady.place, flux), ratio, rtol=1e-6)
 
 
 @pytest.mark.medium(reason="maps and camera images of two rolls")
