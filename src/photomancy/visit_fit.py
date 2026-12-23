@@ -1,5 +1,11 @@
 """Fit free values of the sky and the observers to the data of one system.
 
+The data are frames of one visit or several, velocities of the star and positions of a
+planet (:mod:`photomancy.records`). Velocities and positions are rows: what the sky does
+not predict, its variance and the columns of the constants that are integrated out. A
+step adds their slope and their curvature to those of the frames, and no camera is
+called for them. A fit may hold rows only.
+
 The law of a visit gives the probability of all its frames together, with the drift of
 the wavefront, small calibration errors and unmodeled starlight integrated out. A
 :class:`Fit` says which values are free, :func:`maximize` moves them to the largest
@@ -75,7 +81,17 @@ from skyscapes.scene import Scene
 
 from photomancy.infer._cg import _cg
 from photomancy.posterior import Posterior, Validity
-from photomancy.records import Images, _one_images
+from photomancy.records import (
+    Astrometer,
+    Images,
+    Positions,
+    Velocimeter,
+    Velocities,
+    _integrated,
+    _one_images,
+    _row_observers,
+    _row_terms,
+)
 
 __all__ = ["REASONS", "Draws", "Fit", "Fitted", "Free", "FreeOrbit", "maximize"]
 
@@ -317,56 +333,141 @@ class Fit(eqx.Module):
     Attributes:
         sky: The scene of each target, by name.
         observers: Who measured, by name: the observatory of the images.
-        data: What they measured: one :class:`~photomancy.records.Images`.
+        data: What they measured: at most one :class:`~photomancy.records.Images`, and
+            any number of :class:`~photomancy.records.Velocities` and
+            :class:`~photomancy.records.Positions`.
         free: What the fit moves.
     """
 
     sky: Mapping[str, Scene]
-    observers: Mapping[str, Observatory]
-    data: tuple[Images, ...] = eqx.field(converter=tuple)
+    observers: Mapping[str, Observatory | Velocimeter | Astrometer]
+    data: tuple[Images | Velocities | Positions, ...] = eqx.field(converter=tuple)
     free: tuple[Free | FreeOrbit, ...] = eqx.field(converter=tuple)
 
     @property
-    def images(self) -> Images:
-        """The frames among the data."""
+    def images(self) -> Images | None:
+        """The frames among the data, or None."""
         return _one_images(self.data)
 
     @property
-    def observatory(self) -> Observatory:
+    def observatory(self) -> Observatory | None:
         """The observatory of the images."""
-        return self.observers[self.images.observer]
+        images = self.images
+        return None if images is None else self.observers[images.observer]
 
     @property
     def exposures(self) -> tuple[Exposure, ...]:
         """Exposures of the images."""
-        return self.images.exposures
+        images = self.images
+        return () if images is None else images.exposures
 
     @property
     def frames(self) -> tuple[Frame, ...]:
         """Frames of the images."""
-        return self.images.frames
+        images = self.images
+        return () if images is None else images.frames
 
     @property
     def state(self) -> State | None:
         """State in which the exposures find the observatory."""
-        return self.images.state
+        images = self.images
+        return None if images is None else images.state
 
     @property
     def image(self) -> StarImage | tuple[StarImage, ...] | None:
         """Star images that exposures share."""
-        return self.images.image
+        images = self.images
+        return None if images is None else images.image
 
     @property
     def time_bins(self) -> int:
         """Time bins of an exposure."""
         return self.images.time_bins
 
+    @property
+    def rows(self) -> tuple[Velocities | Positions, ...]:
+        """The velocities and positions among the data."""
+        return tuple(e for e in self.data if isinstance(e, (Velocities, Positions)))
+
+    @property
+    def _parents(self) -> tuple[str, ...]:
+        """Names of the data behind a result."""
+        names = [exposure.identity for exposure in self.exposures]
+        for entry in self.rows:
+            names += getattr(entry, "parents", ()) or (entry.observer,)
+        return tuple(dict.fromkeys(names))
+
+    @property
+    def _entries(self) -> tuple[Free | FreeOrbit, ...]:
+        """``free``, each orbit with the epoch of its angles.
+
+        An orbit without one takes the mean date of the velocities and positions of its
+        star, and that of the orbit in the sky where there are none.
+        """
+        out = []
+        for one in self.free:
+            if isinstance(one, FreeOrbit) and one.epoch_d is None:
+                dates = [e.time_d for e in self.rows if e.target == one.target]
+                if dates:
+                    epoch = jnp.mean(jnp.concatenate(dates))
+                    one = replace(one, epoch_d=epoch)
+            out.append(one)
+        return tuple(out)
+
+    def _row_white(self, x: Array, held: Array | None = None) -> tuple:
+        """Return the rows at ``x`` with their constants integrated out.
+
+        Args:
+            x: Free values as in ``Point``.
+            held: Variance to take in place of that at ``x``, or None.
+
+        Returns:
+            As :func:`~photomancy.records._integrated` gives them, the static log
+            determinant of the positions added.
+        """
+        miss, variance, basis, logdet = _row_terms(self.rows, *self._filled(x))
+        variance = variance if held is None else held
+        z, half, q = _integrated(miss, variance, basis)
+        return z, half + logdet, q
+
+    def _row_log_prob(self, x: Array) -> Array:
+        """Return the log density of the velocities and positions at ``x``."""
+        if not self.rows:
+            return jnp.zeros((), float_dtype())
+        z, half, q = self._row_white(x)
+        count = len(q) * jnp.log(2 * jnp.pi)
+        return -0.5 * (z @ z + count) - half
+
+    def _row_slope(self, x: Array) -> Array:
+        """Return the slope of :meth:`_row_log_prob`."""
+        if not self.rows:
+            return jnp.zeros_like(x)
+        return jax.grad(self._row_log_prob)(x)
+
+    def _row_variance(self, x: Array) -> Array:
+        return _row_terms(self.rows, *self._filled(x))[1]
+
+    def _row_information(self, x: Array) -> Array:
+        """Return the information of the velocities and positions, ``(n, n)``.
+
+        It is that of Gauss and Newton, and that of Fisher for a free noise.
+        """
+        if not self.rows:
+            return jnp.zeros((x.size, x.size), x.dtype)
+        variance = self._row_variance(x)
+        slopes = jax.jacfwd(lambda x: self._row_white(x, variance)[0])(x)
+        q = self._row_white(x)[2]
+        scale = 1 / jnp.sqrt(variance)
+        inverse = scale[:, None] * (jnp.eye(len(q)) - q @ q.T) * scale
+        bends = jax.jacfwd(self._row_variance)(x)
+        fisher = 0.5 * bends.T @ (inverse**2 @ bends)
+        return slopes.T @ slopes + fisher
+
     def __check_init__(self):
-        """Refuse values that a fit cannot move, and data without an observer."""
-        for entry in self.data:
-            if entry.observer not in self.observers:
-                raise ValueError(f"no observer is called {entry.observer!r}")
-        _one_images(self.data)
+        """Refuse values that a fit cannot move, and data that do not fit."""
+        if not self.data:
+            raise ValueError("a fit needs data")
+        self._check_data()
         for one in self._orbits:
             self._check_orbit(one)
         values, names = self._values(), self.names
@@ -382,7 +483,9 @@ class Fit(eqx.Module):
         require_float64("a fit", values)
         shared = () if self.state is None else self.state.shared
         shared = [one.where(self.sky, self.observatory) for one in shared]
-        drift = jax.tree.leaves(self.observatory.telescope.drift)
+        drift = []
+        if self.images is not None:
+            drift = jax.tree.leaves(self.observatory.telescope.drift)
         for i, (one, value) in enumerate(zip(self._leaves, values, strict=True)):
             if any(value is other for other in (*values[:i], *shared)):
                 raise ValueError(f"{one.name!r} picks an array that is used twice")
@@ -394,6 +497,54 @@ class Fit(eqx.Module):
             self._check_ties(one.name, value)
         for value in shared:
             self._check_ties("a shared value", value)
+
+    def _check_data(self) -> None:
+        """Refuse data without its observer or target, and data given twice."""
+        kinds = {
+            Images: Observatory,
+            Velocities: Velocimeter,
+            Positions: Astrometer,
+        }
+        exposures = {exposure.identity for exposure in self.exposures}
+        seen, parents = set(), set()
+        for entry in self.data:
+            kind = kinds.get(type(entry))
+            if kind is None:
+                raise ValueError(f"a fit cannot read {type(entry).__name__}")
+            if not isinstance(self.observers.get(entry.observer), kind):
+                raise ValueError(
+                    f"{type(entry).__name__} need a {kind.__name__}, and no observer "
+                    f"called {entry.observer!r} is one"
+                )
+            if isinstance(entry, Images):
+                continue
+            if entry.target not in self.sky:
+                raise ValueError(f"{entry.target!r} is no scene")
+            scene = self.sky[entry.target]
+            if isinstance(entry, Velocities):
+                frame = scene.dynamics.frame
+                moves = frame.pm_east_mas_per_yr is not None
+                if not entry.perspective_removed and not moves:
+                    raise ValueError(
+                        f"the velocities of {entry.observer!r} hold the change that "
+                        f"proper motion makes, and {entry.target!r} has none"
+                    )
+                continue
+            if not 0 <= entry.planet < len(scene.body_index):
+                raise ValueError(f"{entry.target!r} has no planet {entry.planet}")
+            twice = parents & set(entry.parents)
+            if twice or exposures & set(entry.parents):
+                raise ValueError(
+                    f"positions of {entry.observer!r} were read from exposures that "
+                    f"are in the fit already: {sorted(set(entry.parents))}"
+                )
+            parents |= set(entry.parents)
+            if is_concrete(entry.time_d):
+                where = entry.observer, entry.target, entry.planet
+                for date in np.asarray(entry.time_d).tolist():
+                    if (*where, date) in seen:
+                        raise ValueError(f"a position of {where} is given twice")
+                    seen.add((*where, date))
 
     def _check_orbit(self, one: FreeOrbit) -> None:
         """Refuse an orbit that is not there, or given twice, or cannot be moved."""
@@ -448,7 +599,7 @@ class Fit(eqx.Module):
     def _places(self) -> tuple[slice, ...]:
         """Where the values of each entry of ``free`` are."""
         leaves, sizes = iter(self._values()), []
-        for one in self.free:
+        for one in self._entries:
             size = next(leaves).size if isinstance(one, Free) else one.law.unit_size
             sizes.append(size)
         ends = np.cumsum([0, *sizes])
@@ -458,7 +609,7 @@ class Fit(eqx.Module):
     def names(self) -> tuple[str, ...]:
         """Name of each free value."""
         names, leaves = [], iter(self._values())
-        for one in self.free:
+        for one in self._entries:
             if isinstance(one, FreeOrbit):
                 names += [f"{one.name}.{each}" for each in one.law.unit_names]
                 continue
@@ -471,7 +622,7 @@ class Fit(eqx.Module):
     def x0(self) -> Array:
         """The free values as ``x`` of the model: where a fit starts."""
         values, parts = iter(self._values()), []
-        for one in self.free:
+        for one in self._entries:
             if isinstance(one, FreeOrbit):
                 parts.append(one.start(self.sky)[1])
                 continue
@@ -489,7 +640,7 @@ class Fit(eqx.Module):
         Each value follows its own entry of ``x`` alone.
         """
         leaves, parts = iter(self._values()), []
-        for one, at in zip(self.free, self._places, strict=True):
+        for one, at in zip(self._entries, self._places, strict=True):
             own = x[..., at]
             if isinstance(one, FreeOrbit):
                 parts.append(one.law.elements(one.cube(self.sky, own)))
@@ -512,7 +663,7 @@ class Fit(eqx.Module):
     def sd(self) -> Array:
         """Width of each normal prior, in its own unit, and NaN for any other."""
         leaves, parts = iter(self._values()), []
-        for one in self.free:
+        for one in self._entries:
             if isinstance(one, FreeOrbit):
                 parts.append(jnp.full(one.law.unit_size, jnp.nan, float_dtype()))
                 continue
@@ -527,7 +678,7 @@ class Fit(eqx.Module):
     def _normal(self) -> np.ndarray:
         """Whether the prior of each free value is a normal one in its own unit."""
         out, leaves = [], iter(self._values())
-        for one in self.free:
+        for one in self._entries:
             if isinstance(one, FreeOrbit):
                 out += [False] * one.law.unit_size
                 continue
@@ -538,13 +689,15 @@ class Fit(eqx.Module):
     @property
     def modes(self) -> tuple[str, ...]:
         """Names of the drifting modes."""
-        drift = self.observatory.telescope.drift
+        images = self.images
+        drift = None if images is None else self.observatory.telescope.drift
         return () if drift is None else drift.names
 
     @property
     def states(self) -> tuple[str, ...]:
         """Names of what a belief about the drift holds: the modes come first."""
-        drift = self.observatory.telescope.drift
+        images = self.images
+        drift = None if images is None else self.observatory.telescope.drift
         return () if drift is None else drift.states
 
     @property
@@ -570,7 +723,8 @@ class Fit(eqx.Module):
     def _model(self, x: Array) -> tuple[Mapping[str, Scene], Observatory]:
         """Return the sky and the observatory of the images at ``x``."""
         sky, observers = self._filled(x)
-        return sky, observers[self.images.observer]
+        images = self.images
+        return sky, None if images is None else observers[images.observer]
 
     def _filled(self, x: Array) -> tuple[Mapping[str, Scene], Mapping]:
         """Return the sky and the observers with the free values filled in.
@@ -581,7 +735,7 @@ class Fit(eqx.Module):
         old, values = self._values(), self.values(x)
         places = [
             at
-            for one, at in zip(self.free, self._places, strict=True)
+            for one, at in zip(self._entries, self._places, strict=True)
             if isinstance(one, Free)
         ]
         sky, observers = self.sky, self.observers
@@ -595,7 +749,7 @@ class Fit(eqx.Module):
                 ],
             )
         # The orbits follow the masses, so they are written last.
-        for one, at in zip(self.free, self._places, strict=True):
+        for one, at in zip(self._entries, self._places, strict=True):
             if isinstance(one, FreeOrbit):
                 sky = one.written(sky, one.cube(self.sky, x[at]))
         return sky, observers
@@ -672,6 +826,12 @@ class Fit(eqx.Module):
         Args:
             x: Free values as in ``Point``.
         """
+        if self.images is None:
+            none = jnp.zeros(0, float_dtype())
+            held = Held(
+                none, None, none, jnp.zeros_like(x), none, jnp.ones((), float_dtype())
+            )
+            return Point(x, none), held
         joint = self._law(Point(x, jnp.zeros(0)))
         rows = _rows(joint, self)
         at = Point(x, joint.belief.mean[rows])
@@ -691,6 +851,11 @@ class Fit(eqx.Module):
             at: The point.
             held: What the law takes from the point before.
         """
+        if self.images is None:
+            zero = jnp.zeros_like(at.x)
+            held = replace(held, tilt=zero)
+            value = self._row_log_prob(at.x) - 0.5 * at.x @ at.x
+            return Linear(self, at, None, None, zero, held.shift, None, held, value, ())
 
         def log_volume(at):
             joint = self._law(at, held)
@@ -817,8 +982,8 @@ class Linear(eqx.Module):
 
     fit: Fit
     at: Point
-    pixels: SetLaw | GroupedLaw
-    scored: Scored
+    pixels: SetLaw | GroupedLaw | None
+    scored: Scored | None
     tilt: Array
     shift: Array
     record: Array | tuple[Array, ...]
@@ -875,22 +1040,28 @@ class Linear(eqx.Module):
     def curvature(self, nodes: int | None = None) -> Array:
         """Return the curvature of the negative log probability, ``(n, n)``.
 
-        It is the information of the frames about the free values, with the drift
-        integrated out, plus one for the prior of each.
+        It is the information of the data about the free values, with the drift and the
+        constants of the rows integrated out, plus one for the prior of each.
 
         Args:
             nodes: Wavelength nodes, or None for all. Only those give a width.
         """
-        return _form(self.slopes(nodes), self.scored) + jnp.eye(self.at.x.size)
+        out = self.fit._row_information(self.at.x) + jnp.eye(self.at.x.size)
+        if self.fit.images is None:
+            return out
+        return _form(self.slopes(nodes), self.scored) + out
 
     @property
     def slope(self) -> Array:
         """Slope of the log probability in the free values, with the drift following."""
+        if self.fit.images is None:
+            return self.fit._row_slope(self.at.x) - (self.at.x - self.tilt)
         return self._slope(self._restate(), self.scored)
 
     def _slope(self, pixels, scored) -> Array:
         back = _solve(scored, _misfit(self.fit, self.groups, pixels))
-        return self.pull(back) - (self.at.x - self.tilt)
+        rows = self.fit._row_slope(self.at.x)
+        return self.pull(back) + rows - (self.at.x - self.tilt)
 
     def _restate(self, light=None, step_nm=0.0, damping=0.0) -> SetLaw | GroupedLaw:
         """Return the held law with some light added, about a drift that has moved.
@@ -924,8 +1095,9 @@ class Linear(eqx.Module):
         return Gaussian(self.fit.windows, belief.mean[at], belief.root[at])
 
     def _value(self, scored, x, drift_nm) -> Array:
-        """Return the log density of the frames, the drift and the free values."""
+        """Return the log density of the data, the drift and the free values."""
         value = scored.log_prob - 0.5 * jnp.sum((x - self.tilt) ** 2)
+        value = value + self.fit._row_log_prob(x)
         if not self.fit.windows:
             return value
         # The density of a drift and the frames is that of the frames times that of the
@@ -943,6 +1115,9 @@ class Linear(eqx.Module):
             Its log probability, which compares with others of this object only, and
             what the law at that point holds.
         """
+        if self.fit.images is None:
+            value = self.fit._row_log_prob(at.x) - 0.5 * at.x @ at.x
+            return value, self.fresh
         record, status, charge = self._camera(at)
         step_nm = at.drift_nm - self.at.drift_nm
         light = jax.tree.map(jnp.subtract, record, self.record)
@@ -982,7 +1157,10 @@ class Linear(eqx.Module):
             gained, and the number of products, which is negative if the solve did not
             end. The last gain is then infinite.
         """
+        if self.fit.images is None:
+            return _row_step(self, damping)
         x, (data, status) = self.at.x, self.data
+        of_rows = self.fit._row_information(x)
         tight = self._restate(damping=damping)
         # A damping narrows the prior of the drift, which needs a factorization of
         # its own. Without one, that of the point serves.
@@ -991,7 +1169,7 @@ class Linear(eqx.Module):
             lambda: tight.given(data, status),
             lambda: self.scored.rescore(tight, data, status),
         )
-        coarse = (1 + damping) * jnp.eye(x.size)
+        coarse = (1 + damping) * jnp.eye(x.size) + of_rows
         if information is not None:
             coarse = coarse + information
         root = jnp.linalg.cholesky(coarse)
@@ -999,6 +1177,7 @@ class Linear(eqx.Module):
         def product(y):
             v = solve_triangular(root.T, y)
             back = self.pull(_solve(scored, self.push(v)))
+            back = back + of_rows @ v
             return solve_triangular(root, back + (1 + damping) * v, lower=True)
 
         slope = self._slope(tight, scored)
@@ -1025,6 +1204,7 @@ class Linear(eqx.Module):
         miss = _misfit(self.fit, self.groups, tight)
         miss = jax.tree.map(jnp.subtract, miss, light)
         rest = self.pull(_solve(scored, miss)) - (new - self.tilt) - damping * dx
+        rest = rest + self.fit._row_slope(x) - of_rows @ dx
 
         # Every curvature is at least one, so half the square of the rest bounds it.
         # Where that bound stands in the way of an end, the rest is solved for too.
@@ -1040,6 +1220,18 @@ class Linear(eqx.Module):
         left = jnp.where(capped, jnp.inf, left)
         products = jnp.where(capped, -count, count)
         return Point(new, drift_nm), promised, left, products
+
+
+def _row_step(linear: Linear, damping) -> tuple:
+    """Run :meth:`Linear.step` for rows alone, which are solved at once."""
+    x = linear.at.x
+    curved = linear.fit._row_information(x) + (1 + damping) * jnp.eye(x.size)
+    slope = linear.slope
+    dx = jnp.linalg.solve(curved, slope)
+    promised = 0.5 * jnp.dot(slope, dx) + 0.5 * damping * jnp.dot(dx, dx)
+    left = (1 + damping) * promised
+    there = Point(x + dx, linear.at.drift_nm)
+    return there, promised, left, jnp.zeros((), jnp.int32)
 
 
 class Draws(eqx.Module):
@@ -1096,6 +1288,10 @@ class Draws(eqx.Module):
         return jax.scipy.special.logsumexp(self.log_weight) - jnp.log(count)
 
 
+# A second orbit with less of the probability than this is not worth a word.
+_SECOND = 1e-3
+
+
 class Fitted(eqx.Module):
     """Where a fit ended, and how well it knows each value.
 
@@ -1103,6 +1299,9 @@ class Fitted(eqx.Module):
         linear: The law about that point.
         stop: Why it ended, a place in ``REASONS``.
         left: Gain in log probability that the last step still promised.
+        second: Share of the probability that a second orbit has, tilted the other way,
+            or 0 where none was found or looked for. :attr:`belief` and :meth:`draws`
+            describe the one orbit of the two that the fit ends on.
     """
 
     linear: Linear
@@ -1110,6 +1309,7 @@ class Fitted(eqx.Module):
     stop: Array
     left: Array
     _trace: dict[str, Array]
+    second: Array
 
     @property
     def converged(self) -> Array:
@@ -1121,12 +1321,18 @@ class Fitted(eqx.Module):
 
     @property
     def reason(self) -> str:
-        """Why the fit ended, in words."""
-        return REASONS[int(self.stop)]
+        """Why the fit ended, in words, and whether a second orbit fits."""
+        words = REASONS[int(self.stop)]
+        if float(self.second) > _SECOND:
+            words += (
+                f". A second orbit, tilted the other way, has {float(self.second):.1%} "
+                "of the probability: these values describe one of the two"
+            )
+        return words
 
     @property
     def _model(self) -> tuple[Mapping[str, Scene], Observatory]:
-        """The sky and the observatory at the end."""
+        """The sky, and the observatory of the images, at the end."""
         return self.linear.fit._model(self.linear.at.x)
 
     @property
@@ -1152,6 +1358,13 @@ class Fitted(eqx.Module):
         differs between the exposures, after the part that grows with their time alone.
         ``planet <target>.<i>`` is that of the pixels within 1.5 wavelengths over the
         diameter of a planet with a free value. Coupling between pixels is left out.
+        Each observer of velocities or positions adds the chi square of its rows under
+        its own name.
+
+        **A fault can spoil a mass and stay unseen**, above all a companion that is not
+        in the sky, with a period longer than the velocities span. If a mass matters,
+        state ``slope_sd_m_per_s_per_yr`` and ``bend_sd_m_per_s_per_yr2`` of the
+        velocities, fit again and compare the two.
 
         A question that cannot be asked is not in the result: ``differences`` of one
         exposure, or a planet of which no pixel is known or the frames say nothing.
@@ -1164,10 +1377,15 @@ class Fitted(eqx.Module):
         maximum that fits as well, such as a static error of the other sign, which the
         frames cannot tell apart.
         """
-        if _cameras_overlap(self.linear.fit):
-            values, asked = _asked(self.linear, self._curvature)
-        else:
-            values, asked = _compiled_asked(self.linear, self._curvature)
+        values, asked = {}, {}
+        if self.linear.fit.images is not None:
+            if _cameras_overlap(self.linear.fit):
+                values, asked = _asked(self.linear, self._curvature)
+            else:
+                values, asked = _compiled_asked(self.linear, self._curvature)
+        if self.linear.fit.rows:
+            more, can = _row_asked(self.linear.fit, self.linear.at.x, self._curvature)
+            values, asked = {**values, **more}, {**asked, **can}
         if not is_concrete(asked):
             return values
         return {name: value for name, value in values.items() if bool(asked[name])}
@@ -1234,10 +1452,14 @@ class Fitted(eqx.Module):
         at = np.array([fit.names.index(name) for name in _wanted(fit, names)])
         covariance = jnp.linalg.inv(self._curvature)[:, at]
         along = covariance / jnp.sqrt(covariance[at, np.arange(len(at))])
-        data, status = linear.data
+        data, status = (None, None) if fit.images is None else linear.data
 
         def miss(step, share):
             step = share * step
+            if fit.images is None:
+                there = Point(linear.at.x + step, linear.at.drift_nm)
+                normal = linear.value - (share * out_to) ** 2 / 2
+                return jnp.abs(linear.trial(there)[0] - normal)
             shifted = jax.tree.map(jnp.subtract, data, linear.push(step))
             moved = linear.scored.rescore(linear._restate(), shifted, status)
             there = Point(linear.at.x + step, linear._drift(moved).mean)
@@ -1291,7 +1513,8 @@ class Fitted(eqx.Module):
         """
         if is_concrete(self.stop) and not bool(self.converged):
             raise ValueError(f"nothing to draw about: {self.reason}")
-        for each in _laws(self.linear.pixels):
+        frames = self.linear.fit.images is not None
+        for each in _laws(self.linear.pixels) if frames else ():
             if each.noise.kernel is not None or each.noise.offsets is not None:
                 raise ValueError("draws need pixels whose noise is each its own")
         key = jax.random.key(0) if key is None else key
@@ -1321,7 +1544,8 @@ class Fitted(eqx.Module):
 
         Args:
             names: Names of free values with a normal prior, or None for all of those.
-            parents: Names of the data behind it, or None for those of the exposures.
+            parents: Names of the data behind it, or None for those of the exposures
+                and of the observers of velocities and positions.
             count: As for :meth:`draws`, or zero.
             key: As for :meth:`draws`.
 
@@ -1366,7 +1590,10 @@ class Fitted(eqx.Module):
                 linear.slope + linear.at.x,
                 sd,
             )
-            constant = linear.scored.log_prob + 0.5 * rhs @ rhs
+            found = fit._row_log_prob(linear.at.x)
+            if fit.images is not None:
+                found = found + linear.scored.log_prob
+            constant = found + 0.5 * rhs @ rhs
             mean = center + sd * linear.at.x
             factor = Factor(fit.names, mean, rows, rhs, constant)
             others = [n for n in fit.names if n not in names]
@@ -1384,7 +1611,7 @@ class Fitted(eqx.Module):
         ranges = {name: (low[i], high[i]) for i, name in enumerate(names)}
         explained = self.fits & trusted
         validity = Validity(ranges, seen_fixed=True, misfit_included=explained)
-        parents = [e.identity for e in fit.exposures] if parents is None else parents
+        parents = fit._parents if parents is None else parents
         return Posterior(parents=tuple(parents), factor=factor, validity=validity)
 
 
@@ -1393,6 +1620,9 @@ def _wanted(fit: Fit, names: Sequence[str] | None) -> tuple[str, ...]:
     names = fit.names if names is None else tuple(names)
     if not names or len(set(names)) < len(names):
         raise ValueError(f"ask for names, each once: {names}")
+    unknown = [name for name in names if name not in fit.names]
+    if unknown:
+        raise ValueError(f"no free value is called {unknown}: {fit.names}")
     return names
 
 
@@ -1439,8 +1669,55 @@ def _matched(
     return Factor(names, center, rows, rhs, constant), mean
 
 
+# The proposal of the draws: a Student law of this many degrees of freedom, wider than
+# the curvature says.
+_NU, _WIDE = 7.0, 1.05
+
+
+def _moved(key: Array, count: int, lower: Array) -> Array:
+    """Return steps of a Student law with ``lower`` as the root of its precision."""
+    size, dtype = len(lower), lower.dtype
+    normal, spread = jax.random.split(key)
+    step = jax.random.normal(normal, (count, size), dtype)
+    step *= jnp.sqrt(_NU / jax.random.chisquare(spread, _NU, (count, 1), dtype))
+    return _WIDE * solve_triangular(lower.T, step.T, lower=False).T
+
+
+def _student(points: Array, middle: Array, lower: Array) -> Array:
+    """Return the log density of the proposal of :func:`_moved` about ``middle``."""
+    size = len(lower)
+    step = (points - middle) @ lower / _WIDE
+    return (
+        gammaln((_NU + size) / 2)
+        - gammaln(_NU / 2)
+        - size / 2 * jnp.log(_NU * jnp.pi)
+        - (_NU + size) / 2 * jnp.log1p(jnp.sum(step**2, axis=1) / _NU)
+        + jnp.sum(jnp.log(jnp.diagonal(lower)))
+        - size * jnp.log(_WIDE)
+    )
+
+
+def _standard(points: Array) -> Array:
+    """Return the log density of the standard normal priors."""
+    size = points.shape[-1]
+    return -0.5 * jnp.sum(points**2, axis=1) - size / 2 * jnp.log(2 * jnp.pi)
+
+
+def _row_draw(linear: Linear, key: Array, count: int) -> Draws:
+    """Run :meth:`Fitted.draws` for rows alone."""
+    fit, x0 = linear.fit, linear.at.x
+    lower = jnp.linalg.cholesky(linear.curvature())
+    points = x0 + _moved(key, count, lower)
+    logs = jax.lax.map(fit._row_log_prob, points, batch_size=min(256, count))
+    logs = jnp.where(jnp.isfinite(logs), logs, -jnp.inf)
+    logs = logs + _standard(points) - _student(points, x0, lower)
+    return Draws(fit.names, fit.values(points), logs)
+
+
 def _draw(linear: Linear, key: Array, count: int) -> Draws:
     """Run :meth:`Fitted.draws`."""
+    if linear.fit.images is None:
+        return _row_draw(linear, key, count)
     fit, pixels, groups = linear.fit, linear.pixels, linear.groups
     data, status = (_each(pixels, x) for x in linear.data)
     belief, x0 = pixels.belief, linear.at.x
@@ -1494,12 +1771,10 @@ def _draw(linear: Linear, key: Array, count: int) -> Draws:
     # A normal law of the values and the drift about the end, made wider.
     columns = jnp.concatenate(columns)
     size = n + rank
-    lower = jnp.linalg.cholesky(columns.T @ columns + jnp.eye(size))
-    normal, spread = jax.random.split(key)
-    nu, wide = 7.0, 1.05
-    step = jax.random.normal(normal, (count, size), x0.dtype)
-    step *= jnp.sqrt(nu / jax.random.chisquare(spread, nu, (count, 1), x0.dtype))
-    moved = wide * solve_triangular(lower.T, step.T, lower=False).T
+    precision = columns.T @ columns + jnp.eye(size)
+    precision = precision.at[:n, :n].add(fit._row_information(x0))
+    lower = jnp.linalg.cholesky(precision)
+    moved = _moved(key, count, lower)
     middle = jnp.concatenate((x0, z0))
     offset = 2 * (pinv(belief.root) @ belief.mean)
 
@@ -1531,6 +1806,7 @@ def _draw(linear: Linear, key: Array, count: int) -> Draws:
             white = root.whiten(jnp.where(used[g], data[g] - mean, 0.0)[..., None])
             total += root.constant - 0.5 * jnp.sum(white**2)
             refused |= jnp.any(used[g] & is_unknown(words[g]))
+        total += fit._row_log_prob(x)
         return jnp.where(refused | ~jnp.isfinite(total), -jnp.inf, total)
 
     # Without a static error both signs of a drift give the same frames. Then half of
@@ -1549,22 +1825,12 @@ def _draw(linear: Linear, key: Array, count: int) -> Draws:
     other = both & (jnp.arange(count) % 2 == 1)
     points = jnp.where(other[:, None], mirrored(points), points)
 
-    # The log density of the proposal, and of the normal priors, with their constants.
-    def student(points):
-        step = (points - middle) @ lower / wide
-        return (
-            gammaln((nu + size) / 2)
-            - gammaln(nu / 2)
-            - size / 2 * jnp.log(nu * jnp.pi)
-            - (nu + size) / 2 * jnp.log1p(jnp.sum(step**2, axis=1) / nu)
-            + jnp.sum(jnp.log(jnp.diagonal(lower)))
-            - size * jnp.log(wide)
-        )
+    student = partial(_student, middle=middle, lower=lower)
 
     proposal = student(points)
     two = jnp.logaddexp(proposal, student(mirrored(points))) - jnp.log(2.0)
     proposal = jnp.where(both, two, proposal)
-    prior = -0.5 * jnp.sum(points**2, axis=1) - size / 2 * jnp.log(2 * jnp.pi)
+    prior = _standard(points)
 
     logs = jax.lax.map(
         lambda point: likelihood(point, both), points, batch_size=min(16, count)
@@ -1741,6 +2007,29 @@ def _number(u, columns, maps, mask, even, counts) -> tuple[Array, Array]:
     return jnp.where(asked, value, 0.0), asked
 
 
+def _row_asked(fit: Fit, x: Array, curvature: Array) -> tuple[dict, dict]:
+    """Return the chi square of the rows of each observer, and whether it can be asked.
+
+    The degrees of freedom of an observer are its rows, less the share of them that the
+    integrated constants and the free values take.
+    """
+    variance = fit._row_variance(x)
+    z, _, q = fit._row_white(x)
+    slopes = jax.jacfwd(lambda x: fit._row_white(x, variance)[0])(x)[: len(q)]
+    taken = jnp.sum(q**2, axis=1)
+    taken = taken + jnp.sum(slopes.T * jnp.linalg.solve(curvature, slopes.T), axis=0)
+    observers = np.array(_row_observers(fit.rows))
+    values, asked = {}, {}
+    for name in dict.fromkeys(observers.tolist()):
+        mine = np.flatnonzero(observers == name)
+        dof = mine.size - jnp.sum(taken[mine])
+        asked[name] = dof > 0.1
+        dof = jnp.where(asked[name], dof, 1.0)
+        chi = jnp.sum(z[: len(q)][mine] ** 2)
+        values[name] = jnp.where(asked[name], (chi - dof) / jnp.sqrt(2 * dof), 0.0)
+    return values, asked
+
+
 def _asked(linear: Linear, curvature: Array) -> tuple[dict, dict]:
     """Return the numbers of :meth:`Fitted.misfits`, and which of them can be asked."""
     fit, pixels, groups = linear.fit, linear.pixels, linear.groups
@@ -1823,7 +2112,7 @@ def _asked(linear: Linear, curvature: Array) -> tuple[dict, dict]:
         for i, planet in enumerate(scene.planets):
             leaves, values_of = jax.tree.leaves(planet), iter(leaves_of)
             own = []
-            for entry, span in zip(fit.free, spans, strict=True):
+            for entry, span in zip(fit._entries, spans, strict=True):
                 if isinstance(entry, FreeOrbit):
                     mine = (entry.target, entry.planet) == (target, i)
                 else:
@@ -1861,6 +2150,8 @@ _compiled_asked = eqx.filter_jit(_asked)
 
 def _cameras_overlap(fit: Fit) -> bool:
     """Say whether exposures of two detectors run at the same time."""
+    if fit.images is None:
+        return False
     detectors = {
         fit.observatory.instruments[exposure.instrument].detector
         for exposure in fit.exposures
@@ -1881,8 +2172,9 @@ def maximize(
     tol: float = 1e-3,
     max_steps: int = 50,
     max_products: int = 200,
+    other_tilt: bool = True,
 ) -> Fitted:
-    """Move the free values to the largest probability of the frames.
+    """Move the free values to the largest probability of the data.
 
     A step is that of Gauss and Newton. If it does not give a part of the gain that it
     promised, it is damped until it does. After each step the law is taken anew.
@@ -1908,6 +2200,11 @@ def maximize(
         max_steps: Most steps.
         max_products: Most products of one solve, each one push and one pull through the
             camera.
+        other_tilt: After an orbit has converged, climb once more from the orbit that
+            is tilted the other way, ``cos_i`` of the other sign. Images of few dates
+            often allow both. ``Fitted.second`` says how probable the lesser one is,
+            and the result is the better one. It costs a second fit for each free orbit
+            whose law has a ``cos_i``, and is skipped inside a compiled function.
 
     One program serves every fit of the same shapes. **Cameras that expose at the same
     time** are an exception: the law then has to know the times as numbers, so the fit
@@ -1919,9 +2216,74 @@ def maximize(
     settings = dict(
         nodes=nodes, tol=tol, max_steps=max_steps, max_products=max_products
     )
+    end = _climb(fit, x, settings)
+    if not other_tilt or not is_concrete(end.stop) or not bool(end.converged):
+        return end
+    for one, span in zip(end.linear.fit.free, end.linear.fit._places, strict=True):
+        if isinstance(one, FreeOrbit) and "cos_i" in one.law.unit_names:
+            end = _other_tilt(end, one, span, settings)
+    return end
+
+
+def _climb(fit: Fit, x: Array, settings: dict) -> Fitted:
+    """Run the steps from ``x``."""
     if _cameras_overlap(fit):
         return eqx.filter_jit(lambda x: _ascend(fit, x, **settings))(x)
     return _compiled(fit, x, **settings)
+
+
+# Places of the node that are tried for the orbit of the other tilt.
+_NODES = 12
+
+
+def _weight(end: Fitted) -> Array:
+    """Return the log of the probability about one maximum, up to a constant."""
+    root = jnp.linalg.cholesky(end._curvature)
+    return end.linear.value - jnp.sum(jnp.log(jnp.diagonal(root)))
+
+
+def _other_tilt(end: Fitted, one: FreeOrbit, span: slice, settings: dict) -> Fitted:
+    """Climb from the orbit tilted the other way and keep the better of the two.
+
+    The other tilt is that of ``cos_i`` with the other sign. Where its node lies is not
+    known, so it is tried at places all around. Velocities and positions are asked from
+    each, since they cost little. Without them each place is scored once.
+    """
+    fit, x = end.linear.fit, end.linear.at.x
+    names = one.law.unit_names
+    tilt = span.start + names.index("cos_i")
+    node = span.start + names.index("node_rad")
+    mirrored = x.at[tilt].set(-x[tilt])
+    starts = [
+        mirrored.at[node].set(ndtri(jnp.mod(ndtr(x[node]) + k / _NODES + 0.02, 1.0)))
+        for k in range(_NODES)
+    ]
+    if fit.rows:
+        rows = replace(fit, data=fit.rows)
+        tries = []
+        for start in starts:
+            there, begin = _in_widths(rows, rows.values(start))
+            found = _climb(there, begin, settings)
+            values = there.values(found.linear.at.x)
+            tries.append((float(found.linear.value), values))
+        values = max(tries, key=lambda pair: pair[0])[1]
+    else:
+        scores = [float(end.linear.trial(Point(s, end.linear.at.drift_nm))[0])
+                  for s in starts]  # fmt: skip
+        values = fit.values(starts[int(np.nanargmax(scores))])
+    other = _climb(*_in_widths(fit, values), settings)
+    if not bool(other.converged):
+        return end
+    place = fit.names.index(f"{one.name}.cos_i")
+    here = end.linear.fit.values(x)[place]
+    there = other.linear.fit.values(other.linear.at.x)[place]
+    width = jnp.linalg.norm(end.belief.root[place])
+    if not bool(jnp.abs(there - here) > 3 * width) or here * there > 0:
+        return end
+    odds = _weight(other) - _weight(end)
+    share = jax.nn.sigmoid(-jnp.abs(odds))
+    best = other if bool(odds > 0) else end
+    return replace(best, second=jnp.maximum(best.second, share))
 
 
 def _off(fit: Fit, at: Point, held: Held, tol: float) -> tuple[Point, Held]:
@@ -1931,6 +2293,8 @@ def _off(fit: Fit, at: Point, held: Held, tol: float) -> tuple[Point, Held]:
     The size of the step comes from the second derivative of the record, not from
     the prior.
     """
+    if fit.images is None:
+        return at, held
     linear = fit._linearize(at, held)
     slope, scored = linear.slope, linear.scored
     miss = _misfit(fit, linear.groups, linear._restate())
@@ -1979,7 +2343,7 @@ def _off(fit: Fit, at: Point, held: Held, tol: float) -> tuple[Point, Held]:
 
     # An orbit is no value in which light is quadratic.
     leaf = np.ones(at.x.size, dtype=bool)
-    for entry, span in zip(fit.free, fit._places, strict=True):
+    for entry, span in zip(fit._entries, fit._places, strict=True):
         if isinstance(entry, FreeOrbit):
             leaf[span] = False
     moves = jax.lax.map(one, jnp.arange(at.x.size))
@@ -2011,7 +2375,7 @@ def _in_widths(fit: Fit, start) -> tuple[Fit, Array]:
         new = jnp.asarray(start, float_dtype())
 
     values, sky, orbits = iter(fit._values()), dict(fit.sky), []
-    for one, at in zip(fit.free, fit._places, strict=True):
+    for one, at in zip(fit._entries, fit._places, strict=True):
         if isinstance(one, FreeOrbit):
             if any(given[at]):
                 orbits.append((one, at, one.law.unit_of(new[at])))
@@ -2041,7 +2405,9 @@ def _in_widths(fit: Fit, start) -> tuple[Fit, Array]:
 
 def _ascend(fit, x, *, nodes, tol, max_steps, max_products) -> Fitted:
     """Run the steps of :func:`maximize`."""
-    if nodes is not None:
+    if fit.images is None:
+        nodes = 0
+    elif nodes is not None:
         instruments = fit.observatory.instruments
         sizes = [instruments[e.instrument].rule.nodes_nm.size for e in fit.exposures]
         nodes = min(nodes, *sizes)
@@ -2148,7 +2514,7 @@ def _ascend(fit, x, *, nodes, tol, max_steps, max_products) -> Fitted:
     )
     linear = replace(linear, fit=fit)
     curvature = jnp.where(stop == 3, jnp.nan, linear.curvature())
-    return Fitted(linear, curvature, stop, left, trace)
+    return Fitted(linear, curvature, stop, left, trace, jnp.zeros((), float_dtype()))
 
 
 _compiled = eqx.filter_jit(_ascend)

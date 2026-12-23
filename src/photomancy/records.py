@@ -2,16 +2,27 @@
 
 A fit takes the sky, the observers by name, a list of data and what is free. Each entry
 of the data names its observer. Images are frames of a camera, which the law of a visit
-reads.
+reads. Velocities of a star and positions of a planet are rows: a number, what the sky
+predicts for it, and its noise. Some rows share a constant that no orbit predicts, such
+as the zero of an instrument or its north. Such a constant has a normal prior of a
+stated width and is integrated out, so it is no free value of the fit.
 """
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from functools import partial
 
 import equinox as eqx
+import jax
+import jax.numpy as jnp
 from coronagraphoto.exposure import Exposure, Frame
 from coronagraphoto.visit import StarImage, State
+from hwoutils.constants import arcsec2rad, d2s, mas2arcsec, pc2m, yr2d, yr2s
+from hwoutils.leaves import as_float_leaf
+from jax import Array
+from jax.scipy.linalg import solve_triangular
+from skyscapes.scene import Scene
 
-__all__ = ["Images"]
+__all__ = ["Astrometer", "Images", "Positions", "Velocimeter", "Velocities"]
 
 
 class Images(eqx.Module):
@@ -44,9 +55,274 @@ class Images(eqx.Module):
             raise ValueError(f"images need one frame of each of {names}")
 
 
-def _one_images(data: Iterable) -> Images:
-    """Return the images among the data."""
+def _one_images(data: Iterable) -> Images | None:
+    """Return the images among the data, or None."""
     images = [entry for entry in data if isinstance(entry, Images)]
-    if len(images) != 1:
-        raise ValueError("a fit needs one set of images")
-    return images[0]
+    if len(images) > 1:
+        raise ValueError("a fit takes one set of images")
+    return images[0] if images else None
+
+
+class Velocimeter(eqx.Module):
+    """An instrument that measures the velocity of a star.
+
+    Attributes:
+        extra_m_per_s: Noise beyond the quoted errors, added to each in quadrature. The
+            flicker of the star is in it, since only the sum is seen.
+    """
+
+    extra_m_per_s: Array = eqx.field(converter=as_float_leaf, default=0.0)
+
+
+class Astrometer(eqx.Module):
+    """A camera whose north and scale are known only so well.
+
+    Its north and its scale are one unknown each, the same for all positions that it
+    measured, and are integrated out. The defaults hold both at their nominal values.
+
+    Attributes:
+        north_sd_deg: Standard deviation of the direction of north.
+        scale_sd: Standard deviation of the scale, as a share of it.
+    """
+
+    north_sd_deg: Array = eqx.field(converter=as_float_leaf, default=0.0)
+    scale_sd: Array = eqx.field(converter=as_float_leaf, default=0.0)
+
+
+def _optional(x):
+    return None if x is None else as_float_leaf(x)
+
+
+class Velocities(eqx.Module):
+    """Velocities of a star along the line of sight, positive when it recedes.
+
+    The sky predicts the motion of the star about the barycenter of its system. The
+    velocity of the system and the zero of the instrument are seen only as their sum:
+    one constant for each entry of this kind, integrated out with the width
+    ``zero_sd_m_per_s``.
+
+    A companion that is not in the sky, with a period longer than the data span, pushes
+    the masses of the planets that are, and often leaves no sign in the misfit. A slope
+    and a bend of the velocity, integrated out too, take up most of it: state their
+    widths, fit again and compare. They belong to the star, so all entries of one star
+    share them.
+
+    Attributes:
+        target: The star's scene, by name.
+        observer: Name of the :class:`Velocimeter` among the observers.
+        time_d: Dates in days from the scene's epoch, ``(n,)``.
+        velocity_m_per_s: The velocities, ``(n,)``.
+        sd_m_per_s: Their quoted errors, ``(n,)`` or one for all.
+        perspective_removed: Whether the pipeline took out the change of velocity that
+            the proper motion of a near star makes. If not, the model adds it.
+        zero_sd_m_per_s: Width of the prior of the constant.
+        slope_sd_m_per_s_per_yr: Width of the prior of a slope, or None for none.
+        bend_sd_m_per_s_per_yr2: Width of the prior of a bend, or None for none. The
+            velocity gains ``slope * t + bend * t**2`` with ``t`` in years from the
+            scene's epoch.
+    """
+
+    target: str = eqx.field(static=True)
+    observer: str = eqx.field(static=True)
+    time_d: Array = eqx.field(converter=as_float_leaf)
+    velocity_m_per_s: Array = eqx.field(converter=as_float_leaf)
+    sd_m_per_s: Array = eqx.field(converter=as_float_leaf)
+    perspective_removed: bool = eqx.field(static=True, kw_only=True)
+    zero_sd_m_per_s: Array = eqx.field(
+        converter=as_float_leaf, default=1e5, kw_only=True
+    )
+    slope_sd_m_per_s_per_yr: Array | None = eqx.field(
+        converter=_optional, default=None, kw_only=True
+    )
+    bend_sd_m_per_s_per_yr2: Array | None = eqx.field(
+        converter=_optional, default=None, kw_only=True
+    )
+
+    def __check_init__(self):
+        """Refuse rows that do not fit each other."""
+        shape = jnp.shape(self.time_d)
+        if len(shape) != 1 or jnp.shape(self.velocity_m_per_s) != shape:
+            raise ValueError("velocities need one of each for each of their dates")
+        if jnp.shape(self.sd_m_per_s) not in ((), shape):
+            raise ValueError("velocities need one error, or one for each date")
+
+
+def _velocity_rows(
+    entry: Velocities, sky: Mapping[str, Scene], observers: Mapping
+) -> tuple[Array, Array]:
+    """Return what the sky does not predict of each velocity, and its variance.
+
+    Args:
+        entry: The velocities.
+        sky: The scene of each target.
+        observers: The observers.
+    """
+    scene = sky[entry.target]
+    predicted = scene.ephemeris(entry.time_d).radial_velocity_m_per_s(0)
+    if not entry.perspective_removed:
+        frame = scene.dynamics.frame
+        turn = jnp.hypot(frame.pm_east_mas_per_yr, frame.pm_north_mas_per_yr)
+        turn = turn * mas2arcsec * arcsec2rad / yr2s
+        # A star that passes by gains speed away from us.
+        rate = turn**2 * frame.dist_pc * pc2m * d2s
+        predicted = predicted + rate * entry.time_d
+    extra = observers[entry.observer].extra_m_per_s
+    variance = jnp.broadcast_to(entry.sd_m_per_s**2 + extra**2, entry.time_d.shape)
+    return entry.velocity_m_per_s - predicted, variance
+
+
+class Positions(eqx.Module):
+    """Positions of a planet on the sky relative to its star, east and north.
+
+    Attributes:
+        target: The star's scene, by name.
+        observer: Name of the :class:`Astrometer` among the observers.
+        time_d: Dates in days from the scene's epoch, ``(n,)``.
+        planet: Index of the planet in the scene.
+        offset_arcsec: East and north of each, ``(n, 2)``.
+        covariance_arcsec2: Covariance of east and north, ``(2, 2)`` for all or
+            ``(n, 2, 2)``.
+        parents: Identities of the exposures that these positions were read from. A fit
+            refuses positions whose frames are among its images.
+    """
+
+    target: str = eqx.field(static=True)
+    observer: str = eqx.field(static=True)
+    time_d: Array = eqx.field(converter=as_float_leaf)
+    planet: int = eqx.field(static=True)
+    offset_arcsec: Array = eqx.field(converter=as_float_leaf)
+    covariance_arcsec2: Array = eqx.field(converter=as_float_leaf)
+    parents: tuple[str, ...] = eqx.field(static=True, converter=tuple, default=())
+
+    def __check_init__(self):
+        """Refuse rows that do not fit each other."""
+        shape = jnp.shape(self.time_d)
+        if len(shape) != 1 or jnp.shape(self.offset_arcsec) != (*shape, 2):
+            raise ValueError("positions need east and north for each of their dates")
+        if jnp.shape(self.covariance_arcsec2) not in ((2, 2), (*shape, 2, 2)):
+            raise ValueError("positions need one 2 x 2 covariance, or one for each")
+
+    @property
+    def _root(self) -> Array:
+        """Cholesky factor of each covariance, ``(n, 2, 2)``."""
+        shape = (len(self.time_d), 2, 2)
+        return jnp.linalg.cholesky(jnp.broadcast_to(self.covariance_arcsec2, shape))
+
+    def _whiten(self, values: Array) -> Array:
+        """Return ``(n, 2, k)`` in units of the noise, as ``(2 n, k)``."""
+        lower = partial(solve_triangular, lower=True)
+        return jax.vmap(lower)(self._root, values).reshape(-1, values.shape[-1])
+
+
+def _position_rows(
+    entry: Positions, sky: Mapping[str, Scene], observers: Mapping
+) -> tuple[Array, Array]:
+    """Return what the sky does not predict of each position, and its columns.
+
+    Both are in units of the noise: ``(2 n,)`` and ``(2 n, 2)``, the columns being
+    those of the astrometer's north and scale. They are formed from the measured
+    offsets, so that they do not move with the fit.
+    """
+    scene = sky[entry.target]
+    body = scene.body_index[entry.planet] + 1
+    east, north = scene.ephemeris(entry.time_d).offset_arcsec(body, 0)
+    predicted = jnp.stack((east, north), axis=-1)
+    miss = entry._whiten((entry.offset_arcsec - predicted)[..., None])[:, 0]
+    camera, p = observers[entry.observer], entry.offset_arcsec
+    turned = jnp.stack((p[:, 1], -p[:, 0]), axis=-1)
+    turned = turned * jnp.deg2rad(camera.north_sd_deg)
+    columns = jnp.stack((turned, p * camera.scale_sd), axis=-1)
+    return miss, entry._whiten(columns)
+
+
+def _row_observers(entries: tuple) -> tuple[str, ...]:
+    """Name the observer of each row, in the order of :func:`_row_terms`."""
+    out = []
+    for entry in entries:
+        count = entry.time_d.size * (2 if isinstance(entry, Positions) else 1)
+        out += [entry.observer] * count
+    return tuple(out)
+
+
+def _row_terms(
+    entries: tuple, sky: Mapping[str, Scene], observers: Mapping
+) -> tuple[Array, Array, Array, Array]:
+    """Return the rows of velocities and positions.
+
+    Args:
+        entries: The ``Velocities`` and ``Positions`` of a fit.
+        sky: The scene of each target.
+        observers: The observers.
+
+    Returns:
+        What the sky does not predict ``(m,)``, its variance ``(m,)``, the columns of
+        what is integrated out, each times the width of its prior, ``(m, k)``, and half
+        the log determinant that the units of the positions take out.
+    """
+    widths = {}
+    for entry in entries:
+        if isinstance(entry, Velocities):
+            stated = entry.slope_sd_m_per_s_per_yr, entry.bend_sd_m_per_s_per_yr2
+            before = widths.get(entry.target, (None, None))
+            widths[entry.target] = tuple(
+                a if b is None else b for a, b in zip(before, stated, strict=True)
+            )
+    misses, variances, blocks, logdet = [], [], [], 0.0
+    for i, entry in enumerate(entries):
+        if isinstance(entry, Velocities):
+            miss, variance = _velocity_rows(entry, sky, observers)
+            years = entry.time_d / yr2d
+            columns = {("zero", i): jnp.ones_like(years) * entry.zero_sd_m_per_s}
+            slope, bend = widths[entry.target]
+            if slope is not None:
+                columns["slope", entry.target] = years * slope
+            if bend is not None:
+                columns["bend", entry.target] = years**2 * bend
+        else:
+            miss, both = _position_rows(entry, sky, observers)
+            variance = jnp.ones_like(miss)
+            columns = {
+                ("north", entry.observer): both[:, 0],
+                ("scale", entry.observer): both[:, 1],
+            }
+            diagonal = jnp.diagonal(entry._root, axis1=-2, axis2=-1)
+            logdet = logdet + jnp.sum(jnp.log(diagonal))
+        misses.append(miss)
+        variances.append(variance)
+        blocks.append(columns)
+    keys = list(dict.fromkeys(key for columns in blocks for key in columns))
+    basis = [
+        jnp.stack([columns.get(k, jnp.zeros_like(miss)) for k in keys], axis=-1)
+        for miss, columns in zip(misses, blocks, strict=True)
+    ]
+    return (
+        jnp.concatenate(misses),
+        jnp.concatenate(variances),
+        jnp.concatenate(basis),
+        jnp.asarray(logdet),
+    )
+
+
+def _integrated(miss: Array, variance: Array, basis: Array) -> tuple:
+    """Integrate the constants out of the rows.
+
+    With ``c`` standard normal, ``miss = basis @ c + noise``.
+
+    Args:
+        miss: ``(m,)``.
+        variance: Variance of the noise of each row, ``(m,)``.
+        basis: ``(m, k)``.
+
+    Returns:
+        ``z`` ``(m + k,)`` with ``z @ z`` the quadratic form of the normal density, half
+        the log determinant of its covariance, and ``Q1``, the part of the columns in
+        the rows, ``(m, k)``.
+    """
+    scale = 1 / jnp.sqrt(variance)
+    size = basis.shape[1]
+    stacked = jnp.concatenate((scale[:, None] * basis, jnp.eye(size)))
+    q, r = jnp.linalg.qr(stacked)
+    b = jnp.concatenate((scale * miss, jnp.zeros(size)))
+    logdet = jnp.sum(jnp.log(jnp.abs(jnp.diagonal(r))))
+    logdet = logdet + 0.5 * jnp.sum(jnp.log(variance))
+    return b - q @ (q.T @ b), logdet, q[: miss.size]
