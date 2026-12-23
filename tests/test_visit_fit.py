@@ -362,3 +362,32 @@ def test_the_reach_of_a_pixel_does_not_depend_on_the_size_of_the_mirror():
         fit = SimpleNamespace(observatory=made)
         radii.append(_radius_pix(fit, visit("one", 0.0, 0.0)))
     np.testing.assert_allclose(radii[1], radii[0], rtol=1e-12)
+
+
+@pytest.mark.medium(reason="two laws, one of a drift with a settling time")
+def test_a_smooth_drift_is_held_with_the_leads_of_its_drives():
+    """Fails if a lead reaches the camera, or the law is not told of it.
+
+    A drift that settles in a microsecond is the drift that follows at once, so the
+    record, the value and the slope are those of that drift. The leads stay at zero.
+    """
+    plain = telescope(pixels=7)
+    drift = Process(MODES, jnp.full(1, 3.0), jnp.full(1, 3000.0), jnp.full(1, 1e-6))
+    smooth = replace(plain, telescope=replace(plain.telescope, drift=drift))
+    first = make_fit(PLANET, observatory=plain)
+    # The same frames: a key draws another history of another drift.
+    second = Fit(SKY, smooth, EXPOSURES, first.frames, PLANET)
+    fits = (first, second)
+    x = jnp.array([1.0, -0.5, 0.5])
+    (at, held), (other, held_other) = (fit._start(x) for fit in fits)
+    assert other.drift_nm.shape == (2 * len(EXPOSURES),)
+    modes, leads = other.drift_nm.reshape(len(EXPOSURES), 2).T
+    np.testing.assert_allclose(modes, at.drift_nm, rtol=1e-6)
+    np.testing.assert_allclose(leads, 0, atol=1e-3)
+    one, two = (
+        fit._linearize(start, kept)
+        for fit, start, kept in zip(fits, (at, other), (held, held_other), strict=True)
+    )
+    np.testing.assert_allclose(two.record, one.record, rtol=1e-7)
+    np.testing.assert_allclose(two.slope, one.slope, rtol=1e-5)
+    np.testing.assert_allclose(two.trial(other)[0], one.trial(at)[0], rtol=1e-7)

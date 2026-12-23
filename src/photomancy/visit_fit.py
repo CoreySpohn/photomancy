@@ -112,12 +112,13 @@ class Point(eqx.Module):
 
     Attributes:
         x: Free values, less the centers of their priors, over the prior widths.
-        drift_nm: Mean of each drifting mode in the window of each exposure, exposure
-            by exposure. Where the optics have no static error in some modes, the light
-            is quadratic in them and the frames do not tell their sign: the fit reports
-            one of the two, and its error is about that side only. Modes, or exposures
-            that the prior does not tie, whose light does not mix each have a sign of
-            their own.
+        drift_nm: Mean of each state of the drift in the window of each exposure,
+            exposure by exposure, in the order of ``Fit.states``: the modes, which the
+            camera sees, and with a settling time the leads of their drives. Where the
+            optics have no static error in some modes, the light is quadratic in them
+            and the frames do not tell their sign: the fit reports one of the two, and
+            its error is about that side only. Modes, or exposures that the prior does
+            not tie, whose light does not mix each have a sign of their own.
     """
 
     x: Array
@@ -288,10 +289,16 @@ class Fit(eqx.Module):
         return () if drift is None else drift.names
 
     @property
+    def states(self) -> tuple[str, ...]:
+        """Names of what a belief about the drift holds: the modes come first."""
+        drift = self.observatory.telescope.drift
+        return () if drift is None else drift.states
+
+    @property
     def windows(self) -> tuple[str, ...]:
         """Name of each mean in ``Point.drift_nm``, as a belief calls it."""
         names = [exposure.identity for exposure in self.exposures]
-        return tuple(f"{name}:{mode}" for name in names for mode in self.modes)
+        return tuple(f"{name}:{state}" for name in names for state in self.states)
 
     @property
     def data(self) -> tuple[Array, Array]:
@@ -367,7 +374,8 @@ class Fit(eqx.Module):
             exposures: a stack, or a tuple where the detectors differ in shape.
         """
         prepared = prepare_all(*self._model(at.x), self.exposures)
-        wavefronts_nm = at.drift_nm.reshape(len(prepared), len(self.modes))
+        means = at.drift_nm.reshape(len(prepared), len(self.states))
+        wavefronts_nm = means[:, : len(self.modes)]
         items = list(zip(prepared, wavefronts_nm, strict=True))
         options = dict(nodes=nodes, time_bins=self.time_bins)
         if groups is None or len(groups) == 1:
@@ -1141,6 +1149,9 @@ def _draw(linear: Linear, key: Array, count: int) -> Draws:
     z0 = pinv(belief.root) @ (found - belief.mean)
     # The unknowns at the point of the camera's record.
     there = (belief.mean + belief.root @ z0).at[at].set(linear.at.drift_nm)
+    # The means of the modes among them: the camera sees no lead of a drive.
+    seen = np.arange(len(belief.mean))[at].reshape(len(fit.exposures), -1)
+    seen = seen[:, : len(fit.modes)].ravel()
 
     record, _, charge = linear._camera(linear.at)
     record, slopes = _each(pixels, record), _each(pixels, linear.slopes())
@@ -1204,7 +1215,8 @@ def _draw(linear: Linear, key: Array, count: int) -> Draws:
         light, words, charge = linear._camera(place)
         light, words = _each(pixels, light), _each(pixels, words)
         # Light is even in a wavefront: on the other side its slope changes sign.
-        side = jnp.where(both & (jnp.vdot(unknowns[at], there[at]) < 0), -1.0, 1.0)
+        across = jnp.vdot(unknowns[seen], there[seen]) < 0
+        side = jnp.where(both & across, -1.0, 1.0)
         rest = (side * unknowns - there).at[at].set(0.0)
         total, refused = 0.0, False
         new = variance_before(charge)
@@ -1297,7 +1309,7 @@ def _saddle(linear: Linear) -> _Saddle:
     the record against what the record does not explain.
     """
     belief, at, w = linear.pixels.belief, linear._windows, linear.at.drift_nm
-    exposures, modes = len(linear.fit.exposures), len(linear.fit.modes)
+    exposures, states = len(linear.fit.exposures), len(linear.fit.states)
 
     # The prior of the window means, in coordinates in which it is standard.
     u, size, _ = svd(belief.root[at], full_matrices=False)
@@ -1336,13 +1348,13 @@ def _saddle(linear: Linear) -> _Saddle:
         return sum(jax.tree.leaves(products))
 
     # The light of an exposure depends on its own window alone.
-    def column(mode):
-        unit = jnp.zeros((exposures, modes), w.dtype).at[:, mode].set(1.0)
+    def column(state):
+        unit = jnp.zeros((exposures, states), w.dtype).at[:, state].set(1.0)
         return jax.jvp(jax.grad(weighed), (w,), (unit.ravel(),))[1]
 
-    blocks = jax.lax.map(column, jnp.arange(modes))
-    blocks = blocks.reshape(modes, exposures, modes).transpose(1, 2, 0)
-    parts = root.reshape(exposures, modes, -1)
+    blocks = jax.lax.map(column, jnp.arange(states))
+    blocks = blocks.reshape(states, exposures, states).transpose(1, 2, 0)
+    parts = root.reshape(exposures, states, -1)
     bent = jnp.einsum("emr,emn,ens->rs", parts, blocks, parts)
     values, vectors = eigh(precision - 0.5 * (bent + bent.T))
 

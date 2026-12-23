@@ -422,11 +422,12 @@ def test_a_value_with_a_wide_prior_does_not_hold_a_fit_open():
         assert jnp.all(jnp.abs(away) < 3)
 
 
-def flat_fit(sd_nm):
+def flat_fit(sd_nm, settle_s=None):
     """A planet at a flat optic, whose drift has the prior width ``sd_nm``."""
     small = telescope(pixels=5, order=24, nodes=1)
     small = eqx.tree_at(lambda o: optic(o).wavefront_nm, small, jnp.zeros(3))
-    drift = Process(MODES, jnp.full(1, sd_nm), jnp.full(1, 1e7))
+    settle_s = None if settle_s is None else jnp.full(1, settle_s)
+    drift = Process(MODES, jnp.full(1, sd_nm), jnp.full(1, 1e7), settle_s)
     small = eqx.tree_at(lambda o: o.telescope.drift, small, drift)
     sky = {"a": system(100.0, 1e-4)}
     fit = make_fit(PLANET, sky=sky, exposures=TWO_ROLLS, observatory=small)
@@ -434,16 +435,19 @@ def flat_fit(sd_nm):
 
 
 @pytest.mark.slow(reason="two fits with a flat optic and their draws")
-def test_a_drift_on_a_saddle_steps_off():
+@pytest.mark.parametrize("settle_s", [None, 1e5], ids=["rough", "smooth"])
+def test_a_drift_on_a_saddle_steps_off(settle_s):
     """Fails if a drift stays at zero where light is quadratic in it.
 
     With a flat optic both signs of a drift give the same frames, and zero is a saddle.
+    The lead of a drive reaches no camera, so along it there is none.
     """
-    wide = flat_fit(30.0)
+    wide = flat_fit(30.0, settle_s)
     for start in (None, wide.center):
         end = maximize(wide, start)
         assert end.converged and bool(end.fits)
-        assert jnp.all(jnp.abs(end.linear.at.drift_nm) > 5)
+        states = end.linear.at.drift_nm.reshape(len(TWO_ROLLS), -1)
+        assert jnp.all(jnp.abs(states[:, 0]) > 5)
         assert end.draws(3000).effective > 100
 
 
