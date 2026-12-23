@@ -56,7 +56,8 @@ def run(
             taken (a ``jax.lax.map`` batch, the same values to rounding), for the
             importance backends' weights and for ``log_target``. ``None`` evaluates
             every draw at once; give it when a term (one that renders images) makes
-            memory grow with the draw count. A sampler's own per-step density is not batched.
+            memory grow with the draw count. A sampler's own per-step density is not
+            batched.
 
     Returns:
         A :class:`Posterior` over ``fit``.

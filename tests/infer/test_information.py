@@ -1,6 +1,5 @@
 """``Fit.information``: the observed Hessian and the Fisher matrix of a fit."""
 
-
 import equinox as eqx
 import ineedvalidation as vv
 import jax
