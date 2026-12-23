@@ -62,6 +62,7 @@ from photomancy.infer.diagnostics import khat_threshold, pareto_khat
 from photomancy.infer.evidence import importance_evidence
 from photomancy.infer.likelihoods import gaussian_loglike
 from photomancy.infer.posterior import cluster_to_mixture, ravel_samples
+from photomancy.records import Astrometer, Positions, RowsTerm
 
 KEY = "planets[0].Rp_Rearth"
 HIGH = 4.0
@@ -1336,6 +1337,26 @@ def _golden_fit():
     return Fit(_scene(), {"dynamics.orbits": _block()}, (_relative(),))
 
 
+def _golden_positions():
+    """The golden relative astrometry as positions with their covariances."""
+    data = _relative().data
+    sx, sy, rho = data.east_err_arcsec, data.north_err_arcsec, data.corr
+    rows = jnp.stack(
+        [
+            jnp.stack([sx**2, rho * sx * sy], axis=-1),
+            jnp.stack([rho * sx * sy, sy**2], axis=-1),
+        ],
+        axis=-2,
+    )
+    offsets = jnp.stack([data.east_arcsec, data.north_arcsec], axis=-1)
+    positions = Positions("star", "camera", data.time_d, 0, offsets, rows)
+    return RowsTerm((positions,), {"camera": Astrometer()})
+
+
+def _golden_rows_fit():
+    return Fit(_scene(), {"dynamics.orbits": _block()}, (_golden_positions(),))
+
+
 def _golden_start():
     point = GOLDEN["g1"]["points"][0]
     return {"dynamics.orbits": _coords(point)}
@@ -1430,12 +1451,12 @@ def test_nuts_and_mclmc_agree_on_the_golden_orbit():
     sampler's geometry (the two samplers share nothing but the density).
     """
     nuts = run(
-        _golden_fit(),
+        _golden_rows_fit(),
         NUTS(n_warmup=400, n_draws=600, n_chains=4, init=_golden_start()),
         jax.random.key(11),
     )
     mclmc = run(
-        _golden_fit(),
+        _golden_rows_fit(),
         MCLMC(n_warmup=1500, n_draws=3000, n_chains=3, init=_golden_start()),
         jax.random.key(5),
     )
@@ -1483,3 +1504,12 @@ def test_nuts_recovers_an_orbit_from_places_and_velocities():
     assert np.all(np.abs(mean - want) < 4 * sd), (mean, want, sd)
     prior = features(fit.sample_prior(jax.random.key(1), (2000,))["dynamics.orbits"])
     assert np.all(sd[:3] < 0.5 * prior.std(axis=0)[:3]), (sd, prior.std(axis=0))
+
+
+@pytest.mark.slow(reason="nested sampling of a six-dimensional orbit")
+def test_nested_sampling_of_the_golden_rows_gives_the_golden_evidence():
+    """Fails if the rows are another density than the golden astrometry."""
+    pytest.importorskip("jaxns")
+    post = run(_golden_rows_fit(), NestedSampling(), jax.random.key(0))
+    se = float(post.log_evidence_se)
+    assert abs(float(post.log_evidence) - GOLDEN_LOG_Z) < 3 * max(se, 0.015)

@@ -34,7 +34,7 @@ class SheetSum(AbstractProposingTerm):
     symmetric under the reflection the sum is exact.
 
     ``check``, ``check_block`` and ``footprint_paths`` are those of the held terms, so
-    a ``Fit`` tests a held ``ImageTerm`` against its support as it would the bare term.
+    a ``Fit`` tests a held term against its support as it would the bare term.
 
     The leaf record is that of the one held term that proposes a leaf, on both sheets:
     its components on the model, then those on the reflected model.

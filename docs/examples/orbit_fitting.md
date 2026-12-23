@@ -261,3 +261,109 @@ result = viz.plot_corner(
 The period and the semi-major axis lie on a ridge because the star mass is not known
 exactly. Kepler's third law ties the two only through the mass, and its prior allows ten
 percent either way.
+
+## Places and velocities with MCMC samplers
+
+A fit of an orbit needs no camera and no frames. `Positions` holds measured places of
+the planet, east and north of the star, and `Velocities` the measured velocities of the
+star. `RowsTerm` is their likelihood in `photomancy.infer.Fit`, so every sampler of
+`photomancy.infer` runs them. The zero of the velocity instrument is integrated out, so
+it is no free entry. Here the planet has the mass of Jupiter, the places are those of
+five epochs, and twenty velocities good to 3 m/s cover 900 days.
+
+```{code-cell} ipython3
+from photomancy.records import (
+    Astrometer,
+    Positions,
+    RowsTerm,
+    Velocimeter,
+    Velocities,
+)
+
+massive = System.from_classical(
+    Body(jnp.asarray(1.0)),
+    Body(jnp.array([9.5e-4])),  # about one Jupiter mass
+    SkyFrame(jnp.asarray(10.0)),
+    a_AU=jnp.array([1.5]),
+    e=jnp.array([0.3]),
+    i_rad=jnp.array([0.8]),
+    W_rad=jnp.array([1.2]),
+    w_rad=jnp.array([0.5]),
+    M0_rad=jnp.array([2.0]),
+)
+keys = jax.random.split(jax.random.key(40))
+
+place_times = jnp.array([0.0, 60.0, 250.0, 450.0, 700.0])
+places = jnp.stack(massive.solve(place_times).offset_arcsec(1), axis=-1)
+places = places + 0.005 * jax.random.normal(keys[0], places.shape)
+positions = Positions(
+    "star", "camera", place_times, 0, places, 0.005**2 * jnp.eye(2)
+)
+
+velocity_times = jnp.linspace(0.0, 900.0, 20)
+speeds = massive.solve(velocity_times).radial_velocity_m_per_s(0)
+speeds = speeds + 3.0 * jax.random.normal(keys[1], speeds.shape)
+velocities = Velocities(
+    "star", "spectrograph", velocity_times, speeds, 3.0, perspective_removed=True
+)
+
+rows = RowsTerm(
+    (positions, velocities),
+    {"camera": Astrometer(), "spectrograph": Velocimeter()},
+)
+```
+
+The free entries are the orbit, the star mass and the planet mass. NUTS and MCLMC need a
+density with no wall, so the orbit is freed here by an `OrbitBlock` in a classical chart,
+which carries the bounds of its law onto its coordinates. The star mass is its own
+entry, and the planet mass has a log-uniform prior from a hundredth to ten Jupiter
+masses.
+
+```{code-cell} ipython3
+from orbix.system import ClassicalChart
+from photomancy.orbit import OrbitBlock
+
+block = OrbitBlock(
+    ClassicalChart(),
+    OrbitLaw(period_d=LogUniform(100.0, 3000.0), eccentricity=kipping_eccentricity()),
+    rows=(0,),
+    system="",
+)
+free = {
+    "orbits": block,
+    "star.mass_Msun": Uniform(0.9, 1.1),
+    "planets.mass_Msun": LogUniform(1e-5, 1e-2),
+}
+orbit_fit = Fit(massive, free, (rows,))
+```
+
+An orbit posterior can have several separate modes. Nested sampling looks for them over
+the whole prior and gives the evidence. NUTS and MCLMC then start their chains at draws
+of that result, which they take with its weights.
+
+```{code-cell} ipython3
+from photomancy.infer import MCLMC, NUTS, NestedSampling
+
+nested = run(orbit_fit, NestedSampling(), jax.random.key(41))
+nuts = run(orbit_fit, NUTS(init=nested), jax.random.key(42))
+mclmc = run(orbit_fit, MCLMC(init=nested), jax.random.key(43))
+
+
+def summary(posterior):
+    """Median and width of the period (days) and the planet mass (Jupiter masses)."""
+    draws = posterior.sample(jax.random.key(44), (4000,))
+    systems = jax.vmap(posterior.fit.model_at)(draws)
+    mass = np.asarray(systems.planets.mass_Msun[:, 0]) / 9.546e-4
+    period = np.asarray(systems.orbits.period_d[:, 0])
+    return {
+        "period_d": (np.median(period), np.std(period)),
+        "mass_Mjup": (np.median(mass), np.std(mass)),
+    }
+
+
+for name, one in [("nested", nested), ("NUTS", nuts), ("MCLMC", mclmc)]:
+    print(name, summary(one))
+```
+
+The three agree where each has converged. For a chain sampler, compare the chains before
+the numbers are used (see [Fits and posteriors](../explanation/fit-and-posterior)).
