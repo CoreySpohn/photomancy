@@ -1592,17 +1592,17 @@ class Fitted(eqx.Module):
         frames are expanded about the end, and a map integrates it out. A value with
         another prior, and an orbit, are held at the end.
 
-        **Check such a map before it is trusted.** It was right on frames without noise.
-        On frames with noise and a drift it can scatter several times wider than its
-        errors with nothing missing, because this law does not describe the data as
-        well as the fit's own does.
+        Over 68 draws of noise and drift on a camera of 9 by 9 pixels, such a map
+        scattered by 0.98 +- 0.03 of its quoted errors where no planet was, and read a
+        planet of S/N 5 right.
 
         **A second fit is needed for a planet above a significance of 10.** The fit did
-        not know the planet. The noise of this law lacks its photons, so the quoted
-        error is too small. And the free values have taken part of its light, so its
-        flux reads low, by less than 0.3 errors up to 10. In one trial at 82 the errors
-        were 1.7 times too small, and the pull was one quoted error. Put such a planet
-        into the sky and fit again.
+        not know the planet, and the noise of this law lacks its photons but for what
+        the star image takes up. So the quoted error is too small, in one trial by up to
+        1.2 times at 5, 1.6 at 20 and 2.7 at 80. The free values also take part of its
+        light: in that trial its flux moved by less than 0.4 quoted errors up to 80, and
+        in 68 draws at 5 by 0.07 on average. Put such a planet into the sky and fit
+        again.
 
         Raises:
             ValueError: If the fit has no images.

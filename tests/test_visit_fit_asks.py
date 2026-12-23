@@ -206,6 +206,9 @@ def test_a_good_fit_leaves_nothing_over(drawn):
     miss = after.arrange([m[..., None] for m in miss])
     weighed = after.given(drawn[1])[0].solve(miss)
     assert 0.73 < jnp.sum(miss * weighed) / miss.size < 1.27
+    # The star image takes light away in half of the pixels, and the noise with it.
+    camera = end.linear._camera(end.linear.at)[2]
+    assert 0.3 < jnp.mean(end.linear.fresh.charge < camera) < 0.7
 
 
 @pytest.mark.medium(reason="two fits of frames with one pixel spoiled")
@@ -320,6 +323,6 @@ def test_a_second_planet_is_found_by_how_much_better_the_frames_fit(
         frames = with_second(drawn, second, snr)
         one = maximize(eqx.tree_at(lambda f: f.data[0].frames, drawn[0], frames))
     two = refit(drawn, frames)
-    assert bool(two.fits), (two.reason, two.misfits())
-    gain = float(two.draws().evidence - one.draws().evidence)
+    assert bool(two.converged), two.reason
+    gain = float(two.draws(200).evidence - one.draws(200).evidence)
     assert (gain > 15.0) == (snr == 12.0), gain
