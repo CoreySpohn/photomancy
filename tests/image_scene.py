@@ -211,6 +211,7 @@ def make_scene(
             wavelengths,
             jnp.array([0.0, 90.0, 180.0]),
             jnp.broadcast_to(values[None, :, None], (1, 4, 3)),
+            held="linear",
         )
     return Scene.from_classical(
         FlatStar(flux_phot_per_nm_m2=1e6),

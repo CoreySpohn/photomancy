@@ -95,7 +95,9 @@ def _scene(bright, faint):
     grid = jnp.full((1, 4, 3), 1e-9)
 
     def planet(scale):
-        model = GridPhysicalModel(wl, jnp.array([0.0, 90.0, 180.0]), grid)
+        model = GridPhysicalModel(
+            wl, jnp.array([0.0, 90.0, 180.0]), grid, held="linear"
+        )
         return Planet(jnp.ones(1), model, flux_scale=scale)
 
     return Scene.from_classical(
