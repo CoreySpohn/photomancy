@@ -738,7 +738,7 @@ def test_a_fit_takes_the_orbit_law_of_the_population_it_draws_from():
         jnp.array([1.0]),
         jnp.array([2.0]),
         jnp.array([10.0]),
-        FlatStar(jnp.ones(3), jnp.zeros(3)),
+        FlatStar(jnp.ones(1), jnp.zeros(1)),
     )
     scene = jax.tree.map(
         lambda x: x[0],

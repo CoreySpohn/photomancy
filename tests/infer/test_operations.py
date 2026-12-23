@@ -572,7 +572,7 @@ def test_a_block_refuses_a_change_it_cannot_show_is_contained():
     evidence ``log 0.5``), ``support_contains`` is ignored, or a traced field refuses
     or accepts every slice alike.
     """
-    one, two = jnp.asarray(1.0), jnp.asarray(2.0)
+    one, two = jnp.asarray(1.0, jnp.float64), jnp.asarray(2.0, jnp.float64)
     cloud = _point_cloud(_Box(one), [0.25, 0.75])
     wide = with_priors(cloud, {"theta": _Box(two)}, NO_GATE)
     assert bool(wide.info.refused) and not bool(wide.info.support_covered)
