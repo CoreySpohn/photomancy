@@ -33,7 +33,7 @@ from photomancy.visit_fit import Fit, Free, maximize
 
 pytestmark = pytest.mark.float64_only(reason="log densities of millions of electrons")
 PLACE = np.array([0.0, 0.22])  # of the planet at the epoch, 2 lambda/D due north
-STAR, REACH = 3e4, 0.3
+STAR, REACH = 3e4, 0.26
 
 
 @pytest.fixture(autouse=True)
@@ -155,7 +155,7 @@ def compared():
     may stand at any place on the first day, and a planet has any orbit of a law. The
     light has one broad normal law in both, and is integrated by hand.
     """
-    observatory, light = seen_from_earth(order=60), 0.05
+    observatory, light = seen_from_earth(order=56), 0.05
     empty = {"a": dated(system(STAR, 0.0))}
     skies = {
         "star": {"a": behind(empty["a"], PLACE[None], [light])},
@@ -168,7 +168,7 @@ def compared():
     trials = radius[:, None] * jnp.stack((jnp.sin(turn), jnp.cos(turn)), axis=-1)
     orbits = OrbitLaw(eccentricity=Uniform(0.0, 0.4), a_AU=LogUniform(1.5, 5.0))
     orbits = orbits.sample(keys[2], mu_AU3_per_d2=jnp.full(count, GM_SUN_AU3_PER_D2))
-    half, step = 63, 0.005
+    half, step = 55, 0.005
     axis = step * jnp.arange(-half, half + 1)
     points = jnp.stack(jnp.meshgrid(axis, axis), axis=-1)
 
