@@ -129,7 +129,7 @@ go.
 ```python continuation
 reach = 0.27  # arcsec
 spectrum = sources(
-    scene(1.0), ready[0].instrument.rule, ready[0].start_s, ready[0].stop_s
+    scene(1.0), ready[0].passband, ready[0].start_s, ready[0].stop_s
 ).flux[1]
 table = Responses.tabulate(ready[0], spectrum, reach)
 prepared = {e.identity: one for e, one in zip(exposures, ready, strict=True)}
@@ -195,7 +195,7 @@ for k in range(5):
     places.append(
         sources(
             truth["star"],
-            ready_k[0].instrument.rule,
+            ready_k[0].passband,
             ready_k[0].start_s,
             ready_k[0].stop_s,
         ).offset_arcsec[1]
@@ -224,9 +224,7 @@ say, and needs no contrast curve. The maps must then be in contrast, so tabulate
 the flux of the star as the spectrum.
 
 ```python continuation
-star = sources(
-    scene(1.0), ready[0].instrument.rule, ready[0].start_s, ready[0].stop_s
-).flux[0]
+star = sources(scene(1.0), ready[0].passband, ready[0].start_s, ready[0].stop_s).flux[0]
 contrasts = Responses.tabulate(ready[0], star, reach)
 exposures = rolls("orbit", 0.0)
 ready = prepare_all(empty, observatory, exposures)
