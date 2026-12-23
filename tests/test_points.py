@@ -462,7 +462,7 @@ def test_a_found_planet_has_the_error_that_it_is_given(drifting):
             h.append(jnp.zeros((15, 15, int(near.sum()))))
             continue
         places = detector_places(ready, points[near])
-        h.append(_images(drifting.table, places, SECONDS, jnp.ones((15, 15), bool)))
+        h.append(_images(drifting.table, places, SECONDS))
     h = jnp.stack(h)
     weighted = drifting.scored.solve(h)
 

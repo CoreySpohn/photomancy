@@ -372,21 +372,21 @@ def _noise_per_record(ready, charge) -> Array:
 
 
 @eqx.filter_jit
-def _images(table: Responses, places, live_s, recorded) -> Array:
+def _images(table: Responses, places, live_s) -> Array:
     """Return the images of places on the detector, shape (ny, nx, places).
 
     ``places`` has the shape (K, places, 2) of :func:`detector_places`.
     """
     values, _ = table.lattice.read(table.images, places.reshape(-1, 2))
     values = values.reshape(*values.shape[:2], *places.shape[:2]).mean(axis=2)
-    return jnp.where(recorded[..., None], values * live_s, 0.0)
+    return values * live_s
 
 
 @eqx.filter_jit
 def _sums(law: FrameLaw, scored, images, weighted, gains) -> tuple[Array, Array, Array]:
-    """Return b, A and the planet's own noise for a batch of places.
+    """Return b, A and the own noise of one batch of columns.
 
-    ``images`` holds one array (ny, nx, F, places) per exposure of the law.
+    ``images`` holds one array (ny, nx, F, N) per exposure of the law.
     """
     flat = [h.reshape(*h.shape[:2], -1) for h in images]
     solved = law.by_exposure(scored.solve(law.arrange(flat)))
@@ -397,6 +397,48 @@ def _sums(law: FrameLaw, scored, images, weighted, gains) -> tuple[Array, Array,
         b = b + jnp.einsum("yxfs,yx->fs", h, w)
         own = own + jnp.einsum("yxfs,yxfs,yx->fs", s * s, h, gain)
     return b, (A + jnp.swapaxes(A, 0, 1)) / 2, own
+
+
+def _b_and_A(law: FrameLaw, frames, batches, gains) -> tuple[Array, Array, Array]:
+    """Return b and A of every column of a table of responses, under one law.
+
+    A column is anything that would add to the records in proportion to a number: this
+    step does not know what the columns stand for.
+
+    Args:
+        law: The law of the records without any of the columns in it.
+        frames: One record of every exposure of the law, in its order.
+        batches: The columns in batches, each one array (ny, nx, F, N) per exposure:
+            what one unit of each of F numbers adds to the record at N places of
+            whatever the table is over. Pixels without a record are left out here.
+        gains: Variance that one unit of light in a record brings, (ny, nx) per
+            exposure.
+
+    Returns:
+        ``b`` of shape (F, total), ``A`` of shape (F, F, total), and what the light of
+        a column adds to the variance of its ``b``, shape (F, total).
+
+    Raises:
+        ValueError: If the law refuses the frames.
+    """
+    scored, _ = law.given(frames)
+    if is_unknown(scored.status):
+        raise ValueError(f"the law refused the frames: {status_names(scored.status)}")
+    recorded = [~is_unknown(frame.status) for frame in frames]
+    center = law.by_exposure(law.pixels.center)
+    residual = [
+        jnp.where(good, frame.data - expected, 0.0)[..., None]
+        for frame, good, expected in zip(frames, recorded, center, strict=True)
+    ]
+    weighted = [w[..., 0] for w in law.by_exposure(scored.solve(law.arrange(residual)))]
+    parts = []
+    for batch in batches:
+        images = [
+            jnp.where(good[..., None, None], column, 0.0)
+            for good, column in zip(recorded, batch, strict=True)
+        ]
+        parts.append(_sums(law, scored, images, weighted, gains))
+    return tuple(jnp.concatenate(x, axis=-1) for x in zip(*parts, strict=True))
 
 
 def point_evidence(
@@ -446,24 +488,15 @@ def point_evidence(
         chosen[name] = found[0]
     fluxes = tuple(dict.fromkeys(table.flux for table in chosen.values()))
 
-    center = law.by_exposure(law.pixels.center)
     if frames is None:
+        center = law.by_exposure(law.pixels.center)
         words = law.by_exposure(law.pixels.status)
         frames = [Frame(*one) for one in zip(law.exposures, center, words, strict=True)]
         seen = False
     else:
-        frames, seen = tuple(frames), True
-    scored, _ = law.given(frames)
-    if is_unknown(scored.status):
-        raise ValueError(f"the law refused the frames: {status_names(scored.status)}")
-    by_name = {frame.exposure: frame for frame in frames}
-    recorded = [~is_unknown(by_name[name].status) for name in law.exposures]
-    residual = [
-        jnp.where(good, by_name[name].data - expected, 0.0)[..., None]
-        for name, good, expected in zip(law.exposures, recorded, center, strict=True)
-    ]
-    weighted = law.by_exposure(scored.solve(law.arrange(residual)))
-    weighted = [w[..., 0] for w in weighted]
+        by_name = {frame.exposure: frame for frame in frames}
+        frames, seen = [by_name[name] for name in law.exposures], True
+    shape = frames[0].data.shape
 
     cutoff = 2 * max(table.lattice.cutoff for table in chosen.values())
     lattice = _lattice(cutoff, reach_arcsec)
@@ -478,7 +511,7 @@ def point_evidence(
     for i, name in enumerate(law.exposures):
         ready = prepared.get(name)
         if ready is None:
-            gains.append(jnp.zeros(recorded[i].shape))
+            gains.append(jnp.zeros(shape))
             continue
         on_detector[i] = detector_places(ready, places)
         needed = float(jnp.abs(on_detector[i]).max())
@@ -490,25 +523,24 @@ def point_evidence(
             )
         gains.append(_noise_per_record(ready, law.charge[i]))
 
-    parts = []
-    for start in range(0, len(places), _BATCH):
-        images = []
-        for i, name in enumerate(law.exposures):
-            empty = jnp.zeros((*recorded[i].shape, len(fluxes), _BATCH))
-            if name in prepared:
-                table = chosen[name]
-                h = _images(
-                    table,
-                    on_detector[i][:, start : start + _BATCH],
-                    prepared[name].plan.live_time_s,
-                    recorded[i],
-                )
-                empty = empty.at[:, :, fluxes.index(table.flux)].set(h)
-            images.append(empty)
-        parts.append(_sums(law, scored, images, weighted, gains))
-    b, A, own = (
-        jnp.concatenate(x, axis=-1)[..., :number] for x in zip(*parts, strict=True)
-    )
+    def batches():
+        """Read the tables at a batch of places for every exposure."""
+        for start in range(0, len(places), _BATCH):
+            images = []
+            for i, name in enumerate(law.exposures):
+                empty = jnp.zeros((*shape, len(fluxes), _BATCH))
+                if name in prepared:
+                    table = chosen[name]
+                    h = _images(
+                        table,
+                        on_detector[i][:, start : start + _BATCH],
+                        prepared[name].plan.live_time_s,
+                    )
+                    empty = empty.at[:, :, fluxes.index(table.flux)].set(h)
+                images.append(empty)
+            yield images
+
+    b, A, own = (x[..., :number] for x in _b_and_A(law, frames, batches(), gains))
 
     def on_lattice(values):
         full = jnp.zeros((*values.shape[:-1], inside.size))
