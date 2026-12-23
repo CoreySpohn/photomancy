@@ -58,7 +58,8 @@ def scene(flux, a_AU=2.2):
         Body(1.0),
         Body(jnp.zeros(1)),
         ClassicalChart().to_orbit(
-            jnp.array([[np.log(a_AU), -20.0, 8.0, 0.0, 0.0, 0.0]]), mu_AU3_per_d2=G * Msun2kg
+            jnp.array([[np.log(a_AU), -20.0, 8.0, 0.0, 0.0, 0.0]]),
+            mu_AU3_per_d2=G * Msun2kg,
         ),
         SkyFrame(10.0, Epoch()),
     )
@@ -87,7 +88,9 @@ instrument = Instrument(
     BandRule.from_band(band, order=1),
     Transmission([3300, 3310], [0.5, 0.5]),
 )
-drift = Process(("defocus", "astigmatism"), jnp.full(2, 5.0), jnp.array([1500.0, 3000.0]))
+drift = Process(
+    ("defocus", "astigmatism"), jnp.full(2, 5.0), jnp.array([1500.0, 3000.0])
+)
 observatory = Observatory(Telescope(25.4, drift), {"array": chip}, {"band": instrument})
 
 
@@ -147,7 +150,9 @@ place = np.array([0.0, 0.22])  # (east, north) in arcsec
 b, A, status = visit.at(place)
 print("flux", b[0] / A[0, 0], "+-", A[0, 0] ** -0.5)
 print("log ratio", visit.log_ratio(place, 1.0))
-print("chance that a flux of 1 is reported above 3 sigma", visit.report(place, 1.0, 3.0))
+print(
+    "chance that a flux of 1 is reported above 3 sigma", visit.report(place, 1.0, 3.0)
+)
 ```
 
 `report` needs no frames: give `point_evidence` no frames and it says what a visit
@@ -189,7 +194,10 @@ for k in range(5):
     )
     places.append(
         sources(
-            truth["star"], ready_k[0].instrument.rule, ready_k[0].start_s, ready_k[0].stop_s
+            truth["star"],
+            ready_k[0].instrument.rule,
+            ready_k[0].start_s,
+            ready_k[0].stop_s,
         ).offset_arcsec[1]
     )
 
@@ -233,7 +241,9 @@ term = PointEvidenceTerm((first,))
 
 
 def of_albedo(Ag):
-    return term(eqx.tree_at(lambda s: s.planets[0].physical_model.Ag, truth["star"], Ag))
+    return term(
+        eqx.tree_at(lambda s: s.planets[0].physical_model.Ag, truth["star"], Ag)
+    )
 
 
 value, slope = jax.value_and_grad(of_albedo)(jnp.atleast_1d(0.3))
