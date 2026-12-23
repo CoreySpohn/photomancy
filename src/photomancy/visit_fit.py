@@ -69,6 +69,8 @@ _WORTH = 1e-3  # tol: algorithm, share of the promised gain that a step has to g
 _GROW = 10.0  # factor by which the damping changes
 _LEAST = 1e-2  # tol: algorithm, damping that counts as none, in prior widths
 _SHARE = 1 / 128  # tol: algorithm, least part of the way that a tilt is taken
+_UPWARD = 1e-2  # tol: algorithm, upward curvature that counts, in prior widths
+_MIRROR = 20.0  # tol: statistical, log density below the end that is no second side
 _DRAWN = 100  # tol: statistical, independent draws that a result is made from, least
 _STALE = 8  # tol: algorithm, products of a solve after which the slopes are retaken
 _TRIES = 12  # dampings that one step may try
@@ -82,6 +84,7 @@ REASONS = (
     "the score is refused",
     "too many steps",
     "the volume of the drift does not settle",
+    "the probability still curves upward along the drift",
 )
 """Why a fit ended, in the order of ``Fitted.stop``."""
 
@@ -110,7 +113,11 @@ class Point(eqx.Module):
     Attributes:
         x: Free values, less the centers of their priors, over the prior widths.
         drift_nm: Mean of each drifting mode in the window of each exposure, exposure
-            by exposure.
+            by exposure. Where the optics have no static error in some modes, the light
+            is quadratic in them and the frames do not tell their sign: the fit reports
+            one of the two, and its error is about that side only. Modes, or exposures
+            that the prior does not tie, whose light does not mix each have a sign of
+            their own.
     """
 
     x: Array
@@ -980,7 +987,8 @@ class Fitted(eqx.Module):
         and the noise is that of the charge of the draw. So the weighted draws have the
         shape that the frames give, curved or not, and their widths are the ones to
         quote. The light that the scatter of the drift adds, and the star image, are
-        those of the end. It costs one camera for each draw.
+        those of the end. It costs one camera for each draw. Where the other sign of
+        the whole drift fits about as well, half of the draws are taken about it.
 
         They are the draws of the law, which holds one wavefront for each exposure.
         In a toy with a planet at 7 to 12 sigma their widths were those of the exact
@@ -1152,11 +1160,7 @@ def _draw(linear: Linear, key: Array, count: int) -> Draws:
             out.append(jnp.stack(each))
         return out
 
-    # The camera at the drift of a draw gives the light of that drift. So the law adds
-    # only the light of the drift inside a window, and none for what is left unknown
-    # of its mean.
-    none = jnp.zeros_like(linear.fresh.spread_nm)
-    still = fit._law(linear.at, replace(linear.fresh, charge=charge, spread_nm=none))
+    still = _still(linear, charge)
     held_charge = jax.tree.map(jnp.add, charge, linear.fresh.charge)
     base = variance_before(charge)
     of_spread = jax.tree.map(
@@ -1185,25 +1189,23 @@ def _draw(linear: Linear, key: Array, count: int) -> Draws:
     step = jax.random.normal(normal, (count, size), x0.dtype)
     step *= jnp.sqrt(nu / jax.random.chisquare(spread, nu, (count, 1), x0.dtype))
     moved = wide * solve_triangular(lower.T, step.T, lower=False).T
-    points = jnp.concatenate((x0, z0)) + moved
-    # The log density of the proposal, and of the normal priors, with their constants.
-    proposal = (
-        gammaln((nu + size) / 2)
-        - gammaln(nu / 2)
-        - size / 2 * jnp.log(nu * jnp.pi)
-        - (nu + size) / 2 * jnp.log1p(jnp.sum(step**2, axis=1) / nu)
-        + jnp.sum(jnp.log(jnp.diagonal(lower)))
-        - size * jnp.log(wide)
-    )
-    prior = -0.5 * jnp.sum(points**2, axis=1) - size / 2 * jnp.log(2 * jnp.pi)
+    middle = jnp.concatenate((x0, z0))
+    offset = 2 * (pinv(belief.root) @ belief.mean)
 
-    def likelihood(point):
+    def mirrored(points):
+        """Return the same values with the other sign of the whole drift."""
+        other = -points[..., n:] - offset
+        return jnp.concatenate((points[..., :n], other), axis=-1)
+
+    def likelihood(point, both):
         x, z = point[:n], point[n:]
         unknowns = belief.mean + belief.root @ z
         place = Point(x, unknowns[at])
         light, words, charge = linear._camera(place)
         light, words = _each(pixels, light), _each(pixels, words)
-        rest = (unknowns - there).at[at].set(0.0)
+        # Light is even in a wavefront: on the other side its slope changes sign.
+        side = jnp.where(both & (jnp.vdot(unknowns[at], there[at]) < 0), -1.0, 1.0)
+        rest = (side * unknowns - there).at[at].set(0.0)
         total, refused = 0.0, False
         new = variance_before(charge)
         for g, each in enumerate(_laws(pixels)):
@@ -1219,12 +1221,148 @@ def _draw(linear: Linear, key: Array, count: int) -> Draws:
             refused |= jnp.any(used[g] & is_unknown(words[g]))
         return jnp.where(refused | ~jnp.isfinite(total), -jnp.inf, total)
 
-    logs = jax.lax.map(likelihood, points, batch_size=min(16, count))
+    def density(point):
+        return likelihood(point, True) - 0.5 * jnp.sum(point**2)
+
+    # Both signs of a drift may give the same frames. Then half of the draws take each.
+    both = density(mirrored(middle)) > density(middle) - _MIRROR
+    points = middle + moved
+    other = both & (jnp.arange(count) % 2 == 1)
+    points = jnp.where(other[:, None], mirrored(points), points)
+
+    # The log density of the proposal, and of the normal priors, with their constants.
+    def student(points):
+        step = (points - middle) @ lower / wide
+        return (
+            gammaln((nu + size) / 2)
+            - gammaln(nu / 2)
+            - size / 2 * jnp.log(nu * jnp.pi)
+            - (nu + size) / 2 * jnp.log1p(jnp.sum(step**2, axis=1) / nu)
+            + jnp.sum(jnp.log(jnp.diagonal(lower)))
+            - size * jnp.log(wide)
+        )
+
+    proposal = student(points)
+    two = jnp.logaddexp(proposal, student(mirrored(points))) - jnp.log(2.0)
+    proposal = jnp.where(both, two, proposal)
+    prior = -0.5 * jnp.sum(points**2, axis=1) - size / 2 * jnp.log(2 * jnp.pi)
+
+    logs = jax.lax.map(
+        lambda point: likelihood(point, both), points, batch_size=min(16, count)
+    )
     values = fit.center + fit.sd * points[:, :n]
     return Draws(fit.names, values, logs + prior - proposal)
 
 
 _compiled_draw = eqx.filter_jit(_draw)
+
+
+def _still(linear: Linear, charge) -> FrameLaw:
+    """Return the law at the point without the light of what is unknown of the drift.
+
+    The camera at a drift gives the light of that drift. So a law that is compared with
+    it adds only the light of the drift inside a window, and none for what is left
+    unknown of its mean.
+    """
+    none = jnp.zeros_like(linear.fresh.spread_nm)
+    held = replace(linear.fresh, charge=charge, spread_nm=none)
+    return linear.fit._law(linear.at, held)
+
+
+class _Saddle(eqx.Module):
+    """Directions of the drift in which a point is no maximum.
+
+    Attributes:
+        step_nm: The drift of each direction times the step that suits its curvature,
+            ``(windows, r)``.
+        flat: Whether the light has no slope there and the probability curves upward.
+    """
+
+    step_nm: Array
+    flat: Array
+
+
+def _saddle(linear: Linear) -> _Saddle:
+    """Find where the light is quadratic in the drift and the probability curves up.
+
+    The curvature is that of the frames at the drift of the point: the information of
+    the line through the camera, one for the prior, and less the second derivative of
+    the record against what the record does not explain.
+    """
+    belief, at, w = linear.pixels.belief, linear._windows, linear.at.drift_nm
+    exposures, modes = len(linear.fit.exposures), len(linear.fit.modes)
+
+    # The prior of the window means, in coordinates in which it is standard.
+    u, size, _ = svd(belief.root[at], full_matrices=False)
+    kept = size > roundoff(jnp.max(size), n_ops=len(size))
+    root = u * jnp.where(kept, size, 0.0)
+    back = (u / jnp.where(kept, size, 1.0)).T * kept[:, None]
+    found = linear._drift(linear.scored)
+    after = back @ found.root
+    precision = jnp.linalg.inv(after @ after.T + jnp.diag(1.0 * ~kept))
+
+    still = _still(linear, linear._camera(linear.at)[2])
+    seen = linear.scored.rescore(linear._restate(), *linear.data).belief.mean
+    there = seen.at[at].set(w)
+    data, status = (_each(linear.pixels, x) for x in linear.data)
+    miss = []
+    for each, inner, x, words in zip(
+        _laws(linear.pixels), _laws(still.pixels), data, status, strict=True
+    ):
+        reads = np.asarray(each.reads, dtype=int)
+        light = jnp.einsum("eyxk,ek->eyx", inner.response, there[reads])
+        unknown = is_unknown(each.status | words)
+        miss.append(jnp.where(unknown, 0.0, x - inner.mean - light))
+    miss = tuple(miss) if len(miss) > 1 else miss[0]
+
+    def record(drift_nm):
+        return linear._camera(replace(linear.at, drift_nm=drift_nm))[0]
+
+    def against(a, b):
+        products = jax.tree.map(jnp.vdot, a, _solve(linear.scored, b))
+        return sum(jax.tree.leaves(products))
+
+    z = _solve(linear.scored, miss)
+
+    def weighed(drift_nm):
+        products = jax.tree.map(jnp.vdot, z, record(drift_nm))
+        return sum(jax.tree.leaves(products))
+
+    # The light of an exposure depends on its own window alone.
+    def column(mode):
+        unit = jnp.zeros((exposures, modes), w.dtype).at[:, mode].set(1.0)
+        return jax.jvp(jax.grad(weighed), (w,), (unit.ravel(),))[1]
+
+    blocks = jax.lax.map(column, jnp.arange(modes))
+    blocks = blocks.reshape(modes, exposures, modes).transpose(1, 2, 0)
+    parts = root.reshape(exposures, modes, -1)
+    bent = jnp.einsum("emr,emn,ens->rs", parts, blocks, parts)
+    values, vectors = eigh(precision - 0.5 * (bent + bent.T))
+
+    def one(i):
+        v = vectors[:, i]
+        step = root @ v
+
+        def upward():
+            def push(drift_nm):
+                return jax.jvp(record, (drift_nm,), (step,))[1]
+
+            second = jax.jvp(push, (w,), (step,))[1]
+            data = against(second, second)
+            curved = data > roundoff(1.0, n_ops=len(w))
+            data = jnp.where(curved, data, 1.0)
+            size = jnp.minimum(jnp.sqrt(2 * -values[i] / data), 1.0)
+            information = v @ precision @ v - 1
+            return size, curved & (information < data * size**2)
+
+        def not_upward():
+            return jnp.zeros((), w.dtype), jnp.zeros((), bool)
+
+        size, flat = jax.lax.cond(values[i] < -_UPWARD, upward, not_upward)
+        return step * size, flat
+
+    steps, flat = jax.lax.map(one, jnp.arange(len(values)))
+    return _Saddle(steps.T, flat)
 
 
 def _radius_pix(fit: Fit, exposure: Exposure) -> Array:
@@ -1548,7 +1686,7 @@ def _ascend(fit, x, *, nodes, tol, max_steps, max_products) -> Fitted:
     trace = {name: jnp.full(max_steps, jnp.nan, float_dtype()) for name in names}
 
     def advance(carry):
-        at, held, damping, quiet, k, _, _, trace, _, last, coarse = carry
+        at, held, damping, quiet, k, _, _, trace, _, last, coarse, off = carry
         linear = fit._linearize(at, held)
         information, age = coarse
         if nodes != 0:
@@ -1602,6 +1740,23 @@ def _ascend(fit, x, *, nodes, tol, max_steps, max_products) -> Fitted:
         at, held = jax.tree.map(
             lambda a, b: jnp.where(stop == 0, a, b), (there, fresh), (at, held)
         )
+        if fit.windows:
+            # A drift can rest on a saddle, where no step would leave it. It is put off
+            # it once, to either side: both are alike to second order.
+            def look():
+                saddle = _saddle(linear)
+                offset = jnp.where(saddle.flat, saddle.step_nm, 0.0).sum(axis=1)
+                return jnp.any(saddle.flat), offset
+
+            none = jnp.zeros_like(at.drift_nm)
+            flat, offset = jax.lax.cond(stop == 1, look, lambda: (no, none))
+            leave = flat & ~off & (k + 1 < max_steps)
+            stop = jnp.where(flat, jnp.where(leave, 0, 6), stop)
+            at = replace(at, drift_nm=at.drift_nm + jnp.where(leave, offset, 0.0))
+            # The spread at a saddle is that of the prior. Its light would pull the
+            # drift straight back, so the first law off the saddle is taken without it.
+            held = replace(held, spread_nm=jnp.where(leave, 0.0, held.spread_nm))
+            small, off = small & ~leave, off | leave
         linear = replace(linear, fit=None)  # the loop need not carry it
         step = jnp.where(stop == 0, at.x - before, last)
         if fit.windows:  # without a drift there is no tilt to hold back
@@ -1609,7 +1764,8 @@ def _ascend(fit, x, *, nodes, tol, max_steps, max_products) -> Fitted:
             share = jnp.where(back, held.share / 2, 2 * held.share)
             held = replace(held, share=jnp.clip(share, _SHARE, 1.0))
         coarse = information, most
-        return at, held, damping, small, k + 1, stop, left, trace, linear, step, coarse
+        carry = at, held, damping, small, k + 1, stop, left, trace, linear, step
+        return *carry, coarse, off
 
     at, held = _off(fit, *fit._start(x), tol)
     shapes = jax.eval_shape(lambda: replace(fit._linearize(at, held), fit=None))
@@ -1623,8 +1779,8 @@ def _ascend(fit, x, *, nodes, tol, max_steps, max_products) -> Fitted:
         jnp.full((), jnp.inf, float_dtype()),
     )
     start = (at, held, jnp.zeros(()), no, count, count, left, trace, blank, still)
-    *_, stop, left, trace, linear, _, _ = jax.lax.while_loop(
-        lambda carry: carry[5] == 0, advance, (*start, coarse)
+    *_, stop, left, trace, linear, _, _, _ = jax.lax.while_loop(
+        lambda carry: carry[5] == 0, advance, (*start, coarse, no)
     )
     linear = replace(linear, fit=fit)
     curvature = jnp.where(stop == 3, jnp.nan, linear.curvature())

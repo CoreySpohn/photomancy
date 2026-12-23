@@ -49,6 +49,7 @@ def system(star, contrast, disk=None):
         w_rad=0.0,
         M0_rad=0.0,
         disk=disk,
+        dust_free=True,  # no local zodi, and no disk unless one is given
         order=(0,),
     )
 
