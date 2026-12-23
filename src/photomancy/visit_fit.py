@@ -1369,7 +1369,12 @@ def _radius_pix(fit: Fit, exposure: Exposure) -> Array:
     """Return 1.5 wavelengths over the diameter of one exposure, in pixels."""
     instrument = fit.observatory.instruments[exposure.instrument]
     detector = fit.observatory.detectors[instrument.detector]
-    diameter_m = 2 * jnp.sqrt(fit.observatory.telescope.area_m2 / jnp.pi)
+    telescope = fit.observatory.telescope
+    area_m2 = instrument.collecting_area_m2(telescope)
+    if telescope.diameter_m is not None:
+        # Pixels are in the drawing of the optics, and so is this radius.
+        area_m2 = area_m2 * (instrument.optics.diameter_m / telescope.diameter_m) ** 2
+    diameter_m = 2 * jnp.sqrt(area_m2 / jnp.pi)
     wavelength_nm = jnp.mean(jnp.asarray(instrument.rule.nodes_nm))
     radius = lambda_d_to_arcsec(1.5, wavelength_nm, diameter_m)
     return radius / detector.hardware.pixel_scale_arcsec

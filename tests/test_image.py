@@ -913,7 +913,8 @@ def test_source_domain_uses_fractional_center_with_integer_nodes(nodes):
 
         def source_psfs(self, wavelength_nm, x_lod, y_lod, *, grid=None):
             psfs = super().source_psfs(wavelength_nm, x_lod, y_lod, grid=grid)
-            covered = Band(550.0, 550.5).contains_wavelength(wavelength_nm)
+            wave = jnp.asarray(wavelength_nm, jnp.float32)
+            covered = (wave >= 550.0) & (wave <= 550.5)
             return type(psfs)(psfs.image, psfs.valid & covered)
 
         def _native_source_psfs(self, x_lod, y_lod):

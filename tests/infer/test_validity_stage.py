@@ -22,6 +22,7 @@ from optixstuff import (
     OUT_OF_LINEAR_RANGE,
     LinearRemainder,
 )
+from optixstuff.linear_remainder import peak_row_norm
 from priorities import Normal, Uniform
 
 from photomancy.infer import (
@@ -148,20 +149,34 @@ class _Tangent(AbstractTerm):
         return self.predict(model)
 
 
+def _record(*, field, basis, scale, center):
+    """A remainder record of an exponential command basis, with no diagnostics."""
+    return LinearRemainder(
+        command_law="exponential",
+        is_exact=False,
+        bounded=True,
+        pure_phase=False,
+        path_gain=jnp.asarray(1.0),
+        row_gain=peak_row_norm(basis, jnp.ones_like(scale), scale, field),
+        scale=scale,
+        wavelength_domain_nm=jnp.asarray((500.0, 500.0)),
+        center=center,
+        probe_radii=jnp.empty((0, 0)),
+        probe_errors=jnp.empty((0, 0)),
+        suggested_radius=jnp.zeros(()),
+        exceedance_upper=jnp.ones(()),
+    )
+
+
 def _fit(distance=3 * RADIUS, *, hook=True, stale=False, word=OUT_OF_LINEAR_RANGE):
     model = _Model(jnp.zeros(3))
     forward = _Forward(jnp.tile(jnp.eye(3), (2, 1)))
     truth = jnp.array([distance, 0.0, 0.0])
     center = jnp.asarray(stamp_words(build_stamps(center=model.x)))
-    record = LinearRemainder.from_basis(
-        command_law="exponential",
-        bounded=True,
-        pure_phase=False,
-        path_gain=1.0,
+    record = _record(
         field=jnp.ones(6),
         basis=forward.matrix.T,
         scale=jnp.ones(3),
-        wavelength_domain_nm=(500.0, 500.0),
         center=center,
     )
     term = _Tangent(
@@ -449,15 +464,10 @@ def _square_fit(*, hook, term_type=_Tangent):
     forward = _Square()
     center = jnp.asarray(stamp_words(build_stamps(center=model.x)))
     jacobian = forward.jacobian(model.x)
-    record = LinearRemainder.from_basis(
-        command_law="exponential",
-        bounded=True,
-        pure_phase=False,
-        path_gain=1.0,
+    record = _record(
         field=jnp.ones(2),
         basis=jacobian.T,
         scale=jnp.ones(1),
-        wavelength_domain_nm=(500.0, 500.0),
         center=center,
     )
     # With unit gains the bound at a displacement of 2 is 2 exp(2): every step
