@@ -101,8 +101,8 @@ class AbstractTerm(eqx.Module):
 
     A term closes over its data (arrays held as fields, so they stay in the pytree) and
     reads the model it is given; it never builds or caches from the model. A term that
-    holds a build made from model values (``coronagraphoto.ApertureRecord``) declares
-    the model paths the build read in ``reads``, prefixed with the scene's path in
+    holds a build made from model values, such as a reduced table, declares the model
+    paths the build read in ``reads``, prefixed with the scene's path in
     ``fit.model``, as a property that returns the build's own tuple. A term with no
     build declares ``reads: ClassVar[tuple[str, ...]] = ()``.
 
