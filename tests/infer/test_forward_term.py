@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from priorities import Normal, Uniform
 
-from photomancy.infer import AbstractTerm, Fit, ForwardTerm
+from photomancy.infer import AbstractTerm, Fit, ForwardTerm, Tie
 from photomancy.infer.likelihoods import (
     gaussian_loglike,
     huber_loglike,
@@ -199,6 +199,15 @@ def test_fit_density_adds_the_prior_to_the_term_value():
         np.testing.assert_allclose(float(fit.log_density(x)), expected, rtol=1e-12)
 
 
+class _Holding(_Scale):
+    view: object
+
+
+class _Twin(eqx.Module):
+    mu: jax.Array
+    other: jax.Array
+
+
 class _Reporting(_Scale):
     """A forward that reports its field of view, a check and an assumption."""
 
@@ -224,8 +233,70 @@ def test_footprint_check_and_assumptions_of_the_forward_are_the_terms():
     from photomancy.orbit.sheets import SheetSum
 
     held = SheetSum((term,), orbit_path="orbits")
+    assert held.footprint_paths == ("mu",) and held.assumptions == ("static_speckle",)
     orbits = SimpleNamespace(quat=np.zeros((1, 4)))
     for wrapped in (term, held):
         wrapped.check(SimpleNamespace(mu=jnp.ones(3), orbits=orbits))
         with pytest.raises(ValueError, match="outside the source"):
             wrapped.check(SimpleNamespace(mu=3.0 * jnp.ones(3), orbits=orbits))
+
+
+class _Masked(_Scale):
+    """A forward that supports the first two pixels and describes what it read."""
+
+    reads: tuple[str, ...] = eqx.field(static=True, default=("mu",))
+
+    def supported_mask(self, model):
+        return jnp.array([True, True, False])
+
+    def describe_read(self, read, model):
+        return f"the forward built from {read}"
+
+    def check_block(self, block, model):
+        raise ValueError("the forward cannot see this block")
+
+
+class _Masking(eqx.Module):
+    mask: jax.Array
+
+    def __call__(self, predicted):
+        return jnp.sum(predicted)
+
+
+def test_mask_read_and_block_of_the_forward_are_checked_by_the_term():
+    """Fails if a term scores pixels its forward cannot, or drops what it says."""
+    model = _Model(jnp.ones(3))
+    forward = _Masked(jnp.ones(3))
+    ForwardTerm(forward, _Masking(jnp.array([True, False, False]))).check(model)
+    term = ForwardTerm(forward, _Masking(jnp.ones(3, bool)))
+    with pytest.raises(ValueError, match="unsupported pixels"):
+        term.check(model)
+    assert term.describe_read("mu", model) == "the forward built from mu"
+    with pytest.raises(ValueError, match="cannot see this block"):
+        term.check_block(None, model)
+
+
+def test_a_block_that_moves_the_field_of_view_needs_a_bounded_law():
+    """Fails if a fit admits a block whose law can leave the forward's domain."""
+    term = ForwardTerm(_Reporting(jnp.ones(3)), gaussian_loglike(jnp.zeros(3), 1.0))
+    model = _Twin(jnp.ones(3), jnp.ones(3))
+    free = {"other": Tie("other", ("mu",), Normal(1.0, 1.0))}
+    with pytest.raises(ValueError, match="block 'other' writes 'mu'"):
+        Fit(model, free, (term,))
+    with pytest.raises(ValueError, match="outside the source"):
+        Fit(model, {"other": Tie("other", ("mu",), Uniform(0.0, 3.0))}, (term,))
+    Fit(model, {"other": Tie("other", ("mu",), Uniform(0.0, 2.0))}, (term,))
+
+
+class SelectedInstrument:
+    """Stands in for the derived view, which is known by its qualified name."""
+
+
+SelectedInstrument.__module__ = "optixstuff.observatory"
+
+
+def test_a_term_that_stores_a_view_of_an_instrument_is_refused():
+    """Fails if a fit holds a derived view, which its free leaves cannot reach."""
+    term = ForwardTerm(_Holding(jnp.ones(3), SelectedInstrument()), _Drawable(0.0))
+    with pytest.raises(TypeError, match="SelectedInstrument"):
+        Fit(_Model(jnp.ones(3)), {"mu": Normal(1.0, 1.0)}, (term,))
