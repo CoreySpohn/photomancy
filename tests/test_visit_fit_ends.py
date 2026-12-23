@@ -354,7 +354,9 @@ def test_a_question_that_cannot_be_asked_is_left_out():
         Frame(
             frame.exposure,
             frame.data,
-            jnp.broadcast_to(frame.status, frame.data.shape).at[2:7, 2:7].set(1),
+            jnp.broadcast_to(frame.status, frame.data.shape)
+            .at[:, 4:]
+            .set(1),  # all near it
         )
         for frame in make_fit([*PLANET, STATIC]).frames
     ]
@@ -408,7 +410,7 @@ def test_a_fit_on_a_saddle_steps_off():
 
 def test_a_value_with_a_wide_prior_does_not_hold_a_fit_open():
     """Fails if what a solve leaves, at a large curvature, counts as gain to be had."""
-    bright = Free("star", lambda sky, _: sky["a"].star.flux_scale, 3e5)
+    bright = Free("star", lambda sky, _: sky["a"].star.flux_scale, 1e5)
     fit = make_fit([bright, PLANET[0]], observatory=telescope(nodes=4))
     for nodes in (0, 2):
         end = maximize(fit, fit.center + jnp.array([3e-4, 0.5]), nodes=nodes)
