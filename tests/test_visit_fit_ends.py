@@ -15,21 +15,24 @@ from coronagraphoto.visit import StarImage
 from optixstuff.light import BandRule, Pose
 from optixstuff.spectral import Band, Transmission
 from optixstuff.toy_optics import ToyCoronagraph
-from priorities import Gaussian
+from priorities import Gaussian, Process
 from test_visit_fit import (
     EXPOSURES,
+    MODES,
     PLANET,
     SKY,
     START,
     STATIC,
     TWO_ROLLS,
     make_fit,
+    optic,
     planet_fit,
     system,
     telescope,
     with_frames,
 )
 
+from photomancy import visit_fit
 from photomancy.visit_fit import Fit, Free, Point, maximize
 
 pytestmark = pytest.mark.float64_only(reason="log densities of millions of electrons")
@@ -417,3 +420,54 @@ def test_a_value_with_a_wide_prior_does_not_hold_a_fit_open():
         assert end.converged and bool(end.fits)
         away = (end.belief.mean - fit.center) / jnp.linalg.norm(end.belief.root, axis=1)
         assert jnp.all(jnp.abs(away) < 3)
+
+
+def flat_fit(sd_nm):
+    """A planet at a flat optic, whose drift has the prior width ``sd_nm``."""
+    small = telescope(pixels=5, order=24, nodes=1)
+    small = eqx.tree_at(lambda o: optic(o).wavefront_nm, small, jnp.zeros(3))
+    drift = Process(MODES, jnp.full(1, sd_nm), jnp.full(1, 1e7))
+    small = eqx.tree_at(lambda o: o.telescope.drift, small, drift)
+    sky = {"a": system(100.0, 1e-4)}
+    fit = make_fit(PLANET, sky=sky, exposures=TWO_ROLLS, observatory=small)
+    return with_frames(fit, jnp.zeros(3), jax.random.key(1), windows=1)
+
+
+@pytest.mark.slow(reason="two fits with a flat optic and their draws")
+def test_a_drift_on_a_saddle_steps_off():
+    """Fails if a drift stays at zero where light is quadratic in it.
+
+    With a flat optic both signs of a drift give the same frames, and zero is a saddle.
+    """
+    wide = flat_fit(30.0)
+    for start in (None, wide.center):
+        end = maximize(wide, start)
+        assert end.converged and bool(end.fits)
+        assert jnp.all(jnp.abs(end.linear.at.drift_nm) > 5)
+        assert end.draws(3000).effective > 100
+
+
+@pytest.mark.slow(reason="a fit compiled with a saddle that no step leaves")
+def test_a_fit_that_stays_on_a_saddle_says_so(monkeypatch):
+    """Fails if a point passes as converged where the curvature is said to be upward."""
+    real = visit_fit._saddle
+
+    def stay(linear):
+        saddle = real(linear)
+        none = jnp.zeros_like(saddle.step_nm)
+        return replace(saddle, step_nm=none, flat=jnp.ones_like(saddle.flat))
+
+    monkeypatch.setattr(visit_fit, "_saddle", stay)
+    jax.clear_caches()
+    stuck = maximize(flat_fit(30.0))
+    jax.clear_caches()
+    assert not stuck.converged and not bool(stuck.fits)
+    assert "curves upward" in stuck.reason
+
+
+@pytest.mark.slow(reason="one fit with a flat optic")
+def test_a_narrow_drift_stays_at_zero():
+    """Fails if a drift is stepped off a zero that is the maximum."""
+    end = maximize(flat_fit(1.0))
+    assert end.converged
+    assert jnp.all(jnp.abs(end.linear.at.drift_nm) < 0.1)
