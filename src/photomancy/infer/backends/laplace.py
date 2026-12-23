@@ -1,8 +1,8 @@
 """Laplace backend: MAP + Hessian -> Gaussian mixture Posterior.
 
 The MAP is found with ``optax.lbfgs`` (a quasi-Newton line search that
-converges to high precision) in the scaled coordinates and with the stopping rule of
-the default ``MAP`` stage. The covariance is the inverse of the
+converges to high precision), in coordinates of unit information scale when the fit
+has one. The covariance is the inverse of the
 negative-log-density Hessian at the MAP, computed by Hessian-vector products
 (forward-over-reverse AD) and regularized by flooring its eigenvalues at
 ``min_eigenvalue`` -- so a direction the data barely constrains gets a bounded
@@ -21,28 +21,35 @@ from photomancy.infer._scale import information_scale
 from photomancy.infer.backends._flat import flat_density, start_points
 from photomancy.infer.backends.base import AbstractBackend
 from photomancy.infer.backends.importance import ImportanceInfo, modes_importance
-from photomancy.infer.backends.staged import (
-    _GRAD_TOL,
-    STOP_CHECK_EVERY,
-    STOP_MIN_DELTA,
-    STOP_PATIENCE,
-    _init_leaves,
-    default_stage,
-)
 from photomancy.infer.fit import observed_hessian
 from photomancy.infer.posterior import Posterior
 
+STOP_CHECK_EVERY = 5
+"""Optimizer steps between two readings of the stopping rule."""
+
+STOP_PATIENCE = 5
+"""Steps without a gain after which a scaled run may stop."""
+
+STOP_MIN_DELTA = 1e-7  # tol: algorithm, 1e-7 nats of log-density improvement
+"""Smallest decrease of the negative log density that counts as a gain."""
+
+_GRAD_TOL = 1e-3  # tol: algorithm, 1e-3 scaled gradient norm (dimensionless)
+
+
+def _init_leaves(init):
+    """Make the entries of a supplied draw working-precision leaves."""
+    return jax.tree.map(as_float_leaf, init) if isinstance(init, dict) else init
+
 
 def _map_optimize(neg_logdensity, init, n_steps, scale=None):
-    """Minimize ``neg_logdensity`` from ``init`` with ``optax.lbfgs``, as ``MAP`` does.
+    """Minimize ``neg_logdensity`` from ``init`` with ``optax.lbfgs``.
 
-    The solver and the stopping rule are those of :func:`default_stage`: with a
-    ``scale`` (the flat information scale at ``init``) L-BFGS runs in the scaled
-    coordinates and the run stops, read every ``STOP_CHECK_EVERY`` steps, once the loss
-    has failed to gain ``STOP_MIN_DELTA`` for ``STOP_PATIENCE`` steps and the scaled
-    gradient norm is below ``_GRAD_TOL``; without one it runs all ``n_steps``. A
-    traced ``while_loop`` runs the steps because ``map_fit`` is host-driven and a
-    ``Laplace`` run must stay mappable.
+    With a ``scale`` (the flat information scale at ``init``) L-BFGS runs in
+    ``q = z / scale`` and the run stops, read every ``STOP_CHECK_EVERY`` steps, once
+    the loss has failed to gain ``STOP_MIN_DELTA`` for ``STOP_PATIENCE`` steps and the
+    gradient norm in ``q`` is below ``_GRAD_TOL``; without one it runs all
+    ``n_steps``. A traced ``while_loop`` runs the steps, so a ``Laplace`` run stays
+    mappable.
 
     Returns the iterate with the lowest value. Once the gradient has reached round-off
     the quasi-Newton update is built from curvature pairs that are themselves
@@ -50,13 +57,14 @@ def _map_optimize(neg_logdensity, init, n_steps, scale=None):
     jax 0.12.1: an exactly converged fit stepped to 1e10 at iteration 27 of 100). A
     diverging step costs the run nothing only if it is not the one returned.
     """
-    stage = default_stage(n_steps, optax.lbfgs(), None if scale is None else scale)
-    opt = stage.solver
-    gated = stage.early_stopping is not None
-    # the stage's scale table is keyed like a staged fit's groups: ``{"all": (leaf,)}``
-    pack = lambda z: {"all": (z,)}  # noqa: E731
-    neg_packed = lambda p: neg_logdensity(p["all"][0])  # noqa: E731
-    value_and_grad = jax.value_and_grad(neg_packed)
+    opt = optax.lbfgs()
+    gated = scale is not None
+    unit = jnp.ones_like(init) if scale is None else scale
+
+    def neg_scaled(q):
+        return neg_logdensity(q * unit)
+
+    value_and_grad = jax.value_and_grad(neg_logdensity)
 
     def cond(carry):
         i, stalled = carry[0], carry[-1]
@@ -65,8 +73,7 @@ def _map_optimize(neg_logdensity, init, n_steps, scale=None):
 
     def body(carry):
         i, z, state, best_z, best_value, track, bad, stalled = carry
-        value, grad = value_and_grad(pack(z))
-        grad = grad["all"][0]
+        value, grad = value_and_grad(z)
         better = value < best_value
         best_z = jnp.where(better, z, best_z)
         best_value = jnp.where(better, value, best_value)
@@ -74,24 +81,24 @@ def _map_optimize(neg_logdensity, init, n_steps, scale=None):
         track = jnp.where(gain, value, track)
         bad = jnp.where(gain, 0, bad + 1)
         if gated:
-            norm = jnp.linalg.norm(grad * scale)
+            norm = jnp.linalg.norm(grad * unit)
             stalled = stalled | ((bad >= STOP_PATIENCE) & (norm < _GRAD_TOL))
         updates, state = opt.update(
-            pack(grad),
+            grad * unit,
             state,
-            pack(z),
+            z / unit,
             value=value,
-            grad=pack(grad),
-            value_fn=neg_packed,
+            grad=grad * unit,
+            value_fn=neg_scaled,
         )
-        z = optax.apply_updates(pack(z), updates)["all"][0]
+        z = optax.apply_updates(z, updates * unit)
         return i + 1, z, state, best_z, best_value, track, bad, stalled
 
     inf = jnp.asarray(jnp.inf, init.dtype)
     start = (
         jnp.asarray(0, jnp.int32),
         init,
-        opt.init(pack(init)),
+        opt.init(init / unit),
         init,
         inf,
         inf,
@@ -269,8 +276,9 @@ class Laplace(AbstractBackend):
     Attributes:
         n_draws: Importance draws.
         n_modes: Number of starts and proposal components.
-        n_steps: The most L-BFGS iterations per start; a start stops earlier on the
-            ``MAP`` rule when the fit has an information scale (see :class:`MAP`).
+        n_steps: The most L-BFGS iterations per start. When the fit has an
+            information scale a start stops earlier, once the log density has
+            stopped improving and the scaled gradient is small.
         min_eigenvalue: Floor on the precision eigenvalues of the proposal covariance
             and the indefiniteness threshold, in units of inverse squared unconstrained
             coordinate (the standard deviation of a flat direction is at most

@@ -17,7 +17,7 @@ from priorities import Normal
 from skyscapes.population import IsotropicInclination
 
 from photomancy.disk import default_disk_prior
-from photomancy.infer import MAP, Fit, ForwardTerm, Laplace, run
+from photomancy.infer import Fit, ForwardTerm, Laplace, run
 from photomancy.infer.diagnostics import weighted_mean
 from photomancy.infer.likelihoods import gaussian_loglike
 
@@ -238,19 +238,11 @@ def test_fit_density_matches_the_prior_adjusted_golden(make_system):
 
 
 @pytest.mark.slow
-def test_map_and_laplace_recover_disk_shape_and_orientation(make_system):
-    """MAP and Laplace recover the truth disk shape and orientation from noise.
+def test_laplace_recovers_disk_shape_and_orientation(make_system):
+    """Laplace recovers the truth disk shape and orientation from noise.
 
     Truth: the generating disk. Tolerances are the recovery bounds of ``check`` (15
-    percent in the semi-major axis, 0.4 AU, 6 degrees). The default MAP must stop
-    early (converged: loss stalled and scaled gradient small) on a loss trace that
-    never rises by more than 1e-9 of its first value, a floating-point bound (the rise
-    measured here is 8e-17 of the first value in 30 steps), and the final iterate's
-    objective is no worse than the trace minimum within the same bound. Its log
-    density must equal that of the unscaled run within 1e-3 nat: both reach the same
-    optimum, the scale changes only the path.
-    Fails if the default stage has no stopping rule: converged, it takes steps that
-    raise the loss and can end in an alias of the optimum.
+    percent in the semi-major axis, 0.4 AU, 6 degrees), and one mode is kept.
     """
     # Augereau sma=50, ai=5, ao=-5, ksi0=1, incl=55, pa=30. The fit reaches disk
     # heights of several AU on its way, where the default 31-node line-of-sight
@@ -270,21 +262,6 @@ def test_map_and_laplace_recover_disk_shape_and_orientation(make_system):
         assert abs(float(x[HEIGHT]) - 1.0) < 0.4
         assert abs(float(x["midplane_inc_deg"]) - 55.0) < 6.0
         assert abs(float(x["midplane_position_angle_deg"]) - 30.0) < 6.0
-
-    # Default MAP: scaled, and stopped once the objective stops improving.
-    point = run(fit, MAP(n_steps=800, init=x0), jax.random.key(0))
-    trace = point.info.stages[-1]
-    assert point.info.converged and trace.stopped_early
-    assert trace.start + trace.n_steps < 800
-    ours = {path: leaf[0] for path, leaf in point.samples.items()}
-    final = -float(fit.real_log_prob(fit.to_real(ours)))
-    assert np.all(np.diff(trace.loss) <= 1e-9 * abs(trace.loss[0]))
-    assert final <= trace.loss.min() + 1e-9 * abs(trace.loss[0])
-    check(ours)
-    unscaled = MAP(n_steps=800, init=x0, scale=False, require_converged=False)
-    control = run(fit, unscaled, jax.random.key(0))
-    theirs = {path: leaf[0] for path, leaf in control.samples.items()}
-    assert abs(float(fit.log_density(ours)) - float(fit.log_density(theirs))) < 1e-3
 
     post = run(fit, Laplace(n_draws=256, n_steps=800, init=x0), jax.random.key(1))
     assert int(post.info.n_modes_kept) == 1

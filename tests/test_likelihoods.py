@@ -1,7 +1,6 @@
 """Masked, normalized likelihood builders against closed forms."""
 
 import math
-from types import SimpleNamespace
 
 import equinox as eqx
 import ineedvalidation as vv
@@ -17,10 +16,9 @@ from jax.test_util import check_grads
 from priorities import Normal
 from scipy import integrate, stats
 
-from photomancy.infer import MAP, Fit, run
+from photomancy.infer import Fit
 from photomancy.infer.likelihoods import (
     LowRankGaussianLogLikelihood,
-    MaskedLogLikelihood,
     gaussian_loglike,
     huber_loglike,
     laplace_loglike,
@@ -425,7 +423,7 @@ def test_low_rank_float32_large_aligned_residual(data, basis):
     basis = np.array(basis, dtype=np.float32)
     sigma = np.ones(2, dtype=np.float32)
     like = low_rank_gaussian_loglike(data, sigma, basis)
-    value = like.detection_score(np.zeros_like(data))
+    value = like(np.zeros_like(data))
     assert value.dtype == np.float64
     variance = 1 + np.sum(basis.astype(float) ** 2, axis=1)
     expected = stats.norm.logpdf(data, scale=np.sqrt(variance)).sum()
@@ -532,31 +530,14 @@ def test_forward_term_scores_the_builder_on_the_forward():
     assert float(masked(moved)) == float(masked(scene))
 
 
-@pytest.mark.parametrize("name", [*BUILDERS, "low_rank"])
-def test_detection_score_matches_log_density_at_zero_residual(name):
-    """At zero residual both paths must return the same finite normalization."""
-    data = np.zeros(2)
-    like = (
-        low_rank_gaussian_loglike(data, 1.0, np.zeros((2, 1)))
-        if name == "low_rank"
-        else BUILDERS[name](data, 1.0)
-    )
-    score = like.detection_score(data)
-    assert np.isfinite(score) and score.dtype == np.float64
-    np.testing.assert_array_equal(score, like(data))
-
-
 @pytest.mark.parametrize("low_rank", [False, True])
-def test_detection_score_uses_the_precision_of_the_factors(low_rank):
-    """A two-pixel Gaussian objective follows its factors inside an x64 process.
+def test_a_law_follows_the_precision_of_its_factors(low_rank):
+    """A two-pixel Gaussian density follows its factors inside an x64 process.
 
-    Float32 observations in a float64 process give float64 factors, so the
-    density and the detection objective are float64. One explicit cast narrows
-    the likelihood for a float32 detection program, which stays float32.
-    The unit basis changes one diagonal variance from one to two. Allow 16
-    rounded operations along the longer rank-one path: whitening, two triangular
-    divisions, prediction of the nuisance amplitude, two squared residuals,
-    log normalization and the final sum. The objective has no cancellation here.
+    Float32 observations in a float64 process give float64 factors, so the density
+    is float64 and keeps a displacement that the data's grid would drop. The unit
+    basis changes one diagonal variance from one to two. Four units in the last place
+    cover the rounded operations of either form.
     """
 
     def build(data):
@@ -568,7 +549,6 @@ def test_detection_score_uses_the_precision_of_the_factors(low_rank):
         return gaussian_loglike(data, sigma)
 
     data = jnp.array([1.0, 2.0])
-    prediction = jnp.array([0.25, 0.5])
     narrow_data = canonical(data, precision="float32")
     narrow = build(narrow_data)
     # This displacement is lost if a float64 prediction is scored on the data grid.
@@ -577,7 +557,6 @@ def test_detection_score_uses_the_precision_of_the_factors(low_rank):
     density = narrow(offset)
     assert density.dtype == jnp.float64
     np.testing.assert_array_max_ulp(density, expected, maxulp=4)
-    assert narrow.detection_score(prediction).dtype == np.float64
 
 
 def test_fit_keeps_term_factors_at_their_built_precision():
@@ -602,12 +581,11 @@ def test_fit_keeps_term_factors_at_their_built_precision():
 
 
 @vv.case("scene-fits", "code-verification", basis="floating-point")
-def test_map_with_a_float32_forward():
+def test_the_gradient_through_a_float32_forward():
     """An identity forward rounds once at mu, with unit slope back to the coordinate.
 
-    The posterior is a unit-variance observation times a unit-variance prior.
-    Allow four float32 roundings at the data scale for the write, its gradient,
-    the optimizer step and the comparison of the two MAP coordinates.
+    The posterior is a unit-variance observation times a unit-variance prior. Allow
+    four float32 roundings at the data scale for the write and its gradient.
     """
     data = jnp.array([1.7, -0.9])
     term = ForwardTerm(_Mu(), gaussian_loglike(data, 1.0))
@@ -617,13 +595,7 @@ def test_map_with_a_float32_forward():
     )
     narrow = Fit(model, fit.free, fit.terms)
     start = {"mu": jnp.zeros_like(data)}
-    backend = MAP(n_steps=16, init=start, require_converged=False)
-    expected = run(fit, backend, jax.random.key(0)).samples["mu"]
-    with pytest.warns(UserWarning, match=r"unscaled.*model\.mu"):
-        post = run(narrow, backend, jax.random.key(0))
-    assert "model.mu" in post.info.scale_fallback_reason
-    assert narrow.draw_schema()["mu"].dtype == post.samples["mu"].dtype == jnp.float64
-    assert narrow.check_draws(post.samples) == (1,)
+    assert narrow.draw_schema()["mu"].dtype == jnp.float64
     # At zero the unit normal prior has zero slope. The observation score
     # contributes data - mu, rounded once on the return through the model leaf.
     value, gradient = jax.value_and_grad(narrow.log_density)(start)
@@ -632,82 +604,3 @@ def test_map_with_a_float32_forward():
     )
     assert value.dtype == gradient["mu"].dtype == jnp.float64
     assert np.isfinite(value) and np.all(np.isfinite(gradient["mu"]))
-    np.testing.assert_allclose(
-        post.samples["mu"], expected, rtol=0, atol=float(ulps(4, np.float32(1.7)))
-    )
-
-
-def _data_with_variance(variance=True):
-    """Measured data as ``from_exposure_data`` reads them, by attribute."""
-    rng = np.random.default_rng(1)
-    shape = (1, 24, 24)
-    valid = np.ones(shape, bool)
-    valid[0, 3, 4] = False
-    values = jnp.asarray(rng.normal(size=shape))
-    spread = jnp.asarray(rng.uniform(0.5, 2.0, size=shape)) if variance else None
-    return SimpleNamespace(
-        image=SimpleNamespace(data=values), variance=spread, valid=jnp.asarray(valid)
-    )
-
-
-@vv.case("scene-fits", "code-verification", basis="exact-algebra")
-@pytest.mark.parametrize(
-    ("kind", "shape_param"),
-    [("gaussian", None), ("laplace", None), ("huber", None), ("student_t", 7.0)],
-)
-def test_a_law_from_data_is_the_builder_on_its_values_scale_and_valid_pixels(
-    kind, shape_param
-):
-    """Fails if the scale is the variance, the mask is dropped or a default is wrong.
-
-    Truth source: the released builder of the same kind on ``data.image.data``,
-    ``sqrt(data.variance)`` and ``data.valid`` (combined with ``mask``), with that
-    builder's default shape parameter when none is given. Tolerance basis:
-    exact-algebra (equal leaves; a variance of 0.5 to 2 makes a missing square root
-    change every term).
-    """
-    data = _data_with_variance()
-    extra = np.ones(data.valid.shape, bool)
-    extra[0, 7, 9] = False
-    sigma = jnp.sqrt(data.variance)
-    used = data.valid & extra
-    keyword = {} if shape_param is None else {"shape_param": shape_param}
-    built = MaskedLogLikelihood.from_exposure_data(
-        data, kind=kind, mask=extra, **keyword
-    )
-    builder = BUILDERS[kind]
-    name = {"huber": "delta", "student_t": "nu"}.get(kind)
-    options = {} if name is None or shape_param is None else {name: shape_param}
-    assert eqx.tree_equal(built, builder(data.image.data, sigma, used, **options))
-    assert not bool(built.mask[0, 3, 4]) and not bool(built.mask[0, 7, 9])
-
-
-@vv.case("scene-fits", "code-verification", basis="exact-algebra")
-def test_laws_from_data_refuse_what_they_cannot_score():
-    """Fails if a missing variance, an unknown kind or a stray shape is accepted.
-
-    Truth source: the contract. Data without a variance are refused, for both laws;
-    an unknown kind and a shape parameter on a density that takes none raise. The
-    low-rank law from data is the builder's: rank zero reproduces the Gaussian.
-    Tolerance basis: exact.
-    """
-    bare = _data_with_variance(variance=False)
-    with pytest.raises(ValueError, match="states no variance"):
-        MaskedLogLikelihood.from_exposure_data(bare)
-    with pytest.raises(ValueError, match="states no variance"):
-        LowRankGaussianLogLikelihood.from_exposure_data(
-            bare, np.zeros((bare.valid.size, 0))
-        )
-    data = _data_with_variance()
-    with pytest.raises(ValueError, match="kind must be one of"):
-        MaskedLogLikelihood.from_exposure_data(data, kind="cauchy")
-    with pytest.raises(ValueError, match="takes no shape_param"):
-        MaskedLogLikelihood.from_exposure_data(data, shape_param=2.0)
-    flat = LowRankGaussianLogLikelihood.from_exposure_data(
-        data, np.zeros((data.valid.size, 0))
-    )
-    gauss = MaskedLogLikelihood.from_exposure_data(data)
-    predicted = data.image.data + 0.3
-    np.testing.assert_allclose(
-        flat(predicted), gauss(predicted), rtol=float(ulps(8, gauss(predicted)))
-    )

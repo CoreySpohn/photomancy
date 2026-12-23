@@ -6,6 +6,7 @@ the same orbit through an ``OrbitBlock`` on a real ``Scene``, so the two densiti
 up to named changes of coordinates (the offset is zero to rounding).
 """
 
+import dataclasses
 import enum
 import json
 from pathlib import Path
@@ -38,8 +39,8 @@ from photomancy import (
     RelativeAstrometryTerm,
     StellarAstrometryTerm,
 )
-from photomancy.infer import MAP, AbstractTerm, Fit, ForwardTerm, Laplace, run
-from photomancy.infer.blocks import AbstractBlock
+from photomancy.infer import AbstractTerm, Fit, ForwardTerm, Laplace, run
+from photomancy.infer.blocks import AbstractBlock, Tie
 from photomancy.infer.likelihoods import gaussian_loglike
 from photomancy.measurements import (
     AstrometryData,
@@ -1427,7 +1428,7 @@ def test_block_node_replacement_matches_destination_by_path():
     assert gradient.dtype == jnp.float64 and gradient == -1.0
 
 
-@pytest.mark.parametrize("operation", ["observed", "fisher", "MAP", "Laplace"])
+@pytest.mark.parametrize("operation", ["observed", "fisher", "Laplace"])
 def test_curvature_checks_layer_installed_by_block(operation):
     """A block installs a narrow response only when a draw is written."""
 
@@ -1449,13 +1450,6 @@ def test_curvature_checks_layer_installed_by_block(operation):
     fit = Fit(model, {"a": block, "b": Normal(0.0, 1.0)}, (term,))
     start = {"a": {"u": jnp.float64(0)}, "b": jnp.float64(0)}
     path = r"model\.a\.fields\['optional'\]\.weight"
-    if operation == "MAP":
-        with pytest.warns(UserWarning, match=rf"unscaled.*{path}"):
-            backend = MAP(n_steps=1, init=start, require_converged=False)
-            post = run(fit, backend, key)
-        assert "model.a.fields['optional'].weight" in post.info.scale_fallback_reason
-        assert np.isfinite(post.log_target).all()
-        return
     name = "Fit.information" if operation in ("observed", "fisher") else operation
     with pytest.raises(PrecisionError, match=rf"{name}.*{path}"):
         if operation == "Laplace":
@@ -1787,3 +1781,48 @@ def test_named_footprint_checks_indexed_leaf_prior_endpoints():
     """An unbounded x prior moves the first element's footprint and is refused."""
     with pytest.raises(ValueError, match=r"els\[0\]\.x.*unbounded end"):
         Fit(named_model(), {"els[0].x": Normal(0.0, 1.0)}, (_NameFootprintTerm(),))
+
+
+class _Pair(eqx.Module):
+    a: jax.Array
+    n: jax.Array
+
+
+class _Sum(eqx.Module):
+    def __call__(self, model):
+        return jnp.stack([model.a + model.n, model.a])
+
+
+def test_hold_records_paths_that_survive_every_edit():
+    """``held`` survives the edits, enters the digest and may not meet a free entry.
+
+    Truth source: the definitions (the edits keep every other field; a held path is a
+    path absent from ``free``); ``entries_at`` inverts ``model_at`` on a tie block.
+    Tolerance basis: exact (bitwise round trip).
+    Fails if: an edit drops ``held``, the digest ignores it, a held path may
+    overlap a block's write, or ``entries_at`` misreads a block.
+    """
+    term = ForwardTerm(_Sum(), gaussian_loglike(jnp.zeros(2), 1.0))
+    fit = Fit(
+        _Pair(jnp.asarray(0.0), jnp.asarray(0.5)),
+        {"a": Normal(0.0, 1.0), "n": Normal(0.0, 1.0)},
+        (term,),
+    )
+    held = fit.hold("n")
+    assert held.held == ("n",) and set(held.free) == {"a"}
+    for edited in (
+        held.with_priors({"a": Normal(0.0, 3.0)}),
+        held.append_term(term),
+        held.replace_term(0, term),
+        dataclasses.replace(held),
+    ):
+        assert edited.held == ("n",)
+    assert held.digest() != Fit(fit.model, held.free, fit.terms).digest()
+
+    tie = {"a": Tie("a", ("n",), Normal(0.0, 1.0))}
+    pair = Fit(_Pair(jnp.asarray(0.3), jnp.asarray(0.3)), tie)
+    with pytest.raises(ValueError, match=r"held path 'n' meets free entry 'a'"):
+        Fit(pair.model, tie, held=("n",))
+    entries = pair.entries_at(_Pair(jnp.asarray(0.7), jnp.asarray(0.7)))
+    assert float(entries["a"]["value"]) == 0.7
+    assert float(pair.model_at(entries).n) == 0.7

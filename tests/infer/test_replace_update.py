@@ -50,15 +50,6 @@ class _Padded(AbstractTerm):
         return self
 
 
-class _GaussWithExactOffset(_Gauss):
-    """A Gaussian whose exact score has a radius-dependent offset."""
-
-    has_trial_status = True
-
-    def exact_call(self, model):
-        return self(model) + model.planets[0].Rp_Rearth[0]
-
-
 def _empty():
     return _Padded(jnp.zeros(3), jnp.zeros(3, bool))
 
@@ -96,13 +87,13 @@ def test_fit_replace_term_edits_one_slot_and_refuses_a_bad_index():
             fit.replace_term(bad, _with_row(1.8))
 
 
-def test_replace_term_with_itself_keeps_a_non_staged_cloud():
-    """Fails if an identity swap on a grid cloud subtracts the exact score.
+def test_replace_term_with_itself_keeps_a_grid_cloud():
+    """Fails if an identity swap on a grid cloud moves a weight or a density.
 
-    The grid uses the ordinary score, so the ratio is zero on all 16 draws.
+    The two terms are one, so the ratio is zero on all 16 draws.
     Tolerance basis: 1e-12 absolute for float64 weight renormalization.
     """
-    term = _GaussWithExactOffset(jnp.asarray(1.5))
+    term = _Gauss(jnp.asarray(1.5))
     fit = Fit(_radius_model(), {KEY: Uniform(0.0, HIGH)}, (term,))
     backend = Grid({KEY: midpoint_rule(0.0, HIGH, 16)})
     posterior = run(fit, backend, jax.random.key(0))
@@ -587,6 +578,5 @@ def test_with_priors_resolves_aliases_without_changing_coordinate_keys():
     replaced = fit.with_priors({numbered: new})
     assert replaced.free == {named: new}
     assert replaced.flat_layout() == fit.flat_layout()
-    assert replaced.same_coordinates(fit)
     with pytest.raises(ValueError, match=r"els\[0\]\.x.*els\[first\]\.x"):
         fit.with_priors({numbered: new, named: new})

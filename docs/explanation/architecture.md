@@ -153,7 +153,7 @@ for fit in fits:
 
 A backend is an Equinox configuration object, and `run(fit, backend, key)` returns a
 `Posterior`. A backend sees the density through the methods of the fit and never the
-forward model, which keeps a new sampler useful to every domain at once. Nine backends
+forward model, which keeps a new sampler useful to every domain at once. Eight backends
 exist today:
 
 - {py:obj}`~photomancy.infer.Importance`: importance sampling from one proposal, with the
@@ -175,10 +175,6 @@ exist today:
   factor that answers a question such as whether a given molecule is present.
 - {py:obj}`~photomancy.infer.Grid`: quadrature on a product grid, for a fit with few free
   coordinates, with the evidence but no standard error.
-- {py:obj}`~photomancy.infer.MAP`: a staged gradient fit that frees named groups of free
-  entries stage by stage and carries optimizer states across stages. The result is one
-  draw at the optimum with no evidence. [Fit a model in stages](../how-to/staged-map-fit)
-  describes it.
 
 Every backend returns the same type, {py:class}`~photomancy.infer.Posterior`: a cloud of
 draws in `samples`, their normalized `log_weights`, the fit's own density at each draw in

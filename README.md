@@ -34,7 +34,7 @@ from the law of a visit (`photomancy.visit_fit`), and mapped for planets
 pip install photomancy
 ```
 
-The importance, Laplace, quadrature and staged MAP backends work from the base install.
+The importance, Laplace and quadrature backends work from the base install.
 The sampler backends are optional extras: `photomancy[blackjax]` for NUTS, MCLMC and
 Pathfinder, `photomancy[jaxns]` for nested sampling, or `photomancy[samplers]` for both.
 
@@ -132,7 +132,6 @@ Every backend is passed to `run(fit, backend, key)` and returns a `Posterior`.
 | `NUTS` | the No-U-Turn sampler with window adaptation | no |
 | `MCLMC` | microcanonical Langevin Monte Carlo | no |
 | `NestedSampling` | jaxns nested sampling | yes |
-| `MAP` | staged gradient optimization, one draw at the optimum | no |
 | `Grid` | quadrature on a product grid | yes, without a standard error |
 
 When an evidence is finite and when it is NaN is one contract, stated on

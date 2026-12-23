@@ -45,7 +45,6 @@ from hwoutils.lowrank import solve_modes
 from hwoutils.precision import float_dtype, host_build, like, require_float64
 from hwoutils.quadratic import Quadratic
 
-from photomancy.infer._curvature import check_curvature
 from photomancy.infer._precision import _as_wide
 
 __all__ = [
@@ -217,103 +216,6 @@ class MaskedLogLikelihood(_FixedNoiseLikelihood):
         else:
             self._factors = (as_float_leaf(log_norm),)
 
-    @classmethod
-    def from_exposure_data(
-        cls,
-        data,
-        *,
-        kind: str = "gaussian",
-        shape_param: float | None = None,
-        mask: jax.Array | None = None,
-    ) -> "MaskedLogLikelihood":
-        """Build the density of a measured image with its stated variance.
-
-        The values are ``data.image.data``, the scale is ``sqrt(data.variance)`` and
-        the used pixels are ``data.valid`` (and ``mask``, when given). Normalization
-        is the builder's: the result equals the matching ``*_loglike`` of those
-        arrays.
-
-        Args:
-            data: An ``optixstuff.ExposureData`` with a variance (read by attribute;
-                this subpackage imports no astronomy library). Data without one are
-                refused.
-            kind: ``"gaussian"``, ``"laplace"``, ``"huber"`` or ``"student_t"``.
-            shape_param: ``delta`` for Huber (default 1.345), ``nu`` for Student-t
-                (default 4.0); not accepted for the other two.
-            mask: Optional boolean array broadcastable to the data, combined with
-                ``data.valid`` by logical and.
-
-        Returns:
-            The log likelihood ``predicted -> scalar``.
-
-        Raises:
-            ValueError: For data without a variance, an unknown ``kind`` or a
-                ``shape_param`` the kind does not take.
-        """
-        if shape_param is None:
-            shape_param = {"huber": 1.345, "student_t": 4.0}.get(kind)
-        return cls.from_arrays(
-            data.image.data,
-            data.variance,
-            data.valid,
-            kind=kind,
-            shape_param=shape_param,
-            mask=mask,
-        )
-
-    @classmethod
-    def from_arrays(
-        cls,
-        values: jax.Array,
-        variance: jax.Array | None,
-        valid: jax.Array,
-        *,
-        kind: str,
-        shape_param: float | None,
-        mask: jax.Array | None = None,
-    ) -> "MaskedLogLikelihood":
-        """Build the density of measured arrays, the kind and its shape explicit.
-
-        The one place that knows the kinds, the variance requirement and the mask
-        rule; :meth:`from_exposure_data` supplies the default shape parameters and
-        reads the arrays from the data.
-
-        Args:
-            values: Measured values.
-            variance: Variance of each value; ``None`` is refused.
-            valid: Boolean, True where a value is usable.
-            kind: ``"gaussian"``, ``"laplace"``, ``"huber"`` or ``"student_t"``.
-            shape_param: ``delta`` for Huber, ``nu`` for Student-t; ``None`` for the
-                other two.
-            mask: Optional boolean array broadcastable to the values, combined with
-                ``valid`` by logical and.
-
-        Returns:
-            The log likelihood ``predicted -> scalar``.
-
-        Raises:
-            ValueError: For no variance, an unknown ``kind``, or a ``shape_param`` that
-                the kind needs and lacks or does not take.
-        """
-        if kind not in _KERNELS:
-            raise ValueError(f"kind must be one of {tuple(_KERNELS)}, got {kind!r}")
-        takes = kind in ("huber", "student_t")
-        if takes != (shape_param is not None):
-            raise ValueError(
-                f"the {kind} density "
-                + (
-                    "needs shape_param (delta or nu)"
-                    if takes
-                    else "takes no shape_param"
-                )
-            )
-        values, sigma, used = _law_arrays(values, variance, valid, mask)
-        if kind == "huber":
-            return huber_loglike(values, sigma, used, delta=shape_param)
-        if kind == "student_t":
-            return student_t_loglike(values, sigma, used, nu=shape_param)
-        return _build(values, sigma, used, kind)
-
     def __call__(self, predicted):
         """Return the log-likelihood of ``predicted`` (broadcastable to ``data``).
 
@@ -330,18 +232,6 @@ class MaskedLogLikelihood(_FixedNoiseLikelihood):
         data = _as_wide(self.data)
         sigma = _as_wide(self.sigma)
         return self._score(_as_wide(predicted), data, sigma, self.log_norm)
-
-    def detection_score(self, predicted):
-        """Evaluate the profile-detection objective in the precision of the factors.
-
-        Args:
-            predicted: Model prediction, broadcastable to the observations.
-
-        Returns:
-            Scalar objective over the unmasked elements.
-        """
-        data, sigma = self._like(self.data), self._like(self.sigma)
-        return self._score(self._like(predicted), data, sigma, self.log_norm)
 
     def _score(self, predicted, data, sigma, log_norm):
         z = (jnp.broadcast_to(predicted, data.shape) - data) / sigma
@@ -373,69 +263,26 @@ class MaskedLogLikelihood(_FixedNoiseLikelihood):
         data, sigma = self._like(self.data), self._like(self.sigma)
         return jnp.where(self.mask, (data - predicted) / sigma, jnp.nan)
 
-    def fisher_root(self, predicted, curvature="fisher"):
-        """Return the flat vector whose Jacobian gives the curvature of the likelihood.
+    def fisher_root(self, predicted):
+        """Return the flat vector whose Jacobian gives the information of the law.
 
-        With ``curvature="fisher"`` the scale ``sigma`` is fixed, so the information
-        of the prediction is ``c / sigma**2`` per used element, with ``c`` the
-        expected squared score of the kernel under its own density: 1 for the Gaussian
-        and the Laplace density, ``(nu + 1) / (nu + 3)`` for the Student-t, and the
-        Huber constant of the normalization (see ``_information_constant``). The root
-        is ``sqrt(c) * predicted / sigma``.
-
-        With ``curvature="irls"`` element ``i`` is weighted instead by the
-        reweighting ``w_i = psi(z_i) / z_i`` of the kernel's score ``psi`` at the
-        current residual ``z_i = (predicted_i - data_i) / sigma_i``: 1 for the
-        Gaussian, ``min(1, delta / |z|)`` for the Huber, ``(nu + 1) / (nu + z**2)``
-        for the Student-t. The weights are held fixed (``stop_gradient``), so the
-        Jacobian ``J`` of the root gives ``J^T J = A^T diag(w / sigma**2) A`` with
-        ``A`` the Jacobian of the prediction: the Gauss-Newton curvature of a robust
-        law with its outliers down-weighted, where the expected one keeps them at full
-        weight.
-
-        Either way the root is zero at excluded elements, shape ``(data.size,)``.
+        The scale ``sigma`` is fixed, so the information of the prediction is
+        ``c / sigma**2`` per used element, with ``c`` the expected squared score of the
+        kernel under its own density: 1 for the Gaussian and the Laplace density,
+        ``(nu + 1) / (nu + 3)`` for the Student-t, and the Huber constant of the
+        normalization (see ``_information_constant``). The root is
+        ``sqrt(c) * predicted / sigma``, zero at excluded elements.
 
         Args:
             predicted: Model prediction, broadcastable to ``data``.
-            curvature: ``"fisher"`` or ``"irls"``.
 
         Returns:
             Flat root, shape ``(data.size,)``, zero at excluded elements.
-
-        Raises:
-            ValueError: ``curvature`` is not one of its names.
-            NotImplementedError: ``curvature="irls"`` for the Laplace density, whose
-                reweighting ``1 / |z|`` is unbounded.
         """
-        check_curvature(curvature)
         predicted = jnp.broadcast_to(self._like(predicted), self.data.shape)
         sigma = self._like(self.sigma)
-        if curvature == "fisher":
-            scale = math.sqrt(_information_constant(self.kind, self.shape_param))
-            return jnp.ravel(jnp.where(self.mask, scale * predicted / sigma, 0.0))
-        data = self._like(self.data)
-        z = jnp.where(self.mask, (predicted - data) / sigma, 0.0)
-        if self.kind == "gaussian":
-            weight = jnp.ones_like(z)
-        elif self.kind == "huber":
-            delta = self.shape_param
-            magnitude = jnp.abs(z)
-            weight = jnp.where(
-                magnitude <= delta,
-                1.0,
-                delta / jnp.where(magnitude > 0.0, magnitude, 1.0),
-            )
-        elif self.kind == "student_t":
-            nu = self.shape_param
-            weight = (nu + 1.0) / (nu + z**2)
-        elif self.kind == "laplace":
-            raise NotImplementedError(
-                "the laplace likelihood has no bounded IRLS weight"
-            )
-        else:
-            raise ValueError(f"no IRLS weight for the {self.kind!r} likelihood")
-        root = jnp.sqrt(jax.lax.stop_gradient(weight)) * predicted / sigma
-        return jnp.ravel(jnp.where(self.mask, root, 0.0))
+        scale = math.sqrt(_information_constant(self.kind, self.shape_param))
+        return jnp.ravel(jnp.where(self.mask, scale * predicted / sigma, 0.0))
 
 
 class LowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
@@ -517,33 +364,6 @@ class LowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
             self.sigma, self.mask, self.basis, -_LOG_SQRT_2PI
         )
 
-    @classmethod
-    def from_exposure_data(
-        cls, data, basis, *, mask=None
-    ) -> "LowRankGaussianLogLikelihood":
-        """Build the correlated Gaussian of a measured image with its variance.
-
-        The values are ``data.image.data``, the diagonal scale is
-        ``sqrt(data.variance)`` and the used pixels are ``data.valid`` (and ``mask``,
-        when given). Construct outside JAX tracing.
-
-        Args:
-            data: An ``optixstuff.ExposureData`` with a variance (read by attribute).
-                Data without one are refused.
-            basis: Array of shape ``(data.image.data.size, rank)`` in flattened image
-                order and data units.
-            mask: Optional boolean array broadcastable to the data, combined with
-                ``data.valid`` by logical and.
-
-        Returns:
-            The log likelihood ``predicted -> scalar``.
-
-        Raises:
-            ValueError: For data without a variance.
-        """
-        values, sigma, used = _law_inputs(data, mask)
-        return low_rank_gaussian_loglike(values, sigma, basis, used)
-
     def _whiten(self, image):
         return (jnp.where(self.mask, image, 0) / self._like(self.sigma)).ravel()
 
@@ -603,19 +423,6 @@ class LowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
         sigma = _as_wide(self.sigma)
         z = (predicted - data) / sigma
         return self._score(z.ravel(), *self._factors)
-
-    def detection_score(self, predicted):
-        """Evaluate the profile-detection objective in the precision of the factors.
-
-        Args:
-            predicted: Model prediction, broadcastable to the observations.
-
-        Returns:
-            Scalar objective over the unmasked elements.
-        """
-        predicted = jnp.where(self.mask, self._like(predicted), 0)
-        z = self._whiten(predicted - self._like(self.data))
-        return self._score(z, self.whitened, self.cholesky, self.log_norm)
 
     @staticmethod
     def _score(z, whitened, chol, log_norm):
@@ -687,21 +494,6 @@ def _kernel_log_const(kind, shape):
         - math.lgamma(0.5 * shape)
         - 0.5 * math.log(shape * math.pi)
     )
-
-
-def _law_inputs(data, mask):
-    """Values, scale and used-pixel mask of measured data that states its variance."""
-    return _law_arrays(data.image.data, data.variance, data.valid, mask)
-
-
-def _law_arrays(values, variance, valid, mask):
-    if variance is None:
-        raise ValueError(
-            "the data states no variance: build the data with a variance, or fit "
-            "counted frames with photomancy.visit_fit, whose noise is the detector's"
-        )
-    used = valid if mask is None else valid & jnp.asarray(mask, dtype=bool)
-    return values, jnp.sqrt(variance), used
 
 
 def _build(data, sigma, mask, kind, shape_param=0.0):

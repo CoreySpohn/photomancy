@@ -87,7 +87,7 @@ reference for the equations and paper citations.
 pip install photomancy
 ```
 
-The importance, Laplace, quadrature and staged MAP backends work from the base install.
+The importance, Laplace and quadrature backends work from the base install.
 The sampler backends are optional extras: `photomancy[blackjax]` for NUTS, MCLMC and
 Pathfinder, `photomancy[jaxns]` for nested sampling, or `photomancy[samplers]` for both.
 
@@ -125,7 +125,6 @@ explanation/glossary
 
 how-to/fit-a-scene
 how-to/fit_ready_orbits
-how-to/staged-map-fit
 how-to/likelihood-ratio-map
 how-to/calibrate-detection
 how-to/did-we-miss-it
