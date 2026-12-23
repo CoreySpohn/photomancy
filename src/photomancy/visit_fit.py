@@ -70,7 +70,7 @@ _GROW = 10.0  # factor by which the damping changes
 _LEAST = 1e-2  # tol: algorithm, damping that counts as none, in prior widths
 _SHARE = 1 / 128  # tol: algorithm, least part of the way that a tilt is taken
 _UPWARD = 1e-2  # tol: algorithm, upward curvature that counts, in prior widths
-_MIRROR = 20.0  # tol: statistical, log density below the end that is no second side
+_EVEN = 1e-3  # tol: algorithm, share of its light that a sign of the drift may change
 _DRAWN = 100  # tol: statistical, independent draws that a result is made from, least
 _STALE = 8  # tol: algorithm, products of a solve after which the slopes are retaken
 _TRIES = 12  # dampings that one step may try
@@ -988,7 +988,7 @@ class Fitted(eqx.Module):
         shape that the frames give, curved or not, and their widths are the ones to
         quote. The light that the scatter of the drift adds, and the star image, are
         those of the end. It costs one camera for each draw. Where the other sign of
-        the whole drift fits about as well, half of the draws are taken about it.
+        the whole drift gives the same light, half of the draws are taken about it.
 
         They are the draws of the law, which holds one wavefront for each exposure.
         In a toy with a planet at 7 to 12 sigma their widths were those of the exact
@@ -1221,11 +1221,18 @@ def _draw(linear: Linear, key: Array, count: int) -> Draws:
             refused |= jnp.any(used[g] & is_unknown(words[g]))
         return jnp.where(refused | ~jnp.isfinite(total), -jnp.inf, total)
 
-    def density(point):
-        return likelihood(point, True) - 0.5 * jnp.sum(point**2)
-
-    # Both signs of a drift may give the same frames. Then half of the draws take each.
-    both = density(mirrored(middle)) > density(middle) - _MIRROR
+    # Without a static error both signs of a drift give the same frames. Then half of
+    # the draws take each.
+    probe = jnp.linalg.norm(belief.root[at], axis=1)
+    lights = [
+        _each(pixels, linear._camera(replace(linear.at, drift_nm=sign * probe))[0])
+        for sign in (0.0, 1.0, -1.0)
+    ]
+    changed, lit = 0.0, 0.0
+    for none, plus, minus in zip(*lights, strict=True):
+        changed += jnp.sum(jnp.abs(plus - minus))
+        lit += jnp.sum(jnp.abs(plus - none))
+    both = changed <= _EVEN * lit
     points = middle + moved
     other = both & (jnp.arange(count) % 2 == 1)
     points = jnp.where(other[:, None], mirrored(points), points)
