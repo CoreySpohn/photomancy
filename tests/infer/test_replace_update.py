@@ -578,6 +578,5 @@ def test_with_priors_resolves_aliases_without_changing_coordinate_keys():
     replaced = fit.with_priors({numbered: new})
     assert replaced.free == {named: new}
     assert replaced.flat_layout() == fit.flat_layout()
-    assert replaced.same_coordinates(fit)
     with pytest.raises(ValueError, match=r"els\[0\]\.x.*els\[first\]\.x"):
         fit.with_priors({numbered: new, named: new})

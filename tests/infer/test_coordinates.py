@@ -10,7 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from hwoutils.leaves import as_float_leaf
-from priorities import Beta, MultivariateNormal, Normal, Uniform
+from priorities import Normal, Uniform
 from test_support_swap import _cloud
 
 from photomancy.infer import AbstractTerm, Fit, Laplace, Posterior, run
@@ -39,34 +39,6 @@ class _BowlTerm(AbstractTerm):
 
 def _fit(law, target=0.5, shape=()):
     return Fit(_Bowl(jnp.zeros(shape), jnp.zeros(())), {"x": law}, (_BowlTerm(target),))
-
-
-class _IdentityUniform(Uniform):
-    """Keep the interval endpoints but select the identity real transform."""
-
-    bounds = "real"
-
-
-@vv.case("scene-fits", "code-verification", basis="exact-algebra")
-def test_same_coordinates_compares_transform_and_trailing_shapes():
-    """Map equality includes the transform family, model shape and event shape.
-
-    Truth source: priorities selects the map by bounds and sums event axes.
-    Tolerance basis: exact-algebra (boolean equality).
-    Fails if: bounds alone decide compatibility or density parameters enter it.
-    """
-    fit = _fit(Uniform(0.0, 1.0))
-    assert fit.same_coordinates(_fit(Beta(2.0, 3.0)))
-    assert not fit.same_coordinates(_fit(_IdentityUniform(0.0, 1.0)))
-    assert not fit.same_coordinates(_fit(Uniform(0.0, 1.0), shape=(2,)))
-    assert not fit.same_coordinates(Fit(fit.model, {}))
-    # A density change that keeps the map is accepted whatever its event rank,
-    # and equal bounds broadcast to the leaf shape are equal.
-    scalar_events = _fit(Normal(jnp.zeros(2), jnp.ones(2)), shape=(2,))
-    vector_event = _fit(MultivariateNormal(jnp.zeros(2), jnp.eye(2)), shape=(2,))
-    assert scalar_events.same_coordinates(vector_event)
-    pair = _fit(Uniform(jnp.zeros(2), jnp.ones(2)), shape=(2,))
-    assert pair.same_coordinates(_fit(Uniform(0.0, 1.0), shape=(2,)))
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")

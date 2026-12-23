@@ -64,7 +64,6 @@ from hwoutils.leaves import (
     is_concrete,
     is_foreign,
     is_param,
-    is_traced,
     require_tree,
 )
 from hwoutils.memory import DEFAULT_MAX_BYTES, MemoryLimit, largest_batch
@@ -909,13 +908,8 @@ def _explained(lookup, model, path, who):
         raise ValueError(f"unknown model path {path!r}{origin}{hint}") from err
 
 
-def _resolve_or_explain(model, path, who=None):
-    """The value at ``path`` in ``model``; a malformed path raises with a hint."""
-    return _explained(resolve, model, path, who)
-
-
 def _require_path(model, path, who):
-    """The canonical spelling of ``path`` in ``model``, with the same error as above."""
+    """The canonical spelling of ``path``; a malformed path raises with a hint."""
     return _explained(canonical_path, model, path, who)
 
 
@@ -966,29 +960,6 @@ def _check_draws(x, schema):
                 )
             leading = batch
     return leading or ()
-
-
-def _leaf_map_difference(old, new, shape):
-    """Describe the first difference between two priorities coordinate maps.
-
-    Bounds are compared after broadcasting to the leaf ``shape``. A bound that
-    depends on traced values cannot be shown equal, so it counts as a difference.
-    """
-    if old.bounds != new.bounds:
-        return f"transform families differ ({old.bounds} and {new.bounds})"
-    with jax.ensure_compile_time_eval():
-        for a, b in zip(old.support(), new.support(), strict=True):
-            if is_traced(a) or is_traced(b):
-                return "traced support bounds cannot be compared"
-            try:
-                same = np.array_equal(
-                    np.broadcast_to(a, shape), np.broadcast_to(b, shape)
-                )
-            except ValueError:
-                return "support bounds have different shapes"
-            if not same:
-                return "support bounds differ"
-    return None
 
 
 class Fit(eqx.Module):
@@ -1327,46 +1298,6 @@ class Fit(eqx.Module):
     @property
     def _schema(self) -> dict:
         return {key: self._schema_of(key) for key in sorted(self.free)}
-
-    def _coordinate_difference(self, other):
-        """Return the first differing key and reason, or None for the same map."""
-
-        def shapes(spec):
-            return jax.tree.map(lambda s: s.shape, spec)
-
-        for key in sorted(self.free.keys() | other.free.keys()):
-            if key not in self.free or key not in other.free:
-                return key, "free keys differ"
-            old, new = self.free[key], other.free[key]
-            if isinstance(old, AbstractBlock) != isinstance(new, AbstractBlock):
-                return key, "entry kinds differ"
-            if isinstance(old, AbstractBlock):
-                with jax.ensure_compile_time_eval():
-                    if not old.same_map(new):
-                        return key, "block maps differ"
-            else:
-                reason = _leaf_map_difference(old, new, self._schema_of(key).shape)
-                if reason:
-                    return key, reason
-            if shapes(self._schema_of(key)) != shapes(other._schema_of(key)):
-                return key, "trailing shapes differ"
-        return None
-
-    def same_coordinates(self, other: "Fit") -> bool:
-        """Whether draws in both fits have the same keys, shapes and coordinate maps.
-
-        Blocks decide map equality with their same_map method. Leaf laws compare
-        their real transform family and support endpoints, broadcast to the leaf
-        shape. An endpoint that depends on traced values cannot be compared and
-        counts as a difference.
-
-        Args:
-            other: Fit whose coordinates are compared with this fit.
-
-        Returns:
-            True when every free entry agrees.
-        """
-        return self._coordinate_difference(other) is None
 
     def draw_schema(self) -> dict:
         """Return the shape and dtype of each coordinate of one stored draw.
