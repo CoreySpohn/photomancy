@@ -12,14 +12,16 @@ import numpy as np
 import pytest
 from hwoutils.constants import two_pi
 from orbix.equations.orbit import mean_motion
-from orbix.system import EccentricityVectorChart, OrbitLaw, SkyPositionBlock
+from orbix.system import EccentricityVectorChart
 from orbix.system.core import enclosed_mu
 from priorities import Beta, LogUniform, Uniform
+from skyscapes.population import OrbitLaw
 from term_utils import log_density, with_priors
 from test_fit import _block, _FloatWritingBlock, _scene, _Written
 
 from photomancy.infer import AbstractTerm, Fit, Posterior
 from photomancy.infer.evidence import importance_evidence
+from photomancy.orbit import SkyPositionBlock
 
 KEY = "dynamics.orbits"
 N = 512

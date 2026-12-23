@@ -10,7 +10,6 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from hwoutils.blocks import AbstractBlock
 from hwoutils.model_paths import join, resolve
 from image_scene import (
     GaussianCoronagraph,
@@ -27,6 +26,7 @@ from photomancy.image import ImageModel, ImageTerm
 from photomancy.infer import MAP, AbstractTerm, Fit, MAPStage, run
 from photomancy.infer.backends.newton import SolverCapability, newton_cg
 from photomancy.infer.backends.staged import EarlyStopping
+from photomancy.infer.blocks import AbstractBlock
 
 
 class _NoInformationDetector(PoissonDetector):

@@ -8,10 +8,12 @@ from the linear astrometry terms. ``SheetSum`` sums terms that tell the two
 line-of-sight sheets of a planet orbit apart. ``classical_elements`` reads the orbit of
 a ``Posterior`` in classical elements and ``eig_astrometry`` scores the next
 astrometric epoch. Data and terms live in ``photomancy.measurements``; the geometry is
-orbix (``orbix.system``).
+orbix (``orbix.system``). ``OrbitBlock``, ``ThieleInnesBlock`` and ``SkyPositionBlock``
+free an orbit in a fit, with a law of ``skyscapes.population``.
 """
 
 from photomancy.orbit.backends import any_epoch, few_epoch
+from photomancy.orbit.blocks import OrbitBlock, SkyPositionBlock, ThieleInnesBlock
 from photomancy.orbit.completion import CompletedProposal, Completion
 from photomancy.orbit.diagnostics import classical_elements
 from photomancy.orbit.eig import AstrometryEIG, eig_astrometry
@@ -22,9 +24,12 @@ __all__ = [
     "AstrometryEIG",
     "CompletedProposal",
     "Completion",
+    "OrbitBlock",
     "ScaleRotateProposal",
     "ShapePriorProposal",
     "SheetSum",
+    "SkyPositionBlock",
+    "ThieleInnesBlock",
     "any_epoch",
     "classical_elements",
     "eig_astrometry",

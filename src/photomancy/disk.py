@@ -15,7 +15,6 @@ import equinox as eqx
 import jax.numpy as jnp
 from hwoutils.constants import deg2rad, rad2deg
 from hwoutils.leaves import as_float_leaf
-from orbix.system import IsotropicInclination
 from priorities import (
     AbstractDistribution,
     LogNormal,
@@ -23,12 +22,13 @@ from priorities import (
     TruncatedDistribution,
     Uniform,
 )
+from skyscapes.population import IsotropicInclination
 
 __all__ = ["default_disk_prior", "radiance_forward"]
 
 
 class _IsotropicInclinationDeg(AbstractDistribution):
-    """The orbix isotropic inclination law in the scene's degree coordinate.
+    """The skyscapes isotropic inclination law in the scene's degree coordinate.
 
     Attributes:
         radians: The isotropic inclination law in radians it delegates to.

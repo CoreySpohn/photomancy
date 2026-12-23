@@ -8,7 +8,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from hwoutils.blocks import AbstractBlock, Tie
 from hwoutils.epoch import Epoch
 from hwoutils.model_paths import (
     assign,
@@ -39,6 +38,7 @@ from skyscapes.physical_model import GridPhysicalModel, LambertianPhysicalModel
 
 from photomancy.image import ImageForward, ImageModel, ImageTerm
 from photomancy.infer import Fit
+from photomancy.infer.blocks import AbstractBlock, Tie
 
 _TELESCOPE_THROUGHPUT = "observatory.telescope.attenuating_elements[0].throughput"
 _PATHS = {
