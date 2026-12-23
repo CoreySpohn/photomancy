@@ -26,6 +26,7 @@ from test_visit_fit import BAND, system, telescope, visit
 from zodi import DensityDust
 
 from photomancy import Responses, point_evidence
+from photomancy.records import Images
 from photomancy.visit_fit import Fit, Free, maximize
 
 pytestmark = pytest.mark.float64_only(reason="log densities of millions of electrons")
@@ -63,9 +64,10 @@ def test_a_fit_finds_the_error_of_a_roll():
     truth = eqx.tree_at(where, base, jnp.array(0.2))
     free = [
         Free("flux", lambda sky, _: sky["a"].planets[0].flux_scale, 1.0),
-        Free("roll", lambda _, o: where(o), 1.0),
+        Free("roll", lambda _, o: where(o["hwo"]), 1.0),
     ]
-    fit = Fit(sky, base, exposures, frames_of(sky, truth, exposures), free)
+    images = Images("hwo", exposures, frames_of(sky, truth, exposures))
+    fit = Fit(sky, {"hwo": base}, [images], free)
     best = maximize(fit, nodes=1)
     off, width = pulls(best, [1.0, 0.2])
     assert best.reason == "converged" and width[1] < 0.05
@@ -125,7 +127,8 @@ def test_a_map_and_a_fit_of_counted_frames_read_the_light_of_a_planet():
     # tol: physical, the next order is half of the planet's electrons in a frame
     np.testing.assert_allclose(b[0] / A[0, 0], share, rtol=0.03)
     free = [Free("flux", lambda sky, _: sky["a"].planets[0].flux_scale, 1.0)]
-    fit = Fit(there, observatory, exposures, frames, free)
+    images = Images("hwo", exposures, frames)
+    fit = Fit(there, {"hwo": observatory}, [images], free)
     best = maximize(fit, {"flux[0]": 2 * share}, nodes=1)
     found = float(best.belief.mean[0])
     # The same frames through the record of the fit, which expands where it ends.
@@ -173,10 +176,11 @@ def test_a_value_of_one_epoch_moves_the_record_of_that_epoch_only():
         assert bool(jnp.any(before != after)) == ("march" in one.settings)
 
     free = [
-        Free(epoch, lambda s, o, pick=pick: pick(s, o).wavefront_nm, 5.0)
+        Free(epoch, lambda s, o, pick=pick: pick(s, o["hwo"]).wavefront_nm, 5.0)
         for epoch, pick in of.items()
     ]
-    fit = Fit(sky, start, exposures, frames_of(sky, truth, exposures), free)
+    images = Images("hwo", exposures, frames_of(sky, truth, exposures))
+    fit = Fit(sky, {"hwo": start}, [images], free)
     best = maximize(fit, nodes=1)
     off, width = pulls(best, [0.0, 24.0, 30.0, 0.0, 20.0, 36.0])
     assert best.reason == "converged" and np.all(width < 1)
@@ -223,7 +227,9 @@ def test_a_dispersed_frame_is_fitted_and_mapped():
     frames = frames_of(sky, observatory, exposures)
     free = [Free("flux", lambda sky, _: sky["a"].planets[0].flux_scale, 1.0)]
     best = maximize(
-        Fit(sky, observatory, exposures, frames, free), {"flux[0]": 0.6}, nodes=None
+        Fit(sky, {"hwo": observatory}, [Images("hwo", exposures, frames)], free),
+        {"flux[0]": 0.6},
+        nodes=None,
     )
     off, width = pulls(best, [1.0])
     assert best.reason == "converged" and width[0] < 0.05
@@ -297,7 +303,8 @@ def test_the_shape_of_a_ring_is_fitted_from_frames():
         Free("light", lambda s, _: s["a"].disk.flux_scale, 1.0),
     ]
     frames = frames_of(sky, observatory, exposures)
-    fit = Fit(sky, observatory, exposures, frames, free)
+    images = Images("hwo", exposures, frames)
+    fit = Fit(sky, {"hwo": observatory}, [images], free)
     best = maximize(fit, {"tilt": 40.0, "angle": 50.0, "light": 0.7}, nodes=1)
     off, width = pulls(best, [float(radius), 55.0, 30.0, 1.0])
     assert best.reason == "converged" and width[1] < 3 and width[2] < 3
