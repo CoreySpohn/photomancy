@@ -6,10 +6,15 @@ reads. Velocities of a star and positions of a planet are rows: a number, what t
 predicts for it, and its noise. Some rows share a constant that no orbit predicts, such
 as the zero of an instrument or its north. Such a constant has a normal prior of a
 stated width and is integrated out, so it is no free value of the fit.
+
+Rows alone, without a camera, also go to any sampler of ``photomancy.infer``:
+:class:`RowsTerm` is their likelihood in ``photomancy.infer.Fit``.
 """
 
+import math
 from collections.abc import Iterable, Mapping
 from functools import partial
+from typing import ClassVar
 
 import equinox as eqx
 import jax
@@ -18,15 +23,20 @@ from coronagraphoto.exposure import Exposure, Frame
 from coronagraphoto.visit import StarImage, State
 from hwoutils.constants import arcsec2rad, d2s, mas2arcsec, pc2m, yr2d, yr2s
 from hwoutils.leaves import as_float_leaf
+from hwoutils.model_paths import resolve
+from hwoutils.precision import require_float64
 from jax import Array
 from jax.scipy.linalg import solve_triangular
 from orbix.system import System
 from skyscapes.scene import Scene
 
+from photomancy.infer.terms import AbstractTerm
+
 __all__ = [
     "Astrometer",
     "Images",
     "Positions",
+    "RowsTerm",
     "Velocimeter",
     "Velocities",
     "sky_positions",
@@ -180,9 +190,11 @@ def _velocity_rows(
         observers: The observers.
     """
     scene = sky[entry.target]
-    predicted = scene.ephemeris(entry.time_d).radial_velocity_m_per_s(0)
+    bare = isinstance(scene, System)
+    ephemeris = scene.solve if bare else scene.ephemeris
+    predicted = ephemeris(entry.time_d).radial_velocity_m_per_s(0)
     if not entry.perspective_removed:
-        frame = scene.dynamics.frame
+        frame = scene.frame if bare else scene.dynamics.frame
         turn = jnp.hypot(frame.pm_east_mas_per_yr, frame.pm_north_mas_per_yr)
         turn = turn * mas2arcsec * arcsec2rad / yr2s
         # A star that passes by gains speed away from us.
@@ -346,3 +358,62 @@ def _integrated(miss: Array, variance: Array, basis: Array) -> tuple:
     logdet = jnp.sum(jnp.log(jnp.abs(jnp.diagonal(r))))
     logdet = logdet + 0.5 * jnp.sum(jnp.log(variance))
     return b - q @ (q.T @ b), logdet, q[: miss.size]
+
+
+class RowsTerm(AbstractTerm):
+    """The likelihood of velocities and positions for ``photomancy.infer.Fit``.
+
+    It is the density that ``visit_fit.Fit`` gives the same rows, with the zero of
+    each instrument, a slope and a bend, and the north and scale of an astrometer
+    integrated out. So a fit of an orbit to measured places and velocities, with no
+    camera, runs with every sampler of ``photomancy.infer``::
+
+        data = RowsTerm([positions, velocities], {"ccd": Astrometer(), "es": rv})
+        run(Fit(system, {"orbits": block}, (data,)), NUTS(), key)
+
+    Attributes:
+        data: ``Velocities`` and ``Positions`` of one star.
+        observers: The ``Velocimeter`` or ``Astrometer`` of each entry, by name.
+        system_path: Model path of the star's scene, or of a bare orbix ``System``.
+            The empty path is the model itself. The ``target`` of the entries is this
+            system.
+    """
+
+    data: tuple = eqx.field(converter=tuple)
+    observers: dict
+    system_path: str = eqx.field(static=True, default="")
+    forward_fields = ()
+    reads: ClassVar[tuple[str, ...]] = ()
+
+    def __check_init__(self):
+        """Refuse rows of no star or of several, and rows that nobody measured."""
+        kinds = {Velocities: Velocimeter, Positions: Astrometer}
+        if not self.data or any(type(one) not in kinds for one in self.data):
+            raise TypeError("data takes one or more Velocities and Positions")
+        if len({one.target for one in self.data}) > 1:
+            raise ValueError("one RowsTerm holds the rows of one star")
+        for one in self.data:
+            if not isinstance(self.observers.get(one.observer), kinds[type(one)]):
+                raise TypeError(
+                    f"observer {one.observer!r} must be a {kinds[type(one)].__name__}"
+                )
+
+    def __call__(self, model) -> Array:
+        """Return the log density of the rows at ``model``.
+
+        Args:
+            model: The model holding the system at ``system_path``.
+
+        Returns:
+            Scalar log likelihood, normalized.
+
+        Raises:
+            PrecisionError: If float64 is unavailable.
+        """
+        require_float64("RowsTerm log likelihood")
+        system = resolve(model, self.system_path)
+        sky = {one.target: system for one in self.data}
+        miss, variance, basis, units = _row_terms(self.data, sky, self.observers)
+        z, logdet, _ = _integrated(miss, variance, basis)
+        constant = 0.5 * miss.size * math.log(2 * math.pi)
+        return -0.5 * z @ z - logdet - units - constant
