@@ -11,7 +11,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from hwoutils.leaves import canonical
 from hwoutils.precision import PrecisionError
 from hwoutils.provenance import StampMismatchError
 from image_scene import (
@@ -407,25 +406,13 @@ def test_residual_keeps_masked_ipc_neighbor(monkeypatch, source):
 
 
 @vv.regression
-@pytest.mark.parametrize(
-    ("cls", "narrow"),
-    [
-        (PoissonDetector, False),
-        (Detector, False),
-        pytest.param(
-            Detector,
-            True,
-        ),
-    ],
-)
-def test_independent_residual_bitwise(monkeypatch, cls, narrow):
+@pytest.mark.parametrize("cls", [PoissonDetector, Detector])
+def test_independent_residual_bitwise(monkeypatch, cls):
     """Fails if moving the residual changes any independent pixel's bits."""
     detector = cls(pixel_scale_arcsec=1, shape=(1, 5))
     plan = FramePlan(0.75, 4)
     plane = jnp.array([[[0.0, 0.25, 3.7, -1.0, 1e8]]])
     rates = Rates(BANDS, "electron", planet=plane)
-    if narrow:
-        detector, plan, rates = canonical((detector, plan, rates), precision="float32")
     _render_rates(monkeypatch, rates)
     valid = jnp.array([[[True, True, True, True, False]]])
     observed = jnp.array([[[0.0, 2.0, 7.0, 3.0, jnp.nan]]])

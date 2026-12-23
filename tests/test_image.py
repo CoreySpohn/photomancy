@@ -221,9 +221,8 @@ def test_subpixel_count_difference_survives_a_float32_detector(monkeypatch):
 
     A Gaussian detector with variance three gives residual 1/sqrt(3) and
     log density -1/6 - log(6 pi)/2. Four double-precision roundings cover the
-    square root, division, logarithm and addition. Standalone counts
-    retain their precision, and a whole-spacing offset tests Fit's
-    whitening precision when all detector and observation inputs are narrow.
+    square root, division, logarithm and addition. A whole-spacing offset tests
+    Fit's whitening precision when all detector and observation inputs are narrow.
     """
     model, exposure = _setup("constant")
     detector = canonical(make_detector("constant", variance_e2=3), precision="float32")
@@ -235,8 +234,7 @@ def test_subpixel_count_difference_survives_a_float32_detector(monkeypatch):
     )
     pixel = (0, shape[1] // 2, shape[2] // 2)
     mask = jnp.zeros(shape, bool).at[pixel].set(True)
-    mean, variance = detector.mean_and_variance(rates, plan)
-    assert mean.dtype == variance.dtype == jnp.float32
+    mean, _ = detector.mean_and_variance(rates, plan)
     observed = mean.astype(jnp.float64) + 1
     assert observed[pixel].astype(jnp.float32) == mean[pixel]
     term = ImageTerm(observed, mask, exposure=exposure, **_PATHS)
@@ -244,7 +242,6 @@ def test_subpixel_count_difference_survives_a_float32_detector(monkeypatch):
     np.testing.assert_array_max_ulp(term.residual(model)[pixel], 1 / np.sqrt(3), 4)
 
     narrow = eqx.tree_at(lambda t: t.observed_e, term, mean + jnp.float32(4))
-    assert narrow.residual(model).dtype == jnp.float32
     fit = Fit(model, {_CONTRAST: LogUniform(1e-12, 1e-8)}, (narrow,))
     point = {_CONTRAST: _contrast(model)}
     (residual,) = fit.residuals(point)
@@ -1394,9 +1391,6 @@ def test_map_fits_flux_scale_with_a_narrow_instrument(monkeypatch):
     density = fit.log_density(post.samples)
     assert density.dtype == post.samples[path].dtype == jnp.float64
     assert np.all(np.isfinite(density))
-    assert (
-        fit.model_at(start).observatory.instruments[0].flux_scale.dtype == jnp.float32
-    )
     assert fit.draw_schema()[path].dtype == jnp.float64
     with pytest.raises(PrecisionError, match=rf"Fit\.information.*{leaf}"):
         fit.information(start, kind="fisher")

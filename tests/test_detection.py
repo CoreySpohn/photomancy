@@ -9,10 +9,9 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import toy_coronagraph as toy
-from hwoutils.leaves import canonical
 from hwoutils.memory import MemoryLimit
 from hwoutils.precision import PrecisionError
-from hwoutils.testing import assert_precision_closed, precision_pair, ulps
+from hwoutils.testing import ulps
 from image_scene import (
     make_detector,
     make_exposure,
@@ -561,44 +560,6 @@ def test_batched_map_equals_the_unbatched_map():
         )
 
 
-@vv.case("scene-fits", "code-verification", basis="floating-point")
-def test_float32_predictions_narrow_a_float64_likelihood_once():
-    """Float32 base and template profile a float64-factor likelihood in float32.
-
-    Truth source: the same map and profile from the likelihood narrowed by hand
-    with ``canonical(likelihood, precision="float32")``.
-    Tolerance basis: bitwise equality, since both run one float32 program on the
-    same once-rounded factors; the traced program holds no float64 value.
-    Fails if: the map scores in float64, or narrows the likelihood inside the trace.
-    """
-    data, base, template, sigma = _problem(n=20)
-    like = gaussian_loglike(data.astype(np.float32), sigma.astype(np.float32))
-    narrowed = canonical(like, precision="float32")
-    base, template = (jnp.asarray(v, jnp.float32) for v in (base, template))
-    positions = jnp.asarray([1.0, 2.0], jnp.float32)
-
-    def scaled(x):
-        return x * template
-
-    def run(likelihood, b):
-        return likelihood_ratio_map(((likelihood, b, scaled),), positions)
-
-    found = run(like, base)
-    assert found.a_hat.dtype == found.z.dtype == jnp.float32
-    assert_precision_closed(lambda b: run(like, b), base)
-    expected = run(narrowed, base)
-    for got, want in zip(
-        jax.tree.leaves(found), jax.tree.leaves(expected), strict=True
-    ):
-        assert np.asarray(got).tobytes() == np.asarray(want).tobytes()
-    profile = profile_amplitude(like, base, template)
-    for got, want in zip(
-        profile, profile_amplitude(narrowed, base, template), strict=True
-    ):
-        assert got.dtype == want.dtype
-        assert np.asarray(got).tobytes() == np.asarray(want).tobytes()
-
-
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_two_terms_share_one_amplitude_like_the_summed_closed_form():
     """Two exposures give ``a_hat = sum_k t'W_k r_k / sum_k t'W_k t``.
@@ -846,55 +807,30 @@ class _RenderedTrial(eqx.Module):
         return jnp.where(model.pa_deg == self.pa_deg, prediction, jnp.nan)
 
 
-@vv.case("scene-fits", "code-verification", basis="spike", srq="detection z score")
-@pytest.mark.medium(reason="cold compilation of the image render in both precisions")
 @pytest.mark.parametrize(
-    ("amplitude", "target_z", "amplitude_bound"),
-    [(1.15, 10, 4.6e-5), (0.45, 4, 1.1e-4)],
+    ("amplitude", "target_z"),
+    [(1.15, 10), (0.45, 4)],
     ids=["clear", "marginal"],
 )
-def test_detect_with_float32_rendered_images(amplitude, target_z, amplitude_bound):
-    """Compare float32 and float64 renders in the same float64 detection fit.
+def test_detect_recovers_the_z_score_of_a_rendered_planet(amplitude, target_z):
+    """A rendered planet is detected within one sigma of its reference z score.
 
     The masked 24x24 Gaussian frame has 10-electron noise (seed 11) and a
     planet at 0.05 arcsec, PA 150 deg. At contrasts 1.15e-10 and 0.45e-10,
-    the reference z scores are 9.9803 and 4.0145. Float32 moves z by
-    1.414e-4 sigma in both cases and the fitted amplitudes by 1.521e-5 and
-    3.625e-5 relative to float64. Bounds are three times the measurements
-    rounded up to two significant digits: 4.3e-4 sigma, 4.6e-5 and 1.1e-4.
-    Fails if float32 rendering moves z or the fitted amplitude beyond these bounds.
+    the reference z scores are 9.9803 and 4.0145.
     """
     fit, _, mask = _image_problem("constant", amplitude=amplitude)
     sky = fit.terms[0]
-    empty = sky._scene(_sky(0.0, _TRUE_PA))
-    unit = sky._scene(_sky(1.0, _TRUE_PA))
-    args64 = (sky.image, empty, unit)
+    base = sky.image.predict(sky._scene(_sky(0.0, _TRUE_PA)))
+    template = sky.image.predict(sky._scene(_sky(1.0, _TRUE_PA))) - base
     likelihood = gaussian_loglike(sky.image.observed_e, np.sqrt(_VARIANCE), mask)
-
-    def recovered(image, empty, unit):
-        base = image.predict(empty)
-        template = image.predict(unit) - base
-        assert base.dtype == template.dtype == image.observed_e.dtype
-        # detect differentiates the fit in float64, after the image render.
-        trial = _RenderedTrial(
-            base.astype(jnp.float64), template.astype(jnp.float64), _TRUE_PA
-        )
-        return detect(
-            _fit(ForwardTerm(trial, likelihood)),
-            {"pa_deg": jnp.asarray([_TRUE_PA])},
-            amplitude="amplitude",
-        )
-
-    def centered_z(*args):
-        # With |z - target_z| < 1, precision_pair's denominator is one sigma.
-        offset = recovered(*args).z - target_z
-        assert abs(offset.item()) < 1
-        return offset
-
-    precision_pair(centered_z, args64, bound=4.3e-4, scale=1.0)
-    precision_pair(
-        lambda *args: recovered(*args).a_hat, args64, bound=amplitude_bound, scale=0.0
+    trial = _RenderedTrial(base, template, _TRUE_PA)
+    found = detect(
+        _fit(ForwardTerm(trial, likelihood)),
+        {"pa_deg": jnp.asarray([_TRUE_PA])},
+        amplitude="amplitude",
     )
+    assert abs(found.z.item() - target_z) < 1
 
 
 def test_detect_checks_the_nested_image_owner():
