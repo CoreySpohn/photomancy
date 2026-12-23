@@ -18,16 +18,16 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import priorities
-from hwoutils.blocks import AbstractBlock
 from hwoutils.conversions import photons_per_nm_per_m2_to_jy
 from hwoutils.leaves import as_float_leaf, holds_tracer, is_concrete
 from hwoutils.model_paths import assign_many, canonical_path, join, resolve
 from orbix.observatory import AbstractObserver
-from orbix.system import SkyPositionBlock
 from priorities import AbstractDistribution, Normal
 
 from photomancy.infer import Fit, Laplace, run
+from photomancy.infer.blocks import AbstractBlock
 from photomancy.infer.posterior import Posterior
+from photomancy.orbit import SkyPositionBlock
 
 __all__ = ["BoundBackgroundResult", "FieldSourceBlock", "bound_vs_background"]
 
@@ -794,7 +794,7 @@ def bound_vs_background(
     amplitude, from one candidate position at ``time_d``:
 
     - bound: the candidate is planet ``planet_row`` of ``bound_model``. Its sky offset
-      at ``time_d`` is freed with an orbix ``SkyPositionBlock``, the orbit shape held,
+      at ``time_d`` is freed with a ``SkyPositionBlock``, the orbit shape held,
       so the planet carries the host's motion and parallax by construction.
     - background: the candidate is slot ``field_slot`` of the field sources of
       ``background_model``. Its offset and flux are freed with a

@@ -385,6 +385,11 @@ def test_update_info_is_exported_from_infer():
 
 
 PUBLIC_NAMES = (
+    "AbstractBlock",
+    "Tie",
+    "block_order",
+    "check_ties",
+    "check_writers",
     "MAP",
     "MCLMC",
     "NUTS",

@@ -1,0 +1,6 @@
+orbit fields ['chart', 'law', 'rows', 'system', '_walls']
+orbit tree PyTreeDef(CustomNode(OrbitBlock[(Missing, ClassicalChart(), (0, 1), 'dynamics', ())], [CustomNode(OrbitLaw[(Missing,)], [CustomNode(Uniform[(Missing,)], [*, *]), CustomNode(LogUniform[(Missing,)], [*, *]), None])]))
+thiele_innes fields ['law', 'star_mass_Msun', 'rows', 'system', 'chart', '_walls']
+thiele_innes tree PyTreeDef(CustomNode(ThieleInnesBlock[(Missing, (0,), 'dynamics', ThieleInnesChart(), ('a_AU', 'e', 'star_mass_Msun'))], [CustomNode(OrbitLaw[(Missing,)], [CustomNode(Uniform[(Missing,)], [*, *]), CustomNode(LogUniform[(Missing,)], [*, *]), None]), CustomNode(Uniform[(Missing,)], [*, *])]))
+sky_position fields ['east_arcsec', 'north_arcsec', 'time_d', 'rows', 'system']
+sky_position tree PyTreeDef(CustomNode(SkyPositionBlock[(Missing, (2, 0), 'dynamics')], [CustomNode(Normal[(Missing,)], [*, *]), CustomNode(Normal[(Missing,)], [*, *]), *]))

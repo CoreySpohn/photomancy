@@ -45,12 +45,13 @@ def test_plot_corner_samples_door_excludes_ll_total():
 @pytest.fixture(scope="module")
 def orbit_posterior():
     """Two draws of the same one-row orbit for the corner and row guards."""
-    from orbix.system import ClassicalChart, OrbitBlock, OrbitLaw
+    from orbix.system import ClassicalChart
     from priorities import LogUniform
-    from skyscapes.population import kipping_eccentricity
+    from skyscapes.population import OrbitLaw, kipping_eccentricity
     from system_helpers import _orbits, _scene
 
     from photomancy.infer import Fit, Posterior
+    from photomancy.orbit import OrbitBlock
 
     model = _scene(
         jax.tree.map(lambda x: x[1], _orbits()),

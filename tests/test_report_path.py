@@ -18,11 +18,10 @@ import pytest
 from hwoutils.epoch import Epoch
 from hwoutils.testing import ulps
 from optixstuff.spectral import Band, Quadrature, Transmission
-from orbix.system import OrbitLaw, ThieleInnesBlock
 from priorities import LogUniform
 from scipy.special import log_ndtr
 from skyscapes.physical_model import LambertianPhysicalModel
-from skyscapes.population import kipping_eccentricity
+from skyscapes.population import OrbitLaw, kipping_eccentricity
 from skyscapes.scene import FlatStar, Planet, Scene
 
 from photomancy import (
@@ -34,6 +33,7 @@ from photomancy import (
 )
 from photomancy.infer import Fit, Importance
 from photomancy.measurements import AstrometryData, RelativeAstrometryTerm
+from photomancy.orbit import ThieleInnesBlock
 from photomancy.orbit.completion import CompletedProposal, Completion
 from photomancy.orbit.proposals import ScaleRotateProposal, ShapePriorProposal
 from photomancy.orbit.sheets import SheetSum
