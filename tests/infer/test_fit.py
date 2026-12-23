@@ -1678,20 +1678,25 @@ def test_named_and_numeric_free_paths_constrain_the_same_model():
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
-def test_numeric_free_path_preserves_released_digest_layout_and_draw():
-    """Preserve the numeric-path fixture and its seeded log-uniform draw.
+def test_a_digest_is_the_same_in_every_process():
+    """Fails if a digest depends on the run, so that stored results no longer match.
 
-    The digest was re-recorded for the present scene structure: the scene lost an
-    optional slot that is None here, which changes the structural digest and
-    nothing else. The layout and the prior draw are the
-    values recorded from the released fixture.
+    The number is that of a model that this suite defines, and no change of a scene
+    moves it.
     """
-    fit = _simple_fit()
-    path = "planets[0].Rp_Rearth"
+    fit = Fit(named_model(), {"els[0].x": Normal(0.0, 1.0)})
     assert (
         fit.digest()
-        == "3bb94ba9dfcef51af021e3fa020c03bfd14b24bf9e5d0c2aa13aa7ec80631974"
+        == "7dcb5c79ce2b87679d1c1a632df56c8aabd9dde73c952436af1593560fe4faa6"
     )
+    assert fit.digest() != Fit(named_model(), {"els[0].x": Normal(0.0, 2.0)}).digest()
+
+
+@vv.case("scene-fits", "code-verification", basis="exact-algebra")
+def test_a_numeric_path_keeps_its_layout_and_its_draw():
+    """The layout of one free number, its seeded log-uniform draw, and any order."""
+    fit = _simple_fit()
+    path = "planets[0].Rp_Rearth"
     assert fit.flat_layout() == (((path, None),), (1,))
     draw = fit.sample_prior(jax.random.key(0))
     assert draw.keys() == {path}
