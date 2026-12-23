@@ -66,7 +66,10 @@ def scene(depth, dust):
         Planet(
             [1.0],
             GridPhysicalModel(
-                nm, [0.0, 90.0, 180.0], np.repeat(table[None, :, None], 3, -1)
+                nm,
+                [0.0, 90.0, 180.0],
+                np.repeat(table[None, :, None], 3, -1),
+                held="linear",
             ),
         ),
         dist_pc=10.0,
