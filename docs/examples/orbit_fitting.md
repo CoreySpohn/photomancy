@@ -31,9 +31,10 @@ import jax.numpy as jnp
 import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
-from orbix.system import Body, OrbitLaw, SkyFrame, System, ThieleInnesBlock
+from orbix.system import Body, SkyFrame, System
+from photomancy.orbit import ThieleInnesBlock
 from priorities import LogUniform, Uniform
-from skyscapes.population import kipping_eccentricity
+from skyscapes.population import OrbitLaw, kipping_eccentricity
 
 from photomancy import viz
 from photomancy.infer import Fit, run, update

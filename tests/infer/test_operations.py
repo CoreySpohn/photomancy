@@ -13,7 +13,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from hwoutils.blocks import AbstractBlock
 from priorities import Mixture, Normal, Uniform
 from term_utils import grid_run, jit_khat, log_density, named_model, with_priors
 from test_fit import _scene
@@ -33,6 +32,7 @@ from photomancy.infer import (
     run,
 )
 from photomancy.infer.backends.grid import midpoint_rule
+from photomancy.infer.blocks import AbstractBlock
 
 norm = jax.scipy.stats.norm
 
@@ -993,8 +993,8 @@ def test_a_prior_swap_on_an_orbit_block_keeps_log_target_equal_to_the_density():
     Truth source: ``fit.log_density`` of the swapped fit at the stored draws.
     Fails if: the block prior is left out of the ratio or counted per coordinate.
     """
-    from orbix.system import OrbitLaw
     from priorities import LogUniform, Uniform
+    from skyscapes.population import OrbitLaw
     from test_fit import PERIOD_RANGE, _block, _relative
 
     fit = Fit(_scene(), {"dynamics.orbits": _block()}, (_relative(),))

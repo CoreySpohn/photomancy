@@ -13,8 +13,8 @@ from hwoutils.constants import rad2deg
 from hwoutils.epoch import Epoch
 from hwoutils.model_paths import assign, resolve
 from optixstuff.grids import PixelGrid, SkyOrientation
-from orbix.system import IsotropicInclination
 from priorities import Normal
+from skyscapes.population import IsotropicInclination
 
 from photomancy.disk import default_disk_prior, radiance_forward
 from photomancy.infer import MAP, Fit, ForwardTerm, Laplace, run

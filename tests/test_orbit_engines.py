@@ -13,10 +13,10 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from hwoutils.model_paths import resolve  # noqa: F401
-from orbix.system import OrbitLaw, System, ThieleInnesBlock
+from orbix.system import System
 from orbix.system.core import Body, SkyFrame
 from priorities import LogUniform, Uniform
-from skyscapes.population import kipping_eccentricity
+from skyscapes.population import OrbitLaw, kipping_eccentricity
 
 from photomancy.infer import (
     AbstractTerm,
@@ -27,7 +27,7 @@ from photomancy.infer import (
     update,
 )
 from photomancy.measurements import AstrometryData, RelativeAstrometryTerm
-from photomancy.orbit import eig_astrometry
+from photomancy.orbit import ThieleInnesBlock, eig_astrometry
 from photomancy.orbit.backends import any_epoch, few_epoch
 from photomancy.orbit.completion import (
     CompletedProposal,

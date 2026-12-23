@@ -38,6 +38,13 @@ from photomancy.infer.backends import (
     newton_cg,
     rescaled_transform,
 )
+from photomancy.infer.blocks import (
+    AbstractBlock,
+    Tie,
+    block_order,
+    check_ties,
+    check_writers,
+)
 from photomancy.infer.diagnostics import (
     khat_threshold,
     kish_ess,
@@ -97,6 +104,7 @@ __all__ = [
     "MCLMC",
     "NUTS",
     "AbstractBackend",
+    "AbstractBlock",
     "AbstractDensityProposal",
     "AbstractLinearGaussianTerm",
     "AbstractProposal",
@@ -131,10 +139,14 @@ __all__ = [
     "PriorProposal",
     "ReweightInfo",
     "SolverCapability",
+    "Tie",
     "UnconvergedSolveError",
     "UnconvergedStageError",
     "UpdateInfo",
     "Widths",
+    "block_order",
+    "check_ties",
+    "check_writers",
     "cluster_to_mixture",
     "eig_contrastive",
     "eig_linearized",

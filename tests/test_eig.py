@@ -8,15 +8,15 @@ import pytest
 from hwoutils.constants import G, Msun2kg, Rearth2AU, two_pi
 from kinematics import predict_photometry, predict_relative_astrometry
 from orbix.equations import period_a
-from orbix.system import ClassicalChart, OrbitBlock, OrbitLaw
+from orbix.system import ClassicalChart
 from priorities import LogUniform
 from skyscapes.physical_model import LambertianPhysicalModel
-from skyscapes.population import kipping_eccentricity
+from skyscapes.population import OrbitLaw, kipping_eccentricity
 from skyscapes.scene import FlatStar, Planet, Scene
 
 from photomancy.infer import Fit, Posterior
 from photomancy.infer.eig import eig_geometric
-from photomancy.orbit import eig_astrometry
+from photomancy.orbit import OrbitBlock, eig_astrometry
 
 DIST_PC = 10.0
 MASS_RATIO = 0.1

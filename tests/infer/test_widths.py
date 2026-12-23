@@ -18,7 +18,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from hwoutils.blocks import Tie
 from hwoutils.memory import MemoryLimit
 from hwoutils.testing import ulps
 from jax.flatten_util import ravel_pytree
@@ -36,6 +35,7 @@ from photomancy.infer import (
     stationary_point,
     widths,
 )
+from photomancy.infer.blocks import Tie
 from photomancy.infer.likelihoods import gaussian_loglike
 from photomancy.infer.widths import CG_RTOL, _widths
 

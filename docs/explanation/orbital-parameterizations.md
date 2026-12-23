@@ -14,9 +14,10 @@ and the sky frame. One planet at 10 pc around a solar-mass star looks like this.
 ```python
 import jax
 import jax.numpy as jnp
-from orbix.system import Body, OrbitLaw, SkyFrame, System, ThieleInnesBlock
+from orbix.system import Body, SkyFrame, System
+from photomancy.orbit import ThieleInnesBlock
 from priorities import LogUniform, Uniform
-from skyscapes.population import kipping_eccentricity
+from skyscapes.population import OrbitLaw, kipping_eccentricity
 
 jax.config.update("jax_enable_x64", True)
 
