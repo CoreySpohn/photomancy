@@ -89,8 +89,12 @@ def scene(depth, dust):
     )
 
 
-def observatory():
-    """A coronagraph in front of a small lenslet spectrograph."""
+def observatory(finer=1):
+    """A coronagraph in front of a small lenslet spectrograph, behind a filter.
+
+    The filter has ripples that the nodes of the spectrograph are too far apart to
+    see. ``finer`` splits each of the pieces that the nodes stand in.
+    """
     camera = LensletSpectrograph(
         BAND, 5, 0.01, 174.0, math.atan(0.5), [1300.0, 0.0], 660.0, 11.0, 13.0
     )
@@ -102,13 +106,19 @@ def observatory():
         qe=0.8,
         read_noise_e_rms=1.0,
     )
-    gain = Transmission([BAND.low_nm, BAND.high_nm], [0.3, 0.3])
+    nm = np.linspace(BAND.low_nm, BAND.high_nm, 121)
+    gain = Transmission(nm, 0.3 + 0.12 * np.sin(2 * np.pi * nm / 6.0))
+    rule = camera.rule(BAND)
+    if finer > 1:
+        edges = np.array([piece[0] for piece in rule.pieces] + [BAND.high_nm])
+        parts = np.linspace(edges[:-1], edges[1:], finer, endpoint=False)
+        rule = BandRule.from_band(BAND, order=3, breaks_nm=np.sort(parts.ravel())[1:])
     pointing = Pointing(0.0)
     at = pointing.detector_offsets_arcsec(AXIS / 10, 0.0, parity=-1)
     instrument = Instrument(
         optic,
         "chip",
-        camera.rule(BAND),
+        rule,
         gain,
         Pose(-jnp.stack(at)),
         camera=camera,
@@ -125,6 +135,8 @@ def test_a_depth_and_its_error_from_a_scene():
     """The depth comes back with dust that is 5 percent off, as long as it is free.
 
     Fails if a level is held without a word: then the same frames give another depth.
+    The frames are drawn with four times as many wavelengths as they are measured with,
+    so it fails too if the filter is read at the nodes and not over the whole band.
     """
     obs = observatory()
     visit = Exposure(
@@ -137,7 +149,7 @@ def test_a_depth_and_its_error_from_a_scene():
     )
     believed, truth = {"a": scene(0.0, 30.0)}, {"a": scene(DEPTH, 31.5)}
     one = law(believed, obs, [visit])
-    frames = law(truth, obs, [visit]).pixels
+    frames = law(truth, observatory(finer=4), [visit]).pixels
     response = [source_response(believed, obs, visit, planet=0)]
     edges = [600.0, 626.0, IN, OUT, 697.0, 720.0]
     held = list(response[0].levels)

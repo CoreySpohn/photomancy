@@ -130,7 +130,7 @@ class Setting:
         self.ready = prepare_all(_skies(1.0), self.observatory, EXPOSURES)
         light = sources(
             self.ready[0].scene,
-            self.ready[0].instrument.rule,
+            self.ready[0].passband,
             self.ready[0].start_s,
             self.ready[0].stop_s,
         )
@@ -600,7 +600,7 @@ def test_an_orbit_reads_each_visit_at_its_own_place(steady):
     model = truth["a"]
     places, contrasts = [], []
     for one in ready:
-        light = sources(model, one.instrument.rule, one.start_s, one.stop_s)
+        light = sources(model, one.passband, one.start_s, one.stop_s)
         places.append(np.asarray(light.offset_arcsec[1]))
         star, planet = light.flux[0], light.flux[1]
         contrasts.append(float(planet[0] / star[0]))
@@ -677,7 +677,7 @@ def test_maps_of_another_size_are_those_of_a_telescope_built_for_it():
         observatory = _of_size(size_m, built)
         ready = prepare_all(_skies(1.0), observatory, EXPOSURES)
         light = sources(
-            ready[0].scene, ready[0].instrument.rule, ready[0].start_s, ready[0].stop_s
+            ready[0].scene, ready[0].passband, ready[0].start_s, ready[0].stop_s
         )
         table = Responses.tabulate(ready[0], light.flux[1], REACH)
         null = law(_skies(0.0), observatory, EXPOSURES)
