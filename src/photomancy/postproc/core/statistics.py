@@ -156,34 +156,3 @@ def nanmasked_population_std(
     nan = jnp.asarray(jnp.nan, dtype=jnp.result_type(squared, 0.0))
     variance = jnp.nanmean(jnp.where(mask, squared, nan))
     return jnp.sqrt(variance)
-
-
-def grubbs_fpf(g: jnp.ndarray, n: jnp.ndarray) -> jnp.ndarray:
-    """One-sided Grubbs (extreme studentized deviate) p-value.
-
-    For a pooled sample of size n with statistic
-    G = (max(x) - mean(x)) / std(x), the one-sided p-value is the Bonferroni
-    bound P <= n * P(T > t) with T Student-t distributed on n - 2 degrees of
-    freedom and t**2 = n (n-2) G**2 / ((n-1)**2 - n G**2) (Grubbs 1950).
-    G values at or beyond the attainable maximum (n-1)/sqrt(n) give 0;
-    negative G (maximum below the mean) gives 1; n < 3 gives NaN.
-
-    Args:
-        g: Grubbs statistic value(s).
-        n: Pooled sample size(s), including the candidate.
-
-    Returns:
-        Elementwise false positive fraction in [0, 1], NaN where invalid.
-    """
-    g, n = jnp.asarray(g), jnp.asarray(n)
-    dtype = jnp.result_type(g, n, 0.0)
-    g, n = g.astype(dtype), n.astype(dtype)
-    denom = (n - 1.0) ** 2 - n * g**2
-    t_sq = n * (n - 2.0) * g**2 / jnp.maximum(denom, 1e-10)
-    t = jnp.sqrt(jnp.maximum(t_sq, 0.0))
-    zero, one, nan = jnp.asarray([0.0, 1.0, jnp.nan], dtype=dtype)
-    p = jnp.minimum(n * student_t_sf(t, n - 2.0), one)
-    p = jnp.where(g < (n - 1.0) / jnp.sqrt(n), p, zero)
-    p = jnp.where(g >= 0, p, one)
-    p = jnp.where(n >= 3, p, nan)
-    return jnp.where(jnp.isnan(g), nan, p)

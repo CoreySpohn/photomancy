@@ -18,7 +18,6 @@ from photomancy.postproc import (
     ApertureSampler,
     DetectionEstimator,
     GaussianFilter,
-    GrubbsTest,
     TwoSampleTTest,
     gaussian_kernel_1d,
     make_aperture_kernel,
@@ -87,23 +86,6 @@ class TestFpfCalibration:
         fpf = _collect_fpf(est)
         frac = float((fpf < 0.1).mean())
         assert 0.03 < frac < 0.22, frac
-
-    def test_grubbs_conservative(self):
-        """Grubbs pooled-maximum FPF is a conservative (Bonferroni) bound."""
-        est = DetectionEstimator(
-            filter=ApertureFilter(
-                kernel=make_aperture_kernel(
-                    radius=FWHM / 2.0, soft=True, sharpness=10.0
-                ),
-                order=3,
-            ),
-            sampler=ApertureSampler(fwhm=FWHM),
-            test=GrubbsTest(),
-        )
-        fpf = _collect_fpf(est)
-        for alpha in (0.1, 0.05):
-            frac = float((fpf < alpha).mean())
-            assert frac < 1.6 * alpha + 0.01, (alpha, frac)
 
 
 class TestComposedProperties:

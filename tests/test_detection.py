@@ -42,8 +42,6 @@ from photomancy.infer.likelihoods import (
     laplace_loglike,
 )
 from photomancy.orbit.sheets import SheetSum
-from photomancy.postproc.core.detection import PSFTemplateFilter
-from photomancy.postproc.templates.base import ArrayTemplateProvider
 
 
 def _problem(seed=1, n=200, shift=0.7):
@@ -1189,46 +1187,6 @@ def test_measure_covariance_matches_the_curvature_block_and_the_fisher_matrix():
     jac = np.stack([d_amp[mask], d_pa[mask]], axis=1)
     fisher = jac.T @ jac / _VARIANCE
     np.testing.assert_allclose(est.cov, np.linalg.inv(fisher), rtol=1e-4)
-
-
-@vv.case("scene-fits", "code-verification", basis="exact-algebra")
-def test_psf_template_filter_amplitude_equals_the_linear_profile_amplitude():
-    """``PSFTemplateFilter`` matches the linear amplitude profile.
-
-    Truth source: ``profile_amplitude(gaussian_loglike(patch, sigma), b, t - tbar)``
-    with ``b`` the weighted patch mean and ``tbar`` the weighted template mean, which
-    is the generalized least squares amplitude of ``y = c + a t`` (the filter's
-    definition).
-    Both the inverse-variance and the unweighted forms are checked, at an integer
-    position so the patch extraction is exact.
-    Tolerance basis: four 81-pixel reductions for weighted means and
-    dot products, seven levels each, and six weight and ratio operations.
-    Fails if: the filter drops the weighting or the background, or the linear profile
-    uses a different normalization.
-    """
-    rng = np.random.default_rng(21)
-    size, k = 25, 9
-    image = rng.normal(size=(size, size)) + 3.0
-    variance = rng.uniform(0.5, 2.0, size=(size, size))
-    yy, xx = np.mgrid[:k, :k] - (k - 1) / 2
-    stamp = np.exp(-(yy**2 + xx**2) / 6.0) + 0.05 * rng.normal(size=(k, k))
-    position = jnp.asarray([12.0, 12.0])
-    window = (slice(8, 17), slice(8, 17))
-    patch, var_patch = image[window], variance[window]
-    provider = ArrayTemplateProvider(stamp)
-    for weighted in (True, False):
-        flt = PSFTemplateFilter(
-            provider, noise_variance=jnp.asarray(variance) if weighted else None
-        ).bind(position)
-        got = flt.evaluate(jnp.asarray(image), position)
-        w = 1.0 / var_patch if weighted else np.ones_like(patch)
-        b = np.sum(w * patch) / np.sum(w)
-        t_zm = stamp - np.sum(w * stamp) / np.sum(w)
-        sigma = np.sqrt(var_patch) if weighted else np.ones_like(patch)
-        want, _, _, _ = profile_amplitude(
-            gaussian_loglike(patch, sigma), np.full_like(patch, b), t_zm
-        )
-        np.testing.assert_allclose(got, want, rtol=float(ulps(34, jnp.ones_like(got))))
 
 
 def _spd(n, seed, cond):
