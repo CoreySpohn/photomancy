@@ -37,15 +37,15 @@ from photomancy.measurements import (
     ReportData,
     ReportRule,
     ReportTerm,
-    TargetData,
 )
-from photomancy.measurements.targets import _nonzero_band
 
 STAR_NM = np.arange(400.0, 900.0001, 0.1)
 PLANET_NM = np.arange(300.0, 950.0001, 1.0)
 # Zero response beyond 430 and 870 nm: the nonzero extent lies inside the star table.
 FILTER_NM = np.array([300.0, 430.0, 460.0, 600.0, 700.0, 840.0, 870.0, 950.0])
 FILTER_T = np.array([0.0, 0.0, 0.7, 0.9, 0.8, 0.6, 0.0, 0.0])
+# The knots that bound the response of this filter.
+FILTER_BAND = Band(430.0, 870.0)
 
 
 def _star(flux_scale=1.0):
@@ -98,8 +98,8 @@ def _filter():
     return Transmission(FILTER_NM, FILTER_T)
 
 
-def _target(n_rows=1):
-    data = PhotometryData(
+def _photometry(n_rows=1):
+    return PhotometryData(
         time_d=jnp.zeros(n_rows),
         contrast=jnp.full(n_rows, 1e-10),
         contrast_err=jnp.full(n_rows, 1e-11),
@@ -107,14 +107,6 @@ def _target(n_rows=1):
         planet=jnp.zeros(n_rows, dtype=int),
         is_upper_limit=jnp.zeros(n_rows, dtype=bool),
         valid=jnp.ones(n_rows, dtype=bool),
-    )
-    return TargetData(
-        target={},
-        relative_astrometry=None,
-        photometry=data,
-        band_names=("F",),
-        comparisons={},
-        epoch=Epoch(2451545.0),
     )
 
 
@@ -128,14 +120,18 @@ def _point_sampled(scene, quadrature, time_d):
     return quadrature.integrate(planet) / quadrature.integrate(star)[:, None, :]
 
 
-def _term(scene):
-    (term,) = _target().terms(system=scene, transmissions={"F": _filter()})
-    return term
+def _term(scene, system_path=""):
+    curve = _filter()
+    rule = Quadrature.build((FILTER_BAND,), curve)
+    resolution = Resolution.build((rule,), *scene.spectral_tables())
+    return PhotometryTerm(
+        _photometry(), rule, (curve,), system_path, resolution=resolution
+    )
 
 
 def _truth(scene):
     """Exact ratio of the planet and star photons through the filter."""
-    band = _nonzero_band(_filter())
+    band = FILTER_BAND
     grids = [g[(g > band.low_nm) & (g < band.high_nm)] for g in (STAR_NM, FILTER_NM)]
     edges = np.union1d(np.concatenate([[band.low_nm, band.high_nm], *grids]), [])
     x, w = leggauss(8)
@@ -209,27 +205,6 @@ def test_photometry_gradients_through_the_resolution():
         )
 
 
-@vv.case("scene-fits", "code-verification", basis="exact-algebra")
-def test_a_filter_band_is_trimmed_to_its_nonzero_extent():
-    """Fails if a band keeps a zero tail, which leaves the star table and is refused.
-
-    Truth: the response is linear between knots, so it is nonzero strictly
-    between the knot before the first positive value and the knot after the
-    last. The edges are exact table knots (tolerance: equality). The untrimmed
-    band 300 to 950 nm leaves the 400 to 900 nm star table and is refused.
-    """
-    band = _nonzero_band(_filter())
-    assert (band.low_nm, band.high_nm) == (430.0, 870.0)
-    flat = Transmission([500.0, 600.0], [1.0, 1.0])
-    assert _nonzero_band(flat) == Band(500.0, 600.0)
-    assert _nonzero_band(Transmission([500.0, 600.0], [0.0, 0.0])) == Band(500.0, 600.0)
-    scene = _scene()
-    with pytest.raises(ValueError):
-        wide = Quadrature.build((Band(300.0, 950.0),), _filter())
-        Resolution.build((wide,), *scene.spectral_tables())
-    assert _term(scene).quadrature.bands[0] == Band(430.0, 870.0)
-
-
 def test_warm_cost_of_the_integrated_contrast():
     """Reports the warm call time of the integrated contrast beside the point sample.
 
@@ -271,7 +246,7 @@ def test_the_report_predictor_integrates_a_tabulated_star():
     """
     scene = _scene()
     curve = _filter()
-    rule = Quadrature.build((_nonzero_band(curve),), curve)
+    rule = Quadrature.build((FILTER_BAND,), curve)
     resolution = Resolution.build((rule,), *scene.spectral_tables())
     table = CountRateTable(
         jnp.array([[0.0, 10.0]]),
@@ -314,7 +289,7 @@ def test_terms_holding_a_resolution_declare_no_reads():
     construction contract itself, so there is no tolerance.
     """
     scene = _scene()
-    (term,) = _target().terms("system", system=scene, transmissions={"F": _filter()})
+    term = _term(scene, "system")
     assert term.resolution.rules
     assert term.reads == ()
     parts = (term.data, term.quadrature, term.transmissions, "system")
@@ -347,7 +322,7 @@ def test_a_fit_frees_the_star_flux_table_under_a_held_resolution():
     hundred cells, so they differ by accumulated rounding, about 1e-14.
     """
     scene = _scene()
-    (term,) = _target().terms("system", system=scene, transmissions={"F": _filter()})
+    term = _term(scene, "system")
     flux = scene.star._flux_density_phot
     path = "system.star._flux_density_phot"
     Fit(_Holder(scene), {path: Normal(flux, 1.0)}, (term,))

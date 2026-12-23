@@ -13,10 +13,7 @@ import importlib
 _LAZY = {
     "plot_corner": "photomancy.viz.corner",
     "plot_corner_overlay": "photomancy.viz.corner",
-    "plot_detectability": "photomancy.viz.predictive",
-    "plot_dmag": "photomancy.viz.predictive",
     "plot_eig": "photomancy.viz.eig",
-    "plot_rv": "photomancy.viz.predictive",
 }
 
 _DATA = {
