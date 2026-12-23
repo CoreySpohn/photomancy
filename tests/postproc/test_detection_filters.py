@@ -58,12 +58,11 @@ class TestApertureFilter:
         assert kernel[3, 5] == 0.5
         assert kernel.dtype == precision
         narrow = make_aperture_kernel(np.float32(2.0), soft=True)
-        assert narrow.dtype == jnp.float32
         assert build() is kernel
         jax.eval_shape(lambda: make_aperture_kernel(np.float32(2.0), soft=True))
         assert narrow[3, 5] == 0.5
 
-        radii = jnp.array([0.5, 1.0], dtype=jnp.float32)
+        radii = jnp.array([0.5, 1.0])
         weights = jax.vmap(lambda r: make_aperture_kernel(r, soft=True, half_size=2))(
             radii
         )

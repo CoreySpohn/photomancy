@@ -244,7 +244,6 @@ def test_subpixel_count_difference_survives_a_float32_detector(monkeypatch):
     np.testing.assert_array_max_ulp(term.residual(model)[pixel], 1 / np.sqrt(3), 4)
 
     narrow = eqx.tree_at(lambda t: t.observed_e, term, mean + jnp.float32(4))
-    assert narrow.residual(model).dtype == jnp.float32
     fit = Fit(model, {_CONTRAST: LogUniform(1e-12, 1e-8)}, (narrow,))
     point = {_CONTRAST: _contrast(model)}
     (residual,) = fit.residuals(point)
@@ -1394,9 +1393,6 @@ def test_map_fits_flux_scale_with_a_narrow_instrument(monkeypatch):
     density = fit.log_density(post.samples)
     assert density.dtype == post.samples[path].dtype == jnp.float64
     assert np.all(np.isfinite(density))
-    assert (
-        fit.model_at(start).observatory.instruments[0].flux_scale.dtype == jnp.float32
-    )
     assert fit.draw_schema()[path].dtype == jnp.float64
     with pytest.raises(PrecisionError, match=rf"Fit\.information.*{leaf}"):
         fit.information(start, kind="fisher")

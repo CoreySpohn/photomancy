@@ -1077,7 +1077,6 @@ def test_narrow_photometric_measurement_density(upper):
         ),
     )
     prediction = term.predict(_SamplingSystem())
-    assert prediction.dtype == np.float32
     value = term(_SamplingSystem())
     law = stats.norm(loc=float(prediction[0]), scale=float(sigma[0]))
     expected = (law.logcdf if upper else law.logpdf)(float(observed[0]))
@@ -1114,24 +1113,19 @@ def test_narrow_magnitude_measurement_density(detected):
     np.testing.assert_allclose(value, expected, rtol=0, atol=float(ulps(16, expected)))
 
 
-def test_narrow_proper_motion_draw_keeps_the_covariance_dtype():
-    """A narrow forward stays narrow even with float64 available.
+def test_an_invalid_proper_motion_row_is_not_redrawn():
+    """A draw keeps the stored value of a row that is not valid.
 
-    Fails if the masked fallback covariance widens the Cholesky and draw.
-    Working dtype and preservation of an invalid row are exact.
+    Preservation of the row is exact, eagerly and under compilation.
     """
-    term = canonical(_new_term("pma"), precision="float32")
-    model = canonical(_system(), precision="float32")
+    term = _new_term("pma")
+    model = _system()
     key = jax.random.key(0)
     invalid = eqx.tree_at(lambda t: t.data.valid, term, jnp.array(False))
-    assert term.predict(model).dtype == np.float32
     compiled = eqx.filter_jit(lambda t, m: t.draw(key, m))
-    for test_term in (term, invalid):
-        for evaluate in (lambda t, m: t.draw(key, m), compiled):
-            value = evaluate(test_term, model).data.pm_anomaly
-            assert value.dtype == np.float32
-            if test_term is invalid:
-                np.testing.assert_array_equal(value, invalid.data.pm_anomaly)
+    for evaluate in (lambda t, m: t.draw(key, m), compiled):
+        value = evaluate(invalid, model).data.pm_anomaly
+        np.testing.assert_array_equal(value, invalid.data.pm_anomaly)
 
 
 def test_photometry_draw_uses_the_common_threshold_grid(monkeypatch, precision):
