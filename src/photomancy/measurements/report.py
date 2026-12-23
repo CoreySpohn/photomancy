@@ -19,7 +19,7 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.epoch import Epoch
 from hwoutils.interpolation import interp_linear
-from hwoutils.leaves import as_float_leaf, require_range
+from hwoutils.leaves import as_float_leaf, is_concrete, require_range
 from hwoutils.model_paths import resolve
 from hwoutils.numerics import COARSEST
 from hwoutils.precision import float_dtype, require_float64
@@ -556,6 +556,26 @@ class ReportTerm(AbstractProposingTerm):
         Empty for a predictor that holds no build.
         """
         return getattr(self.predictor, "reads", ())
+
+    @property
+    def parents(self) -> tuple[str, ...]:
+        """Each valid row by its planet, mode and date.
+
+        The planet is that of the predictor, so an own predictor for one planet of
+        several needs a ``planet`` too. Rows that are traced have no names: a fit
+        built inside a compiled function does not refuse them.
+        """
+        rows = self.data
+        if not is_concrete(rows.time_d, rows.mode, rows.valid):
+            return ()
+        planet = getattr(self.predictor, "planet", None)
+        what = "report" if planet is None else f"report of planet {planet}"
+        valid = np.asarray(rows.valid)
+        dates, modes = np.asarray(rows.time_d)[valid], np.asarray(rows.mode)[valid]
+        return tuple(
+            f"{what} in mode {mode} at {date} d"
+            for mode, date in zip(modes.tolist(), dates.tolist(), strict=True)
+        )
 
     def check(self, model) -> None:
         """Require a precomputed predictor's planet to index a planet of the model.

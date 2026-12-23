@@ -104,6 +104,7 @@ from photomancy.records import (
     Velocities,
     _integrated,
     _one_images,
+    _row_names,
     _row_observers,
     _row_terms,
 )
@@ -668,6 +669,10 @@ class Fit(eqx.Module):
                 continue
             if entry.target not in self.sky:
                 raise ValueError(f"{entry.target!r} is no scene")
+            for name in _row_names(entry):
+                if name in seen:
+                    raise ValueError(f"given twice: {name}")
+                seen.add(name)
             scene = self.sky[entry.target]
             if isinstance(entry, Velocities):
                 frame = scene.dynamics.frame

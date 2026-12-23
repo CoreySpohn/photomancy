@@ -106,6 +106,11 @@ class SheetSum(AbstractProposingTerm):
         return (own, *(m for t in self.terms for m in t.marginalizes))
 
     @property
+    def parents(self) -> tuple[str, ...]:
+        """The data of every held term."""
+        return tuple(name for t in self.terms for name in t.parents)
+
+    @property
     def assumptions(self) -> tuple[str, ...]:
         """The sorted union of the held terms' assumptions."""
         return tuple(sorted({a for t in self.terms for a in t.assumptions}))

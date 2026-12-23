@@ -20,10 +20,11 @@ from typing import ClassVar
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from coronagraphoto.exposure import Exposure, Frame
 from coronagraphoto.visit import StarImage, State
 from hwoutils.constants import arcsec2rad, d2s, mas2arcsec, pc2m, yr2d, yr2s
-from hwoutils.leaves import as_float_leaf
+from hwoutils.leaves import as_float_leaf, is_concrete
 from hwoutils.model_paths import resolve
 from hwoutils.precision import require_float64
 from jax import Array
@@ -178,6 +179,20 @@ class Velocities(eqx.Module):
             raise ValueError("velocities need one of each for each of their dates")
         if jnp.shape(self.sd_m_per_s) not in ((), shape):
             raise ValueError("velocities need one error, or one for each date")
+
+
+def _row_names(entry) -> tuple[str, ...]:
+    """Name each velocity or position by who measured what and when.
+
+    Two rows of one name are one datum. Dates that are traced give no names.
+    """
+    if not is_concrete(entry.time_d):
+        return ()
+    what = "velocity"
+    if isinstance(entry, Positions):
+        what = f"position of planet {entry.planet}"
+    who = f"{entry.observer}: {what} of {entry.target}"
+    return tuple(f"{who} at {date} d" for date in np.asarray(entry.time_d).tolist())
 
 
 def _velocity_rows(
@@ -398,6 +413,13 @@ class RowsTerm(AbstractTerm):
                 raise TypeError(
                     f"observer {one.observer!r} must be a {kinds[type(one)].__name__}"
                 )
+
+    @property
+    def parents(self) -> tuple[str, ...]:
+        """Each row by name, and the exposures that positions were read from."""
+        read = [name for one in self.data for name in getattr(one, "parents", ())]
+        rows = [name for one in self.data for name in _row_names(one)]
+        return (*dict.fromkeys(read), *rows)
 
     def __call__(self, model) -> Array:
         """Return the log density of the rows at ``model``.

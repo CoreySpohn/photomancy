@@ -932,6 +932,11 @@ class PointEvidenceTerm(AbstractTerm):
                 )
         _check_visits(self.visits, self.independent)
 
+    @property
+    def parents(self) -> tuple[str, ...]:
+        """Identities of the exposures behind the maps."""
+        return tuple(name for visit in self.visits for name in visit.parents)
+
     def predict(self, model):
         """Return the place and contrast of the planet at each visit.
 
