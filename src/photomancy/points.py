@@ -27,6 +27,7 @@ moves by more than 0.3 of that within the exposures of one law.
 import math
 from collections.abc import Iterable, Mapping
 from dataclasses import replace
+from functools import partial
 from typing import Self
 
 import equinox as eqx
@@ -74,7 +75,11 @@ def _key(ready: PreparedExposure) -> tuple:
     the telescope predicts for the exposure.
     """
     telescope = replace(
-        ready.telescope, pointing_error_mas=jnp.zeros(2), drift=None, unknown={}
+        ready.telescope,
+        pointing_error_mas=jnp.zeros(2),
+        roll_error_deg=jnp.zeros(()),
+        drift=None,
+        unknown={},
     )
     plan = ready.plan
     return (
@@ -376,6 +381,22 @@ def _noise_per_record(ready, charge) -> Array:
     return jnp.where(jnp.isfinite(ratio), ratio, 0.0)
 
 
+def _bend(ready, charge) -> Array:
+    """Return what one electron adds to each pixel at this charge, over that at none.
+
+    A table of responses holds the slope of the record at no light. The record of a
+    detector that counts photons bends, so a pixel full of starlight takes less of a
+    planet's. It is one for a record that is linear.
+    """
+
+    def slope(q):
+        read = partial(ready.detector.read_out, plan=ready.plan)
+        return jax.jvp(read, (q,), (jnp.ones_like(q),))[1]
+
+    ratio = slope(charge) / slope(jnp.zeros_like(charge))
+    return jnp.where(jnp.isfinite(ratio), ratio, 0.0)
+
+
 @eqx.filter_jit
 def _images(table: Responses, places, live_s) -> Array:
     """Return the images of places on the detector, shape (ny, nx, places).
@@ -517,7 +538,7 @@ def point_evidence(
     number = len(places)
     places = np.concatenate((places, np.repeat(places[:1], -number % _BATCH, axis=0)))
 
-    on_detector, gains = {}, []
+    on_detector, gains, bends = {}, [], {}
     for i, name in enumerate(law.exposures):
         ready = prepared.get(name)
         if ready is None:
@@ -532,6 +553,7 @@ def point_evidence(
                 "tabulate it farther out, or ask for less"
             )
         gains.append(_noise_per_record(ready, law.charge[i]))
+        bends[i] = _bend(ready, law.charge[i])
 
     def batches():
         """Read the tables at a batch of places for every exposure."""
@@ -546,6 +568,7 @@ def point_evidence(
                         on_detector[i][:, start : start + _BATCH],
                         prepared[name].plan.live_time_s,
                     )
+                    h = h * bends[i][..., None]
                     empty = empty.at[:, :, fluxes.index(table.flux)].set(h)
                 images.append(empty)
             yield images
