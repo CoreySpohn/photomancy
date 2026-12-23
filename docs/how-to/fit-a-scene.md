@@ -44,7 +44,7 @@ jax.config.update("jax_enable_x64", True)
 contrast = GridPhysicalModel(
     jnp.linspace(3200.0, 3600.0, 4),
     jnp.array([0.0, 90.0, 180.0]),
-    jnp.full((1, 4, 3), 1e-2),
+    jnp.full((1, 4, 3), 5e-5),
     held="linear",
 )
 scene = Scene.from_classical(
@@ -103,14 +103,18 @@ exposures = tuple(
 )
 frames = simulate(sky, observatory, exposures, jax.random.key(1), windows=2)
 
-fig, axes = plt.subplots(1, 2, figsize=(7, 3))
-for ax, frame, title in zip(axes, frames, ("first", "rolled by 40 deg"), strict=True):
-    ax.imshow(np.asarray(frame.data), origin="lower", cmap="magma")
+first, rolled = (np.asarray(frame.data) for frame in frames)
+panels = {"first": first, "rolled by 40 deg": rolled, "difference": first - rolled}
+fig, axes = plt.subplots(1, 3, figsize=(9, 2.8), layout="constrained")
+for ax, (title, image) in zip(axes, panels.items(), strict=True):
+    fig.colorbar(ax.imshow(image, origin="lower", cmap="magma"), ax=ax, shrink=0.8)
     ax.set_title(title)
 plt.show()
 ```
 
-The starlight stays where it is when the telescope rolls, and the planet turns about it.
+The starlight stays where it is when the telescope rolls, and the planet turns about it. In
+the difference of the two frames the starlight therefore cancels, and what is left is the
+planet, once positive and once negative, in the noise.
 
 ## Say what is not known
 

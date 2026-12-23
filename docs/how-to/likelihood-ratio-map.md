@@ -69,7 +69,7 @@ def target(planet_contrast):
 
 band = Band(3300.0, 3500.0)
 optics = ToyCoronagraph(
-    band, 6.5, 1.4, stop=0.6, order=28, wavefront_nm=[0.0, 20.0, 30.0]
+    band, 6.5, 1.4, stop=0.6, order=60, wavefront_nm=[0.0, 20.0, 30.0]
 )
 detector = IntegratingDetector(
     Hardware(
@@ -99,7 +99,7 @@ exposures = tuple(
     )
     for name, start, roll in (("first", 0.0, 70.0), ("rolled", 1100.0, 110.0))
 )
-truth = {"target": target(1e-2)}
+truth = {"target": target(1e-6)}
 frames = simulate(truth, observatory, exposures, jax.random.key(1), windows=2)
 ```
 
@@ -112,9 +112,9 @@ lattice of places, and read off it for every exposure.
 ```{code-cell} ipython3
 ready = prepare_all(truth, observatory, exposures)
 first = ready[0]
-light = sources(first.scene, first.instrument.rule, first.start_s, first.stop_s)
-spectrum = light.flux[1] / 1e-2  # the planet at a contrast of 1
-reach = 0.2  # arcsec from the star up to which the map is made
+light = sources(first.scene, first.passband, first.start_s, first.stop_s)
+spectrum = light.flux[1] / 1e-6  # the planet at a contrast of 1
+reach = 0.25  # arcsec from the star up to which the map is made
 table = Responses.tabulate(first, spectrum, reach)
 ```
 
@@ -138,9 +138,9 @@ east, north = np.meshgrid(axis, axis)
 b, A, status = maps.at(np.stack((east, north), axis=-1))
 snr = np.where(np.asarray(status) == 0, b[..., 0] / np.sqrt(A[..., 0, 0]), np.nan)
 
-fig, ax = plt.subplots(figsize=(4.5, 4))
+fig, ax = plt.subplots(figsize=(4.8, 4), layout="constrained")
 extent = (-reach, reach, -reach, reach)
-shown = ax.imshow(snr, origin="lower", extent=extent, cmap="RdBu_r", vmin=-8, vmax=8)
+shown = ax.imshow(snr, origin="lower", extent=extent, cmap="RdBu_r", vmin=-14, vmax=14)
 ax.set_xlabel("east (arcsec)")
 ax.set_ylabel("north (arcsec)")
 ax.invert_xaxis()
@@ -165,7 +165,7 @@ print(f"contrast {float(b[best][0] / A[best][0, 0]):.2e}")
 ```
 
 Here the place comes from the same frames, and then the error of the flux is that of flux
-and place together. It can be about twice as large as `1 / sqrt(A)` near a mask.
+and place together. Near a mask it can be several times larger than `1 / sqrt(A)`.
 `measure` draws both, inside a circle about the peak:
 
 ```{code-cell} ipython3
@@ -188,7 +188,7 @@ planned = point_evidence(
     {exposure.identity: one for exposure, one in zip(exposures, ready, strict=True)},
     reach_arcsec=reach,
 )
-chance = planned.report(jnp.array([0.0, 0.15]), 1e-2, 5.0)
+chance = planned.report(jnp.array([0.0, 0.22]), 5e-7, 5.0)
 print(f"chance of a detection above 5: {float(chance):.2f}")
 ```
 
