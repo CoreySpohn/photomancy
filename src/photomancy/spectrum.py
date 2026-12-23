@@ -71,10 +71,7 @@ class SpectrumTerm(AbstractTerm):
         Returns:
             Scalar log likelihood, with the unknown levels integrated out.
         """
-        factor = self.spectrum.likelihood(self._flux(model))
-        if factor.names:
-            return factor.marginalize(()).constant
-        return factor.constant - factor.rhs @ factor.rhs / 2
+        return self.spectrum.likelihood(self._flux(model)).marginalize(()).constant
 
     def predict(self, model):
         """Return what the data expect at ``model``, as ``Spectrum.expected``.
