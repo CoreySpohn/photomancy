@@ -1003,7 +1003,9 @@ class Fit(eqx.Module):
             zero = jnp.zeros_like(at.x)
             held = replace(held, tilt=zero)
             value = self._row_log_prob(at.x) - 0.5 * at.x @ at.x
-            return Linear(self, at, None, None, zero, held.shift, None, held, value, ())
+            return Linear(
+                self, at, None, None, zero, held.shift, None, None, held, value, ()
+            )
 
         def log_volume(at):
             joint = self._law(at, held)
@@ -1028,12 +1030,10 @@ class Fit(eqx.Module):
         pixels = _changed(pixels, status=words)
         scored = scored.rescore(pixels, *self._data(joint.groups))
         scatter = jax.tree.map(jnp.subtract, joint.charge, charge)
-        fresh = replace(
-            held, charge=scatter, image=_images(joint.pixels), tilt=tilt, shift=shift
-        )
+        fresh = replace(held, image=_images(joint.pixels), tilt=tilt, shift=shift)
         value, groups = scored.log_prob, joint.groups
         linear = Linear(
-            self, at, pixels, scored, tilt, shift, record, fresh, value, groups
+            self, at, pixels, scored, tilt, shift, record, scatter, fresh, value, groups
         )
         here = scored.rescore(linear._restate(), *linear.data)
         return replace(linear, value=linear._value(here, at.x, at.drift_nm))
@@ -1122,8 +1122,10 @@ class Linear(eqx.Module):
             frames leave to the drift.
         shift: That shift of the prior mean of the unknowns of ``pixels``.
         record: Record of the camera at the point.
-        fresh: What the next law takes from this one: the charge that the scatter of the
-            drift adds, and the star image.
+        scatter: Charge that the scatter of the drift adds to that of the camera at
+            the point.
+        fresh: What this law was made with, and for the next one its star image, tilt
+            and shift. Its charge is that at which the noise of ``pixels`` is formed.
         value: Log probability of the point, as :meth:`trial` gives it for others.
         groups: The places of the exposures of each group of pixels.
     """
@@ -1135,6 +1137,7 @@ class Linear(eqx.Module):
     tilt: Array
     shift: Array
     record: Array | tuple[Array, ...]
+    scatter: Array | tuple[Array, ...] | None
     fresh: Held
     value: Array
     groups: tuple[tuple[int, ...], ...] = eqx.field(static=True)
@@ -1273,7 +1276,7 @@ class Linear(eqx.Module):
         words = jax.tree.map(jnp.bitwise_or, pixels.status, status)
         pixels = _changed(pixels, status=words)
         scored = self.scored.rescore(pixels, *self.data)
-        charge = jax.tree.map(jnp.add, charge, self.fresh.charge)
+        charge = jax.tree.map(jnp.add, charge, self.scatter)
         charge = self.fit._seen(at, self.groups, pixels, scored, charge)
         spread = scored.belief.root[self._windows]
         held = replace(self.fresh, charge=charge, spread_nm=spread)
@@ -1520,10 +1523,11 @@ class Fitted(eqx.Module):
 
         A number above 5 says that the fit sits on a wrong maximum, or that the frames
         hold something that neither the model nor the law knows, or less noise than it
-        says: see :attr:`fits`. A number below -5 says that the frames scatter less
-        than the law allows: see :attr:`errors_too_large`. They do not see a second
-        maximum that fits as well, such as a static error of the other sign, which the
-        frames cannot tell apart.
+        says: see :attr:`fits`. **None above 5 does not say that nothing is missing.**
+        A planet that the sky lacks can pass unseen, and a map of :meth:`law` shows it.
+        A second maximum that fits as well can pass too, such as a static error of the
+        other sign, which the frames cannot tell apart. A number below -5 says that the
+        frames scatter less than the law allows: see :attr:`errors_too_large`.
         """
         values, asked = {}, {}
         if self.linear.fit.images is not None:
@@ -2005,7 +2009,7 @@ def _draw(linear: Linear, key: Array, count: int) -> Draws:
         return out
 
     still = _still(linear, charge)
-    held_charge = jax.tree.map(jnp.add, charge, linear.fresh.charge)
+    held_charge = jax.tree.map(jnp.add, charge, linear.scatter)
     base = variance_before(charge)
     of_spread = jax.tree.map(
         jnp.subtract, variance_before(held_charge), variance_before(still.charge)

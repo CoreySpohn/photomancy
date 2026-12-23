@@ -191,12 +191,19 @@ def test_a_good_fit_leaves_nothing_over(drawn):
     """Fails if the residuals are wider or narrower than noise, or a pixel stands out.
 
     243 pixels of noise alone have a chi square per pixel of 1, with a scatter of 0.09.
+    The law that the end hands over has to describe the same frames as well.
     """
     end = maximize(drawn[0])
     assert bool(end.fits), (end.reason, end.misfits())
     z = np.concatenate([np.ravel(one) for one in end.residuals().values()])
     assert 0.73 < np.mean(z**2) < 1.27
     assert np.max(np.abs(z)) < 5.0
+    after = end.law()
+    center = after.by_exposure(after.pixels.center)
+    miss = [f.data - c for f, c in zip(drawn[1], center, strict=True)]
+    miss = after.arrange([m[..., None] for m in miss])
+    weighed = after.given(drawn[1])[0].solve(miss)
+    assert 0.73 < jnp.sum(miss * weighed) / miss.size < 1.27
 
 
 @pytest.mark.medium(reason="two fits of frames with one pixel spoiled")
