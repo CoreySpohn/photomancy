@@ -89,6 +89,7 @@ def _scene(
         wl,
         jnp.array([0.0, 90.0, 180.0]),
         jnp.full((1, 4, 3), contrast) if table is None else table,
+        held="linear",
     )
     scene = Scene.from_classical(
         FlatStar(flux_phot_per_nm_m2=1e6),

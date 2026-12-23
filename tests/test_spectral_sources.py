@@ -62,7 +62,7 @@ def _star(flux_scale=1.0):
         wavelengths_nm=jnp.asarray(STAR_NM),
         times_d=jnp.array([0.0]),
         flux_density_jy=jnp.asarray(flux)[:, None],
-        interpolation_method="linear",
+        held="linear",
         flux_scale=flux_scale,
     )
 
@@ -74,7 +74,7 @@ def _contrast(nm):
 
 def _scene():
     model = TimeSeriesPhysicalModel(
-        PLANET_NM, np.zeros(1), _contrast(PLANET_NM)[None, :, None]
+        PLANET_NM, np.zeros(1), _contrast(PLANET_NM)[None, :, None], held="linear"
     )
     return Scene.from_classical(
         _star(),
