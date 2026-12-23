@@ -1,6 +1,7 @@
 """Fits of one visit: the camera, its transpose, the solve, and frames it made."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import equinox as eqx
 import jax
@@ -23,7 +24,7 @@ from skyscapes.disk import AYOExozodi
 from skyscapes.physical_model import GridPhysicalModel
 from skyscapes.scene import FlatStar, Planet, Scene
 
-from photomancy.visit_fit import Fit, Free, Point, _form
+from photomancy.visit_fit import Fit, Free, Point, _form, _radius_pix
 
 pytestmark = pytest.mark.float64_only(reason="log densities of millions of electrons")
 BAND = Band(3300.0, 3500.0)
@@ -348,3 +349,15 @@ def test_what_cannot_be_fitted_is_refused():
         make_fit([width], observatory=observatory)
     with pytest.raises(ValueError, match="one frame"):
         Fit(SKY, observatory, EXPOSURES, (), PLANET)
+
+
+def test_the_reach_of_a_pixel_does_not_depend_on_the_size_of_the_mirror():
+    """Fails if a radius in pixels of the drawing is measured in a mirror of a size."""
+    radii = []
+    for size in (6.5, 9.0):
+        made = telescope()
+        sized = replace(made.telescope, area_m2=None, diameter_m=size)
+        made = Observatory(sized, made.detectors, made.instruments)
+        fit = SimpleNamespace(observatory=made)
+        radii.append(_radius_pix(fit, visit("one", 0.0, 0.0)))
+    np.testing.assert_allclose(radii[1], radii[0], rtol=1e-12)
