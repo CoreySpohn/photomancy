@@ -349,15 +349,14 @@ class Posterior(eqx.Module):
             ``(*batch, N, R)``. The draw axis is flat, in the backend's stored order.
         log_weights: Normalized log weights ``(*batch, N)``, float64
             (``logsumexp`` over ``N`` is zero). A slice that has no support is NaN.
-        log_target: ``fit.log_density`` at the draws ``(*batch, N)`` (its exact form
-            when :attr:`exact_target`), float64: the
+        log_target: ``fit.log_density`` at the draws ``(*batch, N)``, float64: the
             normalized prior plus terms against Lebesgue measure on the stored
             coordinates, exactly ``-inf`` off the prior's support. It is never a
             proposal density.
         log_evidence: Log marginal likelihood ``(*batch,)``, float64. This is the one
             statement of the evidence contract; every other docstring refers here. The
-            value is NaN when the backend has none (the MCMC backends, ``MAP``: no
-            estimate is invented). A finite value means all three of the following
+            value is NaN when the backend has none (the MCMC backends: no estimate is
+            invented). A finite value means all three of the following
             held:
 
             1. Tail: the Pareto k-hat of the weights is at or below
@@ -379,14 +378,11 @@ class Posterior(eqx.Module):
             when the backend has none.
         fit: The ``Fit`` whose density the weights target.
         info: The backend's diagnostics module (chain index, divergence flags, thin
-            factor, ladder, stage traces), or ``None``. Chain structure lives here and
+            factor, ladder), or ``None``. Chain structure lives here and
             never in ``samples``.
         kind: Describes the draws: ``"monte_carlo"`` (random draws, so a random
             estimator) or ``"quadrature"`` (a positive-weight rule whose error is
             judged by refinement). A resampled grid is ``"monte_carlo"``.
-        exact_target: Whether the backend that produced the draws scored every term
-            in ``log_target`` by its exact forward. ``append_term`` and
-            ``replace_term`` use the same scoring rule.
     """
 
     samples: dict
@@ -397,7 +393,6 @@ class Posterior(eqx.Module):
     fit: Fit
     info: eqx.Module | None
     kind: str = eqx.field(static=True)
-    exact_target: bool = eqx.field(static=True, default=False)
 
     def __check_init__(self):
         """Refuse a malformed posterior on the host.
@@ -505,7 +500,6 @@ class Posterior(eqx.Module):
             fit=self.fit,
             info=None,
             kind="monte_carlo",
-            exact_target=self.exact_target,
         )
 
     # ----- reweighting -----------------------------------------------------------
@@ -586,7 +580,6 @@ class Posterior(eqx.Module):
             fit=new_fit,
             info=info,
             kind=self.kind,
-            exact_target=self.exact_target,
         )
 
     def with_priors(self, priors, *, min_n_eff, max_khat, batch_size=None):
@@ -662,11 +655,11 @@ class Posterior(eqx.Module):
 
         Where the gate does not apply: k-hat is not valid on nested-sampling clouds
         (pass ``max_khat=jnp.inf`` and gate on ``min_n_eff``) and a ``quadrature``
-        cloud has no gate (see below). A ``MAP`` posterior has one draw, so any
-        ``min_n_eff`` above 1 refuses it. NaN is propagated, never repaired. Stored
-        block angle coordinates lie in one cell, so a cloud near the cell edge is
-        split across it: take no plain moment, quantile or covariance of one; the swap
-        itself is unaffected because the priors and terms are periodic.
+        cloud has no gate (see below). A posterior of one draw has a Kish size of 1,
+        so any ``min_n_eff`` above 1 refuses it. NaN is propagated, never repaired.
+        Stored block angle coordinates lie in one cell, so a cloud near the cell edge
+        is split across it: take no plain moment, quantile or covariance of one; the
+        swap itself is unaffected because the priors and terms are periodic.
 
         Args:
             priors: Replacement entries, a subset of ``fit.free`` with the same kinds.
@@ -732,18 +725,16 @@ class Posterior(eqx.Module):
     def _term_ratio(self, term, old, batch_size):
         """Per-draw ``term(model) - old(model)`` (just ``term`` when ``old`` is None).
 
-        Both terms read the same model and follow the stored target's scoring rule.
+        Both terms read the same model.
         """
         fit = self.fit
 
         def one(x):
             model = fit.model_at(x)
-            ratio = _as_wide(fit._terms_at((term,), model, exact=self.exact_target))
+            ratio = _as_wide(fit._terms_at((term,), model))
             if old is None:
                 return ratio
-            return ratio - _as_wide(
-                fit._terms_at((old,), model, exact=self.exact_target)
-            )
+            return ratio - _as_wide(fit._terms_at((old,), model))
 
         dead = jnp.isneginf(self.log_weights)
         ratio = fit._over_batch(
@@ -782,9 +773,7 @@ class Posterior(eqx.Module):
 
         Raises:
             ValueError: On the host, for a term whose reads meet a free path, a NaN
-                gate limit, or gate arguments that do not match ``kind``, or, on a
-                posterior with an exact target, for a term with a linear range and
-                no ``exact_call``.
+                gate limit, or gate arguments that do not match ``kind``.
         """
         self._require_slice("append_term")
         new_fit = self.fit.append_term(term)

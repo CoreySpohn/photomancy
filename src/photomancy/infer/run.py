@@ -44,9 +44,9 @@ def run(
     The function is traceable. A stack of worlds is a stacked ``Fit`` mapped with
     ``eqx.filter_vmap``; the stack of posteriors is the same type with a leading batch
     axis. Backends built on ``lax`` loops (``NUTS``, ``MCLMC``, ``Laplace``,
-    ``Pathfinder``, ``Grid``) map; a ``while_loop`` runs to the slowest slice. ``MAP``
-    (host-driven stages) and ``NestedSampling`` (jaxns, a host loop with the fit closed
-    over) cannot be mapped: they run one fit at a time.
+    ``Pathfinder``, ``Grid``) map; a ``while_loop`` runs to the slowest slice.
+    ``NestedSampling`` (jaxns, a host loop with the fit closed over) cannot be mapped:
+    it runs one fit at a time.
 
     Args:
         fit: The fit to run.
@@ -83,5 +83,4 @@ def run(
         fit=fit,
         info=draws.info,
         kind=draws.kind,
-        exact_target=draws.exact_target,
     )

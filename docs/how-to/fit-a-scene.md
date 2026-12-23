@@ -190,5 +190,4 @@ does not cover the values, and neither result is to be trusted.
 ## Where to go next
 
 - [Likelihood-ratio map](likelihood-ratio-map): is there a planet, and where?
-- [Fit a staged MAP](staged-map-fit): a general fit of any model with data terms.
 - [Did we miss it?](did-we-miss-it): what a non-detection says about a planet.

@@ -178,34 +178,6 @@ class ForwardTerm(AbstractTerm):
         """
         return self.forward(model)
 
-    def predict_and_value(self, model, *, unverified="reject"):
-        """Return the forward's output at ``model`` and its log likelihood, one render.
-
-        Args:
-            model: The model at one draw, every leaf an array.
-            unverified: Ignored: the forward is exact, with no linear range.
-
-        Returns:
-            ``(prediction, value)``, with ``value`` equal to ``self(model)``.
-        """
-        require_float64("ForwardTerm log likelihood")
-        predicted, score = self.split(model)
-        return predicted, _as_wide(score(predicted))
-
-    def split(self, model):
-        """Return the forward's output at ``model`` and the likelihood that scores it.
-
-        Args:
-            model: The model at one draw, every leaf an array.
-
-        Returns:
-            The raw prediction and its float64 scoring callable.
-        """
-        score = self.likelihood
-        if not isinstance(score, _BUILTIN_LIKELIHOODS):
-            score = eqx.Partial(_score_prediction, score)
-        return self.forward(model), score
-
     def __call__(self, model):
         """Return the scalar log likelihood of the data at ``model``.
 
@@ -218,27 +190,14 @@ class ForwardTerm(AbstractTerm):
         require_float64("ForwardTerm log likelihood")
         return _score_prediction(self.likelihood, self.forward(model))
 
-    @property
-    def twice_differentiable(self):
-        """Whether the forward and likelihood support observed Hessian products."""
-        if isinstance(self.likelihood, MaskedLogLikelihood):
-            if self.likelihood.kind in ("laplace", "huber"):
-                return False
-        return getattr(self.forward, "twice_differentiable", True) and getattr(
-            self.likelihood, "twice_differentiable", True
-        )
-
-    def fisher_root(self, model, curvature="fisher"):
+    def fisher_root(self, model):
         """Return the likelihood's Fisher root of the forward model's output.
 
         Available when the likelihood is a :class:`MaskedLogLikelihood` (the Gaussian
         and the robust builders); any other likelihood raises ``NotImplementedError``.
-        ``curvature="irls"`` gives the reweighted root of a robust law (see
-        :meth:`MaskedLogLikelihood.fisher_root`).
 
         Args:
             model: The model at one draw, every leaf an array.
-            curvature: ``"fisher"`` or ``"irls"``.
 
         Returns:
             The likelihood's flat Fisher root of the forward output.
@@ -247,7 +206,7 @@ class ForwardTerm(AbstractTerm):
             raise NotImplementedError(
                 f"{type(self.likelihood).__name__} has no closed-form Fisher root"
             )
-        return self.likelihood.fisher_root(self.forward(model), curvature=curvature)
+        return self.likelihood.fisher_root(self.forward(model))
 
     def residual(self, model):
         """Return the likelihood's whitened residual of the forward model's output.

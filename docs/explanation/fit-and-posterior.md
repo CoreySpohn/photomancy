@@ -382,7 +382,6 @@ how the draws are made and in whether an evidence comes with them.
 | `Pathfinder()` | Pathfinder Gaussians along the optimizer path, weighted to the fit | importance mean, refused under the contract above |
 | `NUTS()`, `MCLMC()` | Markov chains with equal weights | none (NaN) |
 | `NestedSampling()` | jaxns nested sampling of the unit cube | nested-sampling estimate, NaN when cut by the sample cap |
-| `MAP()` | a staged optimization, one draw at the optimum | none (NaN) |
 | `Grid(axes)` | a quadrature rule on a product grid | the quadrature sum, with no standard error |
 
 To spread independent chains across four devices, create

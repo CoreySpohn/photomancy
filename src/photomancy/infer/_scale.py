@@ -4,9 +4,8 @@ An imaging fit frees parameters whose information differs by many orders of magn
 (a star flux scale known to a few parts per million beside epochs known to days), and a
 quasi-Newton step in such coordinates crawls along the stiff ones. ``information_scale``
 returns the width the data (and, optionally, the prior) give each unconstrained
-coordinate, so an optimizer can move in coordinates of unit scale. It is a helper and
-not a stage: ``MAP`` and ``measure`` call it, and a later sampler can take it as the
-start of its mass matrix.
+coordinate, so an optimizer can move in coordinates of unit scale. ``Laplace`` calls
+it, and a sampler could take it as the start of its mass matrix.
 """
 
 import equinox as eqx
@@ -14,7 +13,7 @@ import jax
 import jax.numpy as jnp
 from jax.flatten_util import ravel_pytree
 
-from photomancy.infer.fit import Fit, _Float32OwnerError
+from photomancy.infer.fit import Fit
 
 __all__ = ["SCALE_SPAN", "information_scale"]
 
@@ -111,19 +110,9 @@ def information_scale(fit: Fit, u: dict, *, include_prior: bool, span=SCALE_SPAN
     return _information_scale(fit, u, include_prior, span)
 
 
-def _map_scale(fit, start):
-    """Return the default MAP scale and any float32 forward-owner diagnostic."""
-    try:
-        x, _ = fit.from_real(start)
-        fit._require_float64_forward("MAP Fisher scale", x)
-    except _Float32OwnerError as err:
-        return None, str(err)
-    return _information_scale(fit, start, True, SCALE_SPAN), None
-
-
 def _information_scale(fit, u, include_prior, span):
     try:
-        fit.check_stage("fisher", name="Fisher scale")
+        fit.check_information("Fisher scale")
     except NotImplementedError:
         return None
     return ravel_pytree(u)[1](_scale_of(_entries(fit, u, include_prior), span))

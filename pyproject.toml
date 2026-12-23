@@ -87,7 +87,7 @@ test = [
     # The dispersed-frame seam test observes through the lenslet IFS forward.
     "coronachrome>=3.0.0",
 ]
-# Sampler backends. The Laplace and staged MAP backends need neither.
+# Sampler backends. The Laplace backend needs neither.
 # >=1.6: the MCLMC tuner requires logdensity_fn from 1.6 on, and 1.5 does
 # not accept the keyword, so the two cannot be supported by one call.
 blackjax = ["blackjax>=1.6"]  # NUTS, MCLMC and Pathfinder

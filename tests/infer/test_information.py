@@ -12,7 +12,7 @@ from hwoutils.precision import PrecisionError
 from priorities import Normal, Uniform
 from scipy import integrate
 
-from photomancy.infer import MAP, AbstractTerm, Fit, ForwardTerm, Laplace, run
+from photomancy.infer import AbstractTerm, Fit, ForwardTerm, Laplace, run
 from photomancy.infer._scale import SCALE_SPAN, information_scale
 from photomancy.infer.fit import _gauss_newton, observed_hessian
 from photomancy.infer.likelihoods import (
@@ -460,7 +460,7 @@ def test_term_can_declare_raw_array_as_forward_owner():
 
 
 @pytest.mark.parametrize("phase", ["shape", "derivative"])
-def test_map_propagates_fisher_root_precision_error(phase):
+def test_laplace_propagates_fisher_root_precision_error(phase):
     """A refusal in the wide Fisher root or its derivative must reach the caller."""
 
     @jax.custom_jvp
@@ -479,4 +479,4 @@ def test_map_propagates_fisher_root_precision_error(phase):
 
     fit = Fit(_Model(jnp.zeros(1)), {"mu": Normal(0.0, 1.0)}, (RefusesRoot(),))
     with pytest.raises(PrecisionError, match=f"Fisher {phase} precision failure"):
-        run(fit, MAP(init={"mu": jnp.zeros(1)}, n_steps=1), jax.random.key(0))
+        run(fit, Laplace(init={"mu": jnp.zeros(1)}, n_draws=4), jax.random.key(0))
