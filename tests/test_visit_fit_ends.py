@@ -33,6 +33,7 @@ from test_visit_fit import (
 )
 
 from photomancy import visit_fit
+from photomancy.records import Images
 from photomancy.visit_fit import Fit, Free, Point, maximize
 
 pytestmark = pytest.mark.float64_only(reason="log densities of millions of electrons")
@@ -75,7 +76,7 @@ def test_the_end_is_the_maximum_of_the_law(fitted):
             joint = fit._law(at, held)
             noise = replace(joint.pixels.noise, before=charge)
             pixels = replace(joint.pixels, image=linear.pixels.image, noise=noise)
-            scored = pixels.given(*fit.data)
+            scored = pixels.given(*fit.records)
             at = replace(at, drift_nm=scored.belief.mean[linear._windows])
         return scored.log_prob - x @ x / 2
 
@@ -108,8 +109,10 @@ def test_a_pointing_and_a_shift_of_the_detector_need_a_prior():
     """
     free = [
         PLANET[0],
-        Free("pointing", lambda _, o: o.telescope.pointing_error_mas, 2.0),
-        Free("shift", lambda _, o: o.instruments["band"].pose.shift_arcsec, 0.002),
+        Free("pointing", lambda _, o: o["hwo"].telescope.pointing_error_mas, 2.0),
+        Free(
+            "shift", lambda _, o: o["hwo"].instruments["band"].pose.shift_arcsec, 0.002
+        ),
     ]
     # Some 60 electrons in a pixel, beside 150 that the optics predict.
     image = StarImage(["r1", "r2"], 1e-8)
@@ -196,7 +199,8 @@ def two_cameras():
         Frame(e.identity, jnp.zeros((9, 9) if e.instrument == "band" else (7, 7)), 0)
         for e in exposures
     ]
-    fit = Fit(SKY, observatory, exposures, blank, [*PLANET, STATIC], image=images)
+    data = [Images("hwo", exposures, blank, image=images)]
+    fit = Fit(SKY, {"hwo": observatory}, data, [*PLANET, STATIC])
     return with_frames(fit, fit.x0, jax.random.key(0))
 
 
@@ -328,7 +332,9 @@ def test_a_star_error_stated_too_large_is_no_misfit():
     """
     bare = make_fit([*PLANET, STATIC], observatory=telescope(pixels=24))
     image = StarImage([exposure.identity for exposure in EXPOSURES], 5e-9)
-    fit = eqx.tree_at(lambda f: f.image, bare, image, is_leaf=lambda x: x is None)
+    fit = eqx.tree_at(
+        lambda f: f.data[0].image, bare, image, is_leaf=lambda x: x is None
+    )
     end = maximize(fit, nodes=1)
     assert end.converged and end.misfits()["sum"] < -5
     assert bool(end.errors_too_large) and bool(end.fits)
@@ -353,7 +359,7 @@ def test_a_question_that_cannot_be_asked_is_left_out():
         for frame in make_fit([*PLANET, STATIC]).frames
     ]
     masked = make_fit([*PLANET, STATIC])
-    masked = eqx.tree_at(lambda f: f.frames, masked, tuple(frames))
+    masked = eqx.tree_at(lambda f: f.data[0].frames, masked, tuple(frames))
     end = maximize(masked, nodes=1)
     assert set(end.misfits()) == {"sum", "differences"} and bool(end.fits)
 
@@ -393,7 +399,9 @@ def test_a_fit_on_a_saddle_steps_off():
     observatory = eqx.tree_at(
         lambda o: o.instruments["band"].optics.wavefront_nm, observatory, jnp.zeros(3)
     )
-    static = Free("static", lambda _, o: o.instruments["band"].optics.wavefront_nm, 10)
+    static = Free(
+        "static", lambda _, o: o["hwo"].instruments["band"].optics.wavefront_nm, 10
+    )
     fit = make_fit(
         [static], sky={"a": SKY["a"]}, exposures=TWO_ROLLS, observatory=observatory
     )

@@ -1,12 +1,14 @@
-"""Fit free values of the sky and the telescope to the frames of one visit.
+"""Fit free values of the sky and the observers to the data of one system.
 
 The law of a visit gives the probability of all its frames together, with the drift of
 the wavefront, small calibration errors and unmodeled starlight integrated out. A
 :class:`Fit` says which values are free, :func:`maximize` moves them to the largest
 probability, and :class:`Fitted` says how well each is known::
 
+    observers = {"hwo": observatory}
+    data = [Images("hwo", exposures, frames)]
     free = [Free("planet", lambda sky, _: sky["a"].planets[0].flux_scale, prior=1.0)]
-    best = maximize(Fit(sky, observatory, exposures, frames, free))
+    best = maximize(Fit(sky, observers, data, free))
     best.reason, best.belief, best.misfit
 
 **What a step compares.** A fit stands at a :class:`Point`: the free values ``x``, in
@@ -73,6 +75,7 @@ from skyscapes.scene import Scene
 
 from photomancy.infer._cg import _cg
 from photomancy.posterior import Posterior, Validity
+from photomancy.records import Images, _one_images
 
 __all__ = ["REASONS", "Draws", "Fit", "Fitted", "Free", "FreeOrbit", "maximize"]
 
@@ -113,7 +116,7 @@ def _prior(prior):
 
 
 class Free(eqx.Module):
-    """A value that a fit moves: an array of the sky or the observatory with a prior.
+    """A value that a fit moves: an array of the sky or of an observer with a prior.
 
     A fit moves ``x``, a standard normal number before the data. With a width for its
     prior, the value is ``model + prior * x``, where the value that stands in the model
@@ -126,13 +129,13 @@ class Free(eqx.Module):
 
     Attributes:
         name: Its name in a result. An array gives ``name[0]``, ``name[1]`` and so on.
-        where: Picks one array, from the sky and the observatory.
+        where: Picks one array, from the sky and the observers.
         prior: Width of a normal prior, in the unit of the array and broadcast to its
             shape, or a ``priorities`` law of one value.
     """
 
     name: str = eqx.field(static=True)
-    where: Callable[[Mapping[str, Scene], Observatory], Array] = eqx.field(static=True)
+    where: Callable[[Mapping[str, Scene], Mapping], Array] = eqx.field(static=True)
     prior: Array | AbstractDistribution = eqx.field(converter=_prior)
 
 
@@ -309,34 +312,61 @@ def _photograph(item, modes, options):
 
 
 class Fit(eqx.Module):
-    """Free values, the frames that they have to explain, and everything else.
+    """Free values, the data that they have to explain, and everything else.
 
     Attributes:
         sky: The scene of each target, by name.
-        observatory: The observatory.
-        exposures: Exposures of one instrument, in the order of time.
-        frames: One record of each, in any order.
+        observers: Who measured, by name: the observatory of the images.
+        data: What they measured: one :class:`~photomancy.records.Images`.
         free: What the fit moves.
-        state: The state in which the exposures find the observatory, with the shared
-            values, from ``coronagraphoto.visit.settled``. None for one that has settled
-            and shares nothing.
-        image: Star image that exposures share, or several of them, or None.
-        time_bins: As for ``coronagraphoto.observation.collect``.
     """
 
     sky: Mapping[str, Scene]
-    observatory: Observatory
-    exposures: tuple[Exposure, ...] = eqx.field(converter=tuple)
-    frames: tuple[Frame, ...] = eqx.field(converter=tuple)
+    observers: Mapping[str, Observatory]
+    data: tuple[Images, ...] = eqx.field(converter=tuple)
     free: tuple[Free | FreeOrbit, ...] = eqx.field(converter=tuple)
-    state: State | None = None
-    image: StarImage | tuple[StarImage, ...] | None = None
-    time_bins: int = eqx.field(static=True, default=1)
+
+    @property
+    def images(self) -> Images:
+        """The frames among the data."""
+        return _one_images(self.data)
+
+    @property
+    def observatory(self) -> Observatory:
+        """The observatory of the images."""
+        return self.observers[self.images.observer]
+
+    @property
+    def exposures(self) -> tuple[Exposure, ...]:
+        """Exposures of the images."""
+        return self.images.exposures
+
+    @property
+    def frames(self) -> tuple[Frame, ...]:
+        """Frames of the images."""
+        return self.images.frames
+
+    @property
+    def state(self) -> State | None:
+        """State in which the exposures find the observatory."""
+        return self.images.state
+
+    @property
+    def image(self) -> StarImage | tuple[StarImage, ...] | None:
+        """Star images that exposures share."""
+        return self.images.image
+
+    @property
+    def time_bins(self) -> int:
+        """Time bins of an exposure."""
+        return self.images.time_bins
 
     def __check_init__(self):
-        """Refuse values that a fit cannot move, and frames that do not fit."""
-        if not self.exposures:
-            raise ValueError("a fit needs exposures")
+        """Refuse values that a fit cannot move, and data without an observer."""
+        for entry in self.data:
+            if entry.observer not in self.observers:
+                raise ValueError(f"no observer is called {entry.observer!r}")
+        _one_images(self.data)
         for one in self._orbits:
             self._check_orbit(one)
         values, names = self._values(), self.names
@@ -364,9 +394,6 @@ class Fit(eqx.Module):
             self._check_ties(one.name, value)
         for value in shared:
             self._check_ties("a shared value", value)
-        names = [exposure.identity for exposure in self.exposures]
-        if sorted(names) != sorted(frame.exposure for frame in self.frames):
-            raise ValueError(f"a fit needs one frame of each of {names}")
 
     def _check_orbit(self, one: FreeOrbit) -> None:
         """Refuse an orbit that is not there, or given twice, or cannot be moved."""
@@ -415,7 +442,7 @@ class Fit(eqx.Module):
 
     def _values(self) -> list[Array]:
         """Return the arrays of the free leaves that stand in the model."""
-        return [one.where(self.sky, self.observatory) for one in self._leaves]
+        return [one.where(self.sky, self.observers) for one in self._leaves]
 
     @property
     def _places(self) -> tuple[slice, ...]:
@@ -527,7 +554,7 @@ class Fit(eqx.Module):
         return tuple(f"{name}:{state}" for name in names for state in self.states)
 
     @property
-    def data(self) -> tuple[Array, Array]:
+    def records(self) -> tuple[Array, Array]:
         """Records and their status, in the order of the exposures."""
         return self._data(None)
 
@@ -541,7 +568,12 @@ class Fit(eqx.Module):
         )
 
     def _model(self, x: Array) -> tuple[Mapping[str, Scene], Observatory]:
-        """Return the sky and the observatory with the free values filled in.
+        """Return the sky and the observatory of the images at ``x``."""
+        sky, observers = self._filled(x)
+        return sky, observers[self.images.observer]
+
+    def _filled(self, x: Array) -> tuple[Mapping[str, Scene], Mapping]:
+        """Return the sky and the observers with the free values filled in.
 
         Args:
             x: Free values as in ``Point``.
@@ -552,11 +584,11 @@ class Fit(eqx.Module):
             for one, at in zip(self.free, self._places, strict=True)
             if isinstance(one, Free)
         ]
-        sky, observatory = self.sky, self.observatory
+        sky, observers = self.sky, self.observers
         if old:
-            sky, observatory = eqx.tree_at(
+            sky, observers = eqx.tree_at(
                 lambda model: [one.where(*model) for one in self._leaves],
-                (sky, observatory),
+                (sky, observers),
                 [
                     values[at].reshape(b.shape)
                     for at, b in zip(places, old, strict=True)
@@ -566,7 +598,7 @@ class Fit(eqx.Module):
         for one, at in zip(self.free, self._places, strict=True):
             if isinstance(one, FreeOrbit):
                 sky = one.written(sky, one.cube(self.sky, x[at]))
-        return sky, observatory
+        return sky, observers
 
     def _law(self, at: Point, held: Held | None = None) -> FrameLaw:
         """Return the joint law of the frames, expanded about a point.

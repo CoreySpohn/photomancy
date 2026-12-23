@@ -11,6 +11,7 @@ from scipy.stats import ks_2samp
 from skyscapes.population import OrbitLaw
 from test_visit_fit import EXPOSURES, PLANET, SKY, Ring, telescope
 
+from photomancy.records import Images
 from photomancy.visit_fit import Fit, Free, FreeOrbit
 
 pytestmark = pytest.mark.float64_only(reason="orbits to 1e-10")
@@ -24,7 +25,8 @@ def blank_fit(free, sky=SKY):
 
     observatory = telescope()
     blank = [Frame(e.identity, jnp.zeros((9, 9)), 0) for e in EXPOSURES]
-    return Fit(sky, observatory, EXPOSURES, blank, free)
+    data = [Images("hwo", EXPOSURES, blank)]
+    return Fit(sky, {"hwo": observatory}, data, free)
 
 
 def seen(orbit, date_d):

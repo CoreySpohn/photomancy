@@ -26,6 +26,7 @@ from skyscapes.physical_model import GridPhysicalModel
 from skyscapes.population import AbstractOrbitLaw
 from skyscapes.scene import FlatStar, Planet, Scene
 
+from photomancy.records import Images
 from photomancy.visit_fit import Fit, Free, FreeOrbit, Point, _form, _radius_pix
 
 pytestmark = pytest.mark.float64_only(reason="log densities of millions of electrons")
@@ -157,7 +158,7 @@ PLANET = (
     Free("flux", lambda sky, _: sky["a"].planets[0].flux_scale, 1.0),
     FreeOrbit("planet", "a", 0, Ring()),
 )
-STATIC = Free("static", lambda _, o: optic(o).wavefront_nm, 5.0)
+STATIC = Free("static", lambda _, o: optic(o["hwo"]).wavefront_nm, 5.0)
 
 
 def with_frames(fit, x, key, windows=4):
@@ -165,7 +166,7 @@ def with_frames(fit, x, key, windows=4):
     frames = simulate(
         *fit._model(x), fit.exposures, key, image=fit.image, windows=windows
     )
-    return eqx.tree_at(lambda fit: fit.frames, fit, frames)
+    return eqx.tree_at(lambda fit: fit.data[0].frames, fit, frames)
 
 
 def make_fit(free, key=0, sky=SKY, exposures=EXPOSURES, observatory=None, **parts):
@@ -173,7 +174,8 @@ def make_fit(free, key=0, sky=SKY, exposures=EXPOSURES, observatory=None, **part
     observatory = telescope() if observatory is None else observatory
     pixels = observatory.detectors["array"].grid.shape
     blank = [Frame(e.identity, jnp.zeros(pixels), 0) for e in exposures]
-    fit = Fit(sky, observatory, exposures, blank, free, **parts)
+    images = Images("hwo", exposures, blank, **parts)
+    fit = Fit(sky, {"hwo": observatory}, [images], free)
     return with_frames(fit, fit.x0, jax.random.key(key))
 
 
@@ -216,7 +218,7 @@ def test_the_slope_and_its_transpose_are_those_of_the_camera():
         *PLANET,
         STATIC,
         Free("disk", lambda sky, _: sky["a"].disk.flux_scale, 0.5),
-        Free("mask", lambda _, o: optic(o).period_arcsec, 0.01),
+        Free("mask", lambda _, o: optic(o["hwo"]).period_arcsec, 0.01),
     ]
     image = StarImage(["r1", "r2"], 1e-8)
     small = telescope(pixels=5, order=24, nodes=1)
@@ -249,7 +251,7 @@ def test_the_slope_and_its_transpose_are_those_of_the_camera():
 
         def follow(v):
             law = linear._restate()
-            data, status = fit.data
+            data, status = fit.records
             scored = law.given(data - linear.push(v), status)
             return linear._drift(scored).mean
 
@@ -281,7 +283,7 @@ def test_a_trial_changes_the_light_and_nothing_else(linear):
 
     pixels, record = linear.pixels, np.asarray(linear.record)
     size, exposures = record[0].size, len(record)
-    data = np.asarray(fit.data[0])
+    data = np.asarray(fit.records[0])
     assert not jnp.any(pixels.status)
     added = (
         pixels.mean
@@ -400,11 +402,14 @@ def test_what_cannot_be_fitted_is_refused():
     state = settled(SKY, observatory, [Shared("planet", PLANET[0].where, 0.1)])
     with pytest.raises(ValueError, match="used twice"):
         make_fit(PLANET[:1], observatory=observatory, state=state)
-    width = Free("width", lambda _, o: o.telescope.drift.sigma, 1.0)
+    width = Free("width", lambda _, o: o["hwo"].telescope.drift.sigma, 1.0)
     with pytest.raises(ValueError, match="law of the drift"):
         make_fit([width], observatory=observatory)
     with pytest.raises(ValueError, match="one frame"):
-        Fit(SKY, observatory, EXPOSURES, (), PLANET)
+        Images("hwo", EXPOSURES, ())
+    one = Images("hwo", EXPOSURES[:1], [Frame("r1", jnp.zeros((3, 3)), 0)])
+    with pytest.raises(ValueError, match="no observer"):
+        Fit(SKY, {}, [one], PLANET)
 
 
 def test_the_reach_of_a_pixel_does_not_depend_on_the_size_of_the_mirror():
@@ -431,7 +436,8 @@ def test_a_smooth_drift_is_held_with_the_leads_of_its_drives():
     smooth = replace(plain, telescope=replace(plain.telescope, drift=drift))
     first = make_fit(PLANET, observatory=plain)
     # The same frames: a key draws another history of another drift.
-    second = Fit(SKY, smooth, EXPOSURES, first.frames, PLANET)
+    images = Images("hwo", EXPOSURES, first.frames)
+    second = Fit(SKY, {"hwo": smooth}, [images], PLANET)
     fits = (first, second)
     x = jnp.array([1.0, -0.5, 0.5])
     (at, held), (other, held_other) = (fit._start(x) for fit in fits)
