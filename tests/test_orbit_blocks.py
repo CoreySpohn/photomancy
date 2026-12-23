@@ -204,7 +204,10 @@ def test_a_block_reports_the_names_and_periods_of_its_chart(chart):
     block = _ti_block(TI_P_LAW) if ti else _block(chart, (0, 2), P_LAW)
     assert block.coordinate_names == _expected_names(chart)
     assert block.periods == chart.periods
-    open_law = OrbitLaw(priorities.HalfNormal(0.3), a_AU=priorities.LogNormal(0.0, 1.0))
+    open_law = OrbitLaw(
+        priorities.TruncatedDistribution(priorities.Normal(0.0, 0.3), low=0.0),
+        a_AU=priorities.LogNormal(0.0, 1.0),
+    )
     open_block = (
         ThieleInnesBlock(open_law, priorities.Uniform(0.9, 1.3), rows=(0,), system="x")
         if ti

@@ -63,7 +63,10 @@ def test_law_support_reports_exactly_the_interval_bounded_elements(precision):
     np.testing.assert_array_equal(
         law.support()["e"], np.asarray((0.0, 0.7), dtype=precision)
     )
-    open_law = OrbitLaw(priorities.HalfNormal(0.2), a_AU=priorities.LogNormal(0.0, 1.0))
+    open_law = OrbitLaw(
+        priorities.TruncatedDistribution(priorities.Normal(0.0, 0.2), low=0.0),
+        a_AU=priorities.LogNormal(0.0, 1.0),
+    )
     assert open_law.support() == {}
     assert _TiltedLaw(A_LAW).support() == {}
 

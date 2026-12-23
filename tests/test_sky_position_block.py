@@ -300,7 +300,7 @@ def test_freeing_an_inner_row_moves_the_held_outer_rows_with_the_center():
 LAWS = {
     "interval-real": BOUNDED,
     "lower-upper": (
-        priorities.HalfNormal(0.8),
+        priorities.TruncatedDistribution(priorities.Normal(0.0, 0.8), low=0.0),
         priorities.TruncatedDistribution(priorities.Normal(0.0, 1.0), high=0.4),
     ),
 }
