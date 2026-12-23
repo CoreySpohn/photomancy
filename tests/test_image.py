@@ -45,7 +45,7 @@ from optixstuff.exposure import FramePlan
 from optixstuff.grids import Image, Measure, PixelGrid, SkyOrientation
 from optixstuff.sampling import SpectralSampling
 from optixstuff.speckle import SpeckleRealization
-from optixstuff.spectral import Band, Quadrature, Resolution, within_band
+from optixstuff.spectral import Band, Quadrature, Resolution
 from priorities import LogUniform, Normal
 from scipy import stats
 from skyscapes.physical_model import LambertianPhysicalModel
@@ -913,7 +913,8 @@ def test_source_domain_uses_fractional_center_with_integer_nodes(nodes):
 
         def source_psfs(self, wavelength_nm, x_lod, y_lod, *, grid=None):
             psfs = super().source_psfs(wavelength_nm, x_lod, y_lod, grid=grid)
-            covered = within_band(wavelength_nm, 550.0, 550.5)
+            wave = jnp.asarray(wavelength_nm, jnp.float32)
+            covered = (wave >= 550.0) & (wave <= 550.5)
             return type(psfs)(psfs.image, psfs.valid & covered)
 
         def _native_source_psfs(self, x_lod, y_lod):
