@@ -30,6 +30,7 @@ from photomancy.measurements._observables import (
     _band_table,
     _check_indices,
     _check_planets,
+    _sky_positions,
 )
 from photomancy.measurements._padding import (
     MAX_CC_PTS,
@@ -38,12 +39,14 @@ from photomancy.measurements._padding import (
     _valid_mask,
 )
 from photomancy.measurements.report import ReportRule
+from photomancy.points import PointEvidence, _check_visits, log_ratio_of_visits
 
 __all__ = [
     "DMagData",
     "DMagTerm",
     "PhotometryData",
     "PhotometryTerm",
+    "PointEvidenceTerm",
     "interpolate_contrast_curve",
     "lambertian_dmag",
     "lambertian_from_area",
@@ -885,3 +888,106 @@ class DMagTerm(AbstractTerm):
             lambda d: d.dmag_obs, data, jnp.where(mask, draw, data.dmag_obs)
         )
         return eqx.tree_at(lambda t: t.data, self, sampled)
+
+
+class PointEvidenceTerm(AbstractTerm):
+    """What the frames of some visits say about the planet of an orbit.
+
+    Each visit counts ``f b - f^2 A / 2`` at the place where the orbit puts the planet
+    then, with its Lambertian contrast ``f``. A visit without a detection counts for
+    what its frames say, and needs no contrast curve. The value is the log likelihood
+    of the frames over that without a planet, so it lacks a term that only depends on
+    the data.
+
+    The time of a visit is the middle of the exposures that see the planet, and every
+    number of its maps must be a contrast against the star.
+
+    Attributes:
+        visits: The maps of each visit, with their frames.
+        system_path: Model path of the one-planet system; the empty path is the model.
+        area_path: Model path of the photometric area ``Ag * Rp**2`` in AU^2, or None
+            to take the reflector of a scene.
+        independent: As for ``log_ratio_of_visits``.
+        forward_fields: Empty tuple because the term differentiates no stored fields.
+        reads: Empty: the term reads the model directly.
+    """
+
+    visits: tuple[PointEvidence, ...]
+    system_path: str = eqx.field(static=True, default="")
+    area_path: str | None = eqx.field(static=True, default=None)
+    independent: tuple[str, ...] = eqx.field(static=True, default=(), converter=tuple)
+    forward_fields = ()
+    reads: ClassVar[tuple[str, ...]] = ()
+
+    def __check_init__(self):
+        """Refuse maps without frames, other numbers, and visits that share."""
+        for visit in self.visits:
+            if visit.b is None:
+                raise ValueError("a visit has no frames yet")
+            if not all(name.startswith("contrast") for name in visit.fluxes):
+                raise ValueError(
+                    "this term knows contrasts, named 'contrast...', not "
+                    f"{visit.fluxes}"
+                )
+        _check_visits(self.visits, self.independent)
+
+    def predict(self, model):
+        """Return the place and contrast of the planet at each visit.
+
+        Args:
+            model: The model holding the system at ``system_path`` and any
+                ``area_path``.
+
+        Returns:
+            Places (east, north) in arcsec, shape (V, 2), and contrasts, shape (V,).
+
+        Raises:
+            ValueError: If the system counts time from another day than the maps.
+        """
+        system = resolve(model, self.system_path)
+        epoch = getattr(system, "epoch", None)
+        if epoch is not None and any(v.epoch != epoch for v in self.visits):
+            raise ValueError(f"the maps count time from another day than {epoch}")
+        time_d = jnp.stack([v.windows_s.mean() for v in self.visits]) / 86400.0
+        _, dmag = system_separation_dmag(
+            system,
+            time_d,
+            albedo_area_AU2=None
+            if self.area_path is None
+            else resolve(model, self.area_path),
+        )
+        places = _sky_positions(system, time_d)[:, 0].T
+        return places, delta_mag_to_contrast(dmag)
+
+    def __call__(self, model):
+        """Return the sum of the visits' log likelihood ratios at the orbit.
+
+        Args:
+            model: As for :meth:`predict`.
+
+        Returns:
+            Scalar.
+
+        Raises:
+            PrecisionError: If float64 is unavailable.
+        """
+        require_float64("Point evidence log likelihood")
+        places, contrast = self.predict(model)
+        fluxes = [
+            jnp.broadcast_to(c, (len(v.fluxes),)).squeeze()
+            for v, c in zip(self.visits, contrast, strict=True)
+        ]
+        return log_ratio_of_visits(
+            self.visits, places, fluxes, independent=self.independent
+        )
+
+    def draw(self, key, model) -> Self:
+        """Refuse: maps hold what frames said, and no frames can be drawn from them.
+
+        Raises:
+            NotImplementedError: Always. Draw frames from the law, and make maps.
+        """
+        raise NotImplementedError(
+            "maps cannot be drawn: draw frames from the law of each visit, and make "
+            "its maps with point_evidence"
+        )
