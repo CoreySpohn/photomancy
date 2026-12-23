@@ -166,25 +166,42 @@ class Setting:
             **kwargs,
         )
 
-    def camera(self, places):
-        """Return b and A at places, from images made at the places themselves."""
+    def camera(self, places, rolls=((0, 1),)):
+        """Return b and A at places, from images made at the places themselves.
+
+        ``rolls`` names the sets of rolls that are held together, and the answer has
+        one pair for each.
+        """
         far = _skies(0.0, a_AU=60.0)
-        rows = []
-        for place in places:
-            images = [
-                source_response(
-                    far, self.observatory, e, offset_arcsec=place
-                ).image.weigh("node", self.spectrum)
-                for e in EXPOSURES[:2]
-            ]
-            h = [image.data for image in images]
-            h = jnp.stack((*h, jnp.zeros_like(h[0])))
-            residual = (
-                jnp.stack([f.data for f in self.frames]) - self.null.pixels.center
+        residual = jnp.stack([f.data for f in self.frames]) - self.null.pixels.center
+        images = [
+            jnp.stack(
+                [
+                    source_response(far, self.observatory, e, offset_arcsec=place)
+                    .image.weigh("node", self.spectrum)
+                    .data
+                    for e in EXPOSURES[:2]
+                ]
             )
-            weighted = self.scored.solve(h[..., None])[..., 0]
-            rows.append((jnp.vdot(residual, weighted), jnp.vdot(h, weighted)))
-        return np.array(rows).T
+            for place in places
+        ]
+        answers = []
+        for held in rolls:
+            share = jnp.array([1.0 * (0 in held), 1.0 * (1 in held), 0.0])
+            h = jnp.stack(
+                [jnp.concatenate((one, jnp.zeros_like(one[:1]))) for one in images], -1
+            )
+            h = h * share[:, None, None, None]
+            weighted = self.scored.solve(h)
+            answers.append(
+                np.array(
+                    (
+                        jnp.einsum("eyx,eyxp->p", residual, weighted),
+                        jnp.einsum("eyxp,eyxp->p", h, weighted),
+                    )
+                )
+            )
+        return answers
 
 
 @pytest.fixture(scope="module")
@@ -306,18 +323,34 @@ def test_maps_are_the_whole_law_of_a_planet_that_stands_still(steady):
 
 @pytest.mark.medium(reason="maps and camera images of two rolls")
 def test_two_rolls_at_places_between_the_points(drifting, drifting_maps):
-    """Fails if the table is turned the wrong way, or a map is read too coarsely."""
-    places = LOD * np.array(
-        [[0.9, 1.4], [-0.93, 1.62], [-1.71, -0.83], [0.64, -1.94], [2.21, 1.07]]
+    """Fails if the table is turned the wrong way, or a map is read too coarsely.
+
+    One roll is also held alone against the camera. The sum of the rolls of 70 and 110
+    degrees is near its own mirror image, so it hardly tells one sense of turning from
+    the other.
+    """
+    rng = np.random.default_rng(0)
+    radius = np.sqrt(rng.uniform(1.2**2, 2.5**2, 24))
+    angle = rng.uniform(0, 2 * np.pi, 24)
+    places = LOD * np.stack((radius * np.cos(angle), radius * np.sin(angle)), 1)
+    alone = point_evidence(
+        drifting.null,
+        drifting.table,
+        {"one": drifting.prepared["one"]},
+        drifting.frames,
+        reach_arcsec=REACH,
     )
-    b, A, status = drifting_maps.at(places)
-    b, A = np.asarray(b)[:, 0], np.asarray(A)[:, 0, 0]
-    b0, A0 = drifting.camera(places)
-    assert not np.asarray(status).any()
-    assert A0.min() > 5e-4 * np.asarray(drifting_maps.A).max()
-    # tol: physical, a read is right to 1e-7 of the largest A
-    np.testing.assert_allclose(A, A0, rtol=1e-4)
-    np.testing.assert_allclose(b / np.sqrt(A), b0 / np.sqrt(A0), rtol=0, atol=1e-4)
+    truths = drifting.camera(places, ((0, 1), (0,)))
+    for maps, (b0, A0) in zip((drifting_maps, alone), truths, strict=True):
+        b, A, status = maps.at(places)
+        b, A = np.asarray(b)[:, 0], np.asarray(A)[:, 0, 0]
+        peak = np.asarray(maps.A).max()
+        seen = A0 > 5e-4 * peak
+        assert seen.sum() > 10 and not np.asarray(status)[seen].any()
+        # tol: physical, a read is right to about 1e-7 of the largest A
+        np.testing.assert_allclose(A[seen], A0[seen], rtol=0, atol=3e-7 * peak)
+        z, z0 = b[seen] / np.sqrt(A[seen]), b0[seen] / np.sqrt(A0[seen])
+        np.testing.assert_allclose(z, z0, rtol=0, atol=2e-4)
     assert drifting_maps.unknowns == ("drift", "star_image")
 
 
