@@ -136,9 +136,8 @@ Posterior
 
 MAP
    $z_\star = \arg\max_z \ell(z)$. The maximum a posteriori point, the location of highest
-   posterior density. The `MAP` backend climbs to it in stages and returns it as a single
-   draw with no evidence, and the {term}`Laplace approximation` climbs to it before
-   measuring the curvature around it.
+   posterior density. The {term}`Laplace approximation` climbs to it before measuring the
+   curvature around it.
 
 Laplace approximation
    $\mathcal{N}(z_\star, \Sigma)$ with $\Sigma = H^{-1}$. A Gaussian fit to a {term}`mode`,

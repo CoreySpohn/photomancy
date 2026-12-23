@@ -7,8 +7,8 @@ from hwoutils.precision import float_dtype, precision_of
 
 from photomancy.infer.backends.base import BackendDraws
 from photomancy.infer.backends.grid import Grid
+from photomancy.infer.backends.laplace import Laplace
 from photomancy.infer.backends.nuts import NUTSInfo
-from photomancy.infer.backends.staged import MAP, StageTrace
 from photomancy.infer.fit import LeafProposal
 from photomancy.infer.likelihoods import gaussian_loglike, low_rank_gaussian_loglike
 
@@ -36,32 +36,9 @@ def test_leaf_proposal_bounds_are_strong_working_precision_leaves():
         _strong(leaf, _working())
 
 
-def test_map_init_and_traces_are_strong_leaves():
-    """A MAP start given as Python numbers and a stage trace hold strong leaves."""
-    start = MAP(init={"x": 1.0}).init
-    _strong(start["x"], _working())
-    trace = StageTrace(
-        "s",
-        0,
-        1,
-        1,
-        "step_cap",
-        np.zeros(1),
-        {"m": np.zeros(1)},
-        final_loss=0.5,
-        grad_norm=2.0,
-        step_norm=0.25,
-        objective_change=0.0,
-    )
-    for leaf in (
-        trace.loss,
-        trace.final_loss,
-        trace.grad_norm,
-        trace.step_norm,
-        trace.objective_change,
-    ):
-        _strong(leaf, _working())
-    _strong(trace.metrics["m"], _working())
+def test_laplace_init_is_a_strong_leaf():
+    """A start given as Python numbers holds strong leaves."""
+    _strong(Laplace(init={"x": 1.0}).init["x"], _working())
 
 
 def test_backend_draws_and_nuts_info_are_strong_leaves():

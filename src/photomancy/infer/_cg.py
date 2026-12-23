@@ -1,4 +1,4 @@
-"""Matrix-free conjugate gradients for Newton steps and covariance solves."""
+"""Matrix-free conjugate gradients for the damped steps of ``visit_fit``."""
 
 import jax
 import jax.numpy as jnp

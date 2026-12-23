@@ -73,31 +73,6 @@ def test_infer_imports_no_astronomy_and_no_other_photomancy_module():
     assert not violations, violations
 
 
-def test_widths_does_not_import_the_staged_backend():
-    """Fails if ``infer.widths`` reaches ``infer.backends``, directly or transitively.
-
-    The staged fit imports the stationarity threshold from ``widths``, so an edge the
-    other way would be a cycle.
-    """
-    seen, pending = set(), ["photomancy.infer.widths"]
-    while pending:
-        name = pending.pop()
-        if name in seen:
-            continue
-        seen.add(name)
-        path = ROOT.parent.parent.joinpath(*name.split("."))
-        path = path / "__init__.py" if path.is_dir() else path.with_suffix(".py")
-        if not path.is_file():
-            continue
-        pending += [
-            module
-            for module in _imported_modules(path)
-            if module.startswith("photomancy.infer.")
-        ]
-    assert not [name for name in seen if name.startswith("photomancy.infer.backends")]
-    assert "photomancy.infer.fit" in seen
-
-
 def test_scan_catches_function_level_and_relative_imports(tmp_path, monkeypatch):
     """The scan sees a deferred import, a relative import and a bare package."""
     package = tmp_path / "src" / "photomancy" / "infer"
@@ -390,7 +365,6 @@ PUBLIC_NAMES = (
     "block_order",
     "check_ties",
     "check_writers",
-    "MAP",
     "MCLMC",
     "NUTS",
     "AbstractBackend",
@@ -402,7 +376,6 @@ PUBLIC_NAMES = (
     "AdaptiveImportance",
     "DefensiveProposal",
     "EIGEstimate",
-    "EarlyStopping",
     "Fit",
     "Forecast",
     "ForwardTerm",
@@ -414,48 +387,36 @@ PUBLIC_NAMES = (
     "LeafProposal",
     "LinearGaussian",
     "LinearizedEIG",
-    "MAPInfo",
-    "MAPStage",
     "MCLMCInfo",
     "MixtureProposal",
     "NUTSInfo",
     "NestedInfo",
     "NestedSampling",
-    "NotStationaryError",
     "Pathfinder",
     "PathfinderInfo",
     "Posterior",
     "PriorProposal",
     "ReweightInfo",
-    "SolverCapability",
-    "UnconvergedSolveError",
-    "UnconvergedStageError",
     "UpdateInfo",
-    "Widths",
     "cluster_to_mixture",
     "eig_contrastive",
     "eig_linearized",
     "eig_nested",
     "gauss_legendre_rule",
-    "group_labels",
     "importance_evidence",
     "khat_threshold",
     "kish_ess",
     "kish_temperature",
     "mc_se",
     "midpoint_rule",
-    "newton_cg",
     "pareto_khat",
     "ravel_samples",
-    "rescaled_transform",
     "run",
     "sigma_from_log_bayes_factor",
-    "stationary_point",
     "update",
     "weighted_cov",
     "weighted_mean",
     "weighted_quantile",
-    "widths",
 )
 
 
@@ -463,15 +424,11 @@ def test_infer_all_is_the_pinned_public_surface():
     """Fails if a name enters or leaves ``photomancy.infer.__all__`` unannounced.
 
     ``infer.__all__`` holds every name needed to state a fit, run it and read the
-    result; each name resolves, and ``backends`` does not export the staged engine.
+    result, and each name resolves.
     """
     assert sorted(photomancy.infer.__all__) == sorted(PUBLIC_NAMES)
     for name in PUBLIC_NAMES:
         assert hasattr(photomancy.infer, name), name
-    from photomancy.infer import backends
-
-    assert "map_fit" not in backends.__all__
-    assert "MAPResult" not in backends.__all__
 
 
 def test_the_two_public_submodules_declare_an_all():
