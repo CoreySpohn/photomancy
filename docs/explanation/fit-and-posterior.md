@@ -91,9 +91,9 @@ the prior and each term are normalized, it is a normalized joint density of the 
 values and the data. Its integral over `mu` is the evidence of the data.
 
 A free entry takes one of two forms. A `priorities` distribution, as above, is a law over
-one whole array leaf. A block (`hwoutils.blocks.AbstractBlock`) owns a larger node and
+one whole array leaf. A block (`photomancy.infer.AbstractBlock`) owns a larger node and
 writes it from its own coordinates with its own normalized density. The orbit blocks of
-orbix are the main example: a `ThieleInnesBlock` frees one planet's orbit and also writes
+`photomancy.orbit` are the main example: a `ThieleInnesBlock` frees one planet's orbit and also writes
 the star mass that the orbit implies.
 
 ## A backend turns the fit into a posterior

@@ -13,11 +13,8 @@ false. The likelihood of the star is then::
     (4) B    = density of the false reports, and F their expected number
     (5) E(c) = sum over draws of w * f(u) / r(u) * exp(factor(c)), w = L * r / (N * q),
                for N draws from q and a reference density r
-    (6) A visit that reports nothing, with chance p: L becomes L * (1 - p), 1 - s
-        becomes (1 - s) * (1 - p), and F grows by that visit's false reports
-    (7) A measurement of an object known to exist: its L gets the new density
-    (8) A survey is the integral over c of p(c) * L_cal(c) * product over stars of Z(c)
-    (9) The visits that took place count, each with its outcome. One that was scheduled
+    (6) A survey is the integral over c of p(c) * L_cal(c) * product over stars of Z(c)
+    (7) The visits that took place count, each with its outcome. One that was scheduled
         because of recorded data needs nothing more
 
 A result uses the parts that it needs. A sample of an orbit fit has ``rows``. A
@@ -30,7 +27,6 @@ the shared quantities do not have this form.
 
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from functools import reduce
 
 import equinox as eqx
 import jax
@@ -38,26 +34,20 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import as_array_leaf, as_float_leaf, is_concrete
 from hwoutils.precision import float_dtype, require_float64
-from hwoutils.status import NONFINITE, is_unknown
+from hwoutils.status import (
+    INVALID_INPUT,
+    MISFIT_LEFT_OUT,
+    NONFINITE,
+    OBJECT_UNRESOLVED,
+    OUTSIDE_RANGE,
+    REACH_UNRESOLVED,
+    is_unknown,
+)
 from jax import Array
 from jax.lax import stop_gradient
 from priorities import Factor
 
 from photomancy.infer.diagnostics import kish_ess, pareto_khat
-
-OBJECT_UNRESOLVED = 1 << 12
-"""The draws of an object do not resolve its integral. A kind of unknown."""
-REACH_UNRESOLVED = 1 << 13
-"""The draws of the reach do not cover the population, or do not resolve the part of it
-that could be seen. A kind of unknown."""
-OUTSIDE_RANGE = 1 << 14
-"""A shared quantity is outside the range that the result is valid for. A kind of
-unknown."""
-INVALID_INPUT = 1 << 15
-"""A rate, chance, weight or index that cannot be one. A kind of unknown."""
-MISFIT_LEFT_OUT = 1 << 18
-"""The factor does not include how badly its data fitted, so errors are too small. A
-kind of left out."""
 
 FALSE_REPORT = -1
 """The entry of ``groupings`` for a report that no object made."""
@@ -148,7 +138,7 @@ def _widen(factor, names, n_rows):
     )
 
 
-def widen_factors(
+def _widen_factors(
     factor: Factor | None, shape: tuple[int, int], names: tuple[str, ...], n_rows: int
 ) -> Factor:
     """Write the factors of all draws over more names and rows.
@@ -657,119 +647,3 @@ class Posterior(eqx.Module):
         )
         error = stop_gradient(expected) * error
         return expected, seen_draws, mass, error, uncovered | poor
-
-    def given_measurement(
-        self,
-        target: int,
-        likelihood: Callable,
-        parents: Sequence[str],
-        *,
-        validity: Validity | None = None,
-    ) -> "Posterior":
-        """Add independent data about one object known to exist, equation (7).
-
-        Args:
-            target: The object that was measured, a row of ``rows``. The others keep
-                what they had.
-            likelihood: Log density of the new data, as a function of one draw: a
-                number, or a ``Factor`` when it depends on shared quantities. The
-                rows of a factor are added, and not compressed.
-            parents: Names of the new data. A name already used is refused.
-            validity: What the producer of a factor states about it.
-
-        Returns:
-            The result of all the data.
-        """
-        self._require_one_star()
-        if self.reach is not None:
-            raise ValueError(
-                "a report changes which assignments are possible; rebuild from both "
-                "visits"
-            )
-        if self.rows is None:
-            raise ValueError("a calibration has no object that could be measured")
-        n_objects = self.rows.log_weight.shape[0]
-        if not 0 <= target < n_objects:
-            raise IndexError(f"object {target} of {n_objects}")
-        value = {name: x[target] for name, x in self.rows.value.items()}
-        new = _map_draws(likelihood, 1, value)
-        if not isinstance(new, Factor):
-            log_weight = self.rows.log_weight.at[target].add(new)
-            return self._updated(parents, None, log_weight=log_weight)
-        _check_statement(validity, chances=False, factor=new)
-
-        old, both = self.factor, new
-        if old is not None:
-            both = _map_draws(
-                Factor.add, 1, jax.tree.map(lambda x: x[target], old), new
-            )
-        names, n_rows = tuple(sorted(both.names)), both.rhs.shape[-1]
-        both = _map_draws(lambda one: _widen(one, names, n_rows), 1, both)
-        factor = widen_factors(old, self.rows.log_weight.shape, names, n_rows)
-        factor = jax.tree.map(lambda x, one: x.at[target].set(one), factor, both)
-        return self._updated(parents, validity, factor=factor)
-
-    def given_blank(
-        self,
-        chance: Callable,
-        expected_false: Array,
-        parents: Sequence[str],
-        *,
-        validity: Validity,
-    ) -> "Posterior":
-        """Add an independent visit that reported nothing, equation (6).
-
-        Args:
-            chance: The chance that the visit shows an object, as a function of one
-                draw.
-            expected_false: Expected number of false reports of the visit.
-            parents: Names of the new data. A name already used is refused.
-            validity: The producer's statement that the chance is fixed over the
-                range of the shared quantities.
-
-        Returns:
-            The result of all the visits.
-        """
-        self._require_one_star()
-        if self.rows is None and self.reach is None:
-            raise ValueError("a calibration has no object that could be missed")
-        _check_statement(validity, chances=True, factor=None)
-        expected_false = jnp.asarray(expected_false)
-        wrong = ~(expected_false >= 0)
-        _raise_if(wrong, "expected_false must not be negative")
-        expected_false = jnp.where(wrong, jnp.nan, expected_false)
-        parts = {"log_grouping": self.log_grouping - expected_false}
-        if self.rows is not None:
-            missed = jnp.log1p(-_chance(_map_draws(chance, 2, self.rows.value)))
-            parts["log_weight"] = self.rows.log_weight + missed
-        if self.reach is not None:
-            missed = 1 - _chance(_map_draws(chance, 1, self.reach.draws.value))
-            seen = 1 - (1 - self.reach.seen) * missed
-            parts["reach"] = Reach(self.reach.draws, seen)
-        return self._updated(parents, validity, **parts)
-
-    def _require_one_star(self):
-        if isinstance(self.parents[0], tuple):
-            raise ValueError(
-                "add data to each star before stacking; multiply what the stars share "
-                "once, outside the map over stars"
-            )
-
-    def _updated(self, parents, validity, *, log_weight=None, **parts):
-        """Rebuild with new parts, and join the parents and the statements."""
-        stated = [one for one in (self.validity, validity) if one is not None]
-        rows = self.rows
-        if log_weight is not None:
-            rows = Draws(rows.value, log_weight, rows.log_reference)
-        old = {
-            "factor": self.factor,
-            "reach": self.reach,
-            "groupings": None if self.reach is None else self.groupings,
-            "log_grouping": self.log_grouping,
-        }
-        return Posterior(
-            rows,
-            parents=combined_parents(self.parents, parents),
-            validity=reduce(Validity.join, stated) if stated else None,
-            **(old | parts),
-        )

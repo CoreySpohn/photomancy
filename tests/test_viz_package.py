@@ -81,7 +81,7 @@ def test_dir_lists_lazy_exports():
     import photomancy.viz
 
     listed = dir(photomancy.viz)
-    for name in ("plot_corner", "plot_eig", "plot_rv", "PARAM_LABELS"):
+    for name in ("plot_corner", "plot_eig", "PARAM_LABELS"):
         assert name in listed
 
 

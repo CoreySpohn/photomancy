@@ -39,9 +39,9 @@ turns it into a posterior. For one planet's orbit from relative astrometry, with
 This sketch requires a user-supplied orbix `System` and `AstrometryData`.
 
 ```python notest
-from orbix.system import OrbitLaw, ThieleInnesBlock
+from photomancy.orbit import ThieleInnesBlock
 from priorities import LogUniform, Uniform
-from skyscapes.population import kipping_eccentricity
+from skyscapes.population import OrbitLaw, kipping_eccentricity
 
 from photomancy.infer import Fit, run
 from photomancy.measurements import RelativeAstrometryTerm
@@ -110,6 +110,7 @@ the [architecture overview](explanation/architecture) for the design and the roa
 :hidden:
 
 explanation/fit-and-posterior
+explanation/blocks
 explanation/orbital-parameterizations
 explanation/architecture
 explanation/mathematical-foundations
@@ -123,10 +124,10 @@ explanation/glossary
 :hidden:
 
 how-to/fit-a-scene
+how-to/fit_ready_orbits
 how-to/staged-map-fit
 how-to/likelihood-ratio-map
 how-to/calibrate-detection
-how-to/detect-with-an-arm
 ```
 
 ```{toctree}

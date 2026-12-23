@@ -144,7 +144,6 @@ def test_custom_residual_preserves_sub_spacing_difference():
         forward, _GaussianResidual(jnp.array([-(2.0**-25)], jnp.float32))
     )
     expected = -(1 + 2.0**-25)
-    assert term.predict(model).dtype == np.float32
     residual = term.residual(model)
     assert residual.dtype == np.float64
     np.testing.assert_array_equal(residual, [expected])

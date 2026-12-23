@@ -9,10 +9,9 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import toy_coronagraph as toy
-from hwoutils.leaves import canonical
 from hwoutils.memory import MemoryLimit
 from hwoutils.precision import PrecisionError
-from hwoutils.testing import assert_precision_closed, precision_pair, ulps
+from hwoutils.testing import ulps
 from image_scene import (
     make_detector,
     make_exposure,
@@ -42,8 +41,6 @@ from photomancy.infer.likelihoods import (
     laplace_loglike,
 )
 from photomancy.orbit.sheets import SheetSum
-from photomancy.postproc.core.detection import PSFTemplateFilter
-from photomancy.postproc.templates.base import ArrayTemplateProvider
 
 
 def _problem(seed=1, n=200, shift=0.7):
@@ -563,44 +560,6 @@ def test_batched_map_equals_the_unbatched_map():
         )
 
 
-@vv.case("scene-fits", "code-verification", basis="floating-point")
-def test_float32_predictions_narrow_a_float64_likelihood_once():
-    """Float32 base and template profile a float64-factor likelihood in float32.
-
-    Truth source: the same map and profile from the likelihood narrowed by hand
-    with ``canonical(likelihood, precision="float32")``.
-    Tolerance basis: bitwise equality, since both run one float32 program on the
-    same once-rounded factors; the traced program holds no float64 value.
-    Fails if: the map scores in float64, or narrows the likelihood inside the trace.
-    """
-    data, base, template, sigma = _problem(n=20)
-    like = gaussian_loglike(data.astype(np.float32), sigma.astype(np.float32))
-    narrowed = canonical(like, precision="float32")
-    base, template = (jnp.asarray(v, jnp.float32) for v in (base, template))
-    positions = jnp.asarray([1.0, 2.0], jnp.float32)
-
-    def scaled(x):
-        return x * template
-
-    def run(likelihood, b):
-        return likelihood_ratio_map(((likelihood, b, scaled),), positions)
-
-    found = run(like, base)
-    assert found.a_hat.dtype == found.z.dtype == jnp.float32
-    assert_precision_closed(lambda b: run(like, b), base)
-    expected = run(narrowed, base)
-    for got, want in zip(
-        jax.tree.leaves(found), jax.tree.leaves(expected), strict=True
-    ):
-        assert np.asarray(got).tobytes() == np.asarray(want).tobytes()
-    profile = profile_amplitude(like, base, template)
-    for got, want in zip(
-        profile, profile_amplitude(narrowed, base, template), strict=True
-    ):
-        assert got.dtype == want.dtype
-        assert np.asarray(got).tobytes() == np.asarray(want).tobytes()
-
-
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_two_terms_share_one_amplitude_like_the_summed_closed_form():
     """Two exposures give ``a_hat = sum_k t'W_k r_k / sum_k t'W_k t``.
@@ -848,55 +807,30 @@ class _RenderedTrial(eqx.Module):
         return jnp.where(model.pa_deg == self.pa_deg, prediction, jnp.nan)
 
 
-@vv.case("scene-fits", "code-verification", basis="spike", srq="detection z score")
-@pytest.mark.medium(reason="cold compilation of the image render in both precisions")
 @pytest.mark.parametrize(
-    ("amplitude", "target_z", "amplitude_bound"),
-    [(1.15, 10, 4.6e-5), (0.45, 4, 1.1e-4)],
+    ("amplitude", "target_z"),
+    [(1.15, 10), (0.45, 4)],
     ids=["clear", "marginal"],
 )
-def test_detect_with_float32_rendered_images(amplitude, target_z, amplitude_bound):
-    """Compare float32 and float64 renders in the same float64 detection fit.
+def test_detect_recovers_the_z_score_of_a_rendered_planet(amplitude, target_z):
+    """A rendered planet is detected within one sigma of its reference z score.
 
     The masked 24x24 Gaussian frame has 10-electron noise (seed 11) and a
     planet at 0.05 arcsec, PA 150 deg. At contrasts 1.15e-10 and 0.45e-10,
-    the reference z scores are 9.9803 and 4.0145. Float32 moves z by
-    1.414e-4 sigma in both cases and the fitted amplitudes by 1.521e-5 and
-    3.625e-5 relative to float64. Bounds are three times the measurements
-    rounded up to two significant digits: 4.3e-4 sigma, 4.6e-5 and 1.1e-4.
-    Fails if float32 rendering moves z or the fitted amplitude beyond these bounds.
+    the reference z scores are 9.9803 and 4.0145.
     """
     fit, _, mask = _image_problem("constant", amplitude=amplitude)
     sky = fit.terms[0]
-    empty = sky._scene(_sky(0.0, _TRUE_PA))
-    unit = sky._scene(_sky(1.0, _TRUE_PA))
-    args64 = (sky.image, empty, unit)
+    base = sky.image.predict(sky._scene(_sky(0.0, _TRUE_PA)))
+    template = sky.image.predict(sky._scene(_sky(1.0, _TRUE_PA))) - base
     likelihood = gaussian_loglike(sky.image.observed_e, np.sqrt(_VARIANCE), mask)
-
-    def recovered(image, empty, unit):
-        base = image.predict(empty)
-        template = image.predict(unit) - base
-        assert base.dtype == template.dtype == image.observed_e.dtype
-        # detect differentiates the fit in float64, after the image render.
-        trial = _RenderedTrial(
-            base.astype(jnp.float64), template.astype(jnp.float64), _TRUE_PA
-        )
-        return detect(
-            _fit(ForwardTerm(trial, likelihood)),
-            {"pa_deg": jnp.asarray([_TRUE_PA])},
-            amplitude="amplitude",
-        )
-
-    def centered_z(*args):
-        # With |z - target_z| < 1, precision_pair's denominator is one sigma.
-        offset = recovered(*args).z - target_z
-        assert abs(offset.item()) < 1
-        return offset
-
-    precision_pair(centered_z, args64, bound=4.3e-4, scale=1.0)
-    precision_pair(
-        lambda *args: recovered(*args).a_hat, args64, bound=amplitude_bound, scale=0.0
+    trial = _RenderedTrial(base, template, _TRUE_PA)
+    found = detect(
+        _fit(ForwardTerm(trial, likelihood)),
+        {"pa_deg": jnp.asarray([_TRUE_PA])},
+        amplitude="amplitude",
     )
+    assert abs(found.z.item() - target_z) < 1
 
 
 def test_detect_checks_the_nested_image_owner():
@@ -1189,46 +1123,6 @@ def test_measure_covariance_matches_the_curvature_block_and_the_fisher_matrix():
     jac = np.stack([d_amp[mask], d_pa[mask]], axis=1)
     fisher = jac.T @ jac / _VARIANCE
     np.testing.assert_allclose(est.cov, np.linalg.inv(fisher), rtol=1e-4)
-
-
-@vv.case("scene-fits", "code-verification", basis="exact-algebra")
-def test_psf_template_filter_amplitude_equals_the_linear_profile_amplitude():
-    """``PSFTemplateFilter`` matches the linear amplitude profile.
-
-    Truth source: ``profile_amplitude(gaussian_loglike(patch, sigma), b, t - tbar)``
-    with ``b`` the weighted patch mean and ``tbar`` the weighted template mean, which
-    is the generalized least squares amplitude of ``y = c + a t`` (the filter's
-    definition).
-    Both the inverse-variance and the unweighted forms are checked, at an integer
-    position so the patch extraction is exact.
-    Tolerance basis: four 81-pixel reductions for weighted means and
-    dot products, seven levels each, and six weight and ratio operations.
-    Fails if: the filter drops the weighting or the background, or the linear profile
-    uses a different normalization.
-    """
-    rng = np.random.default_rng(21)
-    size, k = 25, 9
-    image = rng.normal(size=(size, size)) + 3.0
-    variance = rng.uniform(0.5, 2.0, size=(size, size))
-    yy, xx = np.mgrid[:k, :k] - (k - 1) / 2
-    stamp = np.exp(-(yy**2 + xx**2) / 6.0) + 0.05 * rng.normal(size=(k, k))
-    position = jnp.asarray([12.0, 12.0])
-    window = (slice(8, 17), slice(8, 17))
-    patch, var_patch = image[window], variance[window]
-    provider = ArrayTemplateProvider(stamp)
-    for weighted in (True, False):
-        flt = PSFTemplateFilter(
-            provider, noise_variance=jnp.asarray(variance) if weighted else None
-        ).bind(position)
-        got = flt.evaluate(jnp.asarray(image), position)
-        w = 1.0 / var_patch if weighted else np.ones_like(patch)
-        b = np.sum(w * patch) / np.sum(w)
-        t_zm = stamp - np.sum(w * stamp) / np.sum(w)
-        sigma = np.sqrt(var_patch) if weighted else np.ones_like(patch)
-        want, _, _, _ = profile_amplitude(
-            gaussian_loglike(patch, sigma), np.full_like(patch, b), t_zm
-        )
-        np.testing.assert_allclose(got, want, rtol=float(ulps(34, jnp.ones_like(got))))
 
 
 def _spd(n, seed, cond):

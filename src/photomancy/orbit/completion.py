@@ -39,7 +39,7 @@ from hwoutils.constants import two_pi
 from hwoutils.model_paths import resolve
 from jax.scipy.linalg import solve_triangular
 from jax.scipy.special import logsumexp
-from orbix.system import System, ThieleInnesBlock, linear_gaussian_conditional
+from orbix.system import System, linear_gaussian_conditional
 from priorities import from_real, to_real
 
 from photomancy.infer import (
@@ -51,6 +51,7 @@ from photomancy.infer import (
     LinearGaussian,
 )
 from photomancy.infer.particles import systematic_indices
+from photomancy.orbit.blocks import ThieleInnesBlock
 
 __all__ = ["CompletedProposal", "Completion"]
 

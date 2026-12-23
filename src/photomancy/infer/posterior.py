@@ -32,13 +32,13 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.blocks import AbstractBlock
 from hwoutils.leaves import as_float_leaf, is_traced
 from hwoutils.precision import PrecisionError
 from jax.flatten_util import ravel_pytree
 from priorities import AbstractDistribution, Mixture, MultivariateNormal
 
 from photomancy.infer._precision import _as_wide
+from photomancy.infer.blocks import AbstractBlock
 from photomancy.infer.diagnostics import kish_ess, mc_se, pareto_khat, weighted_mean
 from photomancy.infer.evidence import importance_evidence
 from photomancy.infer.fit import Fit, _check_draws, _wide_coordinates, _write_block
@@ -650,7 +650,7 @@ class Posterior(eqx.Module):
         parameterization. A block that can decide containment itself may define
         ``support_contains(self, new)``, returning a boolean or a boolean array (true
         where the support of ``new`` lies inside its own); it replaces the field
-        comparison (the orbix blocks define none). A refused slice is refused
+        comparison (the orbit blocks define none). A refused slice is refused
         like a gate failure (NaN weights, evidence and standard error;
         ``info.refused`` true, ``info.support_covered`` false), also for a
         ``quadrature`` posterior, and a widening needs a refit.

@@ -36,7 +36,6 @@ from image_scene import (
     make_observatory,
     make_sampling,
 )
-from orbix.system.orbit_blocks import SkyPositionBlock
 from priorities import LogNormal, Normal
 from scipy import stats
 from test_disk_fitting import (
@@ -61,6 +60,7 @@ from photomancy.detection import (
 from photomancy.disk import radiance_forward
 from photomancy.image import ImageTerm
 from photomancy.infer import MAP, NUTS, Fit, ForwardTerm, Laplace, run
+from photomancy.orbit.blocks import SkyPositionBlock
 
 # The admission threshold: the 99th percentile of the per-map maximum of z over an
 # 81-trial grid and two rolls, for white Poisson noise and a model equal to the truth.

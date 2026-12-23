@@ -13,8 +13,8 @@ from photomancy.posterior import (
     Posterior,
     Reach,
     Validity,
+    _widen_factors,
     combined_parents,
-    widen_factors,
 )
 
 
@@ -107,7 +107,7 @@ def stack(stars: Sequence[Posterior]) -> Posterior:
             own = _no_object(star) if star.rows is None else star.rows
             filled = _fill(own, rows)
         if factors:
-            factor = widen_factors(
+            factor = _widen_factors(
                 star.factor, own.log_weight.shape, factor_names, n_rows
             )
             factor = jax.tree.map(lambda x: _pad(x, rows), factor)

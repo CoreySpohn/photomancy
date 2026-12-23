@@ -52,8 +52,7 @@ Use it when you need to publish a detection significance or compare with communi
 
 ```
 photomancy/postproc/
-├── contracts.py   # FrameSet, DetectionStats
-├── arms.py        # AbstractDetectionArm and the Mawet and matched-filter arms
+├── contracts.py   # DetectionStats
 ├── core/          # Low-level JAX primitives
 │   ├── geometry.py      # Radial distances, aperture coordinates
 │   ├── photometry.py    # Convolution kernels, flux maps
@@ -61,9 +60,6 @@ photomancy/postproc/
 │   ├── pca.py           # Snapshot KLIP
 │   └── statistics.py    # Masked mean, std, small-sample correction
 ├── calibration/   # Candidate finding, null counting, injection throughput
-├── templates/     # PSF-template providers
-├── pipelines/     # High-level workflows
-│   └── yield_pipeline.py  # klip_subtract, calculate_yield_snr
 └── interfaces/    # Adapters for other packages
     └── coronagraphoto.py
 ```
@@ -106,7 +102,8 @@ counterclockwise on this image. For example, PA 30 degrees points along
 
 ### Basic SNR Calculation
 
-Requires a residual image from your observation.
+Requires a residual image from your observation: for example the science image less a
+model of the star, or the output of `pca_subtract`.
 
 ```python notest
 from photomancy.postproc import DetectionEstimator
@@ -123,32 +120,6 @@ fwhm = 3.5
 
 stats = DetectionEstimator.mawet(fwhm)(residual, positions)
 snr_values = stats.statistic
-```
-
-### Yield Pipelines
-
-For mission simulations, use the subtraction primitives:
-
-Requires science, star, and disk images from your simulation.
-
-```python notest
-from photomancy.postproc import DetectionEstimator, subtract_disk, subtract_star
-import jax.numpy as jnp
-
-# From coronagraphoto
-science = noisy_observation  # counts
-star_model = noiseless_star  # counts (expected)
-disk_model = noiseless_disk  # counts (expected, or zeros)
-
-# Subtract stellar PSF
-residual = subtract_star(science, star_model)
-
-# Optionally subtract disk model
-residual = subtract_disk(residual, disk_model)
-
-# Batch SNR for multiple candidates
-positions = jnp.array([[100.5, 120.3], [100.5, 80.0]])
-snr_values = DetectionEstimator.mawet(fwhm=3.5)(residual, positions).statistic
 ```
 
 ### High-Performance Pipelines
@@ -175,81 +146,23 @@ annular noise estimation with the same call signature.
 
 ### Integration with coronagraphoto
 
-The interface accepts the `ExposureData` returned by `coronagraphoto.observe`, or the `Image`
-it holds. The image grid carries the sampling; for `ExposureData`, the event's roll and pointing
-offset place a sky position on the detector, and the caller supplies a `Frame` from the
-telescope's pupil to define lambda/D. Core routines continue to take arrays.
+`sky_offset_to_position` accepts the `ExposureData` returned by `coronagraphoto.observe`,
+or the `Image` it holds. For `ExposureData`, the event's roll and pointing offset place a
+sky position on the detector, and the caller supplies the instrument's parity. The
+detection routines take arrays.
 
 ```python notest
-from photomancy.postproc.interfaces import (
-    analyze_observation,
-    get_fwhm,
-    sky_offset_to_position,
-)
+from photomancy.postproc import DetectionEstimator
+from photomancy.postproc.interfaces import sky_offset_to_position
 
-frame = observatory.telescope.pupil.frame(wavelength_nm, convention="circumscribed")
-position_yx = sky_offset_to_position(observed, east_arcsec=0.2, north_arcsec=0.1)
-fwhm_px = get_fwhm(observed.grid, frame, wavelength_nm)
-snr_value = analyze_observation(observed, position_yx, wavelength_nm, frame)
+position_yx = sky_offset_to_position(
+    observed, east_arcsec=0.2, north_arcsec=0.1, parity=parity
+)
+image = observed.image.data[0]  # the first band plane, in electrons
+stats = DetectionEstimator.mawet(fwhm_px)(image, position_yx[None])
 ```
 
-`get_fwhm` returns one lambda/D in pixels on an axis-aligned isotropic grid.
-`extract_image(observed)` returns the first band plane as a 2D electron array.
 All pixel coordinates use row j, column i centered at (x, y) = (i, j).
-
-For PSF-template filtering, provide the science grid directly:
-
-```python notest
-from yippy import open_yip
-from photomancy.postproc.templates.yippy import YippyTemplateProvider
-
-coronagraph = open_yip("path/to/yip").prepare()
-
-provider = YippyTemplateProvider(
-    coronagraph,
-    observed.grid,
-    stamp_size=21,
-    wavelength_nm=wavelength_nm,
-)
-stamp = provider(position_yx)
-```
-
-The provider takes the source grid from the selected imaging band's
-`at_wavelength(wavelength_nm)` response, including its frame, center and full
-basis. It accepts science grids in arcsec or lambda/D and
-resamples through `source_psfs(..., grid=...)` using the source Image's
-declared reconstruction. `order` selects interpolation for stamp extraction.
-An unoriented coronagraph grid shares the science detector axes at the given
-pointing. If both grids declare orientations, sampling passes through the sky
-plane. An oriented native grid requires an oriented science grid.
-
-`FrameSet(..., grid=observed.grid)` carries the star center and sampling;
-its `noise_variance` remains per-pixel variance in electrons squared.
-
-`PPConfig`, `ppfact`, `ez_ppf`, and `n_rolls` configuration fields are removed.
-Analytic post-processing uses explicit residual fractions in
-`optixstuff.PostProcessing`; photomancy does not call the calculator.
-
-### From a stack of exposures
-
-A stack of single-frame exposures, made with `optixstuff.stack_exposure_data` from several
-`observe` results, becomes a `FrameSet` in one call. Each event is one frame, in the order of
-the stack. The frame times and rolls are the exposures', the variance passes through, and a pixel
-that is unusable in any frame is excluded from all of them. This block is not run with the
-documentation, which holds no stacked data.
-
-```python notest
-frames = FrameSet.from_exposure_data(stacked, fwhm_px=fwhm_px, rolls="per_frame")
-```
-
-The resolution element is an argument because an exposure does not hold it. The epoch defaults
-to the events' own, and an `epoch` that conflicts with it is refused. By default the events must
-share one roll (equal modulo 360 degrees to a millionth of a degree), which suits
-frames to be coadded; an angular-differential series passes `rolls="per_frame"`. An exposure that
-accumulates several frames into one measurement is not split or repeated: the default refuses it,
-and `accumulated="coadd"` makes it one frame. For a ramp recorded by `observe`, the duration
-used for rate conversion is the span between the first and last group centres summed over
-integrations. Ordinary coadds use the whole live time.
 
 ---
 
@@ -285,8 +198,3 @@ mean, variance = detector.mean_and_variance(electrons, plan)
 image_electrons = detector.electrons(image_rates)
 counts = detector.draw(key, image_electrons, plan)
 ```
-
-Construct `FrameSet` with a `Band` interval and an `Epoch` host value. Convert
-absolute dates once on the host with `epoch.days(jd=dates)` and pass those offsets
-as `time_d`; the detector frames remain counts and their variance remains in
-squared electrons.

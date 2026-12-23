@@ -238,14 +238,14 @@ print(stage_fit.canonical_keys)
 
 A leaf law frees one whole array leaf, and a path names one node, so two leaves that must hold
 one value (a detector property common to two configurations, say) cannot both be free: that
-would be one free value per path. An {class}`hwoutils.blocks.Tie` frees one value and writes it
+would be one free value per path. A {class}`photomancy.infer.Tie` frees one value and writes it
 to every path it names. It is keyed by the path it owns and takes the other paths in `also`. A
 second free entry on any tied path is refused as a second writer, and the leaves must have equal
 shapes and equal values when the fit reads the coordinates of the model. The law is any `priorities` distribution with
 scalar events, with scalar parameters or the shape of the leaf.
 
 ```python continuation
-from hwoutils.blocks import Tie
+from photomancy.infer import Tie
 
 pair = Stages((Stage("search", jnp.asarray(0.5)), Stage("follow_up", jnp.asarray(0.5))))
 first, second = "stages[search].amplitude", "stages[follow_up].amplitude"

@@ -183,27 +183,28 @@ def small_or_large(*chances, reports=1, false=0.2, name="star"):
     first visit has one report, or none, and the later ones are blank.
     """
     first = jnp.asarray(chances[0])
+    later = len(chances) - 1
+    missed = jnp.ones(2)
+    for chance in chances[1:]:
+        missed = missed * (1 - jnp.asarray(chance))
     half = jnp.log(jnp.full(2, 0.5))
     kinds = {"large": jnp.array([0.0, 1.0])}
-    reach = Reach(Draws(kinds, half, half), first)
-    rows = Draws(*jax.tree.map(lambda x: x[None], (kinds, half + jnp.log(first), half)))
+    reach = Reach(Draws(kinds, half, half), 1 - (1 - first) * missed)
+    log_weight = half + jnp.log(first) + jnp.log(missed)
+    rows = Draws(*jax.tree.map(lambda x: x[None], (kinds, log_weight, half)))
     parts = {"groupings": [[0], [-1]], "log_grouping": [-false, math.log(0.2) - false]}
     if not reports:
         rows, parts = None, {"log_grouping": [-false]}
-    star = Posterior(rows, reach=reach, validity=STATED, parents=[name], **parts)
-    for i, chance in enumerate(chances[1:]):
-        shown = partial(
-            lambda c, draw: jnp.where(draw["large"] == 1, c[1], c[0]), chance
-        )
-        star = star.given_blank(shown, false, [f"{name}/{i}"], validity=STATED)
-    return star
+    parts["log_grouping"] = [x - later * false for x in parts["log_grouping"]]
+    parents = [name, *(f"{name}/{i}" for i in range(later))]
+    return Posterior(rows, reach=reach, validity=STATED, parents=parents, **parts)
 
 
 def test_one_report_and_one_blank_visit():
     """Compare the worked example with a sum over the number of planets.
 
     The visits show a small planet with chances 0.2 and 0.1 and a large one with 0.8
-    and 0.7. Equations (1) to (4) and (6).
+    and 0.7. Equations (1) to (4).
 
     Fails if the blank visit loses its misses, its reach or its own false reports.
     """
@@ -223,7 +224,7 @@ def test_one_report_and_one_blank_visit():
 
 
 def test_only_visits_that_took_place_count():
-    """Follow a rule that revisits a star only after a report, equation (9).
+    """Follow a rule that revisits a star only after a report, equation (7).
 
     Fails if a visit that was never made is charged to a star, or if a scheduled one
     needs a correction. Both probabilities follow from splitting the Poisson number of
@@ -331,100 +332,36 @@ def offset_reading(datum, slope=1.0):
     return likelihood
 
 
-def test_a_measurement_belongs_to_one_known_object():
-    """Measure one of two planets, and refuse what changes the assignments.
-
-    Equation (7). Each planet is small or large with equal chance.
-
-    Fails if the measurement reaches the other planet, or if a report of a star whose
-    planets are in doubt is accepted.
-    """
-    kinds = jnp.tile(jnp.array([0.0, 1.0]), (2, 1))
-    half = jnp.log(jnp.full((2, 2), 0.5))
-    pair = Posterior(Draws({"large": kinds}, half, half), parents=["pair"])
-
-    def likelihood(draw):
-        return jnp.log(0.2 + 0.6 * draw["large"])
-
-    after = pair.given_measurement(0, likelihood, ["one"])
-    np.testing.assert_allclose(after.evidence(**GRID).log_prob, math.log(0.5))
-    shares = [after.detection_weights(k, **GRID)[k, 1] for k in range(2)]
-    np.testing.assert_allclose(shares, [0.8, 0.5], rtol=1e-14)
-    with pytest.raises(ValueError, match="rebuild from both visits"):
-        small_or_large((0.5, 0.5)).given_measurement(0, likelihood, ["second"])
-
-
-def test_data_are_counted_once_and_in_any_order():
-    """Add two readings that share an offset, in both orders, and one of them twice.
-
-    Equation (7). The reference integrates over the object as one normal law.
-
-    Fails if the order matters, if a curvature is lost where the data agree, or if a
-    repeated visit is accepted, plain, compiled or mapped.
-    """
-
-    def score(result, data, offset):
-        for datum, name, slope in data:
-            reading = offset_reading(datum, slope)
-            result = result.given_measurement(
-                0, reading, [name], validity=OFFSET_STATED
-            )
-        return result.evidence(shared={"offset": offset}, **GRID).log_prob
-
-    known = orbit_sample()
-    data = (0.9, "b", 1.0), (1.4, "c", -2.0)
-    found = [
-        eqx.filter_jit(score)(known, data, 0.1),
-        eqx.filter_jit(score)(known, data[::-1], 0.1),
-        score(known, data, 0.1),
-    ]
-    law = np.diag([0.04, 1.0, 1.0]) + 4.0
-    exact = jax.scipy.stats.multivariate_normal.logpdf(
-        jnp.array([1.2, 0.8, 1.6]), jnp.zeros(3), law
+def measured(one, reading, *names):
+    """Return the sample of a known object with a reading added to it."""
+    return Posterior(
+        one.rows,
+        factor=jax.vmap(jax.vmap(reading))(one.rows.value),
+        validity=OFFSET_STATED,
+        parents=[*one.parents, *names],
     )
-    np.testing.assert_allclose(found, exact, rtol=1e-10)
-
-    # At the best offset the derivative in the data is that of the same normal law.
-    def of_datum(datum):
-        return score(known, ((datum, "b", 1.0), data[1]), 0.1)
-
-    curvature = -jnp.linalg.inv(law)[1, 1]
-    np.testing.assert_allclose(jax.hessian(of_datum)(0.9), curvature, rtol=1e-8)
-
-    for attempt in (score, eqx.filter_jit(score)):
-        with pytest.raises(ValueError, match=r"counted twice: \['b'\]"):
-            attempt(known, (data[0], data[0]), 0.1)
-    with pytest.raises(ValueError, match="rv"):
-        stack([known, orbit_sample(0.4)])
 
 
 def test_a_shared_calibration_enters_once():
-    """Integrate two stars and one lamp over the offset they share, equation (8).
+    """Integrate two stars and one lamp over the offset they share, equation (6).
 
-    Fails if a lamp can be multiplied into every star of a stack, if a star and the
-    lamp may list the same data, or if the survey differs from its joint normal law.
+    Fails if a star and the lamp may list the same data, if two stars with the same
+    data can be stacked, or if the survey differs from its joint normal law.
     """
     stars = []
     for datum, name in ((0.9, "a"), (-0.3, "b")):
         one = orbit_sample(datum, name)
-        reading = offset_reading(datum + 0.5)
-        stars.append(
-            one.given_measurement(0, reading, [f"{name}/2"], validity=OFFSET_STATED)
-        )
+        stars.append(measured(one, offset_reading(datum + 0.5), f"{name}/2"))
     survey = stack(stars)
     lamp = Factor(("offset",), [0.0], [[2.0]], [0.8], 0.0)
     lamp = Posterior(factor=lamp, validity=OFFSET_STATED, parents=["lamp"])
 
-    def add_lamp(one):
-        return one.given_measurement(
-            0, lambda _: lamp.factor, ["lamp"], validity=OFFSET_STATED
-        )
-
-    with pytest.raises(ValueError, match="once, outside the map"):
-        eqx.filter_vmap(add_lamp)(survey)
     assert combined_parents(*survey.parents, lamp.parents)[-1] == "lamp"
+    lit = measured(orbit_sample(0.9, "a"), offset_reading(1.4), "lamp")
     with pytest.raises(ValueError, match=r"counted twice: \['lamp'\]"):
-        combined_parents(*stack([add_lamp(stars[0]), stars[1]]).parents, lamp.parents)
+        combined_parents(*stack([lit, stars[1]]).parents, lamp.parents)
+    with pytest.raises(ValueError, match="rv"):
+        stack([orbit_sample(), orbit_sample(0.4)])
 
     offsets = jnp.linspace(-1.0, 1.0, 201)  # The prior is flat over this range.
 
@@ -450,7 +387,7 @@ def test_a_shared_calibration_enters_once():
 def test_a_calibration_needs_no_object():
     """Read a likelihood of two shared quantities, whose values come in any order.
 
-    It is ``L_cal`` of equation (8).
+    It is ``L_cal`` of equation (6).
 
     Fails if a calibration needs a dummy draw, if names are mixed up, or if a missing
     name, a value outside the range or a misfit left out goes unreported.
@@ -480,7 +417,7 @@ def test_a_calibration_needs_no_object():
 def test_a_chance_that_depends_on_what_is_shared_is_refused():
     """State a reach whose chance of being shown moves with the offset.
 
-    Equations (3) and (6) hold for one chance.
+    Equation (3) holds for one chance.
 
     Fails if a blank star is scored with one chance at every offset, which misstates
     its probability, or if the producer need not say so.
@@ -489,8 +426,6 @@ def test_a_chance_that_depends_on_what_is_shared_is_refused():
     blank = small_or_large((0.5, 0.5), reports=0)
     with pytest.raises(ValueError, match="analyze the star again"):
         Posterior(reach=blank.reach, validity=moving, parents=["a"])
-    with pytest.raises(ValueError, match="analyze the star again"):
-        blank.given_blank(lambda draw: 0.5, 0.0, ["b"], validity=moving)
     with pytest.raises(ValueError, match="statement of its validity"):
         Posterior(reach=blank.reach, parents=["a"])
     with pytest.raises(ValueError, match="shared needs values"):
@@ -734,12 +669,6 @@ def test_invalid_numbers_are_found_in_compiled_code():
         assert jnp.isnan(value) and jnp.isnan(weights)
     assert jnp.isnan(score(**(good | {"report": 5}))[2])
 
-    later = jax.jit(
-        lambda chance: result.given_blank(
-            lambda _: chance, 0.0, ["b"], validity=STATED
-        ).evidence(rate=1.0, **GRID)
-    )
-    assert later(0.3).status == 0 and later(1.2).status & INVALID_INPUT
     broken = result.evidence(lambda draw: jnp.nan * draw["large"], rate=1.0, **GRID)
     assert broken.status & NONFINITE and jnp.isnan(broken.log_prob)
 
@@ -881,7 +810,7 @@ def survey_moments(
 
 
 def test_a_population_is_measured_from_sixty_stars():
-    """Infer a rate, a population's center and a shared offset, equation (8).
+    """Infer a rate, a population's center and a shared offset, equation (6).
 
     A third of the stars are empty. The reference integrates over every object on a
     fine grid. With 2000 draws an object, and evenly spread ones for the reach that all

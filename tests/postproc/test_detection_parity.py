@@ -9,6 +9,7 @@ from golden_reference import (
     golden_matched_filter_snr_batch_core,
     golden_snr_batch_core,
 )
+from hwoutils.transforms import shift_image
 
 from photomancy.postproc.core.detection.estimator import DetectionEstimator
 from photomancy.postproc.core.detection.filters import (
@@ -21,7 +22,6 @@ from photomancy.postproc.core.detection.significance import (
     AnnulusSigmaTest,
     TwoSampleTTest,
 )
-from photomancy.postproc.core.modeling import inject_planet
 from photomancy.postproc.core.photometry import make_aperture_kernel
 
 FWHM = 5.0
@@ -42,12 +42,19 @@ def _gaussian_psf(n: int, fwhm: float = FWHM) -> jnp.ndarray:
     return jnp.exp(-((y - c) ** 2 + (x - c) ** 2) / (2 * sigma**2))
 
 
+def _add_planet(image, psf, flux, position_yx):
+    """Add a source given at the image centre, moved to a position (y, x)."""
+    center = (image.shape[0] - 1) / 2.0
+    dy, dx = position_yx[0] - center, position_yx[1] - center
+    return image + flux * shift_image(psf, dy, dx, order=3)
+
+
 def _scene(seed: int, n: int = 101) -> jnp.ndarray:
     """Speckled scene with two injected planets (the standard fixture)."""
     key = jax.random.PRNGKey(seed)
     image = 10.0 + 3.0 * jax.random.normal(key, (n, n))
-    image = inject_planet(image, _gaussian_psf(n), 80.0, (50.0 + 18.0, 50.0))
-    image = inject_planet(image, _gaussian_psf(n), 50.0, (50.0, 50.0 - 27.0))
+    image = _add_planet(image, _gaussian_psf(n), 80.0, (50.0 + 18.0, 50.0))
+    image = _add_planet(image, _gaussian_psf(n), 50.0, (50.0, 50.0 - 27.0))
     return image
 
 

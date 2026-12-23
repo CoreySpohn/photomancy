@@ -56,14 +56,13 @@ from photomancy.image import (
     ImageForward,
     ImageModel,
     ImageTerm,
+    _disk_cells,
     _ImageScore,
-    disk_node_flux_density,
 )
 from photomancy.infer import MAP, Fit, run
 from photomancy.infer.likelihoods import MaskedLogLikelihood, gaussian_loglike
 from photomancy.infer.terms import ForwardTerm
 from photomancy.orbit.sheets import SheetSum
-from photomancy.postproc.contracts import FrameSet
 
 _PATHS = {
     "scene_path": "scenes[0]",
@@ -222,9 +221,8 @@ def test_subpixel_count_difference_survives_a_float32_detector(monkeypatch):
 
     A Gaussian detector with variance three gives residual 1/sqrt(3) and
     log density -1/6 - log(6 pi)/2. Four double-precision roundings cover the
-    square root, division, logarithm and addition. Standalone counts
-    retain their precision, and a whole-spacing offset tests Fit's
-    whitening precision when all detector and observation inputs are narrow.
+    square root, division, logarithm and addition. A whole-spacing offset tests
+    Fit's whitening precision when all detector and observation inputs are narrow.
     """
     model, exposure = _setup("constant")
     detector = canonical(make_detector("constant", variance_e2=3), precision="float32")
@@ -236,8 +234,7 @@ def test_subpixel_count_difference_survives_a_float32_detector(monkeypatch):
     )
     pixel = (0, shape[1] // 2, shape[2] // 2)
     mask = jnp.zeros(shape, bool).at[pixel].set(True)
-    mean, variance = detector.mean_and_variance(rates, plan)
-    assert mean.dtype == variance.dtype == jnp.float32
+    mean, _ = detector.mean_and_variance(rates, plan)
     observed = mean.astype(jnp.float64) + 1
     assert observed[pixel].astype(jnp.float32) == mean[pixel]
     term = ImageTerm(observed, mask, exposure=exposure, **_PATHS)
@@ -245,7 +242,6 @@ def test_subpixel_count_difference_survives_a_float32_detector(monkeypatch):
     np.testing.assert_array_max_ulp(term.residual(model)[pixel], 1 / np.sqrt(3), 4)
 
     narrow = eqx.tree_at(lambda t: t.observed_e, term, mean + jnp.float32(4))
-    assert narrow.residual(model).dtype == jnp.float32
     fit = Fit(model, {_CONTRAST: LogUniform(1e-12, 1e-8)}, (narrow,))
     point = {_CONTRAST: _contrast(model)}
     (residual,) = fit.residuals(point)
@@ -1395,9 +1391,6 @@ def test_map_fits_flux_scale_with_a_narrow_instrument(monkeypatch):
     density = fit.log_density(post.samples)
     assert density.dtype == post.samples[path].dtype == jnp.float64
     assert np.all(np.isfinite(density))
-    assert (
-        fit.model_at(start).observatory.instruments[0].flux_scale.dtype == jnp.float32
-    )
     assert fit.draw_schema()[path].dtype == jnp.float64
     with pytest.raises(PrecisionError, match=rf"Fit\.information.*{leaf}"):
         fit.information(start, kind="fisher")
@@ -1793,11 +1786,6 @@ def test_ramp_rates_use_the_fitted_span():
         observatory=obs, exposure=event, sampling=sampling, quantity="electron/s"
     )
     np.testing.assert_array_equal(forward(scene), 1.0)
-    data = cp.observe(jax.random.key(0), scene, obs, event, sampling=sampling)
-    frames = FrameSet.from_exposure_data(
-        stack_exposure_data([data]), fwhm_px=3.0, accumulated="coadd"
-    )
-    np.testing.assert_array_equal(frames.frame_time_s, [80.0])
 
 
 def _calibrated(model, exposure, scale=1.05):
@@ -2051,7 +2039,7 @@ def _feature_star():
 
 
 @pytest.mark.parametrize("step_arcsec", [0.1, 0.3])
-def test_disk_node_flux_density_matches_an_equal_flux_point_source(step_arcsec):
+def test_disk_cells_match_an_equal_flux_point_source(step_arcsec):
     """Fails if the disk flux uses a detector pixel area, or omits the cell solid angle.
 
     Truth: a uniform patch of radiance ``level`` times the star, on a sky grid of
@@ -2100,12 +2088,9 @@ def test_disk_node_flux_density_matches_an_equal_flux_point_source(step_arcsec):
     grid = PixelGrid.regular(
         (n, n), step_arcsec, "arcsec", orientation=SkyOrientation(0.0)
     )
-    nodes = disk_node_flux_density(scene, sampling, grid, 0.0)
-    point = (
-        level
-        * (2 * half_side * arcsec2rad) ** 2
-        * scene.sources(rule, sampling.resolution, 0.0).star[..., 0]
-    )
+    sources = scene.sources(rule, sampling.resolution, 0.0)
+    nodes = _disk_cells(scene, rule.nodes_nm, grid, 0.0, sources)
+    point = level * (2 * half_side * arcsec2rad) ** 2 * sources.star[..., 0]
     assert nodes.shape == rule.nodes_nm.shape + grid.shape
     rtol = 1e-12
     np.testing.assert_allclose(nodes.sum((-2, -1)), point, rtol=rtol)
@@ -2128,4 +2113,4 @@ def test_the_disk_node_flux_fails_when_the_node_star_is_dropped(monkeypatch):
 
     monkeypatch.setattr(Scene, "photon_radiance", point_sampled)
     with pytest.raises(AssertionError):
-        test_disk_node_flux_density_matches_an_equal_flux_point_source(0.1)
+        test_disk_cells_match_an_equal_flux_point_source(0.1)

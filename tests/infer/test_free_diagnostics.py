@@ -14,9 +14,7 @@ from photomancy.infer import (
     khat_threshold,
     kish_ess,
     mc_se,
-    normalize_log_weights,
     pareto_khat,
-    ratio_mc_se,
     weighted_cov,
     weighted_mean,
     weighted_quantile,
@@ -254,8 +252,6 @@ def test_batch_prefix_equals_per_slice_loop():
     np.testing.assert_allclose(
         out[1], mc_se(log_w[1], vals[1], r_eff=r_eff[1]), rtol=1e-12
     )
-    norm, total, none = normalize_log_weights(log_w)
-    assert norm.shape == log_w.shape and total.shape == none.shape == (2,)
 
 
 def test_weighted_quantile_matches_numpy_with_repetition(precision):
@@ -299,33 +295,6 @@ def test_no_support_gives_nan_and_zero_weight_values_are_ignored():
     poisoned = jnp.array([1.0, jnp.nan, 3.0])
     log_w = jnp.array([0.0, -jnp.inf, 0.0])
     assert weighted_mean(log_w, poisoned) == 2.0
-
-
-def test_ratio_mc_se_matches_stand_in_form():
-    """The error is the ratio-estimator form and inf without condition mass."""
-    rng = np.random.default_rng(8)
-    n = 400
-    log_w = rng.normal(size=n)
-    g = rng.uniform(size=n)
-    h = g * rng.normal(size=n)
-    w = np.exp(log_w - log_w.max())
-    w /= w.sum()
-    den = w @ g
-    q = (w @ h) / den
-    want = np.sqrt(np.sum(w**2 * (h - q * g) ** 2)) / den
-    got = ratio_mc_se(jnp.asarray(log_w), jnp.asarray(h), jnp.asarray(g))
-    np.testing.assert_allclose(got, want, rtol=1e-12)
-    np.testing.assert_allclose(
-        ratio_mc_se(jnp.asarray(log_w), jnp.asarray(h), jnp.asarray(g), r_eff=0.5),
-        want * np.sqrt(2),
-        rtol=1e-12,
-    )
-    assert jnp.isinf(ratio_mc_se(jnp.asarray(log_w), jnp.asarray(h), jnp.zeros(n)))
-    lw2 = jnp.stack([jnp.asarray(log_w)] * 2)
-    both = ratio_mc_se(
-        lw2, jnp.stack([jnp.asarray(h)] * 2), jnp.stack([jnp.asarray(g)] * 2)
-    )
-    np.testing.assert_allclose(both, [want, want], rtol=1e-12)
 
 
 def test_khat_rounding_flat_weights_are_flat():
@@ -391,7 +360,7 @@ def test_host_log_weight_offsets_retain_sub_ulp_contrasts(precision):
 
         def moments(weights):
             return (
-                normalize_log_weights(weights)[0],
+                diagnostics._normalize(weights)[0],
                 weighted_mean(weights, [4.0, 2.0]),
                 weighted_cov(weights, [4.0, 2.0]),
             )

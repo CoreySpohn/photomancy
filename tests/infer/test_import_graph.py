@@ -385,6 +385,11 @@ def test_update_info_is_exported_from_infer():
 
 
 PUBLIC_NAMES = (
+    "AbstractBlock",
+    "Tie",
+    "block_order",
+    "check_ties",
+    "check_writers",
     "MAP",
     "MCLMC",
     "NUTS",
@@ -440,9 +445,7 @@ PUBLIC_NAMES = (
     "mc_se",
     "midpoint_rule",
     "newton_cg",
-    "normalize_log_weights",
     "pareto_khat",
-    "ratio_mc_se",
     "ravel_samples",
     "rescaled_transform",
     "run",
