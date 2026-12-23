@@ -33,7 +33,9 @@ MODES = ("astigmatism",)
 def system(star, contrast, disk=None):
     """A star at 10 pc, and a planet at 2.1 lambda/D that is due north at the epoch."""
     nodes_nm, angles_deg = jnp.linspace(3200, 3600, 4), jnp.array([0.0, 90, 180])
-    model = GridPhysicalModel(nodes_nm, angles_deg, jnp.full((1, 4, 3), contrast))
+    model = GridPhysicalModel(
+        nodes_nm, angles_deg, jnp.full((1, 4, 3), contrast), held="linear"
+    )
     return Scene.from_classical(
         FlatStar(star, 0.001),
         Planet(jnp.ones(1), model),
@@ -104,7 +106,7 @@ STATIC = Free("static", lambda _, o: optic(o).wavefront_nm, 5.0)
 def with_frames(fit, x, key, windows=4):
     """Fill in frames that the camera takes of the model at ``x``."""
     frames = simulate(
-        *fit.model(x), fit.exposures, key, image=fit.image, windows=windows
+        *fit._model(x), fit.exposures, key, image=fit.image, windows=windows
     )
     return eqx.tree_at(lambda fit: fit.frames, fit, frames)
 
@@ -138,7 +140,7 @@ def linear():
 
     @eqx.filter_jit
     def linearize(fit, x):
-        return fit.linearize(*fit.start(x))
+        return fit._linearize(*fit._start(x))
 
     return linearize(fit, START)
 
@@ -168,9 +170,9 @@ def test_the_slope_and_its_transpose_are_those_of_the_camera():
 
     @eqx.filter_jit
     def measure(fit, x):
-        at, held = fit.start(x)
+        at, held = fit._start(x)
         at = replace(at, drift_nm=at.drift_nm + 1.0)
-        linear = fit.linearize(at, held)
+        linear = fit._linearize(at, held)
         v = jax.random.normal(second, (size,))
         images = jax.random.normal(first, linear.record.shape)
         there = jnp.vdot(images, linear.push(v)), linear.pull(images) @ v
@@ -246,10 +248,10 @@ def test_a_trial_changes_the_light_and_nothing_else(linear):
     )
 
     def by_hand(point, own_noise):
-        light, _, charge = fit.camera(point)
+        light, _, charge = fit._camera(point)
         noise = pixels.noise.before
         if own_noise:
-            noise = noise + charge - fit.camera(first)[2]
+            noise = noise + charge - fit._camera(first)[2]
         noise = np.diag(np.asarray(noise + pixels.noise.after).ravel())
         miss = np.asarray(data - light - added).ravel()
         score = multivariate_normal.logpdf(miss, cov=covariance + noise)
@@ -281,7 +283,7 @@ def test_the_tilt_and_the_damping_follow_a_correlation():
 
     @eqx.filter_jit
     def laws(fit, x):
-        linear = fit.linearize(*fit.start(x))
+        linear = fit._linearize(*fit._start(x))
         return linear, linear._restate().belief, linear._restate(damping=3.0).belief
 
     linear, tilted, damped = laws(fit, jnp.ones(1))

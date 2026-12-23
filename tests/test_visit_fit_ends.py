@@ -42,7 +42,7 @@ def at(fit, x):
 
 def widths(fitted):
     """Quoted errors in widths of the priors."""
-    return jnp.sqrt(jnp.diag(jnp.linalg.inv(fitted.curvature)))
+    return jnp.sqrt(jnp.diag(jnp.linalg.inv(fitted._curvature)))
 
 
 @pytest.fixture(scope="module")
@@ -60,7 +60,7 @@ def test_the_end_is_the_maximum_of_the_law(fitted):
     with the noise held. Its slope there is zero, and the volume alone would move one
     of the values by more than the slope that is left.
     """
-    assert fitted.reason == "converged" and abs(fitted.misfit) < 4
+    assert fitted.reason == "converged" and abs(fitted.misfits()["sum"]) < 4
     linear, fit, width = fitted.linear, fitted.linear.fit, widths(fitted)
     charge = linear.pixels.noise.before
 
@@ -69,7 +69,7 @@ def test_the_end_is_the_maximum_of_the_law(fitted):
         at, held = Point(x, linear.at.drift_nm), linear.fresh
         held = replace(held, charge=charge, spread_nm=spread)
         for _ in range(3):
-            joint = fit.law(at, held)
+            joint = fit._law(at, held)
             noise = replace(joint.pixels.noise, before=charge)
             pixels = replace(joint.pixels, image=linear.pixels.image, noise=noise)
             scored = pixels.given(*fit.data)
@@ -77,7 +77,7 @@ def test_the_end_is_the_maximum_of_the_law(fitted):
         return scored.log_prob - x @ x / 2
 
     spread = linear.scored.belief.root[linear._windows]
-    covariance = jnp.linalg.inv(fitted.curvature)
+    covariance = jnp.linalg.inv(fitted._curvature)
     slopes = []
     for i in (0, 6, 7):
         along = covariance[i] / width[i]
@@ -132,16 +132,16 @@ def test_what_is_handed_on_gives_the_belief_back(fitted):
     prior = Gaussian(names, fit.center[at], jnp.diag(fit.sd[at]))
     after, evidence = prior.given(result.factor)
     known = fitted.belief.select(names)
-    left = fit.sd * jnp.linalg.solve(fitted.curvature, fitted.linear.slope)
+    left = fit.sd * jnp.linalg.solve(fitted._curvature, fitted.linear.slope)
     np.testing.assert_allclose(after.mean, known.mean + left[at], rtol=1e-6)
     np.testing.assert_allclose(
         after.root @ after.root.T, known.root @ known.root.T, rtol=1e-6
     )
     # The evidence is that of a normal law about the maximum, which lies a step beyond
     # the end by the slope that is left there.
-    _, volume = jnp.linalg.slogdet(fitted.curvature)
+    _, volume = jnp.linalg.slogdet(fitted._curvature)
     x, slope = fitted.linear.at.x, fitted.linear.slope
-    gain = slope @ jnp.linalg.solve(fitted.curvature, slope) / 2
+    gain = slope @ jnp.linalg.solve(fitted._curvature, slope) / 2
     expected = fitted.linear.scored.log_prob - x @ x / 2 + gain - volume / 2
     np.testing.assert_allclose(evidence, expected, rtol=1e-9)
     assert result.parents == ("r1", "r2", "ref")
@@ -208,7 +208,7 @@ def test_two_cameras_that_share_a_drift_fit_one_planet():
     fit = two_cameras()
     start = at(fit, START[jnp.array([0, 1, 2, 5, 6, 7])])
     fitted = maximize(fit, start, nodes=1)
-    assert fitted.reason == "converged" and abs(fitted.misfit) < 4
+    assert fitted.reason == "converged" and abs(fitted.misfits()["sum"]) < 4
     linear, width = fitted.linear, widths(fitted)
     assert [stack.shape for stack in linear.record] == [(1, 9, 9), (1, 7, 7)]
     np.testing.assert_allclose(linear.at.x[:3] / width[:3], 0, atol=4)
@@ -222,7 +222,7 @@ def test_two_cameras_that_share_a_drift_fit_one_planet():
         at, held = Point(x, linear.at.drift_nm), linear.fresh
         held = replace(held, spread_nm=spread)
         for _ in range(3):
-            joint = fit.law(at, held)
+            joint = fit._law(at, held)
             laws = [
                 replace(law, image=image, noise=replace(law.noise, before=before))
                 for law, image, before in zip(
@@ -238,7 +238,7 @@ def test_two_cameras_that_share_a_drift_fit_one_planet():
     jax.clear_caches()
     # The fit and its frames are built in, so that the law knows the times.
     score = eqx.filter_jit(score)
-    covariance = jnp.linalg.inv(fitted.curvature)
+    covariance = jnp.linalg.inv(fitted._curvature)
     slopes = []
     for i in (0, 1, 4):
         along = covariance[i] / width[i]
@@ -261,7 +261,7 @@ def test_no_error_of_a_faint_planet_is_that_with_its_place_held():
     fitted = maximize(fit)
     assert fitted.reason == "converged"
     name = fit.names[0]
-    held = fit.sd[0] / jnp.sqrt(fitted.curvature[0, 0])
+    held = fit.sd[0] / jnp.sqrt(fitted._curvature[0, 0])
     belief = jnp.linalg.norm(fitted.belief.root[0])
     drawn = fitted.draws(1000)
     handed = fitted.posterior([name], count=1000).factor
@@ -315,7 +315,7 @@ def test_the_quoted_error_is_the_real_one(fitted):
         truth = moves * jax.random.normal(first, moves.shape)
         start = jax.random.normal(third, moves.shape)
         end = maximize(camera(fit, truth, second), at(fit, start), nodes=1)
-        if not end.converged or end.misfit > 5:
+        if not end.converged or end.misfits()["sum"] > 5:
             continue
         width = widths(end) * fit.sd
         distance, turn, rate = on_the_sky(fit, end.linear.at.x)
@@ -338,8 +338,80 @@ def test_a_star_error_stated_too_large_is_no_misfit():
     image = StarImage([exposure.identity for exposure in EXPOSURES], 5e-9)
     fit = eqx.tree_at(lambda f: f.image, bare, image, is_leaf=lambda x: x is None)
     end = maximize(fit, nodes=1)
-    assert end.converged and end.misfit < -5
+    assert end.converged and end.misfits()["sum"] < -5
     assert bool(end.errors_too_large) and bool(end.fits)
     assert bool(end.posterior(count=0).validity.misfit_included)
     away = (end.belief.mean - fit.center) / jnp.linalg.norm(end.belief.root, axis=1)
     assert jnp.all(jnp.abs(away) < 3)
+
+
+def test_a_question_that_cannot_be_asked_is_left_out():
+    """Fails if a missing number is NaN, is asked of another place, or fails a fit."""
+    fit = make_fit([*PLANET, STATIC], exposures=TWO_ROLLS[:1])
+    end = maximize(fit, nodes=1)
+    assert set(end.misfits()) == {"sum", "planet a.0"} and bool(end.fits)
+    frames = [
+        Frame(
+            frame.exposure,
+            frame.data,
+            jnp.broadcast_to(frame.status, frame.data.shape).at[2:7, 2:7].set(1),
+        )
+        for frame in make_fit([*PLANET, STATIC]).frames
+    ]
+    masked = make_fit([*PLANET, STATIC])
+    masked = eqx.tree_at(lambda f: f.frames, masked, tuple(frames))
+    end = maximize(masked, nodes=1)
+    assert set(end.misfits()) == {"sum", "differences"} and bool(end.fits)
+
+
+@pytest.mark.slow(reason="two compiled fits")
+def test_names_and_a_fit_inside_a_program():
+    """Fails if a fit that has not ended passes inside a program, or names are lost."""
+    fit = make_fit([*PLANET, STATIC])
+
+    @eqx.filter_jit
+    def hand(fit):
+        end = maximize(fit, fit.center + 0.02 * fit.sd, nodes=1, max_steps=1)
+        return end.converged, end.posterior(count=0).validity.misfit_included
+
+    assert not any(hand(fit))
+    end = maximize(fit, nodes=1)
+    names = fit.names[::-1]
+    assert end.posterior(names, count=0).factor.names == names
+    for wrong in ([], ["flux", "flux"]):
+        with pytest.raises(ValueError, match="each once"):
+            end.posterior(wrong, count=0)
+        with pytest.raises(ValueError, match="each once"):
+            end.reach(wrong)
+
+
+def test_a_fit_on_a_saddle_steps_off():
+    """Fails if a fit stays where light is quadratic and has no slope.
+
+    Without a static error of the optic, both signs of one give the same frames, and
+    zero is a saddle between them.
+    """
+    observatory = telescope(modes=())
+    observatory = eqx.tree_at(
+        lambda o: o.instruments["band"].optics.wavefront_nm, observatory, jnp.zeros(3)
+    )
+    static = Free("static", lambda _, o: o.instruments["band"].optics.wavefront_nm, 10)
+    fit = make_fit(
+        [static], sky={"a": SKY["a"]}, exposures=TWO_ROLLS, observatory=observatory
+    )
+    fit = with_frames(fit, jnp.array([0.0, 2.0, 0.0]), jax.random.key(0))
+    for start in (None, fit.center):
+        end = maximize(fit, start, nodes=1)
+        assert end.converged and bool(end.fits)
+        assert jnp.abs(end.belief.mean[1]) > 10
+
+
+def test_a_value_with_a_wide_prior_does_not_hold_a_fit_open():
+    """Fails if what a solve leaves, at a large curvature, counts as gain to be had."""
+    bright = Free("star", lambda sky, _: sky["a"].star.flux_scale, 3e5)
+    fit = make_fit([bright, PLANET[0]], observatory=telescope(nodes=4))
+    for nodes in (0, 2):
+        end = maximize(fit, fit.center + jnp.array([3e-4, 0.5]), nodes=nodes)
+        assert end.converged and bool(end.fits)
+        away = (end.belief.mean - fit.center) / jnp.linalg.norm(end.belief.root, axis=1)
+        assert jnp.all(jnp.abs(away) < 3)
