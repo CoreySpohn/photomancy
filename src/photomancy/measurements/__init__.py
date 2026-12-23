@@ -45,7 +45,6 @@ from photomancy.measurements.report import (
     ReportRule,
     ReportTerm,
 )
-from photomancy.measurements.targets import TargetData, load_target
 
 __all__ = [
     "AbstractReportPredictor",
@@ -68,11 +67,9 @@ __all__ = [
     "ReportRule",
     "ReportTerm",
     "StellarAstrometryTerm",
-    "TargetData",
     "interpolate_contrast_curve",
     "lambertian_dmag",
     "lambertian_from_area",
-    "load_target",
     "loglike_dmag",
     "loglike_pm_anomaly",
     "loglike_relative_astrom",

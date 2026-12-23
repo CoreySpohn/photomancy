@@ -1,4 +1,4 @@
-"""photomancy.atmosphere: the retrieval inference glue (forward + targets + build).
+"""photomancy.atmosphere: the retrieval targets and a fit of them.
 
 Uses a toy scene mirroring skyscapes' species/log_mmr structure so the glue
 is tested without a HITRAN download; the real ExoJAX retrieval lives in the demo script.
@@ -18,7 +18,6 @@ from priorities import Uniform
 
 from photomancy.atmosphere import (
     abundance_paths,
-    contrast_forward,
     default_abundance_prior,
 )
 from photomancy.infer import MAP, Fit, ForwardTerm, Laplace, run
@@ -151,25 +150,3 @@ def test_fit_recovers_abundances(backend):
         mean = {p: weighted_mean(post.log_weights, v) for p, v in post.samples.items()}
     assert abs(float(mean["species[0].profile.log_mmr"][0]) - float(jnp.log(0.5))) < 0.1
     assert abs(float(mean["species[1].profile.log_mmr"][0]) - float(jnp.log(0.2))) < 0.1
-
-
-def test_contrast_forward_extracts_single_planet_spectrum():
-    """contrast_forward reads contrast_cube and returns the (n_wl,) planet spectrum."""
-
-    class _CubeAtmo(eqx.Module):
-        spec: jnp.ndarray
-
-        def contrast_cube(
-            self, *, phase_angle_rad, star_planet_distance_AU, wavelengths_nm, Rp_Rearth
-        ):
-            np.testing.assert_array_equal(star_planet_distance_AU, [[2.5]])
-            return self.spec[:, None, None]  # (n_wl, 1 planet, 1 column)
-
-    fwd = contrast_forward(
-        phase_angle_rad=jnp.zeros((1, 1)),
-        dist_AU=jnp.full((1, 1), 2.5),
-        wavelengths_nm=jnp.array([500.0, 600.0, 700.0]),
-        Rp_Rearth=jnp.ones((1,)),
-    )
-    out = fwd(_CubeAtmo(spec=jnp.array([1.0, 2.0, 3.0])))
-    assert jnp.allclose(out, jnp.array([1.0, 2.0, 3.0]))

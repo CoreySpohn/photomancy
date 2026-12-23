@@ -111,33 +111,6 @@ def circular_aperture_mask(
     return distance <= radius
 
 
-def soft_aperture_mask(
-    shape: tuple[int, int],
-    center: tuple[float, float],
-    radius: float,
-    sharpness: float = 10.0,
-) -> jnp.ndarray:
-    """Create a soft (differentiable) circular aperture mask.
-
-    Uses a sigmoid function to create a smooth transition at the aperture
-    edge, enabling gradient-based optimization through the mask.
-
-    Args:
-        shape: Image shape (ny, nx).
-        center: Center of aperture (y, x) in pixels.
-        radius: Radius of aperture in pixels.
-        sharpness: Steepness of the sigmoid transition.
-
-    Returns:
-        Soft mask array with values in [0, 1].
-    """
-    ny, nx = shape
-    y, x = jnp.ogrid[:ny, :nx]
-    cy, cx = center
-    distance = jnp.sqrt((y - cy) ** 2 + (x - cx) ** 2)
-    return jax.nn.sigmoid(sharpness * (radius - distance))
-
-
 @jax.jit
 def aperture_photometry(
     image: jnp.ndarray,
@@ -156,20 +129,3 @@ def aperture_photometry(
     """
     mask = circular_aperture_mask(image.shape, center, radius)
     return jnp.sum(image * mask)
-
-
-def aperture_solid_angle(
-    radius_pixels: float,
-    pixel_scale_arcsec: float,
-) -> float:
-    """Calculate the solid angle of a circular aperture.
-
-    Args:
-        radius_pixels: Aperture radius in pixels.
-        pixel_scale_arcsec: Pixel scale in arcseconds per pixel.
-
-    Returns:
-        Solid angle in arcsec^2.
-    """
-    radius_arcsec = radius_pixels * pixel_scale_arcsec
-    return jnp.pi * radius_arcsec**2

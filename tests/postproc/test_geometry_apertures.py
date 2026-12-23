@@ -1,23 +1,28 @@
 """Tests for the traceable reference-aperture count."""
 
+import math
+
 import jax
 import jax.numpy as jnp
 
-from photomancy.postproc.core.geometry import (
-    calculate_n_apertures,
-    n_reference_apertures,
-)
+from photomancy.postproc.core.geometry import n_reference_apertures
+
+
+def _packed(radius, fwhm, buffer=0.5):
+    """Count the apertures on a ring with the standard library (Mawet et al. 2014)."""
+    step = 2 * math.asin(fwhm / 2 / radius)
+    return max(int(math.floor(2 * math.pi / step) - 1 - 2 * buffer), 1)
 
 
 class TestNReferenceApertures:
     """Traceable aperture-count formula."""
 
-    def test_matches_calculate_n_apertures(self):
-        """Traceable count equals the public Python-int helper everywhere."""
-        for radius in (5.0, 10.0, 17.3, 30.0, 50.0):
+    def test_matches_the_ring_packing(self):
+        """Traceable count equals the packing of apertures on the ring."""
+        for radius in (6.0, 10.0, 17.3, 30.0, 50.0):
             for fwhm in (3.0, 4.5, 5.0, 8.0):
                 traced = int(n_reference_apertures(radius, fwhm))
-                assert traced == calculate_n_apertures(radius, fwhm)
+                assert traced == _packed(radius, fwhm)
 
     def test_matches_fused_core_inline_formula(self):
         """Reproduce the v1.1.1 _snr_batch_core inline ops bit-for-bit."""
@@ -38,4 +43,4 @@ class TestNReferenceApertures:
             jnp.array([8.0, 16.0, 24.0])
         )
         assert counts.shape == (3,)
-        assert int(counts[1]) == calculate_n_apertures(16.0, 5.0)
+        assert int(counts[1]) == _packed(16.0, 5.0)

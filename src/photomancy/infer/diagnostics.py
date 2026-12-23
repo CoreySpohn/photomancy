@@ -31,9 +31,7 @@ __all__ = [
     "kish_ess",
     "kish_temperature",
     "mc_se",
-    "normalize_log_weights",
     "pareto_khat",
-    "ratio_mc_se",
     "weighted_cov",
     "weighted_mean",
     "weighted_quantile",
@@ -101,30 +99,6 @@ def _normalize(log_weights):
         jnp.where(no_support, -jnp.inf, peak + log_sum),
         jnp.asarray(no_support),
     )
-
-
-def normalize_log_weights(log_weights):
-    """Return ``(normalized, log_total, no_support)`` for log weights.
-
-    Normalize relative to the largest log weight to retain precision at large
-    common offsets. NaNs count as zero weight. A nonfinite maximum gives
-    ``no_support=True``, all ``-inf`` normalized weights and a total of ``-inf``.
-    Leading axes are batch axes; the draw axis is last.
-
-    Args:
-        log_weights: Unnormalized log weights, shape ``(*batch, S)``.
-
-    Returns:
-        ``normalized`` are the log weights with the log total removed, shape
-        ``(*batch, S)``; ``log_total`` is the log of the summed weights and
-        ``no_support`` is the boolean flag, both with shape ``(*batch,)``.
-    """
-    require_float64("posterior weight diagnostics")
-    if not isinstance(log_weights, np.ndarray):
-        log_weights = jnp.asarray(log_weights, dtype=float_dtype())
-    if log_weights.ndim < 1:
-        raise ValueError("log_weights needs a draw axis")
-    return _normalize(log_weights)
 
 
 def _kish(log_weights):
@@ -406,21 +380,6 @@ def _mc_se(log_weights, values, r_eff=None):
     return jnp.where(no_support, jnp.nan, jnp.sqrt(var))
 
 
-def _ratio_mc_se(log_weights, numerator, denominator, r_eff=None):
-    weights, no_support, numerator = _prepare(log_weights, numerator)
-    expanded = _event_shape_mask(weights, numerator)
-    g = jnp.broadcast_to(jnp.asarray(denominator, dtype=weights.dtype), weights.shape)
-    den = weights @ g
-    bad = no_support | ~(den > 0)
-    safe = jnp.where(bad, 1.0, den)
-    q = jnp.sum(jnp.where(expanded > 0, expanded * numerator, 0.0), axis=0) / safe
-    gx = g.reshape(g.shape + (1,) * (numerator.ndim - 1))
-    resid = jnp.where(expanded > 0, numerator - q * gx, 0.0)
-    var = jnp.sum((expanded * resid) ** 2, axis=0) / safe**2
-    var = _scale_by_r_eff(var, r_eff)
-    return jnp.where(bad, jnp.where(no_support, jnp.nan, jnp.inf), jnp.sqrt(var))
-
-
 def _over_batch_r_eff(fn, log_weights, *values, r_eff):
     """``_over_batch`` with an optional ``r_eff`` that is scalar or batch shaped."""
     if r_eff is None:
@@ -449,33 +408,6 @@ def mc_se(log_weights, values, *, r_eff=None):
         Standard error of the weighted mean, shape ``(*batch, *event)``.
     """
     return _over_batch_r_eff(_mc_se, log_weights, values, r_eff=r_eff)
-
-
-def ratio_mc_se(log_weights, numerator, denominator, *, r_eff=None):
-    """Return the Monte Carlo standard error of a weighted ratio estimate.
-
-    For a conditional mean ``q = sum w h / sum w g``, with ``g`` the per-draw
-    probability of a condition (shape ``(*batch, S)``) and ``h`` the joint of
-    condition and value (``numerator``, shape ``(*batch, S, *event)``), the
-    error is ``sqrt(sum w^2 (h - q g)^2) / sum w g``. The result is ``inf`` when
-    the condition has zero weight (``sum w g = 0``) and NaN for a slice without
-    support. ``r_eff`` is as in :func:`mc_se`.
-
-    Args:
-        log_weights: Unnormalized log weights, shape ``(*batch, S)``.
-        numerator: Joint of condition and value ``h``, shape ``(*batch, S, *event)``.
-        denominator: Per-draw probability of the condition ``g``, shape
-            ``(*batch, S)``.
-        r_eff: Effective draws over total draws, scalar or with the batch shape, or
-            ``None`` for iid draws.
-
-    Returns:
-        Standard error of the ratio estimate, shape ``(*batch, *event)``.
-    """
-    denominator = jnp.broadcast_to(jnp.asarray(denominator), np.shape(log_weights))
-    return _over_batch_r_eff(
-        _ratio_mc_se, log_weights, numerator, denominator, r_eff=r_eff
-    )
 
 
 def kish_temperature(

@@ -7,7 +7,7 @@ float64 floor for the small sums here. Support and masks are exact.
 import jax
 import jax.numpy as jnp
 import numpy as np
-from priorities import HalfNormal, LogUniform
+from priorities import LogUniform
 from scipy import integrate, stats
 from system_helpers import BOUNDS
 
@@ -30,14 +30,3 @@ def test_scalar_cdfs_and_support():
             )
             _check(name, area, stats.loguniform.cdf(end, lo, hi))
         assert np.all(np.isneginf(law(jnp.array([0.0, lo / 2, hi * 2]))))
-    sigma = 0.8
-    for end in (0.37, np.inf):
-        area, _ = integrate.quad(
-            lambda x: np.exp(HalfNormal(sigma).log_prob(x)),
-            0,
-            end,
-            epsabs=1e-12,
-            epsrel=1e-12,
-        )
-        _check("jitter CDF", area, stats.halfnorm.cdf(end, scale=sigma))
-    assert np.isneginf(HalfNormal(sigma).log_prob(-0.1))

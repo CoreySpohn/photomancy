@@ -36,8 +36,6 @@ from photomancy.measurements import (
     ReportRule,
     ReportTerm,
     StellarAstrometryTerm,
-    TargetData,
-    load_target,
 )
 
 try:
@@ -67,8 +65,6 @@ __all__ = [
     "ReportRule",
     "ReportTerm",
     "StellarAstrometryTerm",
-    "TargetData",
     "__version__",
     "bound_vs_background",
-    "load_target",
 ]

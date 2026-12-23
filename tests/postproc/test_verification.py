@@ -2,8 +2,7 @@
 
 Validates:
 1. Numerical accuracy of Snapshot PCA (vs Standard SVD).
-2. Cross-module coordinate consistency (Modeling vs Transforms).
-3. End-to-end signal preservation and differentiability.
+2. End-to-end signal preservation and differentiability.
 
 Run with: pytest tests/test_verification.py -v
 """
@@ -11,9 +10,8 @@ Run with: pytest tests/test_verification.py -v
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.transforms import resample_flux
+from hwoutils.transforms import shift_image
 
-from photomancy.postproc.core.modeling import inject_planet, make_simple_disk
 from photomancy.postproc.core.pca import get_pca_basis, pca_subtract
 
 
@@ -52,66 +50,6 @@ class TestPCANumericalAccuracy:
             )
 
 
-class TestCoordinateConsistency:
-    """Ensure Modeling and Transform modules share the same coordinate reality."""
-
-    def test_disk_rotation_linkage(self):
-        """Verify rotating a 'North' disk (PA=0) by 90deg equals an 'East' disk (PA=90).
-
-        A symmetric ring verifies axis alignment, but cannot distinguish the
-        rotation sign. Oblique sky PAs are checked in test_validation.py.
-        """
-        shape = (101, 101)
-
-        # 1. Generate Vertical Disk (PA=0) and rotate 90 deg
-        disk_north = make_simple_disk(
-            shape, radius=30, inclination_deg=80, width=5, pa_deg=0
-        )
-        # With origin="lower", +90 rotates CCW (north -> east, -column).
-        disk_rotated = resample_flux(disk_north, 1.0, 1.0, shape, rotation_deg=90.0)
-
-        # 2. Generate Horizontal Disk (PA=90) directly
-        disk_east = make_simple_disk(
-            shape, radius=30, inclination_deg=80, width=5, pa_deg=90
-        )
-
-        # 3. They should match. A 90 deg turn about the center of an odd grid
-        # permutes pixels, so the residual is roundoff; an unrotated or empty
-        # image gives a relative residual of order 1.
-        residual = jnp.linalg.norm(disk_rotated - disk_east) / jnp.linalg.norm(
-            disk_east
-        )
-        assert residual < 1e-6, f"relative residual {float(residual):.2e}"
-
-    def test_astrometry_recovery(self):
-        """Inject a planet and verify the centroid is recovered at the correct position.
-
-        This validates the chain: (Coordinates) -> inject_planet -> (Image).
-        """
-        ny, nx = 51, 51
-        image = jnp.zeros((ny, nx))
-
-        # Inject at a sub-pixel position
-        true_pos = (20.3, 30.7)  # (y, x)
-
-        # Gaussian PSF
-        y, x = jnp.mgrid[:ny, :nx]
-        psf = jnp.exp(-((y - 25) ** 2 + (x - 25) ** 2) / 2.0)
-        psf /= jnp.sum(psf)
-
-        injected = inject_planet(image, psf, flux=100.0, pos=true_pos)
-
-        # Measure Center of Mass
-        y_idx, x_idx = jnp.indices((ny, nx))
-        total = jnp.sum(injected)
-        meas_y = jnp.sum(y_idx * injected) / total
-        meas_x = jnp.sum(x_idx * injected) / total
-
-        # Should match within < 0.05 pixel
-        assert jnp.abs(meas_y - true_pos[0]) < 0.05
-        assert jnp.abs(meas_x - true_pos[1]) < 0.05
-
-
 class TestEndToEndPhysics:
     """Verify scientific fidelity (RDI Throughput) and Differentiability."""
 
@@ -130,9 +68,7 @@ class TestEndToEndPhysics:
             / 2.0
         )
         psf /= jnp.sum(psf)
-        science_image = inject_planet(
-            jnp.zeros((ny, nx)), psf, flux=100.0, pos=(15.0, 20.0)
-        )
+        science_image = 100.0 * shift_image(psf, 0.0, 5.0, order=3)
 
         # PCA Subtraction
         basis, mean_ref = get_pca_basis(ref_cube, n_modes=5)
@@ -148,14 +84,14 @@ class TestEndToEndPhysics:
         assert aperture_flux > 75.0
 
     def test_differentiability(self):
-        """Verify gradients flow from Residuals back to Injection parameters."""
+        """Verify gradients flow from Residuals back to the source parameters."""
         # This confirms the library is ready for HMC / Forward Modeling
         ref_cube = jax.random.normal(jax.random.PRNGKey(1), (5, 20, 20))
         basis, mean_ref = get_pca_basis(ref_cube, 2)
         psf = jnp.ones((20, 20))
 
         def loss_fn(flux, pos_y, pos_x):
-            img = inject_planet(jnp.zeros((20, 20)), psf, flux, (pos_y, pos_x))
+            img = flux * shift_image(psf, pos_y - 9.5, pos_x - 9.5, order=3)
             res = pca_subtract(img, basis, mean_ref)
             return jnp.sum(res**2)
 

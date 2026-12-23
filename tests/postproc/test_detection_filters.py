@@ -114,23 +114,19 @@ class TestGaussianFilter:
         assert float(jnp.std(filtered)) < float(jnp.std(image))
 
 
-@pytest.mark.parametrize("kind", ["aperture", "gaussian", "map", "template"])
+@pytest.mark.parametrize("kind", ["aperture", "gaussian"])
 @pytest.mark.parametrize("order", [0, 1, 3])
 def test_validity_box_and_stencil(kind, order):
     """NumPy padded box counts and explicit interpolation nodes are exact oracles."""
-    from photomancy.postproc import ArrayTemplateProvider, MapFilter, PSFTemplateFilter
-
     filters = {
         "aperture": ApertureFilter(jnp.ones((5, 5)), order),
         "gaussian": GaussianFilter(jnp.ones(5) / 5, order),
-        "map": MapFilter(order),
-        "template": PSFTemplateFilter(ArrayTemplateProvider(jnp.ones((5, 5))), order),
     }
     filt = filters[kind]
     valid = np.ones((11, 13))
     valid[1, 2] = 0.0
     valid[6, 7] = 0.5
-    width = 1 if kind in ("map", "template") else 5
+    width = 5
     padded = np.pad(
         valid > 0.5,
         width // 2,
@@ -148,8 +144,6 @@ def test_validity_box_and_stencil(kind, order):
     )
     for position in positions:
         coordinates = position[:, None]
-        if kind == "template":
-            coordinates = coordinates + np.arange(-2, 3)
         if order == 0:
             nodes = (np.sign(coordinates) * np.floor(np.abs(coordinates) + 0.5)).astype(
                 int
@@ -210,12 +204,13 @@ def test_integer_candidate_coordinates():
     from photomancy.postproc import (
         ApertureSampler,
         DetectionEstimator,
-        MapFilter,
         TwoSampleTTest,
     )
 
     estimator = DetectionEstimator(
-        MapFilter(order=0), ApertureSampler(3.0), TwoSampleTTest()
+        ApertureFilter(jnp.ones((3, 3)), order=0),
+        ApertureSampler(3.0),
+        TwoSampleTTest(),
     )
     image = _test_image(n=33)
     positions = jnp.array([[16, 25]])

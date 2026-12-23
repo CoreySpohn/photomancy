@@ -8,10 +8,9 @@ from jax.experimental import checkify
 
 from photomancy.postproc.core.detection.significance import (
     AnnulusSigmaTest,
-    GrubbsTest,
     TwoSampleTTest,
 )
-from photomancy.postproc.core.statistics import grubbs_fpf, student_t_sf
+from photomancy.postproc.core.statistics import student_t_sf
 
 
 def _samples(values, n_pad=8):
@@ -23,7 +22,7 @@ def _samples(values, n_pad=8):
     return samples, mask
 
 
-@pytest.mark.parametrize("test_class", [TwoSampleTTest, AnnulusSigmaTest, GrubbsTest])
+@pytest.mark.parametrize("test_class", [TwoSampleTTest, AnnulusSigmaTest])
 def test_significance_is_closed_on_float32_responses(test_class):
     """Fails if float32 responses produce any float64 intermediate or result."""
     signal = jnp.asarray(6.0, dtype=jnp.float32)
@@ -32,7 +31,7 @@ def test_significance_is_closed_on_float32_responses(test_class):
     assert_precision_closed(test_class(), signal, samples, mask)
 
 
-@pytest.mark.parametrize("test_class", [TwoSampleTTest, AnnulusSigmaTest, GrubbsTest])
+@pytest.mark.parametrize("test_class", [TwoSampleTTest, AnnulusSigmaTest])
 def test_significance_is_independent_of_response_units(test_class):
     """Fails if a noise floor changes the FPF or hides a zero reference scale.
 
@@ -122,37 +121,3 @@ class TestAnnulusSigmaTest:
         from photomancy.postproc.core.statistics import normal_sf
 
         np.testing.assert_array_equal(np.asarray(fpf), np.asarray(normal_sf(statistic)))
-
-
-class TestGrubbsTest:
-    """Extreme studentized deviate over the pooled sample."""
-
-    def test_pooled_statistic(self):
-        """G uses the pooled candidate + references sample."""
-        refs = jnp.array([1.0, 2.0, 3.0, 4.0])
-        samples, mask = _samples(refs)
-        signal = jnp.asarray(10.0)
-        statistic, fpf, dof = GrubbsTest()(signal, samples, mask)
-        pooled = np.array([1.0, 2.0, 3.0, 4.0, 10.0])
-        expected_g = (pooled.max() - pooled.mean()) / pooled.std(ddof=1)
-        np.testing.assert_allclose(float(statistic), expected_g, rtol=1e-6)
-        np.testing.assert_allclose(float(dof), 3.0, rtol=0)
-        np.testing.assert_allclose(
-            float(fpf), float(grubbs_fpf(statistic, jnp.asarray(5.0))), rtol=0
-        )
-
-    def test_reference_can_be_the_outlier(self):
-        """A reference larger than the candidate drives the statistic."""
-        refs = jnp.array([1.0, 2.0, 20.0, 3.0])
-        samples, mask = _samples(refs)
-        statistic, _, _ = GrubbsTest()(jnp.asarray(4.0), samples, mask)
-        pooled = np.array([1.0, 2.0, 20.0, 3.0, 4.0])
-        expected_g = (pooled.max() - pooled.mean()) / pooled.std(ddof=1)
-        np.testing.assert_allclose(float(statistic), expected_g, rtol=1e-6)
-
-    def test_insufficient_pool_gate(self):
-        """A pool smaller than 3 NaNs the statistic."""
-        samples, mask = _samples(jnp.array([1.0]))
-        statistic, fpf, _dof = GrubbsTest()(jnp.asarray(2.0), samples, mask)
-        assert jnp.isnan(statistic)
-        assert jnp.isnan(fpf)

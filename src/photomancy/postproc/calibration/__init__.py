@@ -9,8 +9,6 @@ Three pieces that turn a statistic map into a calibrated detection claim:
   contrast curve they imply (throughput_profile, contrast_curve).
 
 These are host-side post-run helpers on NumPy arrays; none is jit-compiled.
-To calibrate a statistic map against reference apertures on the same ring,
-use MapFilter with DetectionEstimator.
 """
 
 from photomancy.postproc.calibration.candidates import Candidates, find_candidates
