@@ -109,7 +109,7 @@ def test_a_map_and_a_fit_of_counted_frames_read_the_light_of_a_planet():
     ]
     ready = prepare_all(there, observatory, exposures)
     light = sources(
-        ready[0].scene, ready[0].instrument.rule, ready[0].start_s, ready[0].stop_s
+        ready[0].scene, ready[0].passband, ready[0].start_s, ready[0].stop_s
     )
     reach = float(jnp.hypot(*light.offset_arcsec[1])) * 1.05
     table = Responses.tabulate(ready[0], light.flux[1], reach)
@@ -231,7 +231,7 @@ def test_a_dispersed_frame_is_fitted_and_mapped():
 
     empty = inner(0.0)
     ready = prepare_all(sky, observatory, exposures)[0]
-    light = sources(ready.scene, ready.instrument.rule, ready.start_s, ready.stop_s)
+    light = sources(ready.scene, ready.passband, ready.start_s, ready.stop_s)
     place = light.offset_arcsec[1]
     reach = float(jnp.hypot(*place)) * 1.15
     table = Responses.tabulate(ready, light.flux[1], reach)
