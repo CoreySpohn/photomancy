@@ -1,0 +1,636 @@
+"""What frames say about one more planet, at any place, against the law and the camera.
+
+The setting is small: a toy coronagraph on 15 x 15 pixels, two rolls of a star with one
+planet, a reference star, a drifting wavefront and a star image that nobody knows.
+"""
+
+import equinox as eqx
+import ineedvalidation as vv
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from chargedup import IntegratingDetector as Hardware
+from chargedup.integration import IntegratingDetector
+from coronagraphoto.exposure import Exposure, prepare_all
+from coronagraphoto.frames import simulate
+from coronagraphoto.observation import detector_places, source_response
+from coronagraphoto.observatory import Instrument, Observatory, Telescope
+from coronagraphoto.visit import StarImage, law
+from hwoutils.constants import Rearth2AU
+from hwoutils.epoch import Epoch
+from jax.scipy.stats import norm
+from optixstuff import FramePlan, PixelGrid, Pointing
+from optixstuff.light import BandRule
+from optixstuff.spectral import Band, Transmission
+from optixstuff.toy_optics import ToyCoronagraph
+from orbix.system import Body, ClassicalChart, SkyFrame, System
+from priorities import Process
+from skyscapes.light import sources
+from skyscapes.physical_model import LambertianPhysicalModel
+from skyscapes.scene import FlatStar, Planet, Scene
+
+from photomancy import (
+    PointEvidenceTerm,
+    Responses,
+    log_ratio_of_visits,
+    point_evidence,
+)
+from photomancy.points import _images
+
+BAND = Band(3300.0, 3310.0)
+LOD = 3300e-9 / 6.5 * 206264.806  # arcsec, at the blue edge
+REACH = 2.6 * LOD
+AREA, SECONDS = 25.4, 1000.0
+
+
+def _sky(flux, star=3e4, a_AU=2.2, star_mass=1e-12):
+    """A star at 10 pc and a planet due north, 2.1 lambda/D away, that stands still."""
+    dynamics = System(
+        Body(star_mass),
+        Body(jnp.zeros(1)),
+        ClassicalChart().to_orbit(
+            jnp.array([[np.log(a_AU), -20.0, 8.0, 0.0, 0.0, 0.0]]),
+            mu_AU3_per_d2=2.959e-4 * star_mass,
+        ),
+        SkyFrame(10.0, Epoch()),
+    )
+    planet = Planet(
+        Rp_Rearth=jnp.atleast_1d(0.018 / Rearth2AU),
+        physical_model=LambertianPhysicalModel(Ag=jnp.atleast_1d(0.3)),
+    )
+    scene = Scene(FlatStar(star, 0.001), (planet,), dynamics)
+    return eqx.tree_at(lambda s: s.planets[0].flux_scale, scene, flux * jnp.ones(1))
+
+
+def _skies(flux, **planet):
+    return {"a": _sky(flux, **planet), "reference": _sky(0.0, star=6e4, a_AU=60.0)}
+
+
+def _observatory(drift_nm=5.0):
+    optic = ToyCoronagraph(
+        BAND, 6.5, 1.4, stop=0.6, order=60, wavefront_nm=[0.0, 20.0, 30.0]
+    )
+    chip = IntegratingDetector(
+        Hardware(
+            shape=(15, 15),
+            pixel_scale_arcsec=0.05,
+            qe=0.8,
+            dark_current_e_per_pixel_s=1.0,
+            read_noise_e_rms=2.0,
+        ),
+        offset_e=3.0,
+    )
+    drift = None
+    if drift_nm:
+        drift = Process(
+            ("defocus", "astigmatism"),
+            jnp.full(2, drift_nm),
+            jnp.array([1500.0, 3000.0]),
+        )
+    instrument = Instrument(
+        optic,
+        "array",
+        BandRule.from_band(BAND, order=1),
+        Transmission([3300, 3310], [0.5, 0.5]),
+    )
+    return Observatory(Telescope(AREA, drift), {"array": chip}, {"band": instrument})
+
+
+def _visit(name, start_s=0.0, roll_deg=0.0, target="a", seconds=SECONDS):
+    return Exposure(
+        name,
+        target=target,
+        instrument="band",
+        start_s=start_s,
+        pointing=Pointing(float(roll_deg)),
+        plan=FramePlan(seconds, 1),
+    )
+
+
+EXPOSURES = (
+    _visit("one", 0.0, 70),
+    _visit("two", 1100.0, 110),
+    _visit("three", 2300.0, 0, "reference"),
+)
+ROLLS = ("one", "two")
+
+
+class Setting:
+    """One observatory, its table and the law without a planet."""
+
+    def __init__(self, drift_nm, image_sd):
+        """Draw the frames of a planet of flux 1, and make the table."""
+        self.observatory = _observatory(drift_nm)
+        self.image = None
+        if image_sd:
+            self.image = StarImage([e.identity for e in EXPOSURES], image_sd)
+        self.ready = prepare_all(_skies(1.0), self.observatory, EXPOSURES)
+        light = sources(
+            self.ready[0].scene,
+            self.ready[0].instrument.rule,
+            self.ready[0].start_s,
+            self.ready[0].stop_s,
+        )
+        self.spectrum = light.flux[1]
+        self.place = np.asarray(light.offset_arcsec[1])
+        self.table = Responses.tabulate(self.ready[0], self.spectrum, REACH)
+        self.null = self.law(0.0)
+        self.frames = simulate(
+            _skies(1.0),
+            self.observatory,
+            EXPOSURES,
+            jax.random.key(0),
+            image=self.image,
+            windows=4,
+        )
+        self.prepared = {
+            e.identity: ready
+            for e, ready in zip(EXPOSURES, self.ready, strict=True)
+            if e.target == "a"
+        }
+        self.scored, _ = self.null.given(self.frames)
+
+    def law(self, flux, **rules):
+        """The law of the visit with a planet of this flux."""
+        return law(_skies(flux), self.observatory, EXPOSURES, image=self.image, **rules)
+
+    def maps(self, frames=True, reach=REACH, **kwargs):
+        """The maps of the law without a planet."""
+        return point_evidence(
+            self.null,
+            self.table,
+            self.prepared,
+            self.frames if frames else None,
+            reach_arcsec=reach,
+            **kwargs,
+        )
+
+    def camera(self, places, rolls=((0, 1),)):
+        """Return b and A at places, from images made at the places themselves.
+
+        ``rolls`` names the sets of rolls that are held together, and the answer has
+        one pair for each.
+        """
+        far = _skies(0.0, a_AU=60.0)
+        residual = jnp.stack([f.data for f in self.frames]) - self.null.pixels.center
+        images = [
+            jnp.stack(
+                [
+                    source_response(far, self.observatory, e, offset_arcsec=place)
+                    .image.weigh("node", self.spectrum)
+                    .data
+                    for e in EXPOSURES[:2]
+                ]
+            )
+            for place in places
+        ]
+        answers = []
+        for held in rolls:
+            share = jnp.array([1.0 * (0 in held), 1.0 * (1 in held), 0.0])
+            h = jnp.stack(
+                [jnp.concatenate((one, jnp.zeros_like(one[:1]))) for one in images], -1
+            )
+            h = h * share[:, None, None, None]
+            weighted = self.scored.solve(h)
+            answers.append(
+                np.array(
+                    (
+                        jnp.einsum("eyx,eyxp->p", residual, weighted),
+                        jnp.einsum("eyxp,eyxp->p", h, weighted),
+                    )
+                )
+            )
+        return answers
+
+
+@pytest.fixture(scope="module")
+def drifting():
+    """A wavefront that drifts by 5 nm."""
+    return Setting(5.0, 4e-8)
+
+
+@pytest.fixture(scope="module")
+def steady():
+    """A wavefront that holds still."""
+    return Setting(0.0, 4e-8)
+
+
+@pytest.fixture(scope="module")
+def drifting_maps(drifting):
+    """The maps of the drifting visit."""
+    return drifting.maps()
+
+
+# -- the known answer -----------------------------------------------------------------
+
+BLUE_NM = 3304.999
+NOISE_E = 7.0
+
+
+def _clear_pupil(samples):
+    """A round pupil without a mask, as the share of each sample that it covers."""
+    fine = (np.arange(8) + 0.5) / 8 - 0.5
+    x = ((np.arange(samples) + 0.5) / samples - 0.5)[:, None] + fine / samples
+    x = x.ravel()
+    inside = np.hypot(*np.meshgrid(x, x)) <= 0.5
+    return inside.reshape(samples, 8, samples, 8).mean(axis=(1, 3))
+
+
+@vv.case("airy-fraunhofer", "code-verification", basis="exact-algebra")
+@pytest.mark.medium(reason="two tables through a live optic")
+@pytest.mark.parametrize(
+    ("width", "pixels", "overlap", "known"),
+    [(0.25, 40, 0.34997934, 6.76143), (0.5, 24, 0.32005501, 3.53523)],
+)
+def test_error_of_a_flux_behind_a_round_pupil(width, pixels, overlap, known):
+    """Fails if the two maps do not hold the information that optics say there is.
+
+    No star and even noise s: the error of the flux of a point, in electrons of its
+    whole light, is s / (p sqrt(S)) with pixels p lambda/D wide and S the integral of
+    the squared transfer function of the aperture times that of the pixel.
+    """
+    np.testing.assert_allclose(1 / (width * np.sqrt(overlap)), known, rtol=2e-6)
+    # A pupil that is drawn on n samples gives an error that is off by a part that
+    # halves as n doubles, so two drawings say what the round pupil gives.
+    coarse, fine = (_errors(width, pixels, samples) for samples in (64, 128))
+    # tol: physical, what the two drawings leave after that
+    np.testing.assert_allclose(2 * fine - coarse, known * NOISE_E, rtol=3e-4)
+
+
+def _errors(width, pixels, samples):
+    """The error of a flux, in electrons, at places on the grid and between it."""
+    from physicaloptix.core import Field, PlaneKind
+    from physicaloptix.live import LiveOptics
+    from physicaloptix.path import OpticalPath
+
+    lod = BLUE_NM * 1e-9 / 6.5 * 206264.806
+    band = Band(BLUE_NM, BLUE_NM + 0.002)
+    entrance = Field(
+        jnp.asarray(_clear_pupil(samples)),
+        PixelGrid.pupil(samples),
+        PlaneKind.PUPIL,
+    )
+    optic = LiveOptics(entrance, OpticalPath(()), band, 6.5)
+    chip = IntegratingDetector(
+        Hardware(
+            shape=(pixels, pixels),
+            pixel_scale_arcsec=width * lod,
+            qe=1.0,
+            dark_current_e_per_pixel_s=0.0,
+            read_noise_e_rms=NOISE_E,
+        ),
+        offset_e=3.0,
+    )
+    instrument = Instrument(
+        optic,
+        "array",
+        BandRule.from_band(band, order=1),
+        Transmission([3300, 3310], [1.0, 1.0]),
+    )
+    observatory = Observatory(Telescope(AREA), {"array": chip}, {"band": instrument})
+    exposures = (_visit("one"),)
+    skies = {"a": _sky(0.0, star=0.0, a_AU=60.0)}
+    ready = prepare_all(skies, observatory, exposures)[0]
+    one_electron = jnp.ones(1) / (0.002 * AREA * SECONDS)
+    table = Responses.tabulate(ready, one_electron, lod)
+    null = law(skies, observatory, exposures)
+    maps = point_evidence(null, table, {exposures[0].identity: ready}, reach_arcsec=lod)
+    # At a pixel center, at a corner and at places with no relation to the grid.
+    places = lod * np.array(
+        [[0, 0], [width / 2, width / 2], [0.11, 0.07], [0.5, -0.3], [-0.77, 0.41]]
+    )
+    _, A, status = maps.at(places)
+    assert not np.asarray(status).any()
+    return 1 / np.sqrt(np.asarray(A)[:, 0, 0])
+
+
+# -- against the law and the camera ---------------------------------------------------
+
+
+@pytest.mark.medium(reason="one table, two laws and their maps")
+def test_maps_are_the_whole_law_of_a_planet_that_stands_still(steady):
+    """Fails if f b - f^2 A / 2 is not what a planet does to the log density."""
+    maps = steady.maps()
+    assert maps.parents == tuple(e.identity for e in EXPOSURES)
+    assert maps.unknowns == ("star_image",)
+    for flux in (0.5, 1.0, 1.4):
+        whole = steady.law(flux, noise_charge=steady.null.charge)
+        ratio = whole.given(steady.frames)[0].log_prob - steady.scored.log_prob
+        # tol: physical, a read between the points is right to 1e-7 of the largest A
+        np.testing.assert_allclose(maps.log_ratio(steady.place, flux), ratio, rtol=1e-6)
+
+
+@pytest.mark.medium(reason="maps and camera images of two rolls")
+def test_two_rolls_at_places_between_the_points(drifting, drifting_maps):
+    """Fails if the table is turned the wrong way, or a map is read too coarsely.
+
+    One roll is also held alone against the camera. The sum of the rolls of 70 and 110
+    degrees is near its own mirror image, so it hardly tells one sense of turning from
+    the other.
+    """
+    rng = np.random.default_rng(0)
+    radius = np.sqrt(rng.uniform(1.2**2, 2.5**2, 24))
+    angle = rng.uniform(0, 2 * np.pi, 24)
+    places = LOD * np.stack((radius * np.cos(angle), radius * np.sin(angle)), 1)
+    alone = point_evidence(
+        drifting.null,
+        drifting.table,
+        {"one": drifting.prepared["one"]},
+        drifting.frames,
+        reach_arcsec=REACH,
+    )
+    truths = drifting.camera(places, ((0, 1), (0,)))
+    for maps, (b0, A0) in zip((drifting_maps, alone), truths, strict=True):
+        b, A, status = maps.at(places)
+        b, A = np.asarray(b)[:, 0], np.asarray(A)[:, 0, 0]
+        peak = np.asarray(maps.A).max()
+        seen = A0 > 5e-4 * peak
+        assert seen.sum() > 10 and not np.asarray(status)[seen].any()
+        # tol: physical, a read is right to about 1e-7 of the largest A
+        np.testing.assert_allclose(A[seen], A0[seen], rtol=0, atol=3e-7 * peak)
+        z, z0 = b[seen] / np.sqrt(A[seen]), b0[seen] / np.sqrt(A0[seen])
+        np.testing.assert_allclose(z, z0, rtol=0, atol=2e-4)
+    assert drifting_maps.unknowns == ("drift", "star_image")
+
+
+@pytest.mark.medium(reason="maps of two rolls")
+def test_what_is_not_known_is_said(drifting, drifting_maps):
+    """Fails if a place beyond the maps, or a blind one, counts for something."""
+    outside = np.array([0.0, 1.2 * REACH])
+    _, _, status = drifting_maps.at(outside)
+    assert int(status) != 0
+    assert float(drifting_maps.log_ratio(outside, 1.0)) == 0.0
+    halved = (_visit("one", seconds=SECONDS / 2),)
+    other = prepare_all(_skies(1.0), drifting.observatory, halved)[0]
+    with pytest.raises(ValueError, match="tables were made"):
+        point_evidence(
+            drifting.null,
+            drifting.table,
+            {EXPOSURES[0].identity: other},
+            reach_arcsec=REACH,
+        )
+    with pytest.raises(ValueError, match="tabulate it farther out"):
+        drifting.maps(reach=2 * REACH)
+
+
+@pytest.mark.medium(reason="slopes of a read")
+def test_slopes_in_place_and_flux(drifting_maps):
+    """Fails if an orbit fit cannot follow the ratio downhill."""
+    at = jnp.array([0.41 * LOD, 1.93 * LOD, 0.8])
+
+    def ratio(v):
+        return drifting_maps.log_ratio(v[:2], v[2])
+
+    slope = jax.grad(ratio)(at)
+    steps = np.diag([1e-6, 1e-6, 1e-6])
+    differences = [
+        (ratio(at + step) - ratio(at - step)) / (2 * step.sum()) for step in steps
+    ]
+    # tol: physical, the step of a central difference
+    np.testing.assert_allclose(slope, differences, rtol=1e-5)
+
+
+# -- a planet before and after its frames ---------------------------------------------
+
+
+@pytest.mark.medium(reason="maps without frames and 4000 draws")
+def test_report_is_the_share_of_visits_above_the_threshold(drifting):
+    """Fails if the chance that is promised is not the chance that visits give."""
+    maps = drifting.maps(frames=False)
+    assert maps.b is None
+    with pytest.raises(ValueError, match="no frames"):
+        maps.log_ratio(drifting.place, 1.0)
+    threshold, draws = 3.0, 4000
+    h = jnp.stack(
+        [
+            source_response(
+                _skies(0.0, a_AU=60.0),
+                drifting.observatory,
+                e,
+                offset_arcsec=drifting.place,
+            )
+            .image.weigh("node", drifting.spectrum)
+            .data
+            for e in EXPOSURES[:2]
+        ]
+    )
+    h = jnp.stack((*h, jnp.zeros_like(h[0])))
+    weighted = drifting.scored.solve(h[..., None])[..., 0]
+    information = jnp.vdot(h, weighted)
+    # A planet a little above the threshold, so that some visits miss it.
+    flux = float((threshold + 0.3) / jnp.sqrt(information))
+    said = float(maps.report(drifting.place, flux, threshold))
+
+    def z(key):
+        frames, _ = drifting.null.sample(key)
+        data = jnp.stack([f.data for f in frames]) - drifting.null.pixels.center
+        return jnp.vdot(data + flux * h, weighted) / jnp.sqrt(information)
+
+    values = jax.lax.map(z, jax.random.split(jax.random.key(0), draws), batch_size=200)
+    share = float(jnp.mean(values > threshold))
+    assert 0.2 < said < 0.8
+    assert said == pytest.approx(
+        float(norm.cdf(flux * jnp.sqrt(information) - threshold)), abs=1e-4
+    )
+    assert abs(share - said) < 4 * np.sqrt(said * (1 - said) / draws)
+
+
+@pytest.mark.slow(reason="2000 visits, each searched for its planet")
+def test_a_found_planet_has_the_error_that_it_is_given(drifting):
+    """Fails if the draws of a found planet are wider or narrower than its flux is.
+
+    The place is searched in the same frames. The error of the flux is then that of
+    flux and place together, about twice that at a known place.
+    """
+    maps = drifting.maps()
+    visits = 2000
+    # A planet at 9 sigma, were its place known.
+    _, information, _ = maps.at(drifting.place)
+    flux = float(9.2 / jnp.sqrt(information[0, 0]))
+    whole = drifting.law(flux)
+    with_planet = drifting.law(flux, noise_charge=whole.charge)
+    x, y = maps.lattice.grid.coordinates()
+    points = np.stack((np.ravel(x), np.ravel(y)), axis=-1)
+    # The places that the maps were made at. A read takes 16 points on each side.
+    step = float(x[0, 1] - x[0, 0])
+    near = np.hypot(*points.T) <= REACH + 16 * np.sqrt(2) * step
+    h = []
+    for exposure in EXPOSURES:
+        ready = drifting.prepared.get(exposure.identity)
+        if ready is None:
+            h.append(jnp.zeros((15, 15, int(near.sum()))))
+            continue
+        places = detector_places(ready, points[near])
+        h.append(_images(drifting.table, places, SECONDS))
+    h = jnp.stack(h)
+    weighted = drifting.scored.solve(h)
+
+    def b(key):
+        frames, _ = with_planet.sample(key)
+        data = jnp.stack([f.data for f in frames]) - drifting.null.pixels.center
+        return jnp.einsum("eyx,eyxp->p", data, weighted)
+
+    drawn = jax.lax.map(b, jax.random.split(jax.random.key(0), visits), batch_size=100)
+    rows = np.flatnonzero(near)
+
+    def draws_of(b_near):
+        full = jnp.zeros(maps.b.size).at[rows].set(b_near).reshape(maps.b.shape)
+        one = eqx.tree_at(lambda m: m.b, maps, full)
+        _, fluxes = one.measure(
+            jax.random.key(1), drifting.place, 0.45 * LOD, draws=1000
+        )
+        return fluxes.mean(), fluxes.std()
+
+    means, widths = jax.lax.map(draws_of, drawn, batch_size=50)
+    scatter = np.asarray((means - flux) / widths)
+    alone = float(widths[0] * jnp.sqrt(information[0, 0]))
+    print(f"scatter over quoted {scatter.std():.3f}, over A alone {alone:.2f}")
+    # The scatter of 2000 visits is known to 0.016.
+    # tol: physical, four of those
+    assert float(scatter.std()) == pytest.approx(1.0, abs=0.065)
+    assert alone > 1.3
+
+
+# -- several visits -------------------------------------------------------------------
+
+
+def _one_law(observatory, exposures, image_sd=None, flux=0.0, **rules):
+    image = None
+    if image_sd:
+        image = StarImage([e.identity for e in exposures], image_sd)
+    return law(_skies(flux), observatory, exposures, image=image, **rules)
+
+
+@pytest.mark.medium(reason="three laws, their maps and one law of all three")
+def test_a_sum_over_visits(steady):
+    """Fails if visits that share nothing do not add to the law that holds them all."""
+    exposures = (_visit("v1", 0.0, 70), _visit("v2", 5e4, 40), _visit("v3", 1e5, 90))
+    ready = prepare_all(_skies(1.0), steady.observatory, exposures)
+    frames = simulate(
+        _skies(1.0), steady.observatory, exposures, jax.random.key(1), windows=4
+    )
+    visits = []
+    for exposure, one, frame in zip(exposures, ready, frames, strict=True):
+        visits.append(
+            point_evidence(
+                _one_law(steady.observatory, (exposure,)),
+                steady.table,
+                {exposure.identity: one},
+                (frame,),
+                reach_arcsec=REACH,
+            )
+        )
+    null = _one_law(steady.observatory, exposures)
+    whole = _one_law(steady.observatory, exposures, flux=1.0, noise_charge=null.charge)
+    ratio = whole.given(frames)[0].log_prob - null.given(frames)[0].log_prob
+    places = np.tile(steady.place, (3, 1))
+    total = log_ratio_of_visits(visits, places, jnp.ones(3))
+    # tol: physical, a read between the points is right to 1e-7 of the largest A
+    np.testing.assert_allclose(total, ratio, rtol=0, atol=5e-6)
+    with pytest.raises(ValueError, match=exposures[0].identity):
+        log_ratio_of_visits([visits[0], visits[0]], places[:2], jnp.ones(2))
+
+
+@pytest.mark.medium(reason="maps of two visits with shared unknowns")
+def test_visits_that_share_an_unknown_are_not_added(drifting):
+    """Fails if one star image, or one drift, counts as two that are apart."""
+    exposures = (_visit("v1", 0.0, 0), _visit("v2", 5e4, 40))
+    ready = prepare_all(_skies(1.0), drifting.observatory, exposures)
+
+    def maps(image_sd, observatory):
+        return [
+            point_evidence(
+                _one_law(observatory, (exposure,), image_sd),
+                drifting.table,
+                {exposure.identity: one},
+                None,
+                reach_arcsec=REACH,
+            )
+            for exposure, one in zip(exposures, ready, strict=True)
+        ]
+
+    # Without frames the maps cannot be summed, so give them a b of nothing.
+    def seen(visits):
+        return [
+            eqx.tree_at(
+                lambda m: m.b,
+                m,
+                jnp.zeros(m.A.shape[1:]),
+                is_leaf=lambda x: x is None,
+            )
+            for m in visits
+        ]
+
+    places = np.tile(drifting.place, (2, 1))
+    both = seen(maps(4e-8, drifting.observatory))
+    with pytest.raises(ValueError, match="star_image"):
+        log_ratio_of_visits(both, places, jnp.ones(2), independent=("drift",))
+    drift = seen(maps(None, drifting.observatory))
+    with pytest.raises(ValueError, match="drift"):
+        log_ratio_of_visits(drift, places, jnp.ones(2))
+    log_ratio_of_visits(drift, places, jnp.ones(2), independent=("drift",))
+
+
+@pytest.mark.medium(reason="maps of two visits and their gradient")
+def test_an_orbit_reads_each_visit_at_its_own_place(steady):
+    """Fails if the term of an orbit fit reads a visit where the planet is not then."""
+    exposures = (_visit("v1", 0.0, 70), _visit("v2", 80 * 86400.0, 134))
+    orbit = dict(a_AU=2.2, star_mass=1.0)
+    skies = {"a": _sky(0.0, **orbit), "reference": _skies(0.0)["reference"]}
+    ready = prepare_all(skies, steady.observatory, exposures)
+    truth = {**skies, "a": _sky(1.0, **orbit)}
+    frames = simulate(
+        truth, steady.observatory, exposures, jax.random.key(2), windows=4
+    )
+    visits = tuple(
+        point_evidence(
+            law(skies, steady.observatory, (exposure,)),
+            steady.table,
+            {exposure.identity: one},
+            (frame,),
+            reach_arcsec=REACH,
+        )
+        for exposure, one, frame in zip(exposures, ready, frames, strict=True)
+    )
+    term = PointEvidenceTerm(visits)
+    model = truth["a"]
+    places, contrasts = [], []
+    for one in ready:
+        light = sources(model, one.instrument.rule, one.start_s, one.stop_s)
+        places.append(np.asarray(light.offset_arcsec[1]))
+        star, planet = light.flux[0], light.flux[1]
+        contrasts.append(float(planet[0] / star[0]))
+    predicted, contrast = term.predict(model)
+    assert np.hypot(*(places[1] - places[0])) > 0.3 * LOD
+    # tol: physical, the planet moves by 1e-4 of the way within an exposure
+    np.testing.assert_allclose(predicted, places, rtol=0, atol=1e-3 * LOD)
+    np.testing.assert_allclose(contrast, contrasts, rtol=1e-3)
+    np.testing.assert_allclose(
+        term(model),
+        log_ratio_of_visits(visits, predicted, contrast),
+        rtol=1e-12,
+    )
+    # Both visits see the planet where the orbit has it.
+    for visit, place in zip(visits, predicted, strict=True):
+        assert int(visit.at(place)[2]) == 0
+    slope = jax.grad(
+        lambda Ag: term(
+            eqx.tree_at(lambda s: s.planets[0].physical_model.Ag, model, Ag)
+        )
+    )(jnp.atleast_1d(0.3))
+    assert np.isfinite(slope).all() and np.abs(slope).max() > 0
+
+
+@pytest.mark.medium(reason="draws of a found planet")
+def test_draws_of_a_found_planet(drifting, drifting_maps):
+    """Fails if the draws are not about the planet that the frames show."""
+    offsets, fluxes = drifting_maps.measure(
+        jax.random.key(0), drifting.place, 0.45 * LOD, draws=2000
+    )
+    assert offsets.shape == (2000, 2) and fluxes.shape == (2000,)
+    away = np.hypot(*(np.asarray(offsets) - drifting.place).T)
+    step = float(np.hypot(*np.asarray(drifting_maps.lattice.grid.basis))[0])
+    assert away.max() <= 0.45 * LOD + step / 4
+    best = float(fluxes.mean())
+    assert abs(best - 1.0) < 4 * float(fluxes.std())

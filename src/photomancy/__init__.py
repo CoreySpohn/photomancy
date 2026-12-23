@@ -27,6 +27,7 @@ from photomancy.measurements import (
     FieldAstrometryData,
     FieldAstrometryTerm,
     PhotometryTerm,
+    PointEvidenceTerm,
     PrecomputedReportPredictor,
     ProperMotionAnomalyTerm,
     RadialVelocityTerm,
@@ -36,6 +37,12 @@ from photomancy.measurements import (
     ReportRule,
     ReportTerm,
     StellarAstrometryTerm,
+)
+from photomancy.points import (
+    PointEvidence,
+    Responses,
+    log_ratio_of_visits,
+    point_evidence,
 )
 
 try:
@@ -56,6 +63,8 @@ __all__ = [
     "ImageForward",
     "ImageTerm",
     "PhotometryTerm",
+    "PointEvidence",
+    "PointEvidenceTerm",
     "PrecomputedReportPredictor",
     "ProperMotionAnomalyTerm",
     "RadialVelocityTerm",
@@ -64,7 +73,10 @@ __all__ = [
     "ReportPrediction",
     "ReportRule",
     "ReportTerm",
+    "Responses",
     "StellarAstrometryTerm",
     "__version__",
     "bound_vs_background",
+    "log_ratio_of_visits",
+    "point_evidence",
 ]

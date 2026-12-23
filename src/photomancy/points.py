@@ -1,0 +1,616 @@
+"""What the frames of a visit say about one more planet, at any place, as two maps.
+
+For a planet of flux ``f`` at a place, and a normal law of the frames,
+
+    log L(f, place) - log L(no planet) = f b(place) - f^2 A(place) / 2
+
+``b`` is the image of the planet times the weighted residual of the frames, and ``A``
+the information about the flux. The inverse covariance in both has every other unknown
+of the law integrated out: the drift of the wavefront, the star image and the shared
+values. So the two maps hold all that the visit says about any one planet, and nothing
+that is read from them needs the frames again::
+
+    table = Responses.tabulate(ready, star_flux, reach_arcsec=0.4)
+    visit = point_evidence(law, table, planet, frames, reach_arcsec=0.4)
+    visit.log_ratio(offset_arcsec, contrast)
+
+The law has to be one **without** the planet.
+
+**What the maps leave out.** They hold one planet that stands still. Its own photons
+are not in the noise, and neither is what a drift does to its light, which the law of
+a sky with the planet would hold. Both are small beside the noise of the star. Its
+motion within an exposure is left out too. Two planets closer than about two
+wavelengths over the diameter in some visit are not covered, nor is a planet that
+moves by more than 0.3 of that within the exposures of one law.
+"""
+
+import math
+from collections.abc import Iterable, Mapping
+from dataclasses import replace
+from typing import Self
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import numpy as np
+from coronagraphoto.exposure import Frame, PreparedExposure
+from coronagraphoto.observation import detector_places, place_responses
+from coronagraphoto.visit import FrameLaw
+from hwoutils.epoch import Epoch
+from hwoutils.status import SOURCE_LEFT_OUT, SOURCE_UNKNOWN, is_unknown, status_names
+from jax import Array
+from jax.scipy.special import ndtr
+from optixstuff import PixelGrid
+from optixstuff.light import Lattice
+from priorities import GroupedLaw
+
+__all__ = ["PointEvidence", "Responses", "log_ratio_of_visits", "point_evidence"]
+
+_STEP = 0.375  # of the shortest wave in what a lattice holds
+_HALF = 16  # points on each side of a place that a read uses
+_FLOOR = 1e-5  # tol: physical, of the largest A, below which nothing is known
+_BATCH = 64  # places whose images are solved for together
+
+
+def _lattice(cutoff, reach_arcsec) -> Lattice:
+    """Lay points for places up to ``reach_arcsec`` along each axis."""
+    step = _STEP / cutoff
+    count = 2 * (math.ceil(reach_arcsec / step) + _HALF - 1) + 1
+    grid = PixelGrid.regular((count, count), step, "arcsec")
+    return Lattice(grid, cutoff, half=_HALF)
+
+
+def _points(lattice) -> np.ndarray:
+    """Return the points of a lattice as (x, y), shape (Y * X, 2)."""
+    x, y = lattice.grid.coordinates()
+    return np.stack((np.ravel(x), np.ravel(y)), axis=-1)
+
+
+def _key(ready: PreparedExposure) -> tuple:
+    """Return all of an exposure that the image of a still source depends on.
+
+    The roll and the pointing only say where it is, and the number of frames only how
+    often its record is added.
+    """
+    telescope = replace(
+        ready.telescope, pointing_error_mas=jnp.zeros(2), drift=None, unknown={}
+    )
+    plan = ready.plan
+    return (
+        ready.instrument,
+        ready.detector,
+        telescope,
+        ready.command,
+        plan.frame_time_s,
+    )
+
+
+class Responses(eqx.Module):
+    """What a planet of unit flux adds to each recorded pixel, wherever it stands.
+
+    The image of a planet is as band-limited in the place of the planet as the sky is,
+    so a table on a lattice gives it anywhere. Its places are in the frame of the
+    detector: a roll, a pointing and another visit only change where it is read. It
+    holds for one instrument, detector, frame time, commanded wavefront and spectrum,
+    and for any number of frames.
+
+    Attributes:
+        lattice: Places (x, y) on the detector's axes, in arcsec from the optical axis.
+        images: Record per second of light, shape (ny, nx) + the shape of the lattice.
+        spectrum: Flux in photons/s/m^2/nm at the nodes for a flux of 1.
+        flux: Name of the number that the flux scales, such as a contrast in one band.
+        key: What the table was made with. Another key is refused.
+    """
+
+    lattice: Lattice
+    images: Array
+    spectrum: Array
+    flux: str = eqx.field(static=True)
+    key: tuple
+
+    @classmethod
+    def tabulate(
+        cls,
+        ready: PreparedExposure,
+        spectrum,
+        reach_arcsec: float,
+        *,
+        flux: str = "contrast",
+    ) -> Self:
+        """Make the table from one exposure of the instrument.
+
+        Args:
+            ready: An exposure as numbers, from ``prepare``. Its target, roll, pointing
+                and number of frames do not matter.
+            spectrum: Flux of the planet in photons/s/m^2/nm at the telescope at the
+                nodes of the instrument's rule, for a flux of 1. With the flux of the
+                star here, the number is a contrast.
+            reach_arcsec: The ``reach_arcsec`` of the maps that the table serves,
+                plus the largest distance by which an exposure points away from the
+                star. The table goes on beyond it by what the reads take, about 10
+                lambda/D, and the optic has to place sources that far out.
+            flux: Name of the number.
+
+        Returns:
+            The table.
+
+        Raises:
+            ValueError: If the optic cannot place a source that far out.
+        """
+        spectrum = 1.0 * jnp.asarray(spectrum)
+        _, cutoff = place_responses(ready, jnp.zeros((1, 2)), spectrum)
+        if cutoff is None:
+            raise ValueError("this optic states no finest detail, so it has no table")
+        # A map of the given reach is made out to the corners of its own reads, and
+        # its points are read here again.
+        margin = _HALF * math.sqrt(2) * _STEP / (2 * cutoff)
+        lattice = _lattice(cutoff, reach_arcsec + margin)
+        images, _ = place_responses(
+            ready, _points(lattice), spectrum, batch_size=_BATCH
+        )
+        words = np.asarray(images.status)
+        lost = ((words & SOURCE_LEFT_OUT) != 0) | ((words & SOURCE_UNKNOWN) != 0)
+        if lost.all(axis=(1, 2)).any():
+            raise ValueError(
+                f"the optic cannot place all sources of a table for maps that reach "
+                f"{reach_arcsec:.4g} arcsec: ask for less"
+            )
+        data = images.data.reshape(*lattice.grid.shape, *images.data.shape[1:])
+        data = jnp.moveaxis(data, (0, 1), (2, 3)) / ready.plan.live_time_s
+        return cls(lattice, data, spectrum, flux, _key(ready))
+
+
+def _safe_sqrt(x):
+    """Square root with a finite slope where there is nothing."""
+    some = x > 0
+    return jnp.where(some, jnp.sqrt(jnp.where(some, x, 1.0)), 0.0)
+
+
+class PointEvidence(eqx.Module):
+    """The two maps of one law: what it says about a planet at any place.
+
+    ``point_evidence`` makes it. Places are (east, north) from the star in arcsec, and
+    a flux is the number that the table scales. With one flux it is a number, or an
+    array that broadcasts with the places. With F of them it has a last axis of F.
+
+    **The error of a flux.** ``A^-1/2`` is the error at a place that is known. Where the
+    place comes from the same frames, the error is that of flux and place together,
+    about twice as large near a mask, and ``b / A`` at the best place with ``A^-1/2``
+    understates it by that much. ``measure`` gives the flux of a planet that was found.
+
+    **Between the points** only ``b`` and ``A`` are read. The significance and
+    ``1 / sqrt(A)`` have no limit to their detail.
+
+    Attributes:
+        lattice: Places (east, north) of the maps.
+        b: Shape (F, y, x), or None before there are frames.
+        A: Information, shape (F, F, y, x).
+        own: What the planet's own photons add to the variance of ``b``, per unit of
+            flux, shape (F, y, x).
+        fluxes: What the F numbers scale.
+        windows_s: Start and stop of the exposures that see the planet, in seconds
+            from ``epoch``, shape (E, 2).
+        epoch: Day zero of those times.
+        parents: Identities of all exposures of the law.
+        unknowns: Names of what was integrated out and can appear in another visit:
+            each shared value, ``"drift"`` and ``"star_image"``.
+        reach_arcsec: Distance from the star up to which places are answered.
+    """
+
+    lattice: Lattice
+    b: Array | None
+    A: Array
+    own: Array
+    fluxes: tuple[str, ...] = eqx.field(static=True)
+    windows_s: Array
+    epoch: Epoch = eqx.field(static=True)
+    parents: tuple[str, ...] = eqx.field(static=True)
+    unknowns: tuple[str, ...] = eqx.field(static=True)
+    reach_arcsec: float = eqx.field(static=True)
+
+    def at(self, offset_arcsec) -> tuple[Array | None, Array, Array]:
+        """Return ``b`` and ``A`` at places, and where nothing is known.
+
+        Nothing is known beyond ``reach_arcsec``, and where ``A`` is below 1e-5 of its
+        largest value, such as deep under a mask: a read is right to about 1e-7 of the
+        largest ``A``, which there is much of ``A`` itself. Both are then zero.
+
+        Args:
+            offset_arcsec: Places (east, north), shape (..., 2).
+
+        Returns:
+            ``b`` of shape (..., F) or None, ``A`` of shape (..., F, F), and a status
+            word per place, ``SOURCE_UNKNOWN`` where some flux is not known there.
+        """
+        places = 1.0 * jnp.asarray(offset_arcsec)
+        shape, places = places.shape[:-1], places.reshape(-1, 2)
+        count = len(self.fluxes)
+        A = jnp.moveaxis(self.lattice.read(self.A, places)[0], -1, 0)
+        peak = jnp.max(jnp.diagonal(self.A), axis=(0, 1))
+        near = jnp.hypot(*places.T) <= self.reach_arcsec
+        known = jnp.diagonal(A, axis1=1, axis2=2) > _FLOOR * peak
+        known = known & near[:, None]
+        A = jnp.where(known[:, :, None] & known[:, None, :], A, 0.0)
+        status = jnp.where(known.all(axis=1), 0, SOURCE_UNKNOWN).reshape(shape)
+        b = None
+        if self.b is not None:
+            b = jnp.moveaxis(self.lattice.read(self.b, places)[0], -1, 0)
+            b = jnp.where(known, b, 0.0).reshape(*shape, count)
+        return b, A.reshape(*shape, count, count), status
+
+    def _numbers(self, flux) -> Array:
+        """Return fluxes with a last axis of F."""
+        flux = 1.0 * jnp.asarray(flux)
+        return flux[..., None] if len(self.fluxes) == 1 else flux
+
+    def log_ratio(self, offset_arcsec, flux) -> Array:
+        """Return ``log L(flux, place) - log L(no planet)``, which is ``f b - f^2 A/2``.
+
+        It is what an orbit fit adds for this visit at the place of the orbit, with a
+        detection or without: a missed planet counts for what the frames say. It is 0
+        where nothing is known, and can be differentiated in places and fluxes.
+
+        Args:
+            offset_arcsec: Places (east, north), shape (..., 2).
+            flux: Flux at each place.
+
+        Returns:
+            One value per place.
+
+        Raises:
+            ValueError: Before there are frames.
+        """
+        if self.b is None:
+            raise ValueError("there are no frames yet, so there is no b")
+        b, A, _ = self.at(offset_arcsec)
+        f = self._numbers(flux)
+        return jnp.sum(f * b, axis=-1) - 0.5 * jnp.einsum("...f,...fg,...g", f, A, f)
+
+    def report(self, offset_arcsec, flux, threshold) -> Array:
+        """Return the chance that this planet is seen above the threshold.
+
+        The statistic is the significance of a flux at this place, ``b / sqrt(A)``,
+        and with several fluxes that of their ratios as given here. It is normal with
+        unit width about ``f sqrt(A)``, before there are frames and after. Where
+        nothing is known it is the chance of a false alarm at one place.
+
+        Args:
+            offset_arcsec: Places (east, north), shape (..., 2).
+            flux: Flux at each place.
+            threshold: Significance above which a planet is reported.
+
+        Returns:
+            One chance per place.
+        """
+        _, A, _ = self.at(offset_arcsec)
+        f = self._numbers(flux)
+        if len(self.fluxes) == 1:
+            snr = f[..., 0] * _safe_sqrt(A[..., 0, 0])
+        else:
+            snr = _safe_sqrt(jnp.einsum("...f,...fg,...g", f, A, f))
+        return ndtr(snr - threshold)
+
+    def measure(
+        self, key, center_arcsec, radius_arcsec: float, draws: int = 1000
+    ) -> tuple[Array, Array]:
+        """Draw the place and flux of a planet that was found in a region.
+
+        Each draw takes a place with the weight ``exp(b^2 / 2A)``, which is an even
+        prior in the detected light ``f sqrt(A)``, and there a normal flux with mean
+        ``b / A`` and variance ``1 / A``, plus the planet's own photons as they are at
+        the best place. So the spread of the fluxes is the error of flux and place
+        together. **Do not quote** ``A^-1/2`` at the best place for it.
+
+        Args:
+            key: PRNG key.
+            center_arcsec: Middle (east, north) of the region.
+            radius_arcsec: Its radius, a fixed number. It should hold one planet.
+            draws: Number of draws.
+
+        Returns:
+            Places of shape (draws, 2), and fluxes of shape (draws,), or (draws, F).
+
+        Raises:
+            ValueError: Before there are frames, or if nothing is known in the region.
+        """
+        if self.b is None:
+            raise ValueError(
+                "there are no frames yet, so there is no planet to measure"
+            )
+        spacing = float(np.hypot(*np.asarray(self.lattice.grid.basis))[0]) / 4
+        n = math.ceil(radius_arcsec / spacing)
+        axis = np.arange(-n, n + 1) * spacing
+        cells = np.stack(np.meshgrid(axis, axis), axis=-1).reshape(-1, 2)
+        cells = cells[np.hypot(*cells.T) <= radius_arcsec]
+        places = jnp.asarray(center_arcsec) + cells
+        b, A, status = self.at(places)
+        known = status == 0
+        unit = jnp.eye(len(self.fluxes))
+        covariance = jnp.linalg.inv(jnp.where(known[:, None, None], A, unit))
+        mean = jnp.einsum("sfg,sg->sf", covariance, b)
+        weight = jnp.where(known, 0.5 * jnp.sum(mean * b, axis=-1), -jnp.inf)
+        weight = eqx.error_if(
+            weight, ~known.any(), "nothing is known anywhere in this region"
+        )
+        best = jnp.argmax(weight)
+        own = jnp.clip(self.lattice.read(self.own, places[best][None])[0][:, 0], 0)
+        extra = jnp.clip(mean[best], 0) * own * jnp.diagonal(covariance[best]) ** 2
+        where, jitter, noise = jax.random.split(key, 3)
+        at = jax.random.categorical(where, weight, shape=(draws,))
+        offsets = places[at] + spacing * jax.random.uniform(
+            jitter, (draws, 2), minval=-0.5, maxval=0.5
+        )
+        root = jnp.linalg.cholesky(covariance[at] + jnp.diag(extra))
+        z = jax.random.normal(noise, mean[at].shape)
+        fluxes = mean[at] + jnp.einsum("sfg,sg->sf", root, z)
+        return offsets, fluxes[:, 0] if len(self.fluxes) == 1 else fluxes
+
+
+def _unknowns(law: FrameLaw) -> tuple[str, ...]:
+    """Name what a law integrates out that another visit could share."""
+    names = [one.name for one in law.before.shared]
+    if law.before.drift.names:
+        names.append("drift")
+    pixels = law.pixels
+    groups = pixels.groups if isinstance(pixels, GroupedLaw) else (pixels,)
+    if any(group.image is not None for group in groups):
+        names.append("star_image")
+    return tuple(names)
+
+
+def _noise_per_record(ready, charge) -> Array:
+    """Return the variance that one unit of light in the record brings with it."""
+    even = jnp.ones_like(charge)
+    _, variance = jax.jvp(
+        lambda q: ready.detector.variance(q, ready.plan), (charge,), (even,)
+    )
+    _, record = jax.jvp(
+        lambda q: ready.detector.read_out(q, ready.plan), (charge,), (even,)
+    )
+    ratio = variance / record
+    return jnp.where(jnp.isfinite(ratio), ratio, 0.0)
+
+
+@eqx.filter_jit
+def _images(table: Responses, places, live_s) -> Array:
+    """Return the images of places on the detector, shape (ny, nx, places).
+
+    ``places`` has the shape (K, places, 2) of :func:`detector_places`.
+    """
+    values, _ = table.lattice.read(table.images, places.reshape(-1, 2))
+    values = values.reshape(*values.shape[:2], *places.shape[:2]).mean(axis=2)
+    return values * live_s
+
+
+@eqx.filter_jit
+def _sums(law: FrameLaw, scored, images, weighted, gains) -> tuple[Array, Array, Array]:
+    """Return b, A and the own noise of one batch of columns.
+
+    ``images`` holds one array (ny, nx, F, N) per exposure of the law.
+    """
+    flat = [h.reshape(*h.shape[:2], -1) for h in images]
+    solved = law.by_exposure(scored.solve(law.arrange(flat)))
+    b = A = own = 0.0
+    for h, s, w, gain in zip(images, solved, weighted, gains, strict=True):
+        s = s.reshape(h.shape)
+        A = A + jnp.einsum("yxfs,yxgs->fgs", h, s)
+        b = b + jnp.einsum("yxfs,yx->fs", h, w)
+        own = own + jnp.einsum("yxfs,yxfs,yx->fs", s * s, h, gain)
+    return b, (A + jnp.swapaxes(A, 0, 1)) / 2, own
+
+
+def _b_and_A(law: FrameLaw, frames, batches, gains) -> tuple[Array, Array, Array]:
+    """Return b and A of every column of a table of responses, under one law.
+
+    A column is anything that would add to the records in proportion to a number: this
+    step does not know what the columns stand for.
+
+    Args:
+        law: The law of the records without any of the columns in it.
+        frames: One record of every exposure of the law, in its order.
+        batches: The columns in batches, each one array (ny, nx, F, N) per exposure:
+            what one unit of each of F numbers adds to the record at N places of
+            whatever the table is over. Pixels without a record are left out here.
+        gains: Variance that one unit of light in a record brings, (ny, nx) per
+            exposure.
+
+    Returns:
+        ``b`` of shape (F, total), ``A`` of shape (F, F, total), and what the light of
+        a column adds to the variance of its ``b``, shape (F, total).
+
+    Raises:
+        ValueError: If the law refuses the frames.
+    """
+    scored, _ = law.given(frames)
+    if is_unknown(scored.status):
+        raise ValueError(f"the law refused the frames: {status_names(scored.status)}")
+    recorded = [~is_unknown(frame.status) for frame in frames]
+    center = law.by_exposure(law.pixels.center)
+    residual = [
+        jnp.where(good, frame.data - expected, 0.0)[..., None]
+        for frame, good, expected in zip(frames, recorded, center, strict=True)
+    ]
+    weighted = [w[..., 0] for w in law.by_exposure(scored.solve(law.arrange(residual)))]
+    parts = []
+    for batch in batches:
+        images = [
+            jnp.where(good[..., None, None], column, 0.0)
+            for good, column in zip(recorded, batch, strict=True)
+        ]
+        parts.append(_sums(law, scored, images, weighted, gains))
+    return tuple(jnp.concatenate(x, axis=-1) for x in zip(*parts, strict=True))
+
+
+def point_evidence(
+    law: FrameLaw,
+    responses: Responses | Iterable[Responses],
+    prepared: Mapping[str, PreparedExposure],
+    frames: Iterable[Frame] | None = None,
+    *,
+    reach_arcsec: float,
+) -> PointEvidence:
+    """Make the two maps of the frames of one law.
+
+    Args:
+        law: The law of the frames **without** the planet, from
+            ``coronagraphoto.visit.law``. Its state must not have learned from another
+            visit that is later added to this one.
+        responses: One table per instrument and flux.
+        prepared: By identity, the exposures of the law that see the planet's target,
+            as ``prepare`` gives them. A reference star is left out. The planet has to
+            stand still between them.
+        frames: One record of every exposure of the law, or None before there are any.
+        reach_arcsec: Distance from the star up to which places are asked for.
+
+    Returns:
+        The maps.
+
+    Raises:
+        ValueError: If no table or more than one fits an exposure, if a table does not
+            reach the places, or if the law refuses the frames.
+    """
+    tables = (responses,) if isinstance(responses, Responses) else tuple(responses)
+    strangers = sorted(set(prepared) - set(law.exposures))
+    if not prepared or strangers:
+        raise ValueError(
+            f"name the exposures that see the planet among {list(law.exposures)}, not "
+            f"{strangers or 'none'}"
+        )
+    chosen = {}
+    for name, ready in prepared.items():
+        key = _key(ready)
+        found = [table for table in tables if eqx.tree_equal(table.key, key)]
+        if len(found) != 1:
+            raise ValueError(
+                f"{len(found)} tables were made for the instrument, detector, frame "
+                f"time and command of the exposure {name!r}, and it needs one"
+            )
+        chosen[name] = found[0]
+    fluxes = tuple(dict.fromkeys(table.flux for table in chosen.values()))
+
+    if frames is None:
+        center = law.by_exposure(law.pixels.center)
+        words = law.by_exposure(law.pixels.status)
+        frames = [Frame(*one) for one in zip(law.exposures, center, words, strict=True)]
+        seen = False
+    else:
+        by_name = {frame.exposure: frame for frame in frames}
+        frames, seen = [by_name[name] for name in law.exposures], True
+    shape = frames[0].data.shape
+
+    cutoff = 2 * max(table.lattice.cutoff for table in chosen.values())
+    lattice = _lattice(cutoff, reach_arcsec)
+    points = _points(lattice)
+    step = _STEP / cutoff
+    inside = np.hypot(*points.T) <= reach_arcsec + _HALF * step * math.sqrt(2)
+    places = points[inside]
+    number = len(places)
+    places = np.concatenate((places, np.repeat(places[:1], -number % _BATCH, axis=0)))
+
+    on_detector, gains = {}, []
+    for i, name in enumerate(law.exposures):
+        ready = prepared.get(name)
+        if ready is None:
+            gains.append(jnp.zeros(shape))
+            continue
+        on_detector[i] = detector_places(ready, places)
+        needed = float(jnp.abs(on_detector[i]).max())
+        if needed > chosen[name].lattice.room_arcsec:
+            raise ValueError(
+                f"the exposure {name!r} reads its table {needed:.4g} arcsec from the "
+                f"axis, and it reaches {chosen[name].lattice.room_arcsec:.4g}: "
+                "tabulate it farther out, or ask for less"
+            )
+        gains.append(_noise_per_record(ready, law.charge[i]))
+
+    def batches():
+        """Read the tables at a batch of places for every exposure."""
+        for start in range(0, len(places), _BATCH):
+            images = []
+            for i, name in enumerate(law.exposures):
+                empty = jnp.zeros((*shape, len(fluxes), _BATCH))
+                if name in prepared:
+                    table = chosen[name]
+                    h = _images(
+                        table,
+                        on_detector[i][:, start : start + _BATCH],
+                        prepared[name].plan.live_time_s,
+                    )
+                    empty = empty.at[:, :, fluxes.index(table.flux)].set(h)
+                images.append(empty)
+            yield images
+
+    b, A, own = (x[..., :number] for x in _b_and_A(law, frames, batches(), gains))
+
+    def on_lattice(values):
+        full = jnp.zeros((*values.shape[:-1], inside.size))
+        full = full.at[..., np.flatnonzero(inside)].set(values)
+        return full.reshape(*values.shape[:-1], *lattice.grid.shape)
+
+    ready = [prepared[name] for name in law.exposures if name in prepared]
+    return PointEvidence(
+        lattice,
+        on_lattice(b) if seen else None,
+        on_lattice(A),
+        on_lattice(own),
+        fluxes,
+        jnp.stack([jnp.stack((one.start_s, one.stop_s)) for one in ready]),
+        ready[0].scene.epoch,
+        law.exposures,
+        _unknowns(law),
+        float(reach_arcsec),
+    )
+
+
+def _check_visits(visits, independent) -> None:
+    """Refuse visits whose sum is not the density of all their frames."""
+    for i, one in enumerate(visits):
+        for other in visits[:i]:
+            twice = sorted(set(one.parents) & set(other.parents))
+            if twice:
+                raise ValueError(f"the exposures {twice} are in two visits")
+            shared = sorted(
+                (set(one.unknowns) & set(other.unknowns)) - set(independent)
+            )
+            if shared:
+                raise ValueError(
+                    f"two visits name the unknowns {shared}, and a sum holds only for "
+                    "visits that share none. Exposures that share one are scored in "
+                    "one law, if the planet stands still between them. Name one in "
+                    "independent only if its value in one visit says nothing about "
+                    "that in the other"
+                )
+
+
+def log_ratio_of_visits(
+    visits: Iterable[PointEvidence],
+    offsets_arcsec,
+    fluxes,
+    *,
+    independent: Iterable[str] = (),
+) -> Array:
+    """Return the log likelihood ratio of a planet over several visits.
+
+    It is the sum of each visit's ``log_ratio`` at its own place, so the planet may
+    have moved between them. **Visits that share an unknown cannot be added**, such as
+    visits months apart with one error in the image of the star.
+
+    Args:
+        visits: The maps of each visit.
+        offsets_arcsec: One place (east, north) for each visit, first axis the visit.
+        fluxes: One flux for each visit, first axis the visit.
+        independent: Names among the ``unknowns`` that forget from one visit to the
+            next, such as ``("drift",)`` for a drift over weeks.
+
+    Returns:
+        The sum.
+
+    Raises:
+        ValueError: If two visits share an exposure or name the same unknown.
+    """
+    visits = tuple(visits)
+    _check_visits(visits, tuple(independent))
+    return sum(
+        visit.log_ratio(offset, flux)
+        for visit, offset, flux in zip(visits, offsets_arcsec, fluxes, strict=True)
+    )

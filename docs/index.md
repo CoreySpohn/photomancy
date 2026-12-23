@@ -128,6 +128,7 @@ how-to/fit_ready_orbits
 how-to/staged-map-fit
 how-to/likelihood-ratio-map
 how-to/calibrate-detection
+how-to/did-we-miss-it
 ```
 
 ```{toctree}
