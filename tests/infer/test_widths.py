@@ -22,7 +22,7 @@ from hwoutils.blocks import Tie
 from hwoutils.memory import MemoryLimit
 from hwoutils.testing import ulps
 from jax.flatten_util import ravel_pytree
-from priorities import HalfNormal, LogUniform, Normal, Uniform
+from priorities import LogUniform, Normal, TruncatedDistribution, Uniform
 
 from photomancy.detection import measure
 from photomancy.infer import (
@@ -470,7 +470,7 @@ def _posterior_mode(fit, x):
 @pytest.mark.parametrize(
     ("entry", "law", "sigma"),
     [
-        ("n", HalfNormal(2.0), 0.1),
+        ("n", TruncatedDistribution(Normal(0.0, 2.0), low=0.0), 0.1),
         ("n", Uniform(0.0, 5.0), 0.1),
         ("a", LogUniform(0.1, 10.0), 0.05),
     ],

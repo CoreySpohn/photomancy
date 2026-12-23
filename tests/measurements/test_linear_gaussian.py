@@ -33,7 +33,10 @@ from photomancy.measurements import (
 )
 
 TIMES = np.array([31.0, 120.0, 290.0, 470.0, 650.0])
-OPEN_LAW = OrbitLaw(priorities.HalfNormal(0.3), a_AU=priorities.LogNormal(0.0, 1.0))
+OPEN_LAW = OrbitLaw(
+    priorities.TruncatedDistribution(priorities.Normal(0.0, 0.3), low=0.0),
+    a_AU=priorities.LogNormal(0.0, 1.0),
+)
 CONSTANTS = ("A_AU", "B_AU", "F_AU", "G_AU")
 
 
