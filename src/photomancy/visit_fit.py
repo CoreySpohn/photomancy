@@ -15,7 +15,7 @@ probability, and :class:`Fitted` says how well each is known::
     data = [Images("hwo", exposures, frames)]
     free = [Free("planet", lambda sky, _: sky["a"].planets[0].flux_scale, prior=1.0)]
     best = maximize(Fit(sky, observers, data, free))
-    best.reason, best.belief, best.misfit
+    best.reason, best.belief, best.misfits()
 
 **What a step compares.** A fit stands at a :class:`Point`: the free values ``x``, in
 widths of their priors, and the mean wavefront ``w`` of each exposure. There it takes
