@@ -67,7 +67,7 @@ def scene(flux, a_AU=2.2):
         Rp_Rearth=jnp.atleast_1d(0.018 / Rearth2AU),
         physical_model=LambertianPhysicalModel(Ag=jnp.atleast_1d(0.3)),
     )
-    made = Scene(FlatStar(3e4, 0.001), (planet,), dynamics)
+    made = Scene(FlatStar(3e4, 0.001), (planet,), dynamics, dust_free=True)
     return eqx.tree_at(lambda s: s.planets[0].flux_scale, made, flux * jnp.ones(1))
 
 

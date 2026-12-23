@@ -17,9 +17,9 @@ that is read from them needs the frames again::
 The law has to be one **without** the planet.
 
 **What the maps leave out.** They hold one planet that stands still. Its own photons
-are not in the noise, and neither is what a drift does to its light, which the law of
-a sky with the planet would hold. Both are small beside the noise of the star. Its
-motion within an exposure is left out too. Two planets closer than about two
+are not in the noise, and neither is the scatter that a drift gives to its light, which
+the law of a sky with the planet would hold. Both are small beside the noise of the
+star. Its motion within an exposure is left out too. Two planets closer than about two
 wavelengths over the diameter in some visit are not covered, nor is a planet that
 moves by more than 0.3 of that within the exposures of one law.
 """
@@ -70,7 +70,8 @@ def _key(ready: PreparedExposure) -> tuple:
     """Return all of an exposure that the image of a still source depends on.
 
     The roll and the pointing only say where it is, and the number of frames only how
-    often its record is added.
+    often its record is added. Of a drift, the image holds the mean and the scatter that
+    the telescope predicts for the exposure.
     """
     telescope = replace(
         ready.telescope, pointing_error_mas=jnp.zeros(2), drift=None, unknown={}
@@ -81,6 +82,7 @@ def _key(ready: PreparedExposure) -> tuple:
         ready.detector,
         telescope,
         ready.command,
+        ready.predicted_wavefront(),
         plan.frame_time_s,
     )
 
@@ -91,8 +93,9 @@ class Responses(eqx.Module):
     The image of a planet is as band-limited in the place of the planet as the sky is,
     so a table on a lattice gives it anywhere. Its places are in the frame of the
     detector: a roll, a pointing and another visit only change where it is read. It
-    holds for one instrument, detector, frame time, commanded wavefront and spectrum,
-    and for any number of frames.
+    holds for one instrument, detector, frame time, commanded wavefront, expected drift
+    and spectrum, and for any number of frames. The expected drift is that of any
+    exposure without a slew before it; one that follows a slew needs its own table.
 
     Attributes:
         lattice: Places (x, y) on the detector's axes, in arcsec from the optical axis.
@@ -455,7 +458,8 @@ def point_evidence(
         law: The law of the frames **without** the planet, from
             ``coronagraphoto.visit.law``. Its state must not have learned from another
             visit that is later added to this one.
-        responses: One table per instrument and flux.
+        responses: One table per instrument and flux, and one more for each drift
+            that a slew makes different.
         prepared: By identity, the exposures of the law that see the planet's target,
             as ``prepare`` gives them. A reference star is left out. The planet has to
             stand still between them.
@@ -483,7 +487,7 @@ def point_evidence(
         if len(found) != 1:
             raise ValueError(
                 f"{len(found)} tables were made for the instrument, detector, frame "
-                f"time and command of the exposure {name!r}, and it needs one"
+                f"time, command and drift of the exposure {name!r}, and it needs one"
             )
         chosen[name] = found[0]
     fluxes = tuple(dict.fromkeys(table.flux for table in chosen.values()))

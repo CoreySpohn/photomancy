@@ -59,7 +59,7 @@ def _sky(flux, star=3e4, a_AU=2.2, star_mass=1e-12):
         Rp_Rearth=jnp.atleast_1d(0.018 / Rearth2AU),
         physical_model=LambertianPhysicalModel(Ag=jnp.atleast_1d(0.3)),
     )
-    scene = Scene(FlatStar(star, 0.001), (planet,), dynamics)
+    scene = Scene(FlatStar(star, 0.001), (planet,), dynamics, dust_free=True)
     return eqx.tree_at(lambda s: s.planets[0].flux_scale, scene, flux * jnp.ones(1))
 
 
@@ -288,11 +288,12 @@ def _errors(width, pixels, samples):
         BandRule.from_band(band, order=1),
         Transmission([3300, 3310], [1.0, 1.0]),
     )
-    observatory = Observatory(Telescope(AREA), {"array": chip}, {"band": instrument})
+    area = instrument.optics.open_area_m2()
+    observatory = Observatory(Telescope(area), {"array": chip}, {"band": instrument})
     exposures = (_visit("one"),)
     skies = {"a": _sky(0.0, star=0.0, a_AU=60.0)}
     ready = prepare_all(skies, observatory, exposures)[0]
-    one_electron = jnp.ones(1) / (0.002 * AREA * SECONDS)
+    one_electron = jnp.ones(1) / (0.002 * area * SECONDS)
     table = Responses.tabulate(ready, one_electron, lod)
     null = law(skies, observatory, exposures)
     maps = point_evidence(null, table, {exposures[0].identity: ready}, reach_arcsec=lod)
