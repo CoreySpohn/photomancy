@@ -72,8 +72,8 @@ def test_a_fit_finds_the_error_of_a_roll():
     assert np.abs(off).max() < 3, off
 
 
-@pytest.mark.medium(reason="one law and two maps of two rolls of counted frames")
-def test_a_map_of_counted_frames_reads_the_light_of_a_planet():
+@pytest.mark.medium(reason="a map and a fit of two rolls of counted frames")
+def test_a_map_and_a_fit_of_counted_frames_read_the_light_of_a_planet():
     """Fails if a table of responses is not bent like the record that counts.
 
     Where the planet falls, the starlight holds 0.7 electrons in a frame, where
@@ -124,6 +124,13 @@ def test_a_map_of_counted_frames_reads_the_light_of_a_planet():
     assert not status
     # tol: physical, the next order is half of the planet's electrons in a frame
     np.testing.assert_allclose(b[0] / A[0, 0], share, rtol=0.03)
+    free = [Free("flux", lambda sky, _: sky["a"].planets[0].flux_scale, 1.0)]
+    fit = Fit(there, observatory, exposures, frames, free)
+    best = maximize(fit, {"flux[0]": 2 * share}, nodes=1)
+    found = float(best.belief.mean[0])
+    # The same frames through the record of the fit, which expands where it ends.
+    assert best.reason == "converged"
+    assert abs(found - share) < 0.03 * share
 
 
 @pytest.mark.medium(reason="one fit of two epochs of two frames")
