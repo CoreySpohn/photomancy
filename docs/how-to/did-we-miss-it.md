@@ -1,0 +1,244 @@
+# Did we miss it?
+
+A visit that shows no planet still says something: where a planet of a given flux
+would have been seen, and where it would not. For a normal law of the frames this is
+exact. With a planet of flux `f` at a place,
+
+```text
+log L(f, place) - log L(no planet) = f b(place) - f^2 A(place) / 2
+```
+
+`b` is the image of the planet times the weighted residual of the frames, and `A` the
+information about its flux. Two maps, `b` and `A`, hold all that a visit says about
+any one planet. The drift, the star image and every shared value are integrated out
+in them already, so nothing below needs the frames again.
+
+The page takes one visit, then five, then an orbit. The tools are experimental.
+
+## A visit
+
+Two rolls of a star behind a toy coronagraph, with a wavefront that drifts.
+
+```python
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import numpy as np
+from chargedup import IntegratingDetector as Hardware
+from chargedup.integration import IntegratingDetector
+from coronagraphoto.exposure import Exposure, prepare_all
+from coronagraphoto.frames import simulate
+from coronagraphoto.observatory import Instrument, Observatory, Telescope
+from coronagraphoto.visit import law
+from hwoutils.constants import G, Msun2kg, Rearth2AU
+from hwoutils.epoch import Epoch
+from optixstuff import FramePlan, Pointing
+from optixstuff.light import BandRule
+from optixstuff.spectral import Band, Transmission
+from optixstuff.toy_optics import ToyCoronagraph
+from orbix.system import Body, ClassicalChart, SkyFrame, System
+from priorities import Process
+from skyscapes.light import sources
+from skyscapes.physical_model import LambertianPhysicalModel
+from skyscapes.scene import FlatStar, Planet, Scene
+
+from photomancy import (
+    PointEvidenceTerm,
+    Responses,
+    log_ratio_of_visits,
+    point_evidence,
+)
+
+jax.config.update("jax_enable_x64", True)
+
+
+def scene(flux, a_AU=2.2):
+    """A star at 10 pc and one planet, whose brightness ``flux`` scales."""
+    dynamics = System(
+        Body(1.0),
+        Body(jnp.zeros(1)),
+        ClassicalChart().to_orbit(
+            jnp.array([[np.log(a_AU), -20.0, 8.0, 0.0, 0.0, 0.0]]), mu_AU3_per_d2=G * Msun2kg
+        ),
+        SkyFrame(10.0, Epoch()),
+    )
+    planet = Planet(
+        Rp_Rearth=jnp.atleast_1d(0.018 / Rearth2AU),
+        physical_model=LambertianPhysicalModel(Ag=jnp.atleast_1d(0.3)),
+    )
+    made = Scene(FlatStar(3e4, 0.001), (planet,), dynamics)
+    return eqx.tree_at(lambda s: s.planets[0].flux_scale, made, flux * jnp.ones(1))
+
+
+band = Band(3300.0, 3310.0)
+chip = IntegratingDetector(
+    Hardware(
+        shape=(15, 15),
+        pixel_scale_arcsec=0.05,
+        qe=0.8,
+        dark_current_e_per_pixel_s=1.0,
+        read_noise_e_rms=2.0,
+    ),
+    offset_e=3.0,
+)
+instrument = Instrument(
+    ToyCoronagraph(band, 6.5, 1.4, stop=0.6, order=60, wavefront_nm=[0.0, 20.0, 30.0]),
+    "array",
+    BandRule.from_band(band, order=1),
+    Transmission([3300, 3310], [0.5, 0.5]),
+)
+drift = Process(("defocus", "astigmatism"), jnp.full(2, 5.0), jnp.array([1500.0, 3000.0]))
+observatory = Observatory(Telescope(25.4, drift), {"array": chip}, {"band": instrument})
+
+
+def rolls(name, start_s):
+    """Two frames of the target, turned against each other."""
+    return tuple(
+        Exposure(
+            f"{name}-{roll}",
+            target="star",
+            instrument="band",
+            start_s=start_s + i * 1100.0,
+            pointing=Pointing(float(roll)),
+            plan=FramePlan(1000.0, 1),
+        )
+        for i, roll in enumerate((70, 110))
+    )
+```
+
+The planet is in the sky that the frames come from, and not in the sky of the law.
+The maps hold the noise of the law that they are made from, so make them from a law
+without the planet.
+
+```python continuation
+exposures = rolls("first", 0.0)
+empty, truth = {"star": scene(0.0)}, {"star": scene(1.0)}
+ready = prepare_all(empty, observatory, exposures)
+frames = simulate(truth, observatory, exposures, jax.random.key(0), windows=4)
+null = law(empty, observatory, exposures)
+```
+
+`Responses` is the image of a planet from every place on the detector. It is made
+once for an instrument, a frame time, a commanded wavefront and a spectrum, and any
+roll and any visit reads it. `reach_arcsec` is how far from the star the maps will
+go.
+
+```python continuation
+reach = 0.27  # arcsec
+spectrum = sources(
+    scene(1.0), ready[0].instrument.rule, ready[0].start_s, ready[0].stop_s
+).flux[1]
+table = Responses.tabulate(ready[0], spectrum, reach)
+prepared = {e.identity: one for e, one in zip(exposures, ready, strict=True)}
+visit = point_evidence(null, table, prepared, frames, reach_arcsec=reach)
+```
+
+A flux is the number that the table scales. The spectrum above is that of the planet
+in `scene(1.0)`, so 1 is that planet. With the flux of the star as the spectrum, the
+number is a contrast.
+
+## What the maps say
+
+At a place that was known before the frames, the best flux is `b / A` with the error
+`A^-1/2`.
+
+```python continuation
+place = np.array([0.0, 0.22])  # (east, north) in arcsec
+b, A, status = visit.at(place)
+print("flux", b[0] / A[0, 0], "+-", A[0, 0] ** -0.5)
+print("log ratio", visit.log_ratio(place, 1.0))
+print("chance that a flux of 1 is reported above 3 sigma", visit.report(place, 1.0, 3.0))
+```
+
+`report` needs no frames: give `point_evidence` no frames and it says what a visit
+would be able to say.
+
+**The error of a flux of a planet that was found is larger.** Its place comes from the
+same frames, and the error is that of flux and place together, about twice `A^-1/2`
+near a mask. `measure` draws both, so quote the spread of its fluxes:
+
+```python continuation
+offsets, fluxes = visit.measure(jax.random.key(1), place, 0.04, draws=2000)
+print("flux", fluxes.mean(), "+-", fluxes.std())
+print("place", offsets.mean(axis=0), "+-", offsets.std(axis=0))
+```
+
+Read `b` and `A` between the points, never a map of the significance or of
+`A^-1/2`: those have no limit to their detail. Where `A` is below 1e-5 of its largest
+value the maps know nothing, `status` says so, and `log_ratio` is 0.
+
+## Five visits
+
+The log ratios of visits add, each at the place that the planet then had, for visits
+that share no unknown. A drift forgets over weeks, so say that by name.
+
+```python continuation
+visits, places = [], []
+for k in range(5):
+    one = rolls(f"visit{k}", k * 20 * 86400.0)
+    ready_k = prepare_all(empty, observatory, one)
+    frames_k = simulate(truth, observatory, one, jax.random.key(10 + k), windows=4)
+    visits.append(
+        point_evidence(
+            law(empty, observatory, one),
+            table,
+            {e.identity: r for e, r in zip(one, ready_k, strict=True)},
+            frames_k,
+            reach_arcsec=reach,
+        )
+    )
+    places.append(
+        sources(
+            truth["star"], ready_k[0].instrument.rule, ready_k[0].start_s, ready_k[0].stop_s
+        ).offset_arcsec[1]
+    )
+
+total = log_ratio_of_visits(
+    visits, jnp.stack(places), jnp.ones(5), independent=("drift",)
+)
+print("log ratio of five visits", total)
+```
+
+Two visits that name the same exposure or the same unknown are refused. Exposures that
+share an unknown belong in one law, while the planet stands still between them: rolls
+and a reference star do. Visits months apart that share an error in the image of the
+star need one law over all of them, which these maps cannot stand for. Do not add
+them.
+
+The maps also leave out what a drift does to the planet's own light, and the way
+that a planet moves within an exposure.
+
+## An orbit
+
+`PointEvidenceTerm` reads each visit at the place where an orbit puts the planet then,
+with its Lambertian contrast. A visit without a detection counts for what its frames
+say, and needs no contrast curve. The maps must then be in contrast, so tabulate with
+the flux of the star as the spectrum.
+
+```python continuation
+star = sources(
+    scene(1.0), ready[0].instrument.rule, ready[0].start_s, ready[0].stop_s
+).flux[0]
+contrasts = Responses.tabulate(ready[0], star, reach)
+exposures = rolls("orbit", 0.0)
+ready = prepare_all(empty, observatory, exposures)
+first = point_evidence(
+    law(empty, observatory, exposures),
+    contrasts,
+    {e.identity: r for e, r in zip(exposures, ready, strict=True)},
+    simulate(truth, observatory, exposures, jax.random.key(2), windows=4),
+    reach_arcsec=reach,
+)
+term = PointEvidenceTerm((first,))
+
+
+def of_albedo(Ag):
+    return term(eqx.tree_at(lambda s: s.planets[0].physical_model.Ag, truth["star"], Ag))
+
+
+value, slope = jax.value_and_grad(of_albedo)(jnp.atleast_1d(0.3))
+print("log likelihood", value, "slope in the albedo", slope)
+```
+
+The value is that of the log likelihood of the frames over that without a planet.
+Add it to the other terms of a fit of the orbit.

@@ -135,7 +135,7 @@ class Responses(eqx.Module):
         Raises:
             ValueError: If the optic cannot place a source that far out.
         """
-        spectrum = jnp.asarray(spectrum, float)
+        spectrum = 1.0 * jnp.asarray(spectrum)
         _, cutoff = place_responses(ready, jnp.zeros((1, 2)), spectrum)
         if cutoff is None:
             raise ValueError("this optic states no finest detail, so it has no table")
@@ -220,7 +220,7 @@ class PointEvidence(eqx.Module):
             ``b`` of shape (..., F) or None, ``A`` of shape (..., F, F), and a status
             word per place, ``SOURCE_UNKNOWN`` where some flux is not known there.
         """
-        places = jnp.asarray(offset_arcsec, float)
+        places = 1.0 * jnp.asarray(offset_arcsec)
         shape, places = places.shape[:-1], places.reshape(-1, 2)
         count = len(self.fluxes)
         A = jnp.moveaxis(self.lattice.read(self.A, places)[0], -1, 0)
@@ -238,7 +238,7 @@ class PointEvidence(eqx.Module):
 
     def _numbers(self, flux) -> Array:
         """Return fluxes with a last axis of F."""
-        flux = jnp.asarray(flux, float)
+        flux = 1.0 * jnp.asarray(flux)
         return flux[..., None] if len(self.fluxes) == 1 else flux
 
     def log_ratio(self, offset_arcsec, flux) -> Array:
@@ -320,7 +320,7 @@ class PointEvidence(eqx.Module):
         axis = np.arange(-n, n + 1) * spacing
         cells = np.stack(np.meshgrid(axis, axis), axis=-1).reshape(-1, 2)
         cells = cells[np.hypot(*cells.T) <= radius_arcsec]
-        places = jnp.asarray(center_arcsec, float) + cells
+        places = jnp.asarray(center_arcsec) + cells
         b, A, status = self.at(places)
         known = status == 0
         unit = jnp.eye(len(self.fluxes))
