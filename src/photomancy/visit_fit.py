@@ -5,7 +5,7 @@ the wavefront, small calibration errors and unmodeled starlight integrated out. 
 :class:`Fit` says which values are free, :func:`maximize` moves them to the largest
 probability, and :class:`Fitted` says how well each is known::
 
-    free = [Free("planet", lambda sky, _: sky["a"].planets[0].flux_scale, sd=1.0)]
+    free = [Free("planet", lambda sky, _: sky["a"].planets[0].flux_scale, prior=1.0)]
     best = maximize(Fit(sky, observatory, exposures, frames, free))
     best.reason, best.belief, best.misfit
 
@@ -36,6 +36,7 @@ derivative of the log of that volume shifts the centers of the priors.
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from functools import partial
+from itertools import pairwise
 
 import equinox as eqx
 import jax
@@ -53,16 +54,27 @@ from hwoutils.precision import float_dtype, require_float64
 from hwoutils.status import is_unknown
 from jax import Array
 from jax.scipy.linalg import solve_triangular
-from jax.scipy.special import gammaln
+from jax.scipy.special import gammaln, ndtr, ndtri
 from jax.typing import ArrayLike
 from optixstuff.light import Wavefront
-from priorities import Factor, Gaussian, GroupedLaw, Scored, SetLaw, pixel_root
+from orbix.system import FrameOrbit
+from orbix.system.core import enclosed_mu
+from priorities import (
+    AbstractDistribution,
+    Factor,
+    Gaussian,
+    GroupedLaw,
+    Scored,
+    SetLaw,
+    pixel_root,
+)
+from skyscapes.population import AbstractOrbitLaw
 from skyscapes.scene import Scene
 
 from photomancy.infer._cg import _cg
 from photomancy.posterior import Posterior, Validity
 
-__all__ = ["REASONS", "Draws", "Fit", "Fitted", "Free", "maximize"]
+__all__ = ["REASONS", "Draws", "Fit", "Fitted", "Free", "FreeOrbit", "maximize"]
 
 _SOLVED = 1e-2  # tol: algorithm, residual of a step over the slope
 _WORTH = 1e-3  # tol: algorithm, share of the promised gain that a step has to give
@@ -76,6 +88,8 @@ _STALE = 8  # tol: algorithm, products of a solve after which the slopes are ret
 _TRIES = 12  # dampings that one step may try
 _BATCH = 32  # images that are pushed or solved for at a time
 _MISFIT = 5.0  # tol: statistical, standard deviations
+_EDGE = 1e-4  # tol: algorithm, a start is this share of its law from the law's ends
+_ASKED_EDGE = 1e-12  # tol: algorithm, the same for a start that a caller states
 
 REASONS = (
     "it has not ended",
@@ -89,22 +103,112 @@ REASONS = (
 """Why a fit ended, in the order of ``Fitted.stop``."""
 
 
+def _prior(prior):
+    """Keep a law, and make a width of a normal law an array."""
+    if not isinstance(prior, AbstractDistribution):
+        return as_float_leaf(prior)
+    if prior.event_dim:
+        raise ValueError(f"a prior is a law of single values, got {prior}")
+    return prior
+
+
 class Free(eqx.Module):
     """A value that a fit moves: an array of the sky or the observatory with a prior.
 
-    The value that stands in the model is the center of its prior. A small value that
-    needs no fit is a ``coronagraphoto.visit.Shared`` of the state instead, which the
-    law integrates out.
+    A fit moves ``x``, a standard normal number before the data. With a width for its
+    prior, the value is ``model + prior * x``, where the value that stands in the model
+    is the center. With a law it is ``prior.icdf(Phi(x))``, with ``Phi`` the standard
+    normal distribution function, and the value in the model is where the fit starts.
+
+    A small value that needs no fit is a ``coronagraphoto.visit.Shared`` of the state
+    instead, which the law integrates out. A leaf of an orbit is no free value: size,
+    period and masses are tied, see :class:`FreeOrbit`.
 
     Attributes:
         name: Its name in a result. An array gives ``name[0]``, ``name[1]`` and so on.
         where: Picks one array, from the sky and the observatory.
-        sd: Width of the prior, in the unit of the array and broadcast to its shape.
+        prior: Width of a normal prior, in the unit of the array and broadcast to its
+            shape, or a ``priorities`` law of one value.
     """
 
     name: str = eqx.field(static=True)
     where: Callable[[Mapping[str, Scene], Observatory], Array] = eqx.field(static=True)
-    sd: Array = eqx.field(converter=as_float_leaf)
+    prior: Array | AbstractDistribution = eqx.field(converter=_prior)
+
+
+class FreeOrbit(eqx.Module):
+    """The orbit of one planet, moved as a whole with a law of orbits for its prior.
+
+    The unit coordinates of the law, six for an orbit law, are ``Phi(x)``, so that
+    draws of ``x`` are draws of the law. An angle goes around, and its seam is opposite
+    to the orbit that stands in the sky, which is where the fit starts. Size, period and
+    masses follow Kepler's third law: a free mass moves the orbit with it.
+
+    The values in a result are ``name.e``, the size and the others that the law
+    names in ``unit_names``.
+
+    Attributes:
+        name: Its name in a result.
+        target: The scene that holds the planet, by name.
+        planet: Index of the planet in that scene.
+        law: The law, such as ``skyscapes.population.OrbitLaw``. It needs a unit map
+            for one orbit, ``unit_size``.
+        epoch_d: Epoch of the angles, in days from the scene's epoch, or None for that
+            of the orbit in the sky. An epoch amid the data makes the angle of the
+            planet there and the period nearly independent.
+    """
+
+    name: str = eqx.field(static=True)
+    target: str = eqx.field(static=True)
+    planet: int = eqx.field(static=True)
+    law: AbstractOrbitLaw
+    epoch_d: Array | None = eqx.field(
+        default=None, converter=lambda x: None if x is None else as_float_leaf(x)
+    )
+
+    def chain(self, sky: Mapping[str, Scene]) -> int:
+        """Return the place of the planet in the chain of orbits of its scene."""
+        return sky[self.target].body_index[self.planet]
+
+    def orbit(self, sky: Mapping[str, Scene]) -> FrameOrbit:
+        """Return the orbit that stands in the sky, at the epoch of the angles."""
+        j = self.chain(sky)
+        orbit = jax.tree.map(lambda x: x[j], sky[self.target].dynamics.orbits)
+        if self.epoch_d is None:
+            return orbit
+        return FrameOrbit.from_cartesian(
+            *orbit.at_each(self.epoch_d),
+            mu_AU3_per_d2=orbit.mu_AU3_per_d2,
+            epoch_d=self.epoch_d,
+        )
+
+    def start(self, sky: Mapping[str, Scene]) -> tuple[Array, Array]:
+        """Return the unit coordinates and ``x`` of the orbit that stands in the sky.
+
+        The coordinates of angles are the middles of their charts, at ``x = 0``.
+        """
+        cube = self.law.to_unit(self.orbit(sky))
+        circle = np.array(self.law.unit_circles)
+        x = ndtri(jnp.clip(cube, _EDGE, 1 - _EDGE))
+        return cube, jnp.where(circle, 0.0, x)
+
+    def cube(self, sky: Mapping[str, Scene], x: Array) -> Array:
+        """Return the unit coordinates at ``x``, angles not wrapped."""
+        circle = np.array(self.law.unit_circles)
+        return jnp.where(circle, self.start(sky)[0] - 0.5, 0.0) + ndtr(x)
+
+    def written(self, sky: Mapping[str, Scene], cube: Array) -> Mapping[str, Scene]:
+        """Return the sky with the orbit at unit coordinates ``cube`` in it."""
+        scene, j = sky[self.target], self.chain(sky)
+        dynamics = scene.dynamics
+        mu = enclosed_mu(dynamics.star.mass_Msun, dynamics.planets.mass_Msun)[j]
+        epoch = dynamics.orbits.epoch_d[j] if self.epoch_d is None else self.epoch_d
+        orbit = self.law.from_unit(cube, mu_AU3_per_d2=mu, epoch_d=epoch)
+        orbits = jax.tree.map(
+            lambda all_of, one: all_of.at[j].set(one), dynamics.orbits, orbit
+        )
+        scene = eqx.tree_at(lambda s: s.dynamics.orbits, scene, orbits)
+        return {**sky, self.target: scene}
 
 
 class Point(eqx.Module):
@@ -224,7 +328,7 @@ class Fit(eqx.Module):
     observatory: Observatory
     exposures: tuple[Exposure, ...] = eqx.field(converter=tuple)
     frames: tuple[Frame, ...] = eqx.field(converter=tuple)
-    free: tuple[Free, ...] = eqx.field(converter=tuple)
+    free: tuple[Free | FreeOrbit, ...] = eqx.field(converter=tuple)
     state: State | None = None
     image: StarImage | tuple[StarImage, ...] | None = None
     time_bins: int = eqx.field(static=True, default=1)
@@ -233,11 +337,15 @@ class Fit(eqx.Module):
         """Refuse values that a fit cannot move, and frames that do not fit."""
         if not self.exposures:
             raise ValueError("a fit needs exposures")
+        for one in self._orbits:
+            self._check_orbit(one)
         values, names = self._values(), self.names
-        for one, value in zip(self.free, values, strict=True):
+        for one, value in zip(self._leaves, values, strict=True):
             if not value.size:
                 raise ValueError(f"{one.name!r} picks an array without entries")
-            if is_concrete(one.sd) and not np.all(np.asarray(one.sd) > 0):
+            prior = one.prior
+            width = not isinstance(prior, AbstractDistribution)
+            if width and is_concrete(prior) and not np.all(np.asarray(prior) > 0):
                 raise ValueError(f"the prior of {one.name!r} needs a width above zero")
         if not names or len(set(names)) < len(names):
             raise ValueError(f"a fit needs free values with different names: {names}")
@@ -245,7 +353,7 @@ class Fit(eqx.Module):
         shared = () if self.state is None else self.state.shared
         shared = [one.where(self.sky, self.observatory) for one in shared]
         drift = jax.tree.leaves(self.observatory.telescope.drift)
-        for i, (one, value) in enumerate(zip(self.free, values, strict=True)):
+        for i, (one, value) in enumerate(zip(self._leaves, values, strict=True)):
             if any(value is other for other in (*values[:i], *shared)):
                 raise ValueError(f"{one.name!r} picks an array that is used twice")
             if any(value is leaf for leaf in drift):
@@ -253,34 +361,152 @@ class Fit(eqx.Module):
                     f"{one.name!r} belongs to the law of the drift. The covariance is "
                     "held during a step, so no step can judge it. Compare whole fits"
                 )
+            self._check_ties(one.name, value)
+        for value in shared:
+            self._check_ties("a shared value", value)
         names = [exposure.identity for exposure in self.exposures]
         if sorted(names) != sorted(frame.exposure for frame in self.frames):
             raise ValueError(f"a fit needs one frame of each of {names}")
 
+    def _check_orbit(self, one: FreeOrbit) -> None:
+        """Refuse an orbit that is not there, or given twice, or cannot be moved."""
+        if one.target not in self.sky:
+            raise ValueError(f"{one.name!r} is in {one.target!r}, which is no scene")
+        scene = self.sky[one.target]
+        if not 0 <= one.planet < len(scene.body_index):
+            raise ValueError(f"{one.target!r} has no planet {one.planet}")
+        if not hasattr(scene.dynamics, "orbits"):
+            raise ValueError(f"{one.target!r} holds no orbits that a fit can move")
+        if one.law.unit_size is None:
+            raise ValueError(f"the law of {one.name!r} has no unit map for one orbit")
+        places = [(o.target, o.planet) for o in self._orbits]
+        if places.count((one.target, one.planet)) > 1:
+            raise ValueError(f"planet {one.planet} of {one.target!r} is free twice")
+
+    def _check_ties(self, name: str, value: Array) -> None:
+        """Refuse a value that Kepler's third law ties to values that stay."""
+        for target, scene in self.sky.items():
+            dynamics = scene.dynamics
+            if not hasattr(dynamics, "orbits"):
+                continue
+            if any(value is leaf for leaf in jax.tree.leaves(dynamics.orbits)):
+                raise ValueError(
+                    f"{name!r} is part of an orbit of {target!r}, whose size, period "
+                    "and masses are tied: free the orbit with a FreeOrbit"
+                )
+            masses = dynamics.star.mass_Msun, dynamics.planets.mass_Msun
+            if not any(value is mass for mass in masses):
+                continue
+            free = {o.planet for o in self._orbits if o.target == target}
+            missing = sorted(set(range(len(scene.body_index))) - free)
+            if missing:
+                raise ValueError(
+                    f"{name!r} is a mass that sets the orbits of {target!r}: free the "
+                    f"orbits of its planets {missing} with a FreeOrbit too"
+                )
+
+    @property
+    def _leaves(self) -> tuple[Free, ...]:
+        return tuple(one for one in self.free if isinstance(one, Free))
+
+    @property
+    def _orbits(self) -> tuple[FreeOrbit, ...]:
+        return tuple(one for one in self.free if isinstance(one, FreeOrbit))
+
     def _values(self) -> list[Array]:
-        return [one.where(self.sky, self.observatory) for one in self.free]
+        """Return the arrays of the free leaves that stand in the model."""
+        return [one.where(self.sky, self.observatory) for one in self._leaves]
+
+    @property
+    def _places(self) -> tuple[slice, ...]:
+        """Where the values of each entry of ``free`` are."""
+        leaves, sizes = iter(self._values()), []
+        for one in self.free:
+            size = next(leaves).size if isinstance(one, Free) else one.law.unit_size
+            sizes.append(size)
+        ends = np.cumsum([0, *sizes])
+        return tuple(slice(int(a), int(b)) for a, b in pairwise(ends))
 
     @property
     def names(self) -> tuple[str, ...]:
         """Name of each free value."""
-        names = []
-        for one, value in zip(self.free, self._values(), strict=True):
+        names, leaves = [], iter(self._values())
+        for one in self.free:
+            if isinstance(one, FreeOrbit):
+                names += [f"{one.name}.{each}" for each in one.law.unit_names]
+                continue
+            value = next(leaves)
             several = [f"{one.name}[{i}]" for i in range(value.size)]
             names += several if value.ndim else [one.name]
         return tuple(names)
 
     @property
+    def x0(self) -> Array:
+        """The free values as ``x`` of the model: where a fit starts."""
+        values, parts = iter(self._values()), []
+        for one in self.free:
+            if isinstance(one, FreeOrbit):
+                parts.append(one.start(self.sky)[1])
+                continue
+            value = next(values).ravel()
+            if isinstance(one.prior, AbstractDistribution):
+                cube = jnp.clip(one.prior.cdf(value), _EDGE, 1 - _EDGE)
+                parts.append(ndtri(cube))
+            else:
+                parts.append(jnp.zeros_like(value))
+        return jnp.concatenate(parts)
+
+    def values(self, x: Array) -> Array:
+        """Return the free values in their own units at ``x``, ``(..., n)``.
+
+        Each value follows its own entry of ``x`` alone.
+        """
+        leaves, parts = iter(self._values()), []
+        for one, at in zip(self.free, self._places, strict=True):
+            own = x[..., at]
+            if isinstance(one, FreeOrbit):
+                parts.append(one.law.elements(one.cube(self.sky, own)))
+                continue
+            value = next(leaves)
+            if isinstance(one.prior, AbstractDistribution):
+                out = one.prior.icdf(ndtr(own))
+            else:
+                width = jnp.broadcast_to(one.prior, value.shape).ravel()
+                out = value.ravel() + width * own
+            parts.append(out)
+        return jnp.concatenate(parts, axis=-1)
+
+    @property
     def center(self) -> Array:
-        """Center of the prior of each free value, in its own unit."""
-        return jnp.concatenate([value.ravel() for value in self._values()])
+        """The free values at ``x = 0``: the middle of each prior or chart."""
+        return self.values(jnp.zeros(len(self.names), float_dtype()))
 
     @property
     def sd(self) -> Array:
-        """Width of the prior of each free value, in its own unit."""
-        pairs = zip(self.free, self._values(), strict=True)
-        return jnp.concatenate(
-            [jnp.broadcast_to(one.sd, value.shape).ravel() for one, value in pairs]
-        )
+        """Width of each normal prior, in its own unit, and NaN for any other."""
+        leaves, parts = iter(self._values()), []
+        for one in self.free:
+            if isinstance(one, FreeOrbit):
+                parts.append(jnp.full(one.law.unit_size, jnp.nan, float_dtype()))
+                continue
+            value = next(leaves)
+            sd = jnp.nan
+            if not isinstance(one.prior, AbstractDistribution):
+                sd = one.prior
+            parts.append(jnp.broadcast_to(sd, value.shape).ravel())
+        return jnp.concatenate(parts)
+
+    @property
+    def _normal(self) -> np.ndarray:
+        """Whether the prior of each free value is a normal one in its own unit."""
+        out, leaves = [], iter(self._values())
+        for one in self.free:
+            if isinstance(one, FreeOrbit):
+                out += [False] * one.law.unit_size
+                continue
+            size = next(leaves).size
+            out += [not isinstance(one.prior, AbstractDistribution)] * size
+        return np.array(out)
 
     @property
     def modes(self) -> tuple[str, ...]:
@@ -320,14 +546,27 @@ class Fit(eqx.Module):
         Args:
             x: Free values as in ``Point``.
         """
-        old = self._values()
-        ends = np.cumsum([value.size for value in old])[:-1]
-        new = jnp.split(self.center + self.sd * x, ends)
-        return eqx.tree_at(
-            lambda model: [one.where(*model) for one in self.free],
-            (self.sky, self.observatory),
-            [a.reshape(b.shape) for a, b in zip(new, old, strict=True)],
-        )
+        old, values = self._values(), self.values(x)
+        places = [
+            at
+            for one, at in zip(self.free, self._places, strict=True)
+            if isinstance(one, Free)
+        ]
+        sky, observatory = self.sky, self.observatory
+        if old:
+            sky, observatory = eqx.tree_at(
+                lambda model: [one.where(*model) for one in self._leaves],
+                (sky, observatory),
+                [
+                    values[at].reshape(b.shape)
+                    for at, b in zip(places, old, strict=True)
+                ],
+            )
+        # The orbits follow the masses, so they are written last.
+        for one, at in zip(self.free, self._places, strict=True):
+            if isinstance(one, FreeOrbit):
+                sky = one.written(sky, one.cube(self.sky, x[at]))
+        return sky, observatory
 
     def _law(self, at: Point, held: Held | None = None) -> FrameLaw:
         """Return the joint law of the frames, expanded about a point.
@@ -868,8 +1107,10 @@ class Fitted(eqx.Module):
         """
         fit, eye = self.linear.fit, jnp.eye(len(self._curvature))
         root = solve_triangular(jnp.linalg.cholesky(self._curvature).T, eye)
-        mean = fit.center + fit.sd * self.linear.at.x
-        return Gaussian(fit.names, mean, fit.sd[:, None] * root)
+        x = self.linear.at.x
+        # Each value follows its own entry of x, so one tangent gives all slopes.
+        mean, slope = jax.jvp(fit.values, (x,), (jnp.ones_like(x),))
+        return Gaussian(fit.names, mean, slope[:, None] * root)
 
     def misfits(self) -> dict[str, Array]:
         """Return how much worse the frames fit than expected, asked in several ways.
@@ -1039,12 +1280,15 @@ class Fitted(eqx.Module):
         The prior of these values is not in it. The others are integrated out with
         theirs. It is no claim that an object is there.
 
+        Only a value with a normal prior is handed on: such a factor holds no prior.
+        A value with another law, an orbit among them, is read from :meth:`draws`.
+
         It is a normal law with the mean and covariance that :meth:`draws` give. With
         ``count`` zero it is that of :attr:`belief`, which costs no draws and is off as
         said there.
 
         Args:
-            names: Names of free values, or None for all of them.
+            names: Names of free values with a normal prior, or None for all of those.
             parents: Names of the data behind it, or None for those of the exposures.
             count: As for :meth:`draws`, or zero.
             key: As for :meth:`draws`.
@@ -1056,7 +1300,20 @@ class Fitted(eqx.Module):
         linear, fit = self.linear, self.linear.fit
         if is_concrete(self.stop) and not bool(self.converged):
             raise ValueError(f"nothing to hand on: {self.reason}")
+        normal = fit._normal
+        if names is None:
+            names = [n for n, plain in zip(fit.names, normal, strict=True) if plain]
         names = _wanted(fit, names)
+        others = [n for n in names if not normal[fit.names.index(n)]]
+        if others:
+            raise ValueError(
+                f"only a value with a normal prior is handed on, not {others}"
+            )
+        # The factor is in the units of the values with a normal prior, and in x for
+        # the others, which are integrated out with their standard normal prior.
+        zero = jnp.zeros(len(fit.names), float_dtype())
+        center = jnp.where(normal, fit.center, zero)
+        sd = jnp.where(normal, fit.sd, 1.0)
         known, trusted = self.belief.select(names), True
         if count:
             drawn = self.draws(count, key)
@@ -1066,7 +1323,7 @@ class Fitted(eqx.Module):
                     f"{count} draws are worth {float(drawn.effective):.0f}. Take more, "
                     "or count=0 for the normal law of the end"
                 )
-            factor, mean = _matched(fit, names, drawn)
+            factor, mean = _matched(fit, names, drawn, center, sd)
             known = Gaussian(names, mean, known.root)
         else:
             # The slope of the frames is what is left of the whole and that of the
@@ -1075,17 +1332,18 @@ class Fitted(eqx.Module):
             rows, rhs = _rows_of(
                 self._curvature - jnp.eye(len(self._curvature)),
                 linear.slope + linear.at.x,
-                fit.sd,
+                sd,
             )
             constant = linear.scored.log_prob + 0.5 * rhs @ rhs
-            factor = Factor(fit.names, self.belief.mean, rows, rhs, constant)
+            mean = center + sd * linear.at.x
+            factor = Factor(fit.names, mean, rows, rhs, constant)
             others = [n for n in fit.names if n not in names]
             if others:
                 at = np.array([fit.names.index(n) for n in others])
-                sd = fit.sd[at]
-                volume = jnp.sum(jnp.log(sd)) + 0.5 * len(at) * jnp.log(2 * jnp.pi)
+                volume = jnp.sum(jnp.log(sd[at])) + 0.5 * len(at) * jnp.log(2 * jnp.pi)
                 zero = jnp.zeros(len(at))
-                prior = Factor(others, fit.center[at], jnp.diag(1 / sd), zero, -volume)
+                diagonal = jnp.diag(1 / sd[at])
+                prior = Factor(others, center[at], diagonal, zero, -volume)
                 factor = factor.add(prior)
             if names != fit.names:
                 factor = factor.marginalize(names)
@@ -1123,10 +1381,20 @@ def _rows_of(precision, pull, sd, noise=0.0) -> tuple[Array, Array]:
     return jnp.where(seen, root, 0.0)[:, None] * vectors.T / sd, rhs
 
 
-def _matched(fit: Fit, names: tuple[str, ...], drawn: Draws) -> tuple[Factor, Array]:
-    """Return what the frames say as the normal law of the draws, less the prior."""
+def _matched(
+    fit: Fit, names: tuple[str, ...], drawn: Draws, center: Array, sd: Array
+) -> tuple[Factor, Array]:
+    """Return what the frames say as the normal law of the draws, less the prior.
+
+    Args:
+        fit: The fit.
+        names: Values with a normal prior.
+        drawn: Its draws.
+        center: Center of each prior.
+        sd: Width of each prior.
+    """
     at = np.array([fit.names.index(name) for name in names])
-    center, sd, mean = fit.center[at], fit.sd[at], drawn.mean[at]
+    center, sd, mean = center[at], sd[at], drawn.mean[at]
     covariance = drawn.covariance[jnp.ix_(at, at)] / jnp.outer(sd, sd)
     precision = jnp.linalg.inv(covariance)
     pull = precision @ ((mean - center) / sd)
@@ -1269,7 +1537,7 @@ def _draw(linear: Linear, key: Array, count: int) -> Draws:
     logs = jax.lax.map(
         lambda point: likelihood(point, both), points, batch_size=min(16, count)
     )
-    values = fit.center + fit.sd * points[:, :n]
+    values = fit.values(points[:, :n])
     return Draws(fit.names, values, logs + prior - proposal)
 
 
@@ -1518,19 +1786,22 @@ def _asked(linear: Linear, curvature: Array) -> tuple[dict, dict]:
         out_of.append(length > 0)
     out["differences"] = _number(rest_u, rest_g, rest_maps, used, out_of, counts)
 
-    values_of = fit._values()
-    firsts = np.cumsum([0, *(value.size for value in values_of)])
+    leaves_of, spans = fit._values(), fit._places
     for target, scene in fit.sky.items():
         for i, planet in enumerate(scene.planets):
-            leaves = jax.tree.leaves(planet)
-            own = [
-                k
-                for k, value in enumerate(values_of)
-                if any(value is leaf for leaf in leaves)
-            ]
+            leaves, values_of = jax.tree.leaves(planet), iter(leaves_of)
+            own = []
+            for entry, span in zip(fit.free, spans, strict=True):
+                if isinstance(entry, FreeOrbit):
+                    mine = (entry.target, entry.planet) == (target, i)
+                else:
+                    value = next(values_of)
+                    mine = any(value is leaf for leaf in leaves)
+                if mine:
+                    own += range(span.start, span.stop)
             if not own:
                 continue
-            at = np.concatenate([np.arange(firsts[k], firsts[k + 1]) for k in own])
+            at = np.array(own)
             masks = []
             for places, ok, stack in zip(groups, used, slopes, strict=True):
                 seen = jnp.sum(jnp.abs(jnp.nan_to_num(stack[at])), axis=0)
@@ -1612,7 +1883,7 @@ def maximize(
     """
     if nodes is not None and nodes < 0:
         raise ValueError(f"nodes must be None, zero or more, got {nodes}")
-    x = None if start is None else _in_widths(fit, start)
+    fit, x = (fit, fit.x0) if start is None else _in_widths(fit, start)
     settings = dict(
         nodes=nodes, tol=tol, max_steps=max_steps, max_products=max_products
     )
@@ -1674,33 +1945,70 @@ def _off(fit: Fit, at: Point, held: Held, tol: float) -> tuple[Point, Held]:
         still = slope[i] ** 2 <= tol
         return jax.lax.cond(still, bent, lambda: jnp.zeros((), at.x.dtype))
 
+    # An orbit is no value in which light is quadratic.
+    leaf = np.ones(at.x.size, dtype=bool)
+    for entry, span in zip(fit.free, fit._places, strict=True):
+        if isinstance(entry, FreeOrbit):
+            leaf[span] = False
     moves = jax.lax.map(one, jnp.arange(at.x.size))
+    moves = jnp.where(leaf, moves, 0.0)
     return jax.lax.cond(
         jnp.any(moves != 0), lambda: fit._start(at.x + moves), lambda: (at, held)
     )
 
 
-def _in_widths(fit: Fit, start) -> Array:
-    """Return a start in prior widths from the centers."""
-    names = fit.names
+def _in_widths(fit: Fit, start) -> tuple[Fit, Array]:
+    """Return a fit and its ``x`` for a start in the units of the values.
+
+    An orbit of the start is written into the sky of the fit, so that the charts of its
+    angles are about the start.
+    """
+    names, x = fit.names, fit.x0
+    old = fit.values(x)
     if isinstance(start, Mapping):
         unknown = sorted(set(start) - set(names))
         if unknown:
             raise ValueError(f"no free value is called {unknown}: {names}")
-        x = jnp.zeros(len(names), float_dtype())
-        for i, name in enumerate(names):
-            if name in start:
-                x = x.at[i].set((start[name] - fit.center[i]) / fit.sd[i])
-        return x
-    if jnp.shape(start) != (len(names),):
-        raise ValueError(f"a start needs one value for each of {names}")
-    return (jnp.asarray(start, float_dtype()) - fit.center) / fit.sd
+        given = [name in start for name in names]
+        new = [start.get(name, 0.0) for name in names]
+        new = jnp.where(np.array(given), jnp.stack([jnp.asarray(v) for v in new]), old)
+    else:
+        if jnp.shape(start) != (len(names),):
+            raise ValueError(f"a start needs one value for each of {names}")
+        given = [True] * len(names)
+        new = jnp.asarray(start, float_dtype())
+
+    values, sky, orbits = iter(fit._values()), dict(fit.sky), []
+    for one, at in zip(fit.free, fit._places, strict=True):
+        if isinstance(one, FreeOrbit):
+            if any(given[at]):
+                orbits.append((one, at, one.law.unit_of(new[at])))
+            continue
+        value = next(values)
+        if not any(given[at]):
+            continue
+        if isinstance(one.prior, AbstractDistribution):
+            cube = one.prior.cdf(new[at])
+            own = ndtri(jnp.clip(cube, _ASKED_EDGE, 1 - _ASKED_EDGE))
+        else:
+            width = jnp.broadcast_to(one.prior, value.shape).ravel()
+            own = (new[at] - value.ravel()) / width
+        x = x.at[at].set(jnp.where(np.array(given[at]), own, x[at]))
+    if not orbits:
+        return fit, x
+    # The masses of the start set the rates of its orbits.
+    for one, at, cube in orbits:
+        circle = np.array(one.law.unit_circles)
+        cube = jnp.where(circle, cube, jnp.clip(cube, _ASKED_EDGE, 1 - _ASKED_EDGE))
+        sky = one.written(sky, cube)
+        # The chart of an angle is about the start, where x is zero.
+        x = x.at[at].set(jnp.where(circle, 0.0, ndtri(cube)))
+    moved = eqx.tree_at(lambda f: f.sky, fit, sky)
+    return moved, x
 
 
 def _ascend(fit, x, *, nodes, tol, max_steps, max_products) -> Fitted:
     """Run the steps of :func:`maximize`."""
-    if x is None:
-        x = jnp.zeros(len(fit.names), float_dtype())
     if nodes is not None:
         instruments = fit.observatory.instruments
         sizes = [instruments[e.instrument].rule.nodes_nm.size for e in fit.exposures]

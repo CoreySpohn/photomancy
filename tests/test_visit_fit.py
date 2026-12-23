@@ -18,13 +18,15 @@ from optixstuff import FramePlan, Pointing
 from optixstuff.light import BandRule, Pose
 from optixstuff.spectral import Band, Transmission
 from optixstuff.toy_optics import ToyCoronagraph
-from priorities import Gaussian, Process
+from orbix.system import FrameOrbit
+from priorities import Gaussian, Normal, Process
 from scipy.stats import multivariate_normal
 from skyscapes.disk import AYOExozodi
 from skyscapes.physical_model import GridPhysicalModel
+from skyscapes.population import AbstractOrbitLaw
 from skyscapes.scene import FlatStar, Planet, Scene
 
-from photomancy.visit_fit import Fit, Free, Point, _form, _radius_pix
+from photomancy.visit_fit import Fit, Free, FreeOrbit, Point, _form, _radius_pix
 
 pytestmark = pytest.mark.float64_only(reason="log densities of millions of electrons")
 BAND = Band(3300.0, 3500.0)
@@ -53,6 +55,60 @@ def system(star, contrast, disk=None):
         dust_free=True,  # no local zodi, and no disk unless one is given
         order=(0,),
     )
+
+
+class Ring(AbstractOrbitLaw):
+    """A circle seen face on: its size and the mean longitude from north."""
+
+    a_AU: Normal = Normal(2.2, 0.5)
+    longitude_rad: Normal = Normal(0.0, 0.53)
+
+    unit_size = 2
+    unit_names = ("a_AU", "longitude_rad")
+    unit_circles = (False, False)
+
+    def elements(self, c):
+        """Return size and longitude at unit coordinates."""
+        parts = self.a_AU.icdf(c[..., 0]), self.longitude_rad.icdf(c[..., 1])
+        return jnp.stack(parts, axis=-1)
+
+    def unit_of(self, elements):
+        """Return the unit coordinates of size and longitude."""
+        parts = (
+            self.a_AU.cdf(elements[..., 0]),
+            self.longitude_rad.cdf(elements[..., 1]),
+        )
+        return jnp.stack(parts, axis=-1)
+
+    def to_unit(self, orbit):
+        """Return the unit coordinates of a face-on circle."""
+        view = orbit.to_classical()
+        longitude = view["W_rad"] + view["w_rad"] + view["M0_rad"]
+        longitude = jnp.arctan2(jnp.sin(longitude), jnp.cos(longitude))
+        return self.unit_of(jnp.stack([view["a_AU"], longitude], axis=-1))
+
+    def from_unit(self, c, *, mu_AU3_per_d2, epoch_d=0.0):
+        """Return the orbit at unit coordinates."""
+        a, longitude = jnp.moveaxis(self.elements(c), -1, 0)
+        return FrameOrbit.from_classical(
+            a,
+            0.0,
+            0.0,
+            0.0,
+            longitude,
+            0.0,
+            mu_AU3_per_d2=mu_AU3_per_d2,
+            epoch_d=epoch_d,
+        )
+
+    def sample(self, key, *, mu_AU3_per_d2, epoch_d=0.0):
+        """Draw one orbit."""
+        c = jax.random.uniform(key, (self.unit_size,))
+        return self.from_unit(c, mu_AU3_per_d2=mu_AU3_per_d2, epoch_d=epoch_d)
+
+    def log_prob(self, orbit):
+        """Not needed by a fit."""
+        raise NotImplementedError
 
 
 def telescope(modes=MODES, pixels=9, order=28, nodes=2):
@@ -99,8 +155,7 @@ EXPOSURES = (*TWO_ROLLS, visit("ref", 2300.0, 0, "ref"))
 SKY = {"a": system(3e3, 1e-4), "ref": system(6e3, 0.0)}
 PLANET = (
     Free("flux", lambda sky, _: sky["a"].planets[0].flux_scale, 1.0),
-    Free("distance", lambda sky, _: sky["a"].dynamics.orbits.a_AU, 0.5),
-    Free("time", lambda sky, _: sky["a"].dynamics.orbits.epoch_d, 100.0),
+    FreeOrbit("planet", "a", 0, Ring()),
 )
 STATIC = Free("static", lambda _, o: optic(o).wavefront_nm, 5.0)
 
@@ -119,7 +174,7 @@ def make_fit(free, key=0, sky=SKY, exposures=EXPOSURES, observatory=None, **part
     pixels = observatory.detectors["array"].grid.shape
     blank = [Frame(e.identity, jnp.zeros(pixels), 0) for e in exposures]
     fit = Fit(sky, observatory, exposures, blank, free, **parts)
-    return with_frames(fit, jnp.zeros(len(fit.names)), jax.random.key(key))
+    return with_frames(fit, fit.x0, jax.random.key(key))
 
 
 START = jnp.array([1.0, -0.5, 0.5, 1.0, -1.0, 0.0, 1.0, -1.0])
