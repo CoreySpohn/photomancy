@@ -195,3 +195,32 @@ def test_fit_density_adds_the_prior_to_the_term_value():
         fit = Fit(model, {"mu": prior}, (ForwardTerm(_Scale(jnp.ones(3)), likelihood),))
         expected = float(prior.log_prob(x["mu"]).sum()) + float(likelihood(x["mu"]))
         np.testing.assert_allclose(float(fit.log_density(x)), expected, rtol=1e-12)
+
+
+class _Reporting(_Scale):
+    """A forward that reports its field of view, a check and an assumption."""
+
+    footprint_paths: tuple[str, ...] = eqx.field(static=True, default=("mu",))
+    assumptions: tuple[str, ...] = eqx.field(static=True, default=("static_speckle",))
+
+    def check(self, model):
+        if np.any(np.abs(model.mu) > 2.0):
+            raise ValueError("outside the source domain")
+
+
+def test_footprint_check_and_assumptions_of_the_forward_are_the_terms():
+    """Fails if a term or a sheet sum drops what its forward reports."""
+    law = gaussian_loglike(jnp.zeros(3), 1.0)
+    term = ForwardTerm(_Reporting(jnp.ones(3)), law)
+    assert term.footprint_paths == ("mu",)
+    assert term.assumptions == ("static_speckle",)
+    assert Fit(_Model(jnp.ones(3)), {"mu": Normal(1.0, 1.0)}, (term,)).assumptions == (
+        "static_speckle",
+    )
+    from photomancy.orbit.sheets import SheetSum
+
+    held = SheetSum((term,), orbit_path="mu")
+    for wrapped in (term, held):
+        wrapped.check(_Model(jnp.ones(3)))
+        with pytest.raises(ValueError, match="outside the source"):
+            wrapped.check(_Model(3.0 * jnp.ones(3)))

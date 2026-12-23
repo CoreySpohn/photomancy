@@ -366,3 +366,12 @@ def test_field_astrometry_term_refuses_planet_astrometry_rows():
         FieldAstrometryTerm(planet_rows, OBSERVER, scene_path="")
     with pytest.raises(TypeError, match="AbstractObserver"):
         FieldAstrometryTerm(rows, jnp.zeros(3), scene_path="")
+
+
+def test_field_astrometry_names_are_exported_at_the_top_level():
+    """Fails if the term or its data is not importable from the package root."""
+    import photomancy
+
+    for name in ("FieldAstrometryTerm", "FieldAstrometryData"):
+        assert hasattr(photomancy, name), name
+        assert name in photomancy.__all__, name
