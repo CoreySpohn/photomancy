@@ -41,25 +41,28 @@ class _Species(eqx.Module):
     profile: _Profile
 
 
-class _Atmo(eqx.Module):
+class _Record(eqx.Module):
     species: tuple
 
 
+class _Atmo(eqx.Module):
+    atmosphere: _Record
+
+
 def _atmo(lm0, lm1):
-    return _Atmo(
-        species=(
-            _Species(profile=_Profile(log_mmr=jnp.array([lm0]))),
-            _Species(profile=_Profile(log_mmr=jnp.array([lm1]))),
-        )
+    species = (
+        _Species(profile=_Profile(log_mmr=jnp.array([lm0]))),
+        _Species(profile=_Profile(log_mmr=jnp.array([lm1]))),
     )
+    return _Atmo(atmosphere=_Record(species=species))
 
 
 class _ToyForward(eqx.Module):
     """``pm -> a0 * B0 + a1 * B1`` from the two species abundances."""
 
     def __call__(self, pm):
-        a0 = jnp.exp(pm.species[0].profile.log_mmr[0])
-        a1 = jnp.exp(pm.species[1].profile.log_mmr[0])
+        a0 = jnp.exp(pm.atmosphere.species[0].profile.log_mmr[0])
+        a1 = jnp.exp(pm.atmosphere.species[1].profile.log_mmr[0])
         return a0 * _B0 + a1 * _B1
 
 
@@ -83,7 +86,10 @@ def test_abundance_paths_name_each_species_log_mmr():
     """abundance_paths names each species' log_mmr leaf, in order, and they resolve."""
     pm = _atmo(-0.7, -1.6)
     paths = abundance_paths(pm)
-    assert paths == ("species[0].profile.log_mmr", "species[1].profile.log_mmr")
+    assert paths == (
+        "atmosphere.species[0].profile.log_mmr",
+        "atmosphere.species[1].profile.log_mmr",
+    )
     assert jnp.allclose(resolve(pm, paths[0]), jnp.array([-0.7]))
     assert jnp.allclose(resolve(pm, paths[1]), jnp.array([-1.6]))
 
@@ -118,8 +124,8 @@ def test_fit_density_matches_the_legacy_density_up_to_the_gaussian_constant():
     constant = -0.5 * n * math.log(2.0 * math.pi) - n * math.log(sigma)
     for name, (lm0, lm1) in GOLDEN["points"].items():
         x = {
-            "species[0].profile.log_mmr": jnp.array([lm0]),
-            "species[1].profile.log_mmr": jnp.array([lm1]),
+            "atmosphere.species[0].profile.log_mmr": jnp.array([lm0]),
+            "atmosphere.species[1].profile.log_mmr": jnp.array([lm1]),
         }
         np.testing.assert_allclose(
             float(fit.log_density(x)) - constant,
@@ -148,5 +154,17 @@ def test_fit_recovers_abundances(backend):
     else:
         post = run(fit, Laplace(n_draws=512, n_steps=500, init=x0), jax.random.key(0))
         mean = {p: weighted_mean(post.log_weights, v) for p, v in post.samples.items()}
-    assert abs(float(mean["species[0].profile.log_mmr"][0]) - float(jnp.log(0.5))) < 0.1
-    assert abs(float(mean["species[1].profile.log_mmr"][0]) - float(jnp.log(0.2))) < 0.1
+    assert (
+        abs(
+            float(mean["atmosphere.species[0].profile.log_mmr"][0])
+            - float(jnp.log(0.5))
+        )
+        < 0.1
+    )
+    assert (
+        abs(
+            float(mean["atmosphere.species[1].profile.log_mmr"][0])
+            - float(jnp.log(0.2))
+        )
+        < 0.1
+    )
