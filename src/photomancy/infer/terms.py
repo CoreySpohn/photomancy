@@ -54,8 +54,8 @@ class ForwardTerm(AbstractTerm):
     a path the forward would not see change. In the same way the term reports the
     forward's ``footprint_paths`` and ``assumptions`` and calls its ``check(model)``
     and ``check_block(block, model)``, each only when the forward defines it, so a
-    ``Fit`` tests the endpoints of the leaves that move the field of view of an
-    :class:`photomancy.ImageForward`, and the field sources it cannot see. When the
+    ``Fit`` tests the endpoints of the leaves that move the field of view of a forward,
+    and the sources it cannot see. When the
     forward resolves them on the model (``resolved_reads``, ``resolved_footprint``,
     ``describe_read``), the term delegates those as well.
 

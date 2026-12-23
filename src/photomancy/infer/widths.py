@@ -88,11 +88,10 @@ __all__ = [
 MAX_DECREMENT = 1e-3  # tol: statistical, 1e-3 nat Newton decrement (0.045 widths)
 """Largest Newton decrement, in nats, of a point that counts as stationary.
 
-One threshold with three uses. :func:`widths` refuses a point whose decrement
-``0.5 g' A^-1 g`` is above it; :func:`photomancy.detection.measure` calls an estimate
-converged only at or below it (its ``max_decrement`` default); and a staged fit lets a
-certified ``"converged"`` stage outrank an earlier, better iterate only while the gap
-between them is within it. A decrement of 1e-3 nat puts the point about 0.045 formal
+One threshold with two uses. :func:`widths` refuses a point whose decrement
+``0.5 g' A^-1 g`` is above it, and a staged fit lets a certified ``"converged"`` stage
+outrank an earlier, better iterate only while the gap between them is within it. A
+decrement of 1e-3 nat puts the point about 0.045 formal
 widths from the peak of the Gaussian the curvature describes.
 """
 
@@ -578,7 +577,7 @@ def _labels(fit, x, of, conditional_on, prior):
         raise ValueError(
             f"the fit holds {hidden} at values an earlier stage found, so a width on "
             "it is conditional on them. Take the widths on the fit before the hold "
-            "(measure(fit, start, joint=...)) for widths marginal over them, or name "
+            "for widths marginal over them, or name "
             f"the condition (conditional_on={tuple(fit.held)!r}) to report "
             "conditional widths under that label"
         )

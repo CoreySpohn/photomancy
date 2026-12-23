@@ -302,11 +302,12 @@ you passed in.
 ## The likelihood, not the posterior
 
 A MAP fit returns the point where the whole objective, the prior included, is largest. To ask
-for the peak of the likelihood and its width, do not make the prior negligible: use
-{func}`~photomancy.detection.measure` with a law of signed support on each amplitude, which
-reads no prior density, and see {doc}`fit-a-scene`. The wide Normal laws on this page keep the
-prior out of the way in a toy fit, but a prior of width `1e8` is a numerical hazard in a
-fit with many parameters and gives no width, so it is not the route to a likelihood summary.
+for the peak of the likelihood and its width, do not make the prior negligible: move the
+point with {func}`~photomancy.infer.stationary_point` and take
+{func}`~photomancy.infer.widths.widths`, which leave the prior of the reported entries out.
+The wide Normal laws on this page keep the prior out of the way in a toy fit, but a prior of
+width `1e8` is a numerical hazard in a fit with many parameters and gives no width, so it is
+not the route to a likelihood summary.
 
 A coefficient that a stage solves for (by gradient or by `closed_form`) and that the data
 constrain only weakly is pulled toward the prior mean by about `(x - m) / w**2` for a

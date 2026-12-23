@@ -38,7 +38,6 @@ from photomancy import (
     RelativeAstrometryTerm,
     StellarAstrometryTerm,
 )
-from photomancy.detection import detect, measure
 from photomancy.infer import MAP, AbstractTerm, Fit, ForwardTerm, Laplace, run
 from photomancy.infer.blocks import AbstractBlock
 from photomancy.infer.likelihoods import gaussian_loglike
@@ -1428,9 +1427,7 @@ def test_block_node_replacement_matches_destination_by_path():
     assert gradient.dtype == jnp.float64 and gradient == -1.0
 
 
-@pytest.mark.parametrize(
-    "operation", ["observed", "fisher", "MAP", "detect", "measure", "Laplace"]
-)
+@pytest.mark.parametrize("operation", ["observed", "fisher", "MAP", "Laplace"])
 def test_curvature_checks_layer_installed_by_block(operation):
     """A block installs a narrow response only when a draw is written."""
 
@@ -1461,11 +1458,7 @@ def test_curvature_checks_layer_installed_by_block(operation):
         return
     name = "Fit.information" if operation in ("observed", "fisher") else operation
     with pytest.raises(PrecisionError, match=rf"{name}.*{path}"):
-        if operation == "detect":
-            detect(fit, {"a": {"u": jnp.zeros(1)}}, amplitude="b")
-        elif operation == "measure":
-            measure(fit, start)
-        elif operation == "Laplace":
+        if operation == "Laplace":
             run(fit, Laplace(init=start), key)
         else:
             fit.information(start, kind=operation)

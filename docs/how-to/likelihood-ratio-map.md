@@ -1,290 +1,199 @@
-# Map the evidence for a source with a likelihood-ratio map
+---
+jupytext:
+  text_representation:
+    extension: .md
+    format_name: myst
+kernelspec:
+  display_name: Python 3
+  language: python
+  name: python3
+---
 
-A fit that leaves a source out can be asked a direct question: if a source of unknown
-brightness were added at this position, how much better would the data be fitted? Asking
-it at every trial position gives a detection map. {func}`~photomancy.detection.likelihood_ratio_map`
-answers it from a base prediction (the best fit without the source) and a function that
-renders the source at one position. It never renders anything itself, so the optics and
-detector stay in your own code.
+# Map the evidence for a planet
 
-## The statistic
+Before a fit can measure a planet, something has to say that there is one and roughly where.
+A likelihood-ratio map does that: at every place around the star it asks how much better the
+frames are explained with a planet there than without.
 
-At a trial position `x` the source image at unit amplitude is the template `t(x)`. The
-amplitude `a` is profiled out, and the map reports
+## Where the planet shows
 
-    Lambda(x) = 2 [max_a log L(base + a t(x)) - log L(base)],   z(x) = sign(a_hat) sqrt(Lambda).
+The setting is that of [fit a scene](fit-a-scene): a star at 10 pc with one planet, a toy
+coronagraph, and two exposures at two roll angles.
 
-For a Gaussian likelihood with residual `r = data - base` and weights `W = 1 / sigma**2`,
-this is the whitened matched filter: `a_hat = t'Wr / t'Wt` and `z = t'Wr / sqrt(t'Wt)`. If
-the data are the base prediction plus Gaussian noise, `z` has zero mean and unit variance
-at every position.
-
-## Profile one amplitude
-
-{func}`~photomancy.detection.profile_amplitude` maximizes over the amplitude at one
-position with a fixed number of safeguarded iterations. It takes any likelihood builder from
-{mod}`photomancy.infer.likelihoods` that is curved in the prediction.
-
-```python
-import equinox as eqx
-import jax.numpy as jnp
-import numpy as np
-
-from photomancy.detection import likelihood_ratio_map, profile_amplitude
-from photomancy.infer.likelihoods import gaussian_loglike, huber_loglike
-
-rng = np.random.default_rng(0)
-x = np.linspace(-1.0, 1.0, 64)
-
-
-def bump(center):
-    return np.exp(-0.5 * ((x - center) / 0.05) ** 2)
-
-
-base = 1.0 + 0.2 * x  # best fit of the model without the source
-data = base + 0.7 * bump(0.3) + 0.05 * rng.normal(size=x.size)
-likelihood = gaussian_loglike(data, 0.05)
-
-a_hat, two_delta, curvature, resolved = profile_amplitude(likelihood, base, bump(0.3))
-assert bool(resolved)
-print(float(a_hat), float(two_delta), 1.0 / float(jnp.sqrt(curvature)))
-assert abs(float(a_hat) - 0.7) < 0.1
-```
-
-A Gaussian likelihood is quadratic in the amplitude, so one step is exact; a Huber one is
-piecewise quadratic and settles in a few (`n_newton=8` by default). The Laplace builder
-has zero curvature and is rejected with a `ValueError`. Pixels the likelihood masks out
-may be NaN in `base` and in the template: they add nothing to the value or the
-derivatives.
-
-An unresolved pixel has `resolved=False` in the profile and NaN in the map's `z`.
-This can occur when the iteration budget runs out before the slope is small or
-the bracket closes, or when the final objective is non-finite. A likelihood
-that is not unimodal in amplitude, such as Student-t, can leave the global
-maximum outside the bracket and produce an unresolved pixel or a local maximum.
-
-## Map it over positions
-
-Each term is `(likelihood, base_prediction, template_fn)`. The template function is an
-`eqx.Module`, so any array it holds is a traced input rather than a compiled constant.
-Several terms (several exposures) share one amplitude at each position.
-
-```python continuation
-class BumpTemplate(eqx.Module):
-    grid: jnp.ndarray
-    width: float = eqx.field(static=True)
-
-    def __call__(self, center):
-        return jnp.exp(-0.5 * ((self.grid - center) / self.width) ** 2)
-
-
-centers = jnp.linspace(-0.9, 0.9, 181)
-terms = ((likelihood, base, BumpTemplate(jnp.asarray(x), 0.05)),)
-detection = likelihood_ratio_map(terms, centers, batch_size=32)
-
-best = int(jnp.nanargmax(detection.z))
-print(float(centers[best]), float(detection.z[best]), float(detection.a_hat[best]))
-assert abs(float(centers[best]) - 0.3) < 0.03
-assert float(detection.z[best]) > 10.0
-```
-
-`detection.a_hat` is the amplitude, `detection.z` the signed root of the statistic and
-`detection.sigma` the formal standard error of `a_hat`, `1 / sqrt(curvature)`, which
-for a Gaussian likelihood equals `a_hat / z`. Positions are processed with
-{func}`jax.lax.map`, `batch_size` at a time (the default of 1 holds one position's
-intermediates; `None` maps all at once, the fast choice on a GPU), so `batch_size` sets
-the memory use. A batched map agrees with the one-at-a-time map to rounding, not bit
-for bit.
-
-{func}`~photomancy.detection.detect` does the same over trial values of a `Fit`, using
-the fit's own terms. When every term offers `split`, it renders the model once per trial,
-at zero amplitude with its tangent along the amplitude, and profiles the amplitude
-without rendering again; that is exact only for a prediction linear in the amplitude. It
-therefore renders once more at the amplitude it found and compares that with the linear
-prediction (within 1e-3 of the signal's norm, plus 100 machine epsilons of the
-prediction's); a trial that fails is profiled by Newton steps through the fit's
-likelihood instead, which holds for any prediction and costs nested derivatives through
-the renderer. Its `batch_size` follows the rule above: `None` maps all trials at once.
-
-The significance holds for the likelihood you give it. A Huber likelihood gives a map
-that resists outliers, but its `z` is then a likelihood-ratio root rather than a matched
-filter, and its null distribution has to be calibrated (against residuals of the same
-fit, for example) instead of assumed to be a unit Gaussian.
-
-## Check that a group of parameters can be freed
-
-Before a stage frees a new group, the curvature of the log-density over that group says
-whether the data constrain it.
-{func}`~photomancy.detection.curvature_block` returns the negative Hessian over the
-leaves a selector names, with everything else held fixed. It is the same selector form as
-{func}`~photomancy.infer.group_labels`.
-
-```python continuation
+```{code-cell} ipython3
 import jax
+import jax.numpy as jnp
+import matplotlib.pyplot as plt
+import numpy as np
+from chargedup import IntegratingDetector as Hardware
+from chargedup.integration import IntegratingDetector
+from coronagraphoto.exposure import Exposure, prepare_all
+from coronagraphoto.frames import simulate
+from coronagraphoto.observatory import Instrument, Observatory, Telescope
+from coronagraphoto.visit import law
+from optixstuff import FramePlan, Pointing
+from optixstuff.light import BandRule, Pose
+from optixstuff.spectral import Band, Transmission
+from optixstuff.toy_optics import ToyCoronagraph
+from skyscapes.light import sources
+from skyscapes.physical_model import GridPhysicalModel
+from skyscapes.scene import FlatStar, Planet, Scene
 
-from photomancy.detection import curvature_block
+from photomancy import Responses, point_evidence
 
 jax.config.update("jax_enable_x64", True)
 
 
-class Scene(eqx.Module):
-    center: jnp.ndarray
-    amplitude: jnp.ndarray
-    held: jnp.ndarray
-
-
-def logdensity(scene):
-    model = base + scene.amplitude * jnp.exp(
-        -0.5 * ((jnp.asarray(x) - scene.center) / 0.05) ** 2
+def target(planet_contrast):
+    model = GridPhysicalModel(
+        jnp.linspace(3200.0, 3600.0, 4),
+        jnp.array([0.0, 90.0, 180.0]),
+        jnp.full((1, 4, 3), planet_contrast),
+        held="linear",
     )
-    return huber_loglike(data, 0.05)(model)
+    return Scene.from_classical(
+        FlatStar(3e4, 0.001),
+        Planet(jnp.ones(1), model),
+        star_mass_Msun=1.0,
+        planet_mass_Msun=0.0,
+        dist_pc=10.0,
+        a_AU=jnp.array([2.2]),
+        e=0.0,
+        i_rad=0.0,
+        W_rad=0.0,
+        w_rad=0.0,
+        M0_rad=0.0,
+        dust_free=True,
+    )
 
 
-fitted = Scene(jnp.asarray(0.3), jnp.asarray(0.7), jnp.asarray(0.0))
-block = curvature_block(logdensity, fitted, lambda s: (s.center, s.amplitude))
-print(np.asarray(block))
-assert block.shape == (2, 2)
-assert np.all(np.linalg.eigvalsh(np.asarray(block)) > 0.0)
-```
-
-The eigenvalues of the block are the information in each direction of the group: a value
-near zero is a direction the data do not constrain, and at a maximum the inverse of the
-block is the formal covariance of the group (the position error of a source, for
-example).
-
-## Report a width, and say whether the point is a maximum
-
-{func}`~photomancy.detection.measure` maximizes a fit's likelihood from a start and
-reports the formal covariance there. The covariance is the inverse of the observed
-information, `Fit.information(x, kind="observed", include_prior=False)`: the exact
-negative Hessian of the log likelihood, built one column at a time. It is inverted in
-correlation form (scaled by the square roots of its diagonal first): the free
-parameters of an imaging fit span many orders of magnitude (condition number 4e12 on
-a full-scene fit, 3.7 after the scaling), and the scaled matrix decides without
-rounding whether it is positive definite.
-
-The result also says whether the point is a maximum, in three fields: `finite`, `converged`
-and `positive_definite`, and `regular` is their conjunction. `positive_definite` is true when
-the smallest eigenvalue of the correlation-form information, which is `min_eigenvalue` and
-does not depend on the units of the coordinates, is above 1e-8. Where it is false the point
-is a saddle or a singular matrix, and the widths of the parameters that carry the negative
-curvature are NaN. That is the correct statement: a Gaussian width is not defined there, and
-a number would hide it.
-
-`converged` says the run reached the peak where the data constrain it. `grad_norm` is the
-norm of the gradient scaled by the square roots of the diagonal of the information (it has no
-units), and `newton_decrement` is `0.5 g' cov g` over the constrained directions, the nats
-the estimate still lies below the peak of the Gaussian that `cov` describes. `converged` needs
-the decrement at most `max_decrement` (1e-3 nat by default), no gradient above 1e-3 along a
-direction the data do not constrain, and a final log likelihood that is not below the start or
-the best the run reached. `n_steps`, `stopped_early` and `n_newton` report the optimizer. The
-run uses the stage `MAP` uses, in coordinates scaled by the Fisher information at the start,
-so it reaches the same objective from a start several formal errors away. A run that ends
-non-finite has `finite` false and NaN widths. `regular` does not say that the data constrain
-every combination of a source's parameters: for that, scale the source's own
-{func}`~photomancy.detection.curvature_block` by its diagonal, as the rule in
-{doc}`fit-a-scene` does.
-
-A source that may be faint needs a law with signed support. A bounded law, such as a
-positive amplitude, puts the maximum of a source consistent with zero on the edge of the
-support, where the position drops out of the likelihood; once the data pull past that edge by
-more than `max_decrement` nats the nonzero stored-coordinate gradient makes `converged`
-and so `regular` false. A wide
-`Normal` on the amplitude lets the same source return a finite summary, and its width is
-irrelevant because `measure` reads no prior density. A detection threshold for the
-amplitude is a separate question: for a high-count, white Poisson null and an 81-trial
-grid on two rolls, the 99 percent per-map maximum of `z` is 3.8 sigma (3.77, interval
-3.59 to 3.84). That value holds only for that grid and null; a denser grid needs the
-threshold `isf(0.01 / N_eff)` for its own effective number of independent trials.
-
-`measure` is for tens of free scalars. On a full-scene fit with positions free and four
-frames it took about 2400 s and 6 GB in one process; the memory is dominated by the
-host memory of compiling about five programs, each with under 0.9 GB of temporary
-space. `measure` raises `MemoryLimit` before it optimizes when the closed-form estimate
-of the information matrix is above `max_bytes`; that bounds the matrix only, not the
-compile or the optimization. Free pixels do not belong in it.
-
-```python
-import equinox as eqx
-import jax
-import jax.numpy as jnp
-import numpy as np
-from priorities import Uniform
-
-from photomancy.detection import measure
-from photomancy.infer import Fit, ForwardTerm
-from photomancy.infer.likelihoods import gaussian_loglike
-
-jax.config.update("jax_enable_x64", True)
-
-
-class Bump(eqx.Module):
-    amplitude: jnp.ndarray
-
-
-class Render(eqx.Module):
-    grid: jnp.ndarray
-
-    def __call__(self, model):
-        return model.amplitude * jnp.exp(-0.5 * (self.grid / 0.2) ** 2)
-
-
-grid = jnp.linspace(-1.0, 1.0, 64)
-data = 0.7 * jnp.exp(-0.5 * (grid / 0.2) ** 2) + 0.05 * jax.random.normal(
-    jax.random.key(0), grid.shape
+band = Band(3300.0, 3500.0)
+optics = ToyCoronagraph(
+    band, 6.5, 1.4, stop=0.6, order=60, wavefront_nm=[0.0, 20.0, 30.0]
 )
-term = ForwardTerm(Render(grid), gaussian_loglike(data, 0.05))
-fit = Fit(Bump(jnp.asarray(0.5)), {"amplitude": Uniform(0.0, 5.0)}, (term,))
-
-estimate = measure(fit, {"amplitude": jnp.asarray(0.5)})
-print(
-    float(estimate.value["amplitude"]), float(estimate.sigma[0]), bool(estimate.regular)
+detector = IntegratingDetector(
+    Hardware(
+        pixel_scale_arcsec=0.05,
+        shape=(9, 9),
+        qe=0.8,
+        dark_current_e_per_pixel_s=0.01,
+        read_noise_e_rms=2.0,
+    )
 )
-assert bool(estimate.regular)
+camera = Instrument(
+    optics,
+    "array",
+    BandRule.from_band(band, order=2),
+    Transmission([3300.0, 3500.0], [0.5, 0.5]),
+    Pose([0.0, 0.0]),
+)
+observatory = Observatory(Telescope(25.4), {"array": detector}, {"cam": camera})
+exposures = tuple(
+    Exposure(
+        name,
+        target="target",
+        instrument="cam",
+        start_s=start,
+        pointing=Pointing(roll),
+        plan=FramePlan(1000.0, 1),
+    )
+    for name, start, roll in (("first", 0.0, 70.0), ("rolled", 1100.0, 110.0))
+)
+truth = {"target": target(1e-6)}
+frames = simulate(truth, observatory, exposures, jax.random.key(1), windows=2)
 ```
 
-## Two curvature matrices, behind one call
+## What one planet would add
 
-`Fit.information` returns either matrix at a point, in the stored coordinates of the
-fit's entries, as a `(P, P)` float64 array (it needs `jax_enable_x64`).
+A planet of a given brightness adds a fixed pattern to each frame, its response. The
+responses depend on the instrument and not on the sky, so they are tabulated once, on a
+lattice of places, and read off it for every exposure.
 
-- `kind="observed"` is the exact Hessian of the negative log density. It is the width at
-  a converged maximum, the matrix of the Laplace evidence, and the test of whether a
-  point is a regular maximum. It is not positive definite away from one.
-- `kind="fisher"` is `J^T J` of the terms' `fisher_root`, the expected curvature of the
-  likelihood at the point. It does not depend on the data, is always positive
-  semidefinite, and costs about half the time of the observed matrix, so it scales an
-  optimizer or forecasts a width before data exist. It cannot flag a bad point, so it is
-  not the reported width: for an undetected source it gives a finite, smaller width at a
-  larger fitted amplitude, the opposite of the honest statement. Every term of the fit
-  needs a root (`ImageTerm`, and `ForwardTerm` over a Gaussian or robust builder
-  have one); if one does not, the call raises and names it.
-
-```python continuation
-x = {"amplitude": estimate.value["amplitude"]}
-fisher = fit.information(x, kind="fisher", include_prior=False)
-observed = fit.information(x, kind="observed", include_prior=False)
-# a Gaussian likelihood linear in the amplitude: the two matrices coincide
-np.testing.assert_allclose(observed, fisher, rtol=1e-9)
+```{code-cell} ipython3
+ready = prepare_all(truth, observatory, exposures)
+first = ready[0]
+light = sources(first.scene, first.passband, first.start_s, first.stop_s)
+spectrum = light.flux[1] / 1e-6  # the planet at a contrast of 1
+reach = 0.25  # arcsec from the star up to which the map is made
+table = Responses.tabulate(first, spectrum, reach)
 ```
 
-`include_prior=True` (the default) adds the Hessian of the negative log prior, in which
-case the sum is not positive semidefinite in general.
+## The two maps
 
-`batch_size` controls how many tangents are active at once. `Fit.information` defaults
-to `None` (all at once). `measure` defaults to `1` (one Hessian column at a time).
-Use `batch_size=1` to stream columns when memory is tight. Each column recomputes
-the gradient for the observed Hessian or the root for forward Fisher. A single
-Hessian column can still need scan history for the reverse pass, but it does
-not keep a gradient linearization for subsequent columns.
+The other half of the question is what the frames should look like without the planet. That
+is the law of the visit for a sky without one. From it and the table, `point_evidence` makes
+two numbers for every place: `b`, how well the frames agree with a planet there, and `A`,
+how much they could say about one.
 
-Wider batches and `None` trade memory for one primal pass. The observed Hessian
-reuses one gradient linearization, which can retain intermediate values
-(residuals) from every simulation step. Forward Fisher does the same for the
-root at intermediate batch sizes. When all columns fit in one batch, forward
-Fisher computes the root and its tangents together.
+```{code-cell} ipython3
+maps = point_evidence(
+    law({"target": target(0.0)}, observatory, exposures),
+    table,
+    {exposure.identity: one for exposure, one in zip(exposures, ready, strict=True)},
+    frames,
+    reach_arcsec=reach,
+)
+axis = np.linspace(-reach, reach, 81)
+east, north = np.meshgrid(axis, axis)
+b, A, status = maps.at(np.stack((east, north), axis=-1))
+snr = np.where(np.asarray(status) == 0, b[..., 0] / np.sqrt(A[..., 0, 0]), np.nan)
 
-`max_bytes` limits the estimated storage for the matrix and tangents. If the
-estimate exceeds the limit, the call refuses before building the matrix and
-reports a batch size that fits when possible. The estimate excludes residuals
-and render intermediates. Leave room for both when planning peak memory.
+fig, ax = plt.subplots(figsize=(4.8, 4), layout="constrained")
+extent = (-reach, reach, -reach, reach)
+shown = ax.imshow(snr, origin="lower", extent=extent, cmap="RdBu_r", vmin=-14, vmax=14)
+ax.set_xlabel("east (arcsec)")
+ax.set_ylabel("north (arcsec)")
+ax.invert_xaxis()
+fig.colorbar(shown, label="b / sqrt(A)")
+plt.show()
+```
+
+The significance `b / sqrt(A)` is normal with unit width where there is no planet, so a
+value of 5 is five standard deviations of the noise. Blank places are those about which
+nothing is known, such as under the mask.
+
+## The flux that the best place holds
+
+The flux that fits best at a place is `b / A`, and its error `1 / sqrt(A)`, when the place
+is known.
+
+```{code-cell} ipython3
+best = np.unravel_index(np.nanargmax(snr), snr.shape)
+print(f"peak at east {east[best]:+.3f}, north {north[best]:+.3f} arcsec")
+print(f"significance {snr[best]:.1f}")
+print(f"contrast {float(b[best][0] / A[best][0, 0]):.2e}")
+```
+
+Here the place comes from the same frames, and then the error of the flux is that of flux
+and place together. Near a mask it can be several times larger than `1 / sqrt(A)`.
+`measure` draws both, inside a circle about the peak:
+
+```{code-cell} ipython3
+places, fluxes = maps.measure(
+    jax.random.key(2), (float(east[best]), float(north[best])), 0.05
+)
+print(f"contrast {float(fluxes.mean()):.2e} +- {float(fluxes.std()):.1e}")
+```
+
+## Before there are frames
+
+The information `A` needs no data: it is the same for any frames of these exposures. Give
+`point_evidence` no frames, and `report` is the chance that a planet of a given flux would
+be seen above a threshold.
+
+```{code-cell} ipython3
+planned = point_evidence(
+    law({"target": target(0.0)}, observatory, exposures),
+    table,
+    {exposure.identity: one for exposure, one in zip(exposures, ready, strict=True)},
+    reach_arcsec=reach,
+)
+chance = planned.report(jnp.array([0.0, 0.22]), 5e-7, 5.0)
+print(f"chance of a detection above 5: {float(chance):.2f}")
+```
+
+## Where to go next
+
+The peak is a start for [a fit of the scene](fit-a-scene), which also measures the values
+that a map holds fixed. An orbit fit uses `maps.log_ratio(place, flux)` for the place that
+an orbit gives at this visit, whether the planet was seen there or not.

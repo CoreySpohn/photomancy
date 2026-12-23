@@ -23,9 +23,10 @@ entries of a model: the model holds every quantity, a dictionary names the free 
 their priors, and data terms score the measurements. `run(fit, backend, key)` turns a fit
 into a `Posterior`, a cloud of weighted draws with the evidence and its standard error,
 whichever backend produced it. The same machinery serves orbit fitting from astrometry,
-radial velocity and photometry, and fitting of coronagraph images pixel by pixel
-(`photomancy.image.ImageTerm`), so an improvement to a backend or to the information-gain
-calculation reaches every domain at once.
+radial velocity and photometry, so an improvement to a backend or to the information-gain
+calculation reaches every domain at once. Coronagraph frames are fitted pixel by pixel
+from the law of a visit (`photomancy.visit_fit`), and mapped for planets
+(`photomancy.point_evidence`).
 
 ## Installation
 
@@ -161,8 +162,8 @@ and works through
 ## Status
 
 Orbit fitting is implemented across radial-velocity, astrometry, photometry and
-detection-report data, and the pixel likelihood fits coronagraph images through the
-coronagraphoto forward model. Disk fitting and atmospheric retrieval are in progress. On
+detection-report data, and coronagraph frames are fitted and mapped against the
+coronagraphoto camera. Disk fitting and atmospheric retrieval are in progress. On
 the backend side, a stochastic variational backend with a normalizing-flow guide is
 planned.
 

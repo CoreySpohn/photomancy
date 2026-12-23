@@ -23,7 +23,6 @@ from hwoutils.testing import ulps
 from jax.flatten_util import ravel_pytree
 from priorities import LogUniform, Normal, TruncatedDistribution, Uniform
 
-from photomancy.detection import measure
 from photomancy.infer import (
     MAP,
     AbstractTerm,
@@ -192,42 +191,33 @@ def test_hold_records_paths_that_survive_every_edit():
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
-def test_a_held_fit_is_refused_unless_the_joint_fit_or_the_condition_is_given(toy):
-    """``widths`` and ``measure`` act on the record; the joint point is polished.
+def test_a_held_fit_is_refused_unless_the_condition_is_given(toy):
+    """``widths`` will not quote a width as if a held value had never been free.
 
     The held fit is built on the model at the joint optimum, as a driver holds what an
     earlier stage found, and once off it.
 
-    Truth source: the closed-form widths (1.5 marginal, 1.0 conditional) and the
-    joint optimum of the likelihood plus the nuisance prior.
-    Tolerance basis: exact-algebra for the widths; the value is a Newton step on a
-    quadratic (256 rounding operations).
-    Fails if: ``measure`` ignores ``fit.held``, the joint covariance is not marginal
-    over the held path, a converged held run with an unpolished joint point is not
-    refused, an unconverged one is, or a joint fit may cache a nuisance product.
+    Truth source: the closed-form widths (1.5 marginal, 1.0 conditional).
+    Tolerance basis: exact-algebra.
+    Fails if: ``widths`` ignores ``fit.held``, the joint covariance is not marginal
+    over the held path, a point off the maximum is accepted, or a joint fit may cache
+    a nuisance product.
     """
     fit, _, x = toy
     held = Fit(fit.model_at(x), fit.free, fit.terms).hold("n")
-    start = {"a": jnp.asarray(0.0)}
-    with pytest.raises(ValueError, match=r"holds \['n'\].*joint="):
-        measure(held, start)
+    at = {"a": x["a"]}
+    with pytest.raises(ValueError, match=r"holds \['n'\].*conditional_on"):
+        widths(held, at, of="a")
 
-    marginal = measure(held, start, joint=fit)
-    _close(marginal.value["a"], x["a"], 256)
+    marginal = widths(fit, x, of="a")
     _close(marginal.sigma, [1.5])
     assert marginal.marginal_over == ("n",) and marginal.conditional_on == ()
-    assert marginal.prior_on == ("n",) and bool(marginal.regular)
-    _close(marginal.joint_entries["n"], x["n"], 256)
-    conditional = measure(held, start, conditional_on=("n",))
+    conditional = widths(held, at, of="a", conditional_on=("n",))
     _close(conditional.sigma, [1.0])
     assert conditional.marginal_over == () and conditional.conditional_on == ("n",)
 
-    off = {**x, "n": x["n"] + 0.5}
-    far = Fit(fit.model_at(off), fit.free, fit.terms).hold("n")
     with pytest.raises(NotStationaryError):
-        measure(far, start, joint=fit, n_newton=0)
-    unconverged = measure(far, start, joint=fit, n_steps=0, n_newton=0)
-    assert not bool(unconverged.converged)
+        widths(fit, {**x, "n": x["n"] + 0.5}, of="a")
     with pytest.raises(ValueError, match=r"'n'.*_CachedN"):
         Fit(held.model, fit.free, (*fit.terms, _CachedN()))
 
@@ -407,7 +397,7 @@ def test_a_map_point_with_a_tight_interest_prior_is_polished_jointly():
     MAP maximizes every prior, so at its point the objective without the interest
     prior keeps that prior's gradient; ``stationary_point`` moves the interest and the
     nuisance entries together to the maximum of the likelihood plus the nuisance
-    prior, which is what ``measure(held, start, joint=...)`` reports.
+    prior.
 
     Truth source: the closed-form posterior mode (both priors), whose ``n`` lies
     between the likelihood optimum and zero, and the closed-form maximum of the
@@ -442,11 +432,7 @@ def test_a_map_point_with_a_tight_interest_prior_is_polished_jointly():
     polished = stationary_point(tight, x, of="a")
     for key in ("a", "n"):
         _close(polished[key], target[key], 256)
-    held = Fit(tight.model_at(x), tight.free, tight.terms).hold("n")
-    est = measure(held, {"a": x["a"]}, joint=tight)
-    _close(est.value["a"], target["a"], 256)
-    _close(est.joint_entries["n"], target["n"], 256)
-    _close(est.sigma, [1.5])
+    _close(widths(tight, polished, of="a").sigma, [1.5])
 
 
 def _posterior_mode(fit, x):

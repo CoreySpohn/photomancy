@@ -1,20 +1,15 @@
-"""Fit a skyscapes Scene's disk through the scene-as-PyTree engine.
+"""The default prior of a parametric disk.
 
-photomancy reimplements no disk physics -- the forward is skyscapes' own ``Scene`` /
-disk render. Only the inference glue lives here: the forward module and the default
-prior over the fitted leaves. A fit is ``Fit(system, default_disk_prior(system),
-(ForwardTerm(radiance_forward(...), likelihood),))``.
-The forward is an injected module, so the radiance render now and a coronagraph render
-later share one code path.
+photomancy reimplements no disk physics: the light of a disk is that of the
+skyscapes scene that holds it. The prior is over its leaves, so it goes to a fit
+of that scene as ``free``.
 """
 
 import math
 from typing import ClassVar
 
-import equinox as eqx
 import jax.numpy as jnp
 from hwoutils.constants import deg2rad, rad2deg
-from hwoutils.leaves import as_float_leaf
 from priorities import (
     AbstractDistribution,
     LogNormal,
@@ -24,7 +19,7 @@ from priorities import (
 )
 from skyscapes.population import IsotropicInclination
 
-__all__ = ["default_disk_prior", "radiance_forward"]
+__all__ = ["default_disk_prior"]
 
 
 class _IsotropicInclinationDeg(AbstractDistribution):
@@ -57,45 +52,6 @@ class _IsotropicInclinationDeg(AbstractDistribution):
 
     def icdf(self, q):
         return self.radians.icdf(q) * rad2deg
-
-
-class _RadianceForward(eqx.Module):
-    """``system -> photon radiance image`` at one wavelength and time.
-
-    Attributes:
-        wavelength_nm: Wavelength to render at, in nm.
-        time_d: Time in days from the system's epoch.
-        grid: The sky ``PixelGrid`` (arcsec) the radiance is sampled on.
-    """
-
-    wavelength_nm: jnp.ndarray = eqx.field(converter=as_float_leaf)
-    time_d: jnp.ndarray = eqx.field(converter=as_float_leaf)
-    grid: object
-
-    def __call__(self, system):
-        return system.photon_radiance(
-            self.wavelength_nm, self.time_d, grid=self.grid
-        ).data
-
-
-def radiance_forward(wavelength_nm, time_d, *, grid):
-    """Build the default disk forward: ``system -> photon radiance image``.
-
-    Calls ``system.photon_radiance`` so the shared midplane orientation is the live,
-    fitted geometry. A coronagraph forward has the same signature (``system -> image``)
-    and drops in without touching the rest of the fit.
-
-    Args:
-        wavelength_nm: Wavelength to render at (within the disk's grid).
-        time_d: Time in days from the system's epoch (ignored by static disks).
-        grid: The sky ``PixelGrid`` (arcsec, with an orientation) to sample on.
-
-    Returns:
-        An ``eqx.Module`` ``forward(system) -> image`` of shape ``grid.shape``: the
-        disk photon radiance in ph s^-1 m^-2 nm^-1 sr^-1 at the pixel centres (a
-        density, independent of the pixel size).
-    """
-    return _RadianceForward(jnp.asarray(wavelength_nm), jnp.asarray(time_d), grid)
 
 
 def default_disk_prior(system):

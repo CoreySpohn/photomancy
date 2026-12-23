@@ -16,9 +16,9 @@ The HWO simulation ecosystem separates **image generation** from **image analysi
 - **coronagraphoto** simulates the physics: light propagation, coronagraph PSFs (via yippy), detector noise, zodiacal backgrounds.
 - **`photomancy.postproc`** does the math: PCA subtraction, aperture photometry, detection statistics.
 
-The likelihood-ratio map in `photomancy.detection` is the model-based counterpart:
-it profiles a source amplitude under a fitted likelihood, while this package gives
-the aperture and filter statistics that reporting conventions expect.
+The maps of `photomancy.point_evidence` are the model-based counterpart: they weigh a
+planet at every place under the law of the frames, while this package gives the
+aperture and filter statistics that reporting conventions expect.
 
 This boundary keeps the simulation agnostic to downstream analysis choices, and lets the analysis code run on any image, synthetic or real.
 
@@ -59,9 +59,7 @@ photomancy/postproc/
 │   ├── detection/      # Composable detection and named configurations
 │   ├── pca.py           # Snapshot KLIP
 │   └── statistics.py    # Masked mean, std, small-sample correction
-├── calibration/   # Candidate finding, null counting, injection throughput
-└── interfaces/    # Adapters for other packages
-    └── coronagraphoto.py
+└── calibration/   # Candidate finding, null counting, injection throughput
 ```
 
 The `core/` modules use JAX functions and Equinox modules. An estimator precomputes its convolution kernel when constructed and can be reused across images.
@@ -144,23 +142,7 @@ Use `estimator.map(image)` to evaluate the statistic at every pixel.
 `DetectionEstimator.matched_filter(fwhm)` uses Gaussian filtering and
 annular noise estimation with the same call signature.
 
-### Integration with coronagraphoto
-
-`sky_offset_to_position` accepts the `ExposureData` returned by `coronagraphoto.observe`,
-or the `Image` it holds. For `ExposureData`, the event's roll and pointing offset place a
-sky position on the detector, and the caller supplies the instrument's parity. The
-detection routines take arrays.
-
-```python notest
-from photomancy.postproc import DetectionEstimator
-from photomancy.postproc.interfaces import sky_offset_to_position
-
-position_yx = sky_offset_to_position(
-    observed, east_arcsec=0.2, north_arcsec=0.1, parity=parity
-)
-image = observed.image.data[0]  # the first band plane, in electrons
-stats = DetectionEstimator.mawet(fwhm_px)(image, position_yx[None])
-```
+### Pixel positions
 
 All pixel coordinates use row j, column i centered at (x, y) = (i, j).
 
