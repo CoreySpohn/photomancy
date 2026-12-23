@@ -2046,7 +2046,7 @@ def _feature_star():
         times_d=jnp.zeros(1),
         flux_density_jy=jnp.asarray(flux[:, None] * 1e6),
         flux_scale=1.7,
-        interpolation_method="linear",
+        held="linear",
     )
 
 

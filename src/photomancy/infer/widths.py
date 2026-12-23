@@ -58,6 +58,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from hwoutils import linalg
 from hwoutils.memory import DEFAULT_MAX_BYTES, MemoryLimit
 from hwoutils.precision import require_float64
 from hwoutils.quadratic import Quadratic
@@ -272,7 +273,7 @@ def _dense_diagnostics(info, grad):
     """
     model, scale = Quadratic.from_information(info, -grad).equilibrate()
     outer = jnp.outer(scale, scale)
-    values, vectors = jnp.linalg.eigh(model.H)
+    values, vectors = linalg.eigh(model.H)
     inverse = model.covariance()
     cov = inverse / outer
     cov = 0.5 * (cov + cov.T)

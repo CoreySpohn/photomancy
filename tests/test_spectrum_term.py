@@ -1,0 +1,224 @@
+"""From a scene to the depth of an absorption band, through the frames.
+
+A lenslet spectrograph sees a planet with a band, among exozodiacal and local zodiacal
+light. The law and the response are made from a sky that knows nothing of the band, so
+what comes back was measured. Fails if a route between the scene and the term loses a
+factor, a window or a level.
+"""
+
+import math
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from chargedup import IntegratingDetector as Hardware
+from chargedup.integration import IntegratingDetector
+from coronachrome.lenslets import LensletSpectrograph
+from coronachrome.measure import measure_spectrum
+from coronagraphoto.exposure import Exposure
+from coronagraphoto.observation import source_response
+from coronagraphoto.observatory import Instrument, Observatory, Telescope
+from coronagraphoto.visit import law
+from hwoutils.constants import Mearth2kg, Msun2kg
+from hwoutils.epoch import Epoch
+from optixstuff import FramePlan, Pointing
+from optixstuff.light import BandRule, Pose
+from optixstuff.spectral import Band, Transmission
+from optixstuff.spectrum import Measurement, Spectrum
+from optixstuff.toy_optics import ToyCoronagraph
+from priorities import Factor, Uniform
+from skyscapes.disk.ayo_exozodi import AYOExozodi
+from skyscapes.physical_model import GridPhysicalModel
+from skyscapes.scene import AYOZodi, FlatStar, Planet, Scene
+
+from photomancy.infer import Fit, run
+from photomancy.infer.backends.laplace import Laplace
+from photomancy.spectrum import SpectrumTerm
+
+pytestmark = pytest.mark.float64_only(reason="a factor holds 64-bit rows")
+
+BAND = Band(600.0, 720.0)
+IN, OUT = 650.0, 674.0
+DEPTH, CONTRAST, STAR = 0.5, 1e-8, 1e5
+AXIS = 0.5
+"""Distance of the planet in AU: 50 mas at 10 pc, where the pose puts the lenslets."""
+
+
+class Absorption(eqx.Module):
+    """A flat flux with a band."""
+
+    continuum: jax.Array
+    depth: jax.Array
+
+    def __call__(self, nm):
+        """The continuum with a square band."""
+        return self.continuum * (1 - self.depth * ((nm >= IN) & (nm < OUT)))
+
+
+def scene(depth, dust):
+    """A flat star and one planet with a band, in dust."""
+    nm = np.linspace(590.0, 730.0, 281)
+    table = CONTRAST * (1 - depth * ((nm >= IN) & (nm < OUT)))
+    return Scene.from_classical(
+        FlatStar(STAR, 0.0),
+        Planet(
+            [1.0],
+            GridPhysicalModel(
+                nm, [0.0, 90.0, 180.0], np.repeat(table[None, :, None], 3, -1)
+            ),
+        ),
+        dist_pc=10.0,
+        star_mass_Msun=1.0,
+        planet_mass_Msun=Mearth2kg / Msun2kg,
+        a_AU=AXIS,
+        e=0.0,
+        i_rad=0.0,
+        W_rad=math.pi / 2,
+        w_rad=0.0,
+        M0_rad=0.0,
+        ra_deg=200.0,
+        dec_deg=10.0,
+        epoch=Epoch(2460000.5, 0.0, "tdb"),
+        disk=AYOExozodi(dust, inner_radius_AU=0.05),
+        local_zodi=AYOZodi(),
+    )
+
+
+def observatory():
+    """A coronagraph in front of a small lenslet spectrograph."""
+    camera = LensletSpectrograph(
+        BAND, 5, 0.01, 174.0, math.atan(0.5), [1300.0, 0.0], 660.0, 11.0, 13.0
+    )
+    lod = math.degrees(660e-9 / 6.0) * 3600
+    optic = ToyCoronagraph(BAND, 6.0, 4.0 * lod, stop=0.4, order=34)
+    hardware = Hardware(
+        pixel_scale_arcsec=camera.pixel_arcsec,
+        shape=(88, 102),
+        qe=0.8,
+        read_noise_e_rms=1.0,
+    )
+    gain = Transmission([BAND.low_nm, BAND.high_nm], [0.3, 0.3])
+    pointing = Pointing(0.0)
+    at = pointing.detector_offsets_arcsec(AXIS / 10, 0.0, parity=-1)
+    instrument = Instrument(
+        optic,
+        "chip",
+        camera.rule(BAND),
+        gain,
+        Pose(-jnp.stack(at)),
+        camera=camera,
+    )
+    return Observatory(
+        Telescope(area_m2=300.0),
+        {"chip": IntegratingDetector(hardware, oversample=2)},
+        {"ifs": instrument},
+    )
+
+
+@pytest.mark.medium
+def test_a_depth_and_its_error_from_a_scene():
+    """The depth comes back with dust that is 5 percent off, as long as it is free.
+
+    Fails if a level is held without a word: then the same frames give another depth.
+    """
+    obs = observatory()
+    visit = Exposure(
+        "one",
+        target="a",
+        instrument="ifs",
+        start_s=0.0,
+        pointing=Pointing(0.0),
+        plan=FramePlan(1000.0, 1000),
+    )
+    believed, truth = {"a": scene(0.0, 30.0)}, {"a": scene(DEPTH, 31.5)}
+    one = law(believed, obs, [visit])
+    frames = law(truth, obs, [visit]).pixels
+    response = [source_response(believed, obs, visit, planet=0)]
+    edges = [600.0, 626.0, IN, OUT, 697.0, 720.0]
+    held = list(response[0].levels)
+    assert held == ["a.disk", "a.local_sky"]
+    found = {}
+    for label, names in (("free", []), ("held", held)):
+        spectrum = measure_spectrum(
+            one.pixels,
+            frames.mean,
+            frames.status,
+            response,
+            name="o2",
+            edges_nm=edges,
+            held=names,
+        )
+        continuum = float(response[0].held @ np.ones(response[0].held.size))
+        continuum /= response[0].held.size
+        fit = Fit(
+            Absorption(jnp.array(continuum), jnp.array(0.2)),
+            free={
+                "continuum": Uniform(0.2 * continuum, 3 * continuum),
+                "depth": Uniform(-1.0, 1.0),
+            },
+            terms=(SpectrumTerm(spectrum),),
+        )
+        start = {"continuum": jnp.array(continuum), "depth": jnp.array(0.2)}
+        posterior = run(fit, Laplace(init=start, n_draws=4000), jax.random.key(0))
+        weights = np.exp(np.asarray(posterior.log_weights))
+        depth = np.asarray(posterior.samples["depth"])
+        mean = weights @ depth
+        found[label] = mean, math.sqrt(weights @ (depth - mean) ** 2)
+    print(found)
+    mean, sd = found["free"]
+    assert 0 < sd < 0.2
+    np.testing.assert_allclose(mean, DEPTH, atol=0.3 * sd)
+    assert abs(found["held"][0] - DEPTH) > 3 * sd
+
+
+def test_a_level_that_the_data_leave_open_is_refused():
+    """Fails if a fit may score plus infinity."""
+    rule = BandRule.from_band(BAND)
+    factor = Factor(
+        ("a.flux[0]", "dust"), np.zeros(2), np.diag([1.0, 0.0]), [1.0, 0.0], 0.0
+    )
+    responses = np.zeros((2, rule.nodes_nm.size))
+    one = Measurement(
+        "a",
+        factor,
+        rule,
+        responses,
+        [600.0, 720.0],
+        [[0.0, 1.0]],
+        ("one",),
+        responses[0],
+    )
+    with pytest.raises(ValueError, match="open"):
+        SpectrumTerm(Spectrum((one,)))
+
+
+def test_a_drawn_copy_holds_data_of_the_model():
+    """Fails if a draw leaves the data, misses the model or has another scatter."""
+    rule = BandRule.from_band(BAND)
+    rows = np.array([[2.0, 1.0], [0.0, 3.0]])
+    factor = Factor(("a.flux[0]", "dust"), [0.5, 0.0], rows, [7.0, 7.0], 0.0)
+    responses = np.ones((2, rule.nodes_nm.size)) / rule.nodes_nm.size
+    one = Measurement(
+        "a",
+        factor,
+        rule,
+        responses,
+        [600.0, 720.0],
+        [[0.0, 1.0]],
+        ("one",),
+        responses[0],
+    )
+    term = SpectrumTerm(Spectrum((one,)))
+
+    def model(nm):
+        return 4.0 + 0.0 * nm
+
+    def data(key):
+        return term.draw(key, model).spectrum.measurements[0].factor.rhs
+
+    drawn = jax.vmap(data)(jax.random.split(jax.random.key(0), 20000))
+    due = rows @ (np.asarray(term.predict(model)) - [0.5, 0.0])
+    np.testing.assert_allclose(drawn.mean(0), due, atol=0.03)
+    np.testing.assert_allclose(np.cov(drawn.T), np.eye(2), atol=0.04)

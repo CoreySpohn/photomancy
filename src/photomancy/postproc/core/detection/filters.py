@@ -3,6 +3,7 @@
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from hwoutils.constants import GAUSSIAN_FWHM_FACTOR
 from hwoutils.leaves import as_float_leaf
 from hwoutils.map_coordinates import map_coordinates
 
@@ -39,7 +40,8 @@ def _stencil_validity(prepared_validity, coordinates, order):
 def gaussian_kernel_1d(fwhm: float) -> jnp.ndarray:
     """Normalized 1D Gaussian kernel for separable matched filtering.
 
-    Uses sigma = fwhm / 2.355 and an odd kernel size spanning about six sigma.
+    Uses the Gaussian relation of FWHM and sigma, and an odd kernel size that
+    spans about six sigma.
 
     Args:
         fwhm: Full width at half maximum in pixels (concrete Python float).
@@ -47,7 +49,7 @@ def gaussian_kernel_1d(fwhm: float) -> jnp.ndarray:
     Returns:
         1D kernel summing to 1.
     """
-    sigma = fwhm / 2.355
+    sigma = fwhm / GAUSSIAN_FWHM_FACTOR
     kernel_size = int(6 * sigma + 1)
     if kernel_size % 2 == 0:
         kernel_size += 1
