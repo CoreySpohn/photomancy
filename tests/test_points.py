@@ -4,6 +4,8 @@ The setting is small: a toy coronagraph on 15 x 15 pixels, two rolls of a star w
 planet, a reference star, a drifting wavefront and a star image that nobody knows.
 """
 
+import dataclasses
+
 import equinox as eqx
 import ineedvalidation as vv
 import jax
@@ -635,3 +637,57 @@ def test_draws_of_a_found_planet(drifting, drifting_maps):
     assert away.max() <= 0.45 * LOD + step / 4
     best = float(fluxes.mean())
     assert abs(best - 1.0) < 4 * float(fluxes.std())
+
+
+def _of_size(size_m, built):
+    """The drifting visit at another size, with a telescope built for it or not."""
+    drawn = 6.5
+    scale = drawn / size_m if built else 1.0
+    made = _observatory()
+    telescope = Telescope(drift=made.telescope.drift, diameter_m=size_m)
+    instrument, chip = made.instruments["band"], made.detectors["array"]
+    if built:
+        area = np.pi / 4 * size_m**2
+        telescope = Telescope(area, made.telescope.drift)
+        optic = ToyCoronagraph(
+            BAND, size_m, 1.4 * scale, stop=0.6, order=60, wavefront_nm=[0, 20.0, 30.0]
+        )
+        instrument = dataclasses.replace(instrument, optics=optic)
+        hardware = Hardware(
+            shape=(15, 15),
+            pixel_scale_arcsec=0.05 * scale,
+            qe=0.8,
+            dark_current_e_per_pixel_s=1.0,
+            read_noise_e_rms=2.0,
+        )
+        chip = IntegratingDetector(hardware, offset_e=3.0)
+    return Observatory(telescope, {"array": chip}, {"band": instrument})
+
+
+@pytest.mark.slow(reason="a table, frames and maps of two telescopes")
+def test_maps_of_another_size_are_those_of_a_telescope_built_for_it():
+    """Fails if a table or a map measures its reach or its detail in the wrong angle.
+
+    At 9 m the places of the sky are 1.4 times as far out in the drawing of 6.5 m as
+    on the sky, and so is the detail of the maps.
+    """
+    size_m, out = 9.0, []
+    places = LOD * np.array([[0.0, 2.1], [1.2, -1.0], [-1.7, 0.4]])
+    for built in (True, False):
+        observatory = _of_size(size_m, built)
+        ready = prepare_all(_skies(1.0), observatory, EXPOSURES)
+        light = sources(
+            ready[0].scene, ready[0].instrument.rule, ready[0].start_s, ready[0].stop_s
+        )
+        table = Responses.tabulate(ready[0], light.flux[1], REACH)
+        null = law(_skies(0.0), observatory, EXPOSURES)
+        frames = simulate(
+            _skies(1.0), observatory, EXPOSURES, jax.random.key(0), windows=4
+        )
+        held = dict(zip(ROLLS, ready[:2], strict=True))
+        maps = point_evidence(null, table, held, frames, reach_arcsec=REACH)
+        b, A, status = maps.at(places)
+        assert not np.asarray(status).any()
+        out.append((np.asarray(b), np.asarray(A), maps.lattice.cutoff))
+    for want, got in zip(*out, strict=True):
+        np.testing.assert_allclose(got, want, rtol=1e-7)

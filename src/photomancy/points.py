@@ -98,7 +98,9 @@ class Responses(eqx.Module):
     exposure without a slew before it; one that follows a slew needs its own table.
 
     Attributes:
-        lattice: Places (x, y) on the detector's axes, in arcsec from the optical axis.
+        lattice: Places (x, y) on the detector's axes, in arcsec from the optical axis,
+            in the drawing of the optics: with ``Telescope.diameter_m`` s times the
+            angles on the sky.
         images: Record per second of light, shape (ny, nx) + the shape of the lattice.
         spectrum: Flux in photons/s/m^2/nm at the nodes for a flux of 1.
         flux: Name of the number that the flux scales, such as a contrast in one band.
@@ -147,7 +149,7 @@ class Responses(eqx.Module):
         # A map of the given reach is made out to the corners of its own reads, and
         # its points are read here again.
         margin = _HALF * math.sqrt(2) * _STEP / (2 * cutoff)
-        lattice = _lattice(cutoff, reach_arcsec + margin)
+        lattice = _lattice(cutoff, ready.magnified(1.0) * reach_arcsec + margin)
         images, _ = place_responses(
             ready, _points(lattice), spectrum, batch_size=_BATCH
         )
@@ -502,7 +504,11 @@ def point_evidence(
         frames, seen = [by_name[name] for name in law.exposures], True
     shape = frames[0].data.shape
 
-    cutoff = 2 * max(table.lattice.cutoff for table in chosen.values())
+    # A telescope s times as wide as the drawing sees detail s times as fine on the sky.
+    cutoff = 2 * max(
+        chosen[name].lattice.cutoff * float(ready.magnified(1.0))
+        for name, ready in prepared.items()
+    )
     lattice = _lattice(cutoff, reach_arcsec)
     points = _points(lattice)
     step = _STEP / cutoff
