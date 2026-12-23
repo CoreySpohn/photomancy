@@ -16,7 +16,7 @@ from optixstuff.grids import PixelGrid, SkyOrientation
 from priorities import Normal
 from skyscapes.population import IsotropicInclination
 
-from photomancy.disk import default_disk_prior, radiance_forward
+from photomancy.disk import default_disk_prior
 from photomancy.infer import MAP, Fit, ForwardTerm, Laplace, run
 from photomancy.infer.diagnostics import weighted_mean
 from photomancy.infer.likelihoods import gaussian_loglike
@@ -46,6 +46,24 @@ PATHS = (
 # and flaring index 1 puts the surface-density peak at 50 exp(ln(1.5) / 20) AU.
 TRUE_PEAK = 50.0 * math.exp(math.log(1.5) / 20.0)
 INIT = dict(sma=56.0, alpha_in=4.0, alpha_out=-6.0, ksi0=1.3, incl=48.0, pa=22.0)
+
+
+class _Radiance(eqx.Module):
+    """``system -> photon radiance image`` of the scene at one wavelength and time."""
+
+    wavelength_nm: jax.Array
+    time_d: jax.Array
+    grid: object
+
+    def __call__(self, system):
+        return system.photon_radiance(
+            self.wavelength_nm, self.time_d, grid=self.grid
+        ).data
+
+
+def radiance_forward(wavelength_nm, time_d, *, grid):
+    """The module above, from numbers."""
+    return _Radiance(jnp.asarray(wavelength_nm), jnp.asarray(time_d), grid)
 
 
 def _x(system):

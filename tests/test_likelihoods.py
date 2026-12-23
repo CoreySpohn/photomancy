@@ -1,6 +1,7 @@
 """Masked, normalized likelihood builders against closed forms."""
 
 import math
+from types import SimpleNamespace
 
 import equinox as eqx
 import ineedvalidation as vv
@@ -12,12 +13,6 @@ from hwoutils.leaves import canonical, check_tree
 from hwoutils.numerics import roundoff
 from hwoutils.precision import PrecisionError
 from hwoutils.testing import ulps
-from image_scene import (
-    make_data,
-    make_detector,
-    make_exposure,
-    make_observatory,
-)
 from jax.test_util import check_grads
 from priorities import Normal
 from scipy import integrate, stats
@@ -643,20 +638,15 @@ def test_map_with_a_float32_forward():
 
 
 def _data_with_variance(variance=True):
-    detector = make_detector("poisson")
-    observatory = make_observatory(detector)
-    exposure = make_exposure()
+    """Measured data as ``from_exposure_data`` reads them, by attribute."""
     rng = np.random.default_rng(1)
-    shape = (1, *detector.shape)
+    shape = (1, 24, 24)
     valid = np.ones(shape, bool)
     valid[0, 3, 4] = False
-    return make_data(
-        observatory,
-        exposure,
-        rng.normal(size=shape),
-        quantity="electron/s",
-        variance=rng.uniform(0.5, 2.0, size=shape) if variance else None,
-        valid=valid,
+    values = jnp.asarray(rng.normal(size=shape))
+    spread = jnp.asarray(rng.uniform(0.5, 2.0, size=shape)) if variance else None
+    return SimpleNamespace(
+        image=SimpleNamespace(data=values), variance=spread, valid=jnp.asarray(valid)
     )
 
 
@@ -696,15 +686,15 @@ def test_a_law_from_data_is_the_builder_on_its_values_scale_and_valid_pixels(
 def test_laws_from_data_refuse_what_they_cannot_score():
     """Fails if a missing variance, an unknown kind or a stray shape is accepted.
 
-    Truth source: the contract. Data without a variance names ``ImageTerm`` as the
-    detector-law route, for both laws; an unknown kind and a shape parameter on a
-    density that takes none raise. The low-rank law from data is the builder's:
-    rank zero reproduces the Gaussian. Tolerance basis: exact.
+    Truth source: the contract. Data without a variance are refused, for both laws;
+    an unknown kind and a shape parameter on a density that takes none raise. The
+    low-rank law from data is the builder's: rank zero reproduces the Gaussian.
+    Tolerance basis: exact.
     """
     bare = _data_with_variance(variance=False)
-    with pytest.raises(ValueError, match="ImageTerm"):
+    with pytest.raises(ValueError, match="states no variance"):
         MaskedLogLikelihood.from_exposure_data(bare)
-    with pytest.raises(ValueError, match="ImageTerm"):
+    with pytest.raises(ValueError, match="states no variance"):
         LowRankGaussianLogLikelihood.from_exposure_data(
             bare, np.zeros((bare.valid.size, 0))
         )
