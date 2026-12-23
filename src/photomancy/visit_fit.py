@@ -132,6 +132,7 @@ _STALE = 8  # tol: algorithm, products of a solve after which the slopes are ret
 _TRIES = 12  # dampings that one step may try
 _BATCH = 32  # images that are pushed or solved for at a time
 _MISFIT = 5.0  # tol: statistical, standard deviations
+_FAINT_E = 1.0  # tol: physical, electrons, least light that forms the noise of a pixel
 _EXACT = 1024  # tol: algorithm, solves for the own scatter of each residual
 _EDGE = 1e-4  # tol: algorithm, a start is this share of its law from the law's ends
 _ASKED_EDGE = 1e-12  # tol: algorithm, the same for a start that a caller states
@@ -1056,10 +1057,16 @@ class Fit(eqx.Module):
                 total = total + light[-1] * pull(back[k])[0]
             for i, image in zip(places, light, strict=True):
                 seen[i] = image * total
-        # The frames may show less light than the model, and even less than none. The
-        # noise is not formed at less than the model itself gives.
-        seen = jax.tree.map(lambda image: jnp.maximum(image, 0.0), _stacked(seen))
-        return jax.tree.map(jnp.add, charge, seen)
+
+        # An image takes light away as often as it adds some, and the noise follows
+        # both. The frames may even show less than none, where the noise would vanish.
+        both = jax.tree.map(jnp.add, charge, _stacked(seen))
+        return jax.tree.map(jnp.maximum, both, _least(charge))
+
+
+def _least(charge) -> Array | tuple[Array, ...]:
+    """Return the least charge that forms the noise where the model has this one."""
+    return jax.tree.map(lambda image: jnp.minimum(image, _FAINT_E), charge)
 
 
 def _gain(one, charge: Array) -> tuple:
@@ -2061,14 +2068,14 @@ def _draw(linear: Linear, key: Array, count: int) -> Draws:
         side = jnp.where(both & across, -1.0, 1.0)
         rest = (side * unknowns - there).at[at].set(0.0)
         total, refused = 0.0, False
-        new = variance_before(charge)
+        new, least = variance_before(charge), variance_before(_least(charge))
         for g, each in enumerate(_laws(pixels)):
             reads = np.asarray(each.reads, dtype=int)
             mean = centers[g] + light[g] - record[g]
             mean += jnp.einsum("eyxk,ek->eyx", each.response, rest[reads])
-            # The noise of the draw's own charge, and never less than the camera's.
+            # The noise of the draw's own charge, with what the star image changes.
             before = each.noise.before - of_spread[g] + new[g] - base[g]
-            noise = replace(each.noise, before=jnp.maximum(before, new[g]))
+            noise = replace(each.noise, before=jnp.maximum(before, least[g]))
             root = pixel_root(noise, each.image, used[g])
             white = root.whiten(jnp.where(used[g], data[g] - mean, 0.0)[..., None])
             total += root.constant - 0.5 * jnp.sum(white**2)
