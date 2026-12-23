@@ -11,7 +11,6 @@ from jax.experimental import checkify
 
 from photomancy.postproc.core.detection.base import AbstractTest
 from photomancy.postproc.core.statistics import (
-    grubbs_fpf,
     masked_mean,
     masked_std,
     nanmasked_mean,
@@ -112,54 +111,4 @@ class AnnulusSigmaTest(AbstractTest):
         statistic = _standardize(signal - bg_mean, bg_std)
         fpf = normal_sf(statistic)
         dof = jnp.full_like(statistic, jnp.inf)
-        return statistic, fpf, dof
-
-
-class GrubbsTest(AbstractTest):
-    """One-sided Grubbs extreme studentized deviate over the pooled sample.
-
-    Pools the candidate signal with the valid reference samples and asks
-    whether the pooled MAXIMUM is an outlier (Grubbs 1950): a blind-search
-    statistic free of aperture-placement bias. dof is N - 2 for pooled size
-    N; a pool smaller than 3 NaNs the statistic.
-
-    Attributes:
-        kind: Statistic label, "grubbs_g".
-    """
-
-    kind: ClassVar[str] = "grubbs_g"
-
-    def __call__(
-        self,
-        signal: jnp.ndarray,
-        samples: jnp.ndarray,
-        mask: jnp.ndarray,
-    ) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
-        """Pooled-maximum Grubbs statistic, its ESD FPF, and dof.
-
-        Args:
-            signal: Scalar filter response at the candidate.
-            samples: Reference sample buffer from the sampler.
-            mask: Boolean validity mask over samples.
-
-        Returns:
-            Tuple of scalars (statistic, fpf, dof): the Grubbs statistic of the pooled
-            maximum (NaN for a pool smaller than 3), its extreme studentized deviate
-            false positive fraction, and the pooled size minus two.
-        """
-        n_refs = jnp.sum(mask)
-        n_pooled = n_refs + 1
-        pooled_sum = jnp.sum(samples * mask) + signal
-        pooled_mean = pooled_sum / jnp.maximum(n_pooled, 1)
-        residuals = (samples - pooled_mean) * mask
-        pooled_var = (jnp.sum(residuals**2) + (signal - pooled_mean) ** 2) / (
-            jnp.maximum(n_pooled - 1, 1)
-        )
-        pooled_std = jnp.sqrt(pooled_var)
-        excluded = jnp.asarray(-jnp.inf, dtype=jnp.result_type(samples, 0.0))
-        pooled_max = jnp.maximum(jnp.max(jnp.where(mask, samples, excluded)), signal)
-        statistic = _standardize(pooled_max - pooled_mean, pooled_std, n_pooled >= 3)
-        n_float = jnp.asarray(n_pooled, dtype=statistic.dtype)
-        dof = n_float - 2.0
-        fpf = grubbs_fpf(statistic, n_float)
         return statistic, fpf, dof

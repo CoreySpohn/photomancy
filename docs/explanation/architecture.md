@@ -219,7 +219,8 @@ and results are interchangeable as a `Posterior`, which makes the backend menu c
 The prior layer is tensorflow-probability free. Generic distributions come from the
 `priorities` library, where each has a closed-form inverse cumulative distribution function,
 so one definition serves the gradient, sample, and unit-cube needs of every backend. The
-orbit priors are orbit laws of orbix (`orbix.system.OrbitLaw`), held by the orbit blocks.
+orbit priors are orbit laws of skyscapes (`skyscapes.population.OrbitLaw`), held by the orbit
+blocks.
 
 Domains compose on the generic engine rather than forming parallel stacks. When a domain
 grows its own copy of the inference machinery, that copy drifts from the engine and the

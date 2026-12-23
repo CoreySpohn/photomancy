@@ -1,4 +1,7 @@
-"""Tests for the calibration tools: MapFilter, candidates, null, injection."""
+"""Tests for the calibration tools: candidates, null, injection.
+
+The first class reads a map with a one-pixel aperture, which samples it unchanged.
+"""
 
 import math
 from fractions import Fraction
@@ -18,8 +21,8 @@ from photomancy.postproc.calibration import (
     throughput_profile,
 )
 from photomancy.postproc.core.detection import (
+    ApertureFilter,
     ApertureSampler,
-    MapFilter,
     TwoSampleTTest,
 )
 
@@ -29,8 +32,8 @@ def _binomial_cdf_exact(n, p, k):
     return sum(math.comb(n, j) * p**j * (1 - p) ** (n - j) for j in range(k + 1))
 
 
-class TestMapFilter:
-    """The statistic map goes through DetectionEstimator unchanged."""
+class TestEstimatorOnAMap:
+    """A given map goes through DetectionEstimator by a one-pixel aperture."""
 
     @vv.case("system-postproc", "code-verification", basis="exact-algebra")
     def test_estimator_matches_hand_computation(self):
@@ -53,7 +56,7 @@ class TestMapFilter:
         position = np.array([40.0 + 18.0, 40.0 + 9.0])
 
         estimator = DetectionEstimator(
-            MapFilter(order=1),
+            ApertureFilter(jnp.ones((1, 1)), order=1),
             ApertureSampler(fwhm=fwhm, max_apertures=100, exclusion_buffer=buffer),
             TwoSampleTTest(),
         )
@@ -100,7 +103,7 @@ class TestMapFilter:
         center = jnp.array([40.0, 40.0])
         position = jnp.array([[40.0, 40.0 + 15.0]])
         estimator = DetectionEstimator(
-            MapFilter(order=0),
+            ApertureFilter(jnp.ones((1, 1)), order=0),
             ApertureSampler(fwhm=4.0, max_apertures=100),
             TwoSampleTTest(),
         )

@@ -10,15 +10,9 @@ import pytest
 from golden_systems import model_at, systems
 from hwoutils.leaves import canonical
 from hwoutils.model_paths import assign
-from orbix.system import (
-    ClassicalChart,
-    OrbitBlock,
-    OrbitLaw,
-    System,
-    ThieleInnesBlock,
-    linear_gaussian_conditional,
-)
+from orbix.system import ClassicalChart, System, linear_gaussian_conditional
 from orbix.system.core import Body, SkyFrame
+from skyscapes.population import OrbitLaw
 
 from photomancy.infer import (
     AbstractLinearGaussianTerm,
@@ -31,9 +25,13 @@ from photomancy.measurements import (
     RelativeAstrometryTerm,
     StellarAstrometryTerm,
 )
+from photomancy.orbit import OrbitBlock, ThieleInnesBlock
 
 TIMES = np.array([31.0, 120.0, 290.0, 470.0, 650.0])
-OPEN_LAW = OrbitLaw(priorities.HalfNormal(0.3), a_AU=priorities.LogNormal(0.0, 1.0))
+OPEN_LAW = OrbitLaw(
+    priorities.TruncatedDistribution(priorities.Normal(0.0, 0.3), low=0.0),
+    a_AU=priorities.LogNormal(0.0, 1.0),
+)
 CONSTANTS = ("A_AU", "B_AU", "F_AU", "G_AU")
 
 

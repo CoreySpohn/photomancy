@@ -37,8 +37,6 @@ from photomancy.measurements import (
     ReportRule,
     ReportTerm,
     StellarAstrometryTerm,
-    TargetData,
-    load_target,
 )
 from photomancy.points import (
     PointEvidence,
@@ -77,10 +75,8 @@ __all__ = [
     "ReportTerm",
     "Responses",
     "StellarAstrometryTerm",
-    "TargetData",
     "__version__",
     "bound_vs_background",
-    "load_target",
     "log_ratio_of_visits",
     "point_evidence",
 ]

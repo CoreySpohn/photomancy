@@ -154,13 +154,12 @@ class DetectionEstimator(eqx.Module):
 
         def _single(position_yx: jnp.ndarray):
             """Statistic, FPF, and dof for one candidate."""
-            filt = self.filter.bind(position_yx)
-            signal = filt.evaluate(filtered, position_yx)
+            signal = self.filter.evaluate(filtered, position_yx)
             samples, mask, geom_ok = self.sampler(
-                filtered, position_yx, filt, prepared_validity, center
+                filtered, position_yx, self.filter, prepared_validity, center
             )
             statistic, fpf, dof = self.test(signal, samples, mask)
-            cand_ok = filt.evaluate_validity(prepared_validity, position_yx)
+            cand_ok = self.filter.evaluate_validity(prepared_validity, position_yx)
             statistic = jnp.where(geom_ok & cand_ok, statistic, jnp.nan)
             fpf = jnp.where(geom_ok & cand_ok, fpf, jnp.nan)
             return statistic, fpf, dof

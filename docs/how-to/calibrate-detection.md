@@ -6,8 +6,7 @@ questions. Is the statistic calibrated: does a threshold at a stated false
 positive fraction (FPF) produce the false alarms it promises? And if so, how
 many false alarms may a survey of many frames show before something is wrong?
 
-The tools are experimental and live in `photomancy.postproc.calibration`, plus
-`MapFilter` in the detection core.
+The tools are experimental and live in `photomancy.postproc.calibration`.
 
 ## A statistic map
 
@@ -45,29 +44,29 @@ Pass `validity=` (nonzero = usable) to keep bad pixels out of the search.
 
 ## Calibrate against the same ring
 
-The raw map is not assumed to be N(0, 1). `MapFilter` lets
-`DetectionEstimator` treat each candidate like an aperture measurement: it
-samples the map at the candidate and at reference positions on the same ring,
+The raw map is not assumed to be N(0, 1). An `ApertureFilter` with a one-pixel
+kernel lets `DetectionEstimator` treat each candidate like an aperture
+measurement: it samples the map at the candidate and at reference positions on the same ring,
 then forms the two-sample t statistic of Mawet et al. (2014) and its FPF.
 Pass the map where the image goes.
 
 ```python continuation
 from photomancy.postproc import (
+    ApertureFilter,
     ApertureSampler,
     DetectionEstimator,
-    MapFilter,
     TwoSampleTTest,
 )
 
 estimator = DetectionEstimator(
-    MapFilter(order=1), ApertureSampler(fwhm=3.0), TwoSampleTTest()
+    ApertureFilter(jnp.ones((1, 1)), order=1), ApertureSampler(fwhm=3.0), TwoSampleTTest()
 )
 stats = estimator(jnp.asarray(stat_map), jnp.asarray(found.positions_yx[:1]))
 print(float(stats.statistic[0]), float(stats.fpf[0]))
 assert float(stats.fpf[0]) < 1e-6
 ```
 
-Non-finite map pixels become zero inside `MapFilter`; also mark them in the
+Set non-finite map pixels to zero before the call, and mark them in the
 `validity_map` argument of the estimator. A candidate or reference measurement
 is excluded whenever its filter footprint or interpolation stencil touches an
 excluded pixel; a reference center alone does not determine validity.

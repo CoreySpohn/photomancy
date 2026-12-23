@@ -7,8 +7,9 @@ kinds, and ``isinstance`` is the only dispatch:
 
 * a ``priorities`` distribution over one whole array leaf of the model (a *leaf law*),
   written at the dtype of the destination leaf;
-* an :class:`hwoutils.blocks.AbstractBlock`, which owns a node of the model, carries its
-  own unconstrained coordinates and normalized density, and writes the node.
+* an :class:`photomancy.infer.blocks.AbstractBlock`, which owns a node of the model,
+  carries its own unconstrained coordinates and normalized density, and writes the
+  node.
 
 Leaf laws are applied first, then blocks in ``block_order``. Every term is normalized
 (the constants that depend on the free values are inside), so
@@ -22,14 +23,16 @@ batch. ``model_at`` is per draw; ``jax.vmap(fit.model_at)(samples)`` builds mode
 cloud.
 
 A model node may declare fields derived from others (``tied_fields``, see
-:func:`hwoutils.blocks.check_ties`), as the orbix ``System`` does for its stored orbits,
-which its star and planet masses rate. ``Fit`` refuses an entry inside a derived field
+:func:`photomancy.infer.blocks.check_ties`), as the orbix ``System`` does for its
+stored orbits, which its star and planet masses rate. ``Fit`` refuses an entry inside a
+derived field
 (a leaf law on one field of a stored orbit) and an entry that writes a source of a
 derived field while no entry that reads or writes that source also writes the field (a
 free mass with no orbit block that reads it).
 
-A block may have walls (:attr:`hwoutils.blocks.AbstractBlock.walls`): bounds of its law
-that its coordinates do not map, so the density is zero on part of the coordinates.
+A block may have walls (:attr:`photomancy.infer.blocks.AbstractBlock.walls`): bounds
+of its law that its coordinates do not map, so the density is zero on part of the
+coordinates.
 :attr:`Fit.walls` reads them from the blocks when the laws are concrete; a gradient
 sampler refuses such a fit. Under a transformation the law parameters are traced and no
 edge can be read, so ``Fit`` also stores the walls it finds when it is built on the
@@ -54,7 +57,6 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.blocks import AbstractBlock, block_order, check_ties, check_writers
 from hwoutils.constants import two_pi
 from hwoutils.leaves import (
     as_float_leaf,
@@ -76,6 +78,12 @@ from priorities import AbstractDistribution, from_real, to_real
 from photomancy.infer._batch import map_batch
 from photomancy.infer._curvature import check_curvature
 from photomancy.infer._precision import _as_wide
+from photomancy.infer.blocks import (
+    AbstractBlock,
+    block_order,
+    check_ties,
+    check_writers,
+)
 
 _DEFAULT_READ_REASON = "the term holds a build that cached it"
 

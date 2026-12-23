@@ -17,18 +17,17 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from hwoutils.blocks import AbstractBlock
 from hwoutils.constants import GM_SUN_AU3_PER_D2, Mearth2kg, Msun2kg, Rearth2AU
 from hwoutils.leaves import as_float_leaf
 from hwoutils.model_paths import resolve
 from hwoutils.precision import PrecisionError
 from hwoutils.testing import ulps
 from optixstuff.spectral import Band, Quadrature, Transmission
-from orbix.system import ClassicalChart, OrbitBlock, OrbitLaw
+from orbix.system import ClassicalChart
 from priorities import LogUniform, Normal, TruncatedDistribution, Uniform
 from priorities.testing import check_distribution
 from skyscapes.physical_model import LambertianPhysicalModel
-from skyscapes.population import kipping_eccentricity
+from skyscapes.population import OrbitLaw, kipping_eccentricity
 from skyscapes.scene import FlatStar, Planet, Scene
 from term_utils import NamedElement, named_model
 
@@ -41,6 +40,7 @@ from photomancy import (
 )
 from photomancy.detection import detect, measure
 from photomancy.infer import MAP, AbstractTerm, Fit, ForwardTerm, Laplace, run
+from photomancy.infer.blocks import AbstractBlock
 from photomancy.infer.likelihoods import gaussian_loglike
 from photomancy.measurements import (
     AstrometryData,
@@ -48,6 +48,7 @@ from photomancy.measurements import (
     ProperMotionAnomalyData,
     RadialVelocityData,
 )
+from photomancy.orbit import OrbitBlock
 
 GOLDEN = json.loads(
     (Path(__file__).parent.parent / "data" / "fit_density_golden.json").read_text()
@@ -373,7 +374,7 @@ def test_refuses_a_block_write_that_meets_term_reads():
 
 def test_refuses_two_writers():
     """A leaf law on a path a block writes, and a block not keyed by its node."""
-    from orbix.system import ThieleInnesBlock
+    from photomancy.orbit import ThieleInnesBlock
 
     block = ThieleInnesBlock(
         _block().law, Uniform(0.9, 1.3), rows=(0,), system="dynamics"
@@ -786,7 +787,7 @@ def test_thiele_innes_fit_exposes_the_written_star_mass_in_model_at():
     Fails if: ``model_at`` drops the block's second write, or applies it before the
     orbit it implies.
     """
-    from orbix.system import ThieleInnesBlock
+    from photomancy.orbit import ThieleInnesBlock
 
     scene = _two_planet_scene()
     block = ThieleInnesBlock(
@@ -953,7 +954,7 @@ def test_a_free_mass_with_an_orbit_block_keeps_every_row_keplerian(prefix):
     the star mass, and is accepted. Truth: Kepler's third law. Tolerance basis:
     ``exact-algebra``.
     """
-    from orbix.system import ThieleInnesBlock
+    from photomancy.orbit import ThieleInnesBlock
 
     scene = _two_planet_scene()
     model = scene if prefix else scene.dynamics
@@ -991,7 +992,9 @@ def walled_fits():
     Log-uniform a on 1 to 100 AU and uniform e on 0 to 0.95; the Thiele-Innes block
     adds a uniform star mass on 0.8 to 1.2.
     """
-    from orbix.system import CartesianChart, ThieleInnesBlock
+    from orbix.system import CartesianChart
+
+    from photomancy.orbit import ThieleInnesBlock
 
     law = OrbitLaw(Uniform(0.0, 0.95), a_AU=LogUniform(1.0, 100.0))
     scene = _scene()

@@ -20,7 +20,6 @@ from photomancy.postproc import (
     ApertureFilter,
     ApertureSampler,
     DetectionEstimator,
-    GrubbsTest,
     TwoSampleTTest,
     make_aperture_kernel,
     n_reference_apertures,
@@ -103,25 +102,3 @@ class TestOffChipApertures:
         assert float(on_chip.dof[0]) == full_dof
         assert 2.0 <= float(clipped.dof[0]) < full_dof
         assert np.isfinite(float(clipped.statistic[0]))
-
-
-class TestGrubbsDofGate:
-    """Grubbs reports dof even where the pool-size gate NaNs the statistic."""
-
-    def test_dof_reported_when_statistic_gated(self):
-        """A pool of two gives NaN statistic and fpf but dof zero."""
-        samples = jnp.zeros(8)
-        mask = jnp.zeros(8, dtype=bool).at[0].set(True)
-        statistic, fpf, dof = GrubbsTest()(jnp.asarray(5.0), samples, mask)
-        assert np.isnan(float(statistic))
-        assert np.isnan(float(fpf))
-        assert float(dof) == 0.0
-
-    def test_dof_tracks_pool_above_gate(self):
-        """A pool of nine gives dof seven alongside a finite statistic."""
-        samples = jax.random.normal(jax.random.PRNGKey(2), (8,))
-        mask = jnp.ones(8, dtype=bool)
-        statistic, fpf, dof = GrubbsTest()(jnp.asarray(3.0), samples, mask)
-        assert np.isfinite(float(statistic))
-        assert np.isfinite(float(fpf))
-        assert float(dof) == 7.0

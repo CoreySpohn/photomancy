@@ -14,10 +14,9 @@ def n_reference_apertures(
 ) -> jnp.ndarray:
     """Traceable count of reference apertures at a given radius.
 
-    Identical formula to calculate_n_apertures (Mawet et al. 2014 aperture
-    packing with an exclusion buffer on both sides of the candidate), but
-    expressed in jnp ops end to end so it can be evaluated with a traced
-    radius inside jit/vmap. This is the single source of truth for the
+    Mawet et al. (2014) aperture packing with an exclusion buffer on both sides
+    of the candidate, expressed in jnp ops end to end so it can be evaluated with
+    a traced radius inside jit/vmap. This is the single source of truth for the
     count used by the detection samplers.
 
     Args:
@@ -33,37 +32,6 @@ def n_reference_apertures(
     d_theta = 2.0 * half_angle
     n_theoretical = jnp.floor(2 * jnp.pi / jnp.maximum(d_theta, 0.01))
     return jnp.maximum((n_theoretical - 1 - 2 * exclusion_buffer).astype(int), 1)
-
-
-def calculate_n_apertures(
-    radius: float,
-    fwhm: float,
-    exclusion_buffer: float = 0.5,
-) -> int:
-    """Calculate the number of reference apertures at a given radius.
-
-    Uses the Mawet et al. (2014) formula with exclusion buffer correction
-    to ensure no overlap with the planet aperture on either side.
-
-    This function provides the canonical calculation used by the SNR module,
-    ensuring consistency between visualization and computation.
-
-    Args:
-        radius: Radial distance from center in pixels.
-        fwhm: Full width at half maximum in pixels.
-        exclusion_buffer: Gap between planet and first/last reference aperture
-            in units of angular step (default 0.5). Creates a gap on both sides.
-
-    Returns:
-        Number of valid reference apertures.
-
-    Example::
-
-        from photomancy.postproc.core.geometry import calculate_n_apertures
-        n = calculate_n_apertures(radius=20, fwhm=5.0)
-        print(f"{n} reference apertures at r=20px")
-    """
-    return int(n_reference_apertures(radius, fwhm, exclusion_buffer))
 
 
 def generate_aperture_coords(
