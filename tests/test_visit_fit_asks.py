@@ -89,6 +89,20 @@ def found():
     return end, frames, place, flux, reach
 
 
+def map_of(end, frames, reach):
+    """Return the maps of the law of the end, in units of the first planet's flux."""
+    sky, observers = end.model()
+    ready = prepare_all(sky, observers["hwo"], EXPOSURES)
+    prepared = {
+        e.identity: r for e, r in zip(EXPOSURES, ready, strict=True) if e.target == "a"
+    }
+    one = ready[0]
+    light = sources(one.scene, one.passband, one.start_s, one.stop_s)
+    unit = light.flux[1] / sky["a"].planets[0].flux_scale[0]
+    table = Responses.tabulate(one, unit, reach)
+    return point_evidence(end.law(), table, prepared, frames, reach_arcsec=reach)
+
+
 @pytest.mark.medium(reason="one fit of three frames and two maps")
 def test_a_map_of_the_end_of_a_fit_reads_one_more_planet(found):
     """Fails if the law of the end is not that of the end, or a map reads it wrongly.
@@ -98,22 +112,10 @@ def test_a_map_of_the_end_of_a_fit_reads_one_more_planet(found):
     """
     end, frames, place, flux, reach = found
     assert bool(end.converged), end.reason
-    sky, observers = end.model()
-    ready = prepare_all(sky, observers["hwo"], EXPOSURES)
-    prepared = {
-        e.identity: r for e, r in zip(EXPOSURES, ready, strict=True) if e.target == "a"
-    }
-    one = ready[0]
-    light = sources(one.scene, one.passband, one.start_s, one.stop_s)
-    table = Responses.tabulate(one, light.flux[1], reach)
-    maps = point_evidence(end.law(), table, prepared, frames, reach_arcsec=reach)
-    b, information, status = maps.at(place)
-    error = float(information[0, 0]) ** -0.5
+    b, information, status = map_of(end, frames, reach).at(place)
     assert not status
-    # The table is made of the light of the first planet, whose flux is now the
-    # fitted one.
-    read = float(b[0] / information[0, 0]) * float(sky["a"].planets[0].flux_scale[0])
-    assert abs(read - flux) < 0.3 * error * float(sky["a"].planets[0].flux_scale[0])
+    read, error = b[0] / information[0, 0], information[0, 0] ** -0.5
+    assert abs(read - flux) < 0.3 * error
 
 
 @pytest.mark.medium(reason="the fit of the map, and one figure")
@@ -226,7 +228,7 @@ GUESS_AU, GUESS_RAD = 2.0, 2.3
 
 @pytest.fixture(scope="module")
 def second(drawn):
-    """The light of a second planet per unit of flux, and the flux of S/N 1."""
+    """The light of a second planet per unit of flux, the flux of S/N 1, its place."""
     fit, _ = drawn
     observatory = fit.observatory
     image = fit.image
@@ -251,12 +253,12 @@ def second(drawn):
     _, information, _ = point_evidence(null, table, prepared, reach_arcsec=reach).at(
         place
     )
-    return unit, float(information[0, 0]) ** -0.5
+    return unit, float(information[0, 0]) ** -0.5, place
 
 
 def with_second(drawn, second, snr):
     """Return the frames with a second planet of this S/N added to them."""
-    unit, per_snr = second
+    unit, per_snr, _ = second
     return tuple(
         replace(frame, data=frame.data + snr * per_snr * u)
         for frame, u in zip(drawn[1], unit, strict=True)
@@ -277,38 +279,47 @@ def refit(drawn, frames):
     return maximize(Fit(sky, {"hwo": fit.observatory}, [images], free))
 
 
-def over_error(end, name):
-    """Return a value over its quoted error."""
-    belief = end.belief
-    i = belief.names.index(name)
-    return float(belief.mean[i] / jnp.linalg.norm(belief.root[i]))
+@pytest.fixture(scope="module")
+def missed(drawn, second):
+    """Frames with a second planet of S/N 12, and the fit of the first one alone."""
+    frames = with_second(drawn, second, 12.0)
+    return frames, maximize(eqx.tree_at(lambda f: f.data[0].frames, drawn[0], frames))
 
 
-@pytest.mark.medium(reason="one fit of two planets, for each of two strengths")
-@pytest.mark.parametrize(
-    "snr",
-    [
-        pytest.param(
-            12.0,
-            marks=pytest.mark.xfail(
-                strict=True, reason="the flux comes out at 1.9 times its error"
-            ),
-        ),
-        1.0,
-    ],
-)
-def test_a_second_planet_is_found_only_above_the_threshold(drawn, second, snr):
+@pytest.mark.medium(reason="one fit of one planet, and one map")
+def test_the_map_of_the_end_shows_a_planet_that_the_fit_lacks(missed, second):
+    """Fails if a planet of S/N 12 that is not in the sky leaves no sign.
+
+    The fit converges and its misfits stay small, so only the map can show it.
+    """
+    frames, end = missed
+    assert bool(end.fits), (end.reason, end.misfits())
+    axis = np.arange(-0.25, 0.26, 0.01)
+    places = np.stack(np.meshgrid(axis, axis), axis=-1).reshape(-1, 2)
+    b, information, status = map_of(end, frames, 0.25).at(places)
+    known = np.asarray(status) == 0
+    significance = b[known, 0] / jnp.sqrt(information[known, 0, 0])
+    best = int(jnp.argmax(significance))
+    assert significance[best] > 5.0
+    assert np.hypot(*(places[known][best] - second[2])) < 0.05
+
+
+@pytest.mark.medium(reason="fits of one and of two planets, for each of two strengths")
+@pytest.mark.parametrize("snr", [12.0, 1.0])
+def test_a_second_planet_is_found_by_how_much_better_the_frames_fit(
+    drawn, second, missed, snr
+):
     """Fails if a planet of S/N 12 stays unseen, or one of S/N 1 is reported.
 
-    Both planets are fitted, and a planet is found where its flux is above 5 times its
-    error.
+    The flux says neither: that of the planet of S/N 12 is 2 errors, since a brighter
+    planet closer to the mask gives nearly the same light. Noise alone reaches a gain
+    of 15 with a chance of ``exp(-15)`` at most, about that of 5 standard deviations.
     """
-    two = refit(drawn, with_second(drawn, second, snr))
-    assert bool(two.converged), two.reason
-    found = over_error(two, "flux[1]")
-    print(f"S/N {snr}: fit of both {found:.2f}")
-    if snr > 5:
-        assert found > 5.0
-        assert bool(two.fits), two.misfits()
-    else:
-        assert abs(found) < 5.0
+    frames, one = missed
+    if snr != 12.0:
+        frames = with_second(drawn, second, snr)
+        one = maximize(eqx.tree_at(lambda f: f.data[0].frames, drawn[0], frames))
+    two = refit(drawn, frames)
+    assert bool(two.fits), (two.reason, two.misfits())
+    gain = float(two.draws().evidence - one.draws().evidence)
+    assert (gain > 15.0) == (snr == 12.0), gain

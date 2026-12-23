@@ -692,12 +692,6 @@ class Fit(eqx.Module):
                     f"are in the fit already: {sorted(set(entry.parents))}"
                 )
             parents |= set(entry.parents)
-            if is_concrete(entry.time_d):
-                where = entry.observer, entry.target, entry.planet
-                for date in np.asarray(entry.time_d).tolist():
-                    if (*where, date) in seen:
-                        raise ValueError(f"a position of {where} is given twice")
-                    seen.add((*where, date))
 
     def _check_orbit(self, one: FreeOrbit) -> None:
         """Refuse an orbit that is not there, or given twice, or cannot be moved."""
@@ -1439,7 +1433,14 @@ class Draws(eqx.Module):
 
     @property
     def evidence(self) -> Array:
-        """Log probability of the frames."""
+        """Log probability of the frames, with the free values integrated out.
+
+        That of a fit with one more planet, less that of the fit without it to the same
+        frames, says how much better the planet explains them. **This is how a planet
+        is found**, and not by its flux over the error of its flux. Near a mask a
+        brighter planet closer in gives the same light, so the flux is poorly known
+        where the planet is certain.
+        """
         count = self.log_weight.size
         return jax.scipy.special.logsumexp(self.log_weight) - jnp.log(count)
 
@@ -1552,7 +1553,8 @@ class Fitted(eqx.Module):
         """Whether the fit has converged and no number of :meth:`misfits` is above 5.
 
         Above it the frames hold something that the model does not have, and the values
-        can be anywhere.
+        can be anywhere. It does not say that nothing is missing: a map of :meth:`law`
+        looks for one more planet.
         """
         numbers = jnp.stack(list(self.misfits().values()))
         return self.converged & jnp.all(numbers < _MISFIT)
