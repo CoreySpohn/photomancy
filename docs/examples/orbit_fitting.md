@@ -313,12 +313,25 @@ rows = RowsTerm(
 )
 ```
 
-The free entries are the orbit and the planet mass, with a log-uniform prior from a
-hundredth to ten Jupiter masses. The star mass stays in the prior of the block.
+The free entries are the orbit, the star mass and the planet mass. NUTS and MCLMC need a
+density with no wall, so the orbit is freed here by an `OrbitBlock` in a classical chart,
+which carries the bounds of its law onto its coordinates. The star mass is its own
+entry, and the planet mass has a log-uniform prior from a hundredth to ten Jupiter
+masses.
 
 ```{code-cell} ipython3
+from orbix.system import ClassicalChart
+from photomancy.orbit import OrbitBlock
+
+block = OrbitBlock(
+    ClassicalChart(),
+    OrbitLaw(period_d=LogUniform(100.0, 3000.0), eccentricity=kipping_eccentricity()),
+    rows=(0,),
+    system="",
+)
 free = {
-    "orbits": ThieleInnesBlock(law, Uniform(0.9, 1.1), rows=(0,), system=""),
+    "orbits": block,
+    "star.mass_Msun": Uniform(0.9, 1.1),
     "planets.mass_Msun": LogUniform(1e-5, 1e-2),
 }
 orbit_fit = Fit(massive, free, (rows,))
