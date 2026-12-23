@@ -5,15 +5,7 @@ import numpy as np
 from hwoutils.leaves import is_concrete, is_traced
 from orbix.system import System
 
-
-def _sky_positions(system, time_d):
-    """Star-relative east/north offsets in arcsec, shape (2, K, T)."""
-    if isinstance(system, System):
-        ephemeris = system.solve(time_d)
-        return jnp.stack(
-            ephemeris.offset_arcsec(jnp.arange(1, system.orbits.a_AU.size + 1))
-        )
-    return system.positions(time_d=time_d)
+from photomancy.records import sky_positions
 
 
 def _planet_count(system, forward=None):
@@ -66,7 +58,7 @@ def _check_planets(system, planet, valid, name, forward=None, time_d=None):
 
 def _relative_positions(system, time_d, planet):
     """Read east/north offsets (2, T) for each row's planet and epoch."""
-    return _sky_positions(system, time_d)[:, planet, jnp.arange(time_d.size)]
+    return sky_positions(system, time_d)[:, planet, jnp.arange(time_d.size)]
 
 
 def _stellar_reflex(system, time_d):

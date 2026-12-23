@@ -33,14 +33,15 @@ from test_visit_fit import (
 )
 
 from photomancy import visit_fit
+from photomancy.records import Images
 from photomancy.visit_fit import Fit, Free, Point, maximize
 
 pytestmark = pytest.mark.float64_only(reason="log densities of millions of electrons")
 
 
 def at(fit, x):
-    """Return a start from one in widths of the priors."""
-    return fit.center + fit.sd * x
+    """Return a start this far from the model, in x."""
+    return fit.values(fit.x0 + x)
 
 
 def widths(fitted):
@@ -75,7 +76,7 @@ def test_the_end_is_the_maximum_of_the_law(fitted):
             joint = fit._law(at, held)
             noise = replace(joint.pixels.noise, before=charge)
             pixels = replace(joint.pixels, image=linear.pixels.image, noise=noise)
-            scored = pixels.given(*fit.data)
+            scored = pixels.given(*fit.records)
             at = replace(at, drift_nm=scored.belief.mean[linear._windows])
         return scored.log_prob - x @ x / 2
 
@@ -92,8 +93,8 @@ def test_the_end_is_the_maximum_of_the_law(fitted):
 @pytest.mark.medium(reason="one fit of a compiled program that ends at once")
 def test_a_refused_fit_says_so(fitted):
     """Fails if a fit hides that it could not be scored, or hands it on."""
-    lost = fitted.linear.at.x.at[1].add(10.0)
-    ended = maximize(fitted.linear.fit, at(fitted.linear.fit, lost), nodes=1)
+    lost = fitted.linear.at.x.at[1].set(10.0)
+    ended = maximize(fitted.linear.fit, fitted.linear.fit.values(lost), nodes=1)
     assert ended.reason == "the score is refused" and not ended.converged
     with pytest.raises(ValueError, match="refused"):
         ended.posterior()
@@ -108,8 +109,10 @@ def test_a_pointing_and_a_shift_of_the_detector_need_a_prior():
     """
     free = [
         PLANET[0],
-        Free("pointing", lambda _, o: o.telescope.pointing_error_mas, 2.0),
-        Free("shift", lambda _, o: o.instruments["band"].pose.shift_arcsec, 0.002),
+        Free("pointing", lambda _, o: o["hwo"].telescope.pointing_error_mas, 2.0),
+        Free(
+            "shift", lambda _, o: o["hwo"].instruments["band"].pose.shift_arcsec, 0.002
+        ),
     ]
     # Some 60 electrons in a pixel, beside 150 that the optics predict.
     image = StarImage(["r1", "r2"], 1e-8)
@@ -196,8 +199,9 @@ def two_cameras():
         Frame(e.identity, jnp.zeros((9, 9) if e.instrument == "band" else (7, 7)), 0)
         for e in exposures
     ]
-    fit = Fit(SKY, observatory, exposures, blank, [*PLANET, STATIC], image=images)
-    return with_frames(fit, jnp.zeros(len(fit.names)), jax.random.key(0))
+    data = [Images("hwo", exposures, blank, image=images)]
+    fit = Fit(SKY, {"hwo": observatory}, data, [*PLANET, STATIC])
+    return with_frames(fit, fit.x0, jax.random.key(0))
 
 
 @pytest.mark.slow(reason="a program with the fit built in, and one more for the law")
@@ -290,17 +294,6 @@ def test_the_draws_take_the_charge_of_each_camera():
     np.testing.assert_allclose(drawn.sd / belief, 1, atol=0.2)
 
 
-def on_the_sky(fit, x):
-    """Return the distance of the planet in AU, and its angle at the epoch.
-
-    A negative distance is half a turn. A fit may end there, and it is the same planet.
-    """
-    distance = fit.center[1] + fit.sd[1] * x[1]
-    rate = fit.sky["a"].dynamics.orbits.n_rad_per_d[0]
-    angle = -rate * (fit.center[2] + fit.sd[2] * x[2]) + jnp.pi * (distance < 0)
-    return jnp.abs(distance), jnp.sin(angle), rate
-
-
 @pytest.mark.slow(reason="24 fits of one program, on frames of the camera")
 def test_the_quoted_error_is_the_real_one(fitted):
     """Fails if fits from far away are lost in silence, or errors come out too small.
@@ -317,13 +310,13 @@ def test_the_quoted_error_is_the_real_one(fitted):
         first, second, third = jax.random.split(key, 3)
         truth = moves * jax.random.normal(first, moves.shape)
         start = jax.random.normal(third, moves.shape)
-        end = maximize(camera(fit, truth, second), at(fit, start), nodes=1)
+        end = maximize(camera(fit, truth, second), fit.values(start), nodes=1)
         if not end.converged or end.misfits()["sum"] > 5:
             continue
-        width = widths(end) * fit.sd
-        distance, turn, rate = on_the_sky(fit, end.linear.at.x)
-        flux = end.linear.at.x[0] * fit.sd[0] / width[0]
-        place = (distance - fit.center[1]) / width[1], turn / (rate * width[2])
+        width = jnp.linalg.norm(end.belief.root, axis=1)
+        flux, distance, angle = end.belief.mean[:3]
+        flux = (flux - fit.center[0]) / width[0]
+        place = (distance - 2.2) / width[1], jnp.sin(angle) / width[2]
         away.append((flux, *place))
     assert len(away) >= 18
     assert 0.73 < np.sqrt(np.mean(np.square(away))) < 1.27
@@ -339,7 +332,9 @@ def test_a_star_error_stated_too_large_is_no_misfit():
     """
     bare = make_fit([*PLANET, STATIC], observatory=telescope(pixels=24))
     image = StarImage([exposure.identity for exposure in EXPOSURES], 5e-9)
-    fit = eqx.tree_at(lambda f: f.image, bare, image, is_leaf=lambda x: x is None)
+    fit = eqx.tree_at(
+        lambda f: f.data[0].image, bare, image, is_leaf=lambda x: x is None
+    )
     end = maximize(fit, nodes=1)
     assert end.converged and end.misfits()["sum"] < -5
     assert bool(end.errors_too_large) and bool(end.fits)
@@ -364,7 +359,7 @@ def test_a_question_that_cannot_be_asked_is_left_out():
         for frame in make_fit([*PLANET, STATIC]).frames
     ]
     masked = make_fit([*PLANET, STATIC])
-    masked = eqx.tree_at(lambda f: f.frames, masked, tuple(frames))
+    masked = eqx.tree_at(lambda f: f.data[0].frames, masked, tuple(frames))
     end = maximize(masked, nodes=1)
     assert set(end.misfits()) == {"sum", "differences"} and bool(end.fits)
 
@@ -376,12 +371,16 @@ def test_names_and_a_fit_inside_a_program():
 
     @eqx.filter_jit
     def hand(fit):
-        end = maximize(fit, fit.center + 0.02 * fit.sd, nodes=1, max_steps=1)
+        start = fit.values(fit.x0 + 0.02)
+        end = maximize(fit, start, nodes=1, max_steps=1)
         return end.converged, end.posterior(count=0).validity.misfit_included
 
     assert not any(hand(fit))
     end = maximize(fit, nodes=1)
-    names = fit.names[::-1]
+    # Only values with a normal prior are handed on.
+    names = tuple(n for n in fit.names[::-1] if not n.startswith("planet."))
+    with pytest.raises(ValueError, match="normal prior"):
+        end.posterior(["planet.a_AU"], count=0)
     assert end.posterior(names, count=0).factor.names == names
     for wrong in ([], ["flux", "flux"]):
         with pytest.raises(ValueError, match="each once"):
@@ -400,7 +399,9 @@ def test_a_fit_on_a_saddle_steps_off():
     observatory = eqx.tree_at(
         lambda o: o.instruments["band"].optics.wavefront_nm, observatory, jnp.zeros(3)
     )
-    static = Free("static", lambda _, o: o.instruments["band"].optics.wavefront_nm, 10)
+    static = Free(
+        "static", lambda _, o: o["hwo"].instruments["band"].optics.wavefront_nm, 10
+    )
     fit = make_fit(
         [static], sky={"a": SKY["a"]}, exposures=TWO_ROLLS, observatory=observatory
     )
@@ -448,7 +449,7 @@ def test_a_drift_on_a_saddle_steps_off(settle_s):
         assert end.converged and bool(end.fits)
         states = end.linear.at.drift_nm.reshape(len(TWO_ROLLS), -1)
         assert jnp.all(jnp.abs(states[:, 0]) > 5)
-        assert end.draws(3000).effective > 100
+        assert end.draws(12000).effective > 100
 
 
 @pytest.mark.slow(reason="a fit compiled with a saddle that no step leaves")

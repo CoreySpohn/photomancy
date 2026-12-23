@@ -29,6 +29,7 @@ from test_visit_fit import system, telescope, visit
 
 from photomancy import Responses, point_evidence
 from photomancy.points import log_ratio_of_visits
+from photomancy.records import Images
 from photomancy.visit_fit import Fit, Free, maximize
 
 pytestmark = pytest.mark.float64_only(reason="log densities of millions of electrons")
@@ -117,7 +118,8 @@ def test_a_fit_frees_one_star_behind_beside_a_planet():
             jnp.array([0.05, held, held]),
         ),
     ]
-    fit = Fit(sky, observatory, exposures, frames, free)
+    images = Images("hwo", exposures, frames)
+    fit = Fit(sky, {"hwo": observatory}, [images], free)
     start = {"light[0]": 0.6, "east[0]": float(stars(sky).east_arcsec[0]) + 0.02}
     best = maximize(fit, start, nodes=1)
     belief = best.belief

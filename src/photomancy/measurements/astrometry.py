@@ -34,8 +34,8 @@ from photomancy.measurements._observables import (
     _check_indices,
     _check_planets,
     _relative_positions,
-    _sky_positions,
     _stellar_reflex,
+    sky_positions,
 )
 from photomancy.measurements._padding import _pad_1d, _valid_mask
 
@@ -367,7 +367,7 @@ class RelativeAstrometryTerm(AbstractLinearGaussianTerm):
             self.data.planet,
             self.data.valid,
             "RelativeAstrometryTerm",
-            lambda t: _sky_positions(system, t).shape[1],
+            lambda t: sky_positions(system, t).shape[1],
             self.data.time_d,
         )
 

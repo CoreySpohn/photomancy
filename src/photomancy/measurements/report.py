@@ -33,7 +33,7 @@ from photomancy.measurements._observables import (
     _band_contrasts,
     _check_planets,
     _relative_positions,
-    _sky_positions,
+    sky_positions,
 )
 from photomancy.measurements.astrometry import AstrometryData
 
@@ -575,7 +575,7 @@ class ReportTerm(AbstractProposingTerm):
                 np.full(rows.time_d.shape, self.predictor.planet),
                 rows.valid,
                 "ReportTerm",
-                lambda t: _sky_positions(model, t).shape[1],
+                lambda t: sky_positions(model, t).shape[1],
                 rows.time_d,
             )
 
