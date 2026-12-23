@@ -16,10 +16,10 @@ from optixstuff.grids import PixelGrid, SkyOrientation
 from priorities import Normal
 from skyscapes.population import IsotropicInclination
 
-from photomancy.disk import default_disk_prior
 from photomancy.infer import MAP, Fit, ForwardTerm, Laplace, run
 from photomancy.infer.diagnostics import weighted_mean
 from photomancy.infer.likelihoods import gaussian_loglike
+from photomancy.visit_fit import default_disk_prior
 
 WL, TIME = 500.0, 0.0
 GRID = PixelGrid.regular((51, 51), 0.2, "arcsec", orientation=SkyOrientation(0.0))

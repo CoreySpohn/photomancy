@@ -317,7 +317,7 @@ matters, say so in the prior you choose rather than hiding it.
 ## Line-of-sight nodes for a disk fit
 
 A disk fit that frees the vertical e-folding height must give the disk enough
-line-of-sight nodes for the thickest disk the prior reaches. `default_disk_prior`
+line-of-sight nodes for the thickest disk the prior reaches. `photomancy.visit_fit.default_disk_prior`
 puts a LogNormal of width 0.5 on the height, so three standard deviations above the
 median is 4.5 times it. A disk with an e-folding height of 6.65 AU at 50 AU is
 under-resolved by 31 nodes (the peak-relative image error is 2.5e-2 on 5 AU pixels,

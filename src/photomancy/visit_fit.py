@@ -41,10 +41,12 @@ width that the last score left to each window mean.
 derivative of the log of that volume shifts the centers of the priors.
 """
 
+import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from functools import partial
 from itertools import pairwise
+from typing import ClassVar
 
 import equinox as eqx
 import jax
@@ -61,6 +63,7 @@ from coronagraphoto.visit import (
     law,
     settled,
 )
+from hwoutils.constants import deg2rad, rad2deg
 from hwoutils.conversions import lambda_d_to_arcsec
 from hwoutils.leaves import as_float_leaf, is_concrete
 from hwoutils.linalg import eigh, pinv, svd
@@ -68,6 +71,7 @@ from hwoutils.numerics import roundoff
 from hwoutils.precision import float_dtype, require_float64
 from hwoutils.status import is_unknown
 from jax import Array
+from jax.flatten_util import ravel_pytree
 from jax.scipy.linalg import block_diag, solve_triangular
 from jax.scipy.special import gammaln, ndtr, ndtri
 from jax.typing import ArrayLike
@@ -79,11 +83,15 @@ from priorities import (
     Factor,
     Gaussian,
     GroupedLaw,
+    LogNormal,
+    Normal,
     Scored,
     SetLaw,
+    TruncatedDistribution,
+    Uniform,
     pixel_root,
 )
-from skyscapes.population import AbstractOrbitLaw
+from skyscapes.population import AbstractOrbitLaw, IsotropicInclination
 from skyscapes.scene import Scene
 
 from photomancy.infer._cg import _cg
@@ -100,7 +108,16 @@ from photomancy.records import (
     _row_terms,
 )
 
-__all__ = ["REASONS", "Draws", "Fit", "Fitted", "Free", "FreeOrbit", "maximize"]
+__all__ = [
+    "REASONS",
+    "Draws",
+    "Fit",
+    "Fitted",
+    "Free",
+    "FreeOrbit",
+    "default_disk_prior",
+    "maximize",
+]
 
 _SOLVED = 1e-2  # tol: algorithm, residual of a step over the slope
 _WORTH = 1e-3  # tol: algorithm, share of the promised gain that a step has to give
@@ -114,6 +131,7 @@ _STALE = 8  # tol: algorithm, products of a solve after which the slopes are ret
 _TRIES = 12  # dampings that one step may try
 _BATCH = 32  # images that are pushed or solved for at a time
 _MISFIT = 5.0  # tol: statistical, standard deviations
+_EXACT = 1024  # tol: algorithm, solves for the own scatter of each residual
 _EDGE = 1e-4  # tol: algorithm, a start is this share of its law from the law's ends
 _ASKED_EDGE = 1e-12  # tol: algorithm, the same for a start that a caller states
 
@@ -160,6 +178,101 @@ class Free(eqx.Module):
     name: str = eqx.field(static=True)
     where: Callable[[Mapping[str, Scene], Mapping], Array] = eqx.field(static=True)
     prior: Array | AbstractDistribution = eqx.field(converter=_prior)
+
+
+class _IsotropicInclinationDeg(AbstractDistribution):
+    """The skyscapes isotropic inclination law in the scene's degree coordinate.
+
+    Attributes:
+        radians: The isotropic inclination law in radians it delegates to.
+        event_dim: Number of event dimensions, zero for a scalar.
+        bounds: Kind of support, "interval".
+        has_icdf: True: the inverse CDF is available.
+    """
+
+    radians: IsotropicInclination
+    event_dim: ClassVar[int] = 0
+    bounds: ClassVar[str] = "interval"
+    has_icdf: ClassVar[bool] = True
+
+    def support(self):
+        low, high = self.radians.support()
+        return low * rad2deg, high * rad2deg
+
+    def log_prob(self, value):
+        return self.radians.log_prob(jnp.asarray(value) * deg2rad) + math.log(deg2rad)
+
+    def sample(self, key, sample_shape=(), *, dtype=None):
+        return self.radians.sample(key, sample_shape, dtype=dtype) * rad2deg
+
+    def cdf(self, value):
+        return self.radians.cdf(jnp.asarray(value) * deg2rad)
+
+    def icdf(self, q):
+        return self.radians.icdf(q) * rad2deg
+
+
+def default_disk_prior(system):
+    """Return the six independent leaf laws for a parametric disk fit.
+
+    photomancy holds no disk physics: the light of a disk is that of the skyscapes
+    scene that holds it. Each law is one value's, so it is the prior of a
+    :class:`Free` of that leaf.
+
+    The disk is a ``ParametricDisk`` whose surface density is a
+    ``TwoPowerLawRadialProfile`` and whose vertical law has an
+    ``e_folding_height_AU`` leaf. The disk orientation is isotropic.
+    Inclination i in [0, 180] degrees has density (pi/360) * sin(i * pi/180)
+    per degree. The position angle is uniform over one 360-degree turn
+    centered on the scene's current angle. At fixed inclination, a half-turn
+    reverses the near side seen in anisotropic scattered light. Reflecting
+    the inclination as well gives the same image, and both labels have the
+    same prior density when inside these intervals.
+
+    The peak radius and the vertical e-folding height have LogNormal laws
+    with the current values as medians and log standard deviation 0.5. The
+    slope laws are Normals of width 3 centered on the current slopes of the
+    surface density (the volume-density slopes shifted by the flaring index),
+    conditioned on a positive inner slope and a negative outer slope. The
+    continuous laws assign zero mass to zero.
+
+    The height law reaches thick disks: three log standard deviations above the
+    median is 4.5 times it. The disk's ``n_los_nodes`` must resolve the thickest
+    disk the fit visits. A disk with an e-folding height of 6.65 AU at 50 AU is
+    under-resolved by 31 nodes (peak-relative image error 2.5e-2 on 5 AU pixels,
+    0.26 at the brightest pixel of the forward-fit fixture) and resolved by 64
+    (3e-4), so build the scene with ``n_los_nodes=64`` or more for a fit that
+    frees the height.
+
+    ``photomancy.infer.Fit`` maps the scalar support bounds to unconstrained
+    coordinates, so these laws introduce no walls for NUTS or MCLMC. Use interior
+    values for an explicit sampler start.
+
+    Args:
+        system: A skyscapes Scene with a ``ParametricDisk`` built on a
+            ``TwoPowerLawRadialProfile``.
+
+    Returns:
+        A dict from the six free model paths to their normalized laws.
+    """
+    density = system.disk.surface_density
+    pa = system.midplane_position_angle_deg
+    return {
+        "disk.surface_density.peak_radius_AU": LogNormal(
+            jnp.log(density.peak_radius_AU), 0.5
+        ),
+        "disk.surface_density.inner_slope": TruncatedDistribution(
+            Normal(density.inner_slope, 3.0), low=0.0
+        ),
+        "disk.surface_density.outer_slope": TruncatedDistribution(
+            Normal(density.outer_slope, 3.0), high=0.0
+        ),
+        "disk.vertical.e_folding_height_AU": LogNormal(
+            jnp.log(system.disk.vertical.e_folding_height_AU), 0.5
+        ),
+        "midplane_inc_deg": _IsotropicInclinationDeg(IsotropicInclination()),
+        "midplane_position_angle_deg": Uniform(pa - 180.0, pa + 180.0),
+    }
 
 
 class FreeOrbit(eqx.Module):
@@ -316,6 +429,34 @@ def _solve(scored: Scored, images):
     """Apply the inverse covariance of the data to one image of each exposure."""
     back = scored.solve(jax.tree.map(lambda image: image[..., None], images))
     return jax.tree.map(lambda image: image[..., 0], back)
+
+
+@eqx.filter_jit
+def _precision_diagonal(scored: Scored, variance) -> Array:
+    """Return the diagonal of the inverse covariance, times each pixel's own variance.
+
+    It is 1 for a pixel that shares nothing, and less for one of which the shared
+    unknowns take a part. Above ``_EXACT`` pixels it is read from that many random
+    signs, which leaves it uncertain by a few hundredths.
+
+    Args:
+        scored: The data under their law.
+        variance: Own noise of each pixel, in the shape of the data.
+    """
+    scale, unravel = ravel_pytree(jax.tree.map(jnp.sqrt, variance))
+
+    def apply(v):
+        return scale * ravel_pytree(_solve(scored, unravel(scale * v)))[0]
+
+    size = scale.size
+    exact = size <= _EXACT
+    if exact:
+        probes = jnp.eye(size)
+    else:
+        probes = jax.random.rademacher(jax.random.key(0), (_EXACT, size), scale.dtype)
+    taken = probes * jax.lax.map(apply, probes, batch_size=64)
+    diagonal = jnp.sum(taken, axis=0) if exact else jnp.mean(taken, axis=0)
+    return unravel(jnp.clip(diagonal, 0.05, 1.0))
 
 
 def _stacked(images: list) -> Array | tuple[Array, ...]:
@@ -1433,6 +1574,11 @@ class Fitted(eqx.Module):
         frames are expanded about the end, and a map integrates it out. A value with
         another prior, and an orbit, are held at the end.
 
+        **Check such a map before it is trusted.** It was right on frames without noise.
+        On frames with noise and a drift it can scatter several times wider than its
+        errors with nothing missing, because this law does not describe the data as
+        well as the fit's own does.
+
         **A second fit is needed for a planet above a significance of 10.** The fit did
         not know the planet. The noise of this law lacks its photons, so the quoted
         error is too small. And the free values have taken part of its light, so its
@@ -1483,13 +1629,16 @@ class Fitted(eqx.Module):
         )
 
     def residuals(self) -> dict[str, Array]:
-        """Return what the fit leaves of each frame, in standard deviations of a pixel.
+        """Return what the fit leaves of each frame, in standard deviations.
 
-        What the pixels and the exposures share is taken out first: the drift and the
-        star image, as far as these frames show them. A pixel is divided by the scatter
-        of its own noise, so a number of 5 is a pixel that the model does not explain,
-        such as a source that the sky lacks or a hot pixel. Mark a bad pixel unknown in
-        the frame's status and fit again.
+        Each number is what a pixel holds beyond the model and beyond what all other
+        pixels say of it through what they share, the drift and the star image, over
+        the scatter that this difference has under the law. So noise gives numbers of
+        width 1, a little less where the fit took up some of a frame, and a number of 5
+        is a pixel that the model does not explain, such as a hot pixel or a source
+        that the sky lacks. Mark a bad pixel unknown in the frame's status and fit
+        again. Above 1024 pixels the scatters are read from random signs, which leaves
+        each number uncertain by a few per cent.
 
         Returns:
             One array ``(y, x)`` for each exposure, by its identity. NaN where a pixel
@@ -1504,13 +1653,17 @@ class Fitted(eqx.Module):
         pixels, groups = linear._restate(), linear.groups
         miss = _misfit(fit, groups, pixels)
         weighted = _each(pixels, _solve(linear.scored, miss))
+        variance = tuple(each.noise.variance for each in _laws(pixels))
+        variance = variance if isinstance(pixels, GroupedLaw) else variance[0]
+        share = _each(pixels, _precision_diagonal(linear.scored, variance))
         status = _each(pixels, linear.data[1])
         out = {}
-        for each, places, pull, words in zip(
-            _laws(pixels), groups, weighted, status, strict=True
+        for each, places, pull, part, words in zip(
+            _laws(pixels), groups, weighted, share, status, strict=True
         ):
             known = ~is_unknown(words | each.status)
-            z = jnp.where(known, pull * jnp.sqrt(each.noise.variance), jnp.nan)
+            z = pull * jnp.sqrt(each.noise.variance / part)
+            z = jnp.where(known, z, jnp.nan)
             for k, i in enumerate(places):
                 out[fit.exposures[i].identity] = z[k]
         return {e.identity: out[e.identity] for e in fit.exposures}
@@ -2063,7 +2216,9 @@ def _radius_pix(fit: Fit, exposure: Exposure) -> Array:
         # Pixels are in the drawing of the optics, and so is this radius.
         area_m2 = area_m2 * (instrument.optics.diameter_m / telescope.diameter_m) ** 2
     diameter_m = 2 * jnp.sqrt(area_m2 / jnp.pi)
-    wavelength_nm = jnp.mean(jnp.asarray(instrument.rule.nodes_nm))
+    band = instrument.passband(detector)
+    counted = band.weights_nm * band.response
+    wavelength_nm = jnp.sum(counted * band.nodes_nm) / jnp.sum(counted)
     radius = lambda_d_to_arcsec(1.5, wavelength_nm, diameter_m)
     return radius / detector.hardware.pixel_scale_arcsec
 

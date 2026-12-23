@@ -791,11 +791,12 @@ class PhotometryTerm(AbstractTerm):
 class DMagTerm(AbstractTerm):
     """Score single-planet Gaussian dMag measurements and contrast-curve nulls.
 
-    This term scores catalog-level measurements, not pixels (the pixel likelihood is
-    :class:`photomancy.image.ImageTerm`). The prediction is a pair of vectors
-    (separation in arcsec, dMag), zero on padded rows. Measured dMag is a Gaussian
-    observable at detected epochs; null epochs use the censored flux likelihood of the
-    supplied contrast curve. A data set of nulls alone is an all-False ``is_detected``.
+    This term scores catalog-level measurements, not pixels (a fit of pixels is
+    :class:`photomancy.visit_fit.Fit` with ``Images``). The prediction is a pair of
+    vectors (separation in arcsec, dMag), zero on padded rows. Measured dMag is a
+    Gaussian observable at detected epochs; null epochs use the censored flux likelihood
+    of the supplied contrast curve. A data set of nulls alone is an all-False
+    ``is_detected``.
 
     A scene supplies its Lambertian albedo and radius. For a bare dynamical system, or
     to override the scene, the photometric area ``Ag * Rp**2`` (AU^2) is a model leaf at
