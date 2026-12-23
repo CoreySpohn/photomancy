@@ -20,9 +20,17 @@ from hwoutils.constants import arcsec2rad, d2s, mas2arcsec, pc2m, yr2d, yr2s
 from hwoutils.leaves import as_float_leaf
 from jax import Array
 from jax.scipy.linalg import solve_triangular
+from orbix.system import System
 from skyscapes.scene import Scene
 
-__all__ = ["Astrometer", "Images", "Positions", "Velocimeter", "Velocities"]
+__all__ = [
+    "Astrometer",
+    "Images",
+    "Positions",
+    "Velocimeter",
+    "Velocities",
+    "sky_positions",
+]
 
 
 class Images(eqx.Module):
@@ -61,6 +69,20 @@ def _one_images(data: Iterable) -> Images | None:
     if len(images) > 1:
         raise ValueError("a fit takes one set of images")
     return images[0] if images else None
+
+
+def sky_positions(system, time_d) -> Array:
+    """Return the east and north of each planet from its star, ``(2, K, T)`` in arcsec.
+
+    The planets of a scene are in its order, those of a bare orbix ``System`` in that of
+    its chain.
+    """
+    if isinstance(system, System):
+        ephemeris = system.solve(time_d)
+        return jnp.stack(
+            ephemeris.offset_arcsec(jnp.arange(1, system.orbits.a_AU.size + 1))
+        )
+    return system.positions(time_d=time_d)
 
 
 class Velocimeter(eqx.Module):
@@ -223,10 +245,8 @@ def _position_rows(
     those of the astrometer's north and scale. They are formed from the measured
     offsets, so that they do not move with the fit.
     """
-    scene = sky[entry.target]
-    body = scene.body_index[entry.planet] + 1
-    east, north = scene.ephemeris(entry.time_d).offset_arcsec(body, 0)
-    predicted = jnp.stack((east, north), axis=-1)
+    places = sky_positions(sky[entry.target], entry.time_d)
+    predicted = places[:, entry.planet].T
     miss = entry._whiten((entry.offset_arcsec - predicted)[..., None])[:, 0]
     camera, p = observers[entry.observer], entry.offset_arcsec
     turned = jnp.stack((p[:, 1], -p[:, 0]), axis=-1)

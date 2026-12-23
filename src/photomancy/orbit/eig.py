@@ -16,11 +16,10 @@ from orbix.system import System
 from photomancy.infer import cluster_to_mixture, ravel_samples
 from photomancy.infer.eig import LinearizedEIG, eig_linearized
 from photomancy.measurements import (
-    AstrometryData,
-    RelativeAstrometryTerm,
     interpolate_contrast_curve,
     system_separation_dmag,
 )
+from photomancy.records import sky_positions
 
 __all__ = ["AstrometryEIG", "eig_astrometry"]
 
@@ -42,22 +41,11 @@ class AstrometryEIG(eqx.Module):
 
 
 def _astrometry(system, t, planet):
-    """East and north offsets (arcsec) of one planet at one epoch, as a row predicts."""
+    """East and north offsets (arcsec) of one planet at one epoch, as ``Positions``."""
     count = system.orbits.a_AU.size if isinstance(system, System) else system.n_planets
     if not 0 <= planet < count:
         raise ValueError(f"Planet index {planet} outside system of {count} planets")
-    one = jnp.ones(1)
-    row = AstrometryData(
-        time_d=jnp.atleast_1d(t),
-        east_arcsec=0.0 * one,
-        north_arcsec=0.0 * one,
-        east_err_arcsec=one,
-        north_err_arcsec=one,
-        corr=0.0 * one,
-        planet=jnp.array([planet]),
-        valid=jnp.ones(1, dtype=bool),
-    )
-    return RelativeAstrometryTerm(row).predict(system)[:, 0]
+    return sky_positions(system, jnp.atleast_1d(t))[:, planet, 0]
 
 
 def eig_astrometry(

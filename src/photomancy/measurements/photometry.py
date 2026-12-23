@@ -30,7 +30,7 @@ from photomancy.measurements._observables import (
     _band_table,
     _check_indices,
     _check_planets,
-    _sky_positions,
+    sky_positions,
 )
 from photomancy.measurements._padding import (
     MAX_CC_PTS,
@@ -956,7 +956,7 @@ class PointEvidenceTerm(AbstractTerm):
             if self.area_path is None
             else resolve(model, self.area_path),
         )
-        places = _sky_positions(system, time_d)[:, 0].T
+        places = sky_positions(system, time_d)[:, 0].T
         return places, delta_mag_to_contrast(dmag)
 
     def __call__(self, model):
