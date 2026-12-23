@@ -72,13 +72,16 @@ def _key(ready: PreparedExposure) -> tuple:
 
     The roll and the pointing only say where it is, and the number of frames only how
     often its record is added. Of a drift, the image holds the mean and the scatter that
-    the telescope predicts for the exposure.
+    the telescope predicts for the exposure, and of a known history those of its window,
+    if the optics draw a planet with the wavefront.
     """
+    optics = ready.instrument.optics
     telescope = replace(
         ready.telescope,
         pointing_error_mas=jnp.zeros(2),
         roll_error_deg=jnp.zeros(()),
         drift=None,
+        history=None,
         unknown={},
     )
     plan = ready.plan
@@ -86,8 +89,8 @@ def _key(ready: PreparedExposure) -> tuple:
         ready.instrument,
         ready.detector,
         telescope,
-        ready.command,
-        ready.predicted_wavefront(),
+        optics.point_wavefront(ready.known_wavefront()),
+        optics.point_wavefront(ready.predicted_wavefront()),
         plan.frame_time_s,
     )
 
@@ -101,6 +104,8 @@ class Responses(eqx.Module):
     holds for one instrument, detector, frame time, commanded wavefront, expected drift
     and spectrum, and for any number of frames. The expected drift is that of any
     exposure without a slew before it; one that follows a slew needs its own table.
+    So does each exposure of a telescope with a known history, unless its optics draw a
+    planet without the wavefront, as a ``DeliveredStar`` does.
 
     Attributes:
         lattice: Places (x, y) on the detector's axes, in arcsec from the optical axis,
@@ -482,7 +487,8 @@ def point_evidence(
             ``coronagraphoto.visit.law``. Its state must not have learned from another
             visit that is later added to this one.
         responses: One table per instrument and flux, and one more for each drift
-            that a slew makes different.
+            that a slew makes different, and for each window of a known history that
+            the image of a planet follows.
         prepared: By identity, the exposures of the law that see the planet's target,
             as ``prepare`` gives them. A reference star is left out. The planet has to
             stand still between them.
@@ -510,7 +516,8 @@ def point_evidence(
         if len(found) != 1:
             raise ValueError(
                 f"{len(found)} tables were made for the instrument, detector, frame "
-                f"time, command and drift of the exposure {name!r}, and it needs one"
+                f"time, command, history and drift of the exposure {name!r}, and it "
+                "needs one"
             )
         chosen[name] = found[0]
     fluxes = tuple(dict.fromkeys(table.flux for table in chosen.values()))
