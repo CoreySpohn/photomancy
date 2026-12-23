@@ -10,107 +10,11 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from hwoutils.model_paths import join, resolve
-from image_scene import (
-    GaussianCoronagraph,
-    make_data,
-    make_exposure,
-    make_observatory,
-    make_sampling,
-    make_scene,
-)
-from optixstuff import GaussianDetector, PoissonDetector
 from priorities import Normal, Uniform
 
-from photomancy.image import ImageModel, ImageTerm
 from photomancy.infer import MAP, AbstractTerm, Fit, MAPStage, run
 from photomancy.infer.backends.newton import SolverCapability, newton_cg
 from photomancy.infer.backends.staged import EarlyStopping
-from photomancy.infer.blocks import AbstractBlock
-
-
-class _NoInformationDetector(PoissonDetector):
-    has_information: ClassVar[bool] = False
-
-
-@pytest.mark.parametrize("free_detector", [False, True])
-@vv.case("scene-fits", "code-verification", basis="exact-algebra")
-def test_image_stage_refusal_names_term_capability_and_stage(free_detector):
-    """A missing head product and a free detector leaf both preclude a forecast."""
-    cls = PoissonDetector if free_detector else _NoInformationDetector
-    detector = cls(pixel_scale_arcsec=0.01, shape=(3, 3))
-    observatory = make_observatory(detector)
-    scene = make_scene()
-    exposure = make_exposure()
-    sampling = make_sampling(observatory, exposure, scene)
-    model = ImageModel((scene,), observatory, (exposure,), (sampling,))
-    term = ImageTerm(
-        jnp.zeros((1, 3, 3)),
-        jnp.ones((1, 3, 3), dtype=bool),
-        exposure=exposure,
-        scene_path="scenes[0]",
-        observatory_path="observatory",
-        sampling_path="samplings[0]",
-    )
-    path = (
-        join(
-            "observatory",
-            join(
-                observatory.select("imager").owner_path("detector"),
-                "dark_current_e_per_pixel_s",
-            ),
-        )
-        if free_detector
-        else "scenes[0].star.flux_phot_per_nm_m2"
-    )
-    fit = Fit(model, {path: Uniform(0.0, 2.0)}, (term,))
-    with pytest.raises(
-        NotImplementedError, match=r"ImageTerm.*expected information.*fisher.*camera"
-    ) as refused:
-        MAPStage(1, ("all",), kind="fisher", fit=fit, name="camera")
-    assert ("free detector leaf" if free_detector else cls.__name__) in str(
-        refused.value
-    )
-    with pytest.raises(
-        NotImplementedError, match=r"ImageTerm.*expected information.*forecast"
-    ):
-        fit.information({path: jnp.array(1.0)}, kind="fisher")
-    MAPStage(1, ("all",), kind="observed", fit=fit)
-    MAPStage(1, ("all",), kind="first_order", fit=fit)
-
-
-class _NonsmoothDetector(PoissonDetector):
-    twice_differentiable: ClassVar[bool] = False
-    has_information: ClassVar[bool] = False
-    has_factor: ClassVar[bool] = False
-
-    def log_prob(self, observation, rates, *, offset=None):
-        return -jnp.sum(jnp.abs(rates.total() - observation.observed) ** 1.5)
-
-
-@pytest.mark.parametrize("by_path", [False, True])
-def test_image_observed_stage_reads_detector_smoothness(by_path):
-    """An image head with a cusp admits first derivatives only."""
-    obs = make_observatory(_NonsmoothDetector(pixel_scale_arcsec=0.01, shape=(3, 3)))
-    scene, exposure = make_scene(), make_exposure()
-    sampling = make_sampling(obs, exposure, scene)
-    model = ImageModel((scene,), obs, (exposure,), (sampling,))
-    plane = jnp.ones((1, 3, 3))
-    hardware = {"observatory_path": "observatory"} if by_path else {"observatory": obs}
-    term = ImageTerm(
-        plane,
-        plane > 0,
-        exposure=exposure,
-        scene_path="scenes[0]",
-        sampling=sampling,
-        **hardware,
-    )
-    fit = Fit(model, {"scenes[0].planets[0].flux_scale": Normal(1.0, 1.0)}, (term,))
-    MAPStage(1, ("all",), kind="first_order", fit=fit)
-    with pytest.raises(
-        NotImplementedError, match=r"ImageTerm.*twice-differentiable.*observed"
-    ):
-        MAPStage(1, ("all",), kind="observed", fit=fit)
 
 
 class _Model(eqx.Module):
@@ -315,114 +219,6 @@ def test_stage_checks_solver_capability_before_running(needs_root):
         run(fit, MAP(stages=(unbound,), init={"x": jnp.array(0.0)}), jax.random.key(0))
 
 
-class _ScoreOnlyGaussian(GaussianDetector):
-    has_information: ClassVar[bool] = False
-    has_factor: ClassVar[bool] = False
-
-
-@pytest.mark.slow(
-    reason="two image Newton optimizers end to end, compile-bound at 11 s locally "
-    "and 26 to 43 s on the runner; the quick tier guards the parts separately"
-)
-@vv.case("scene-fits", "code-verification", basis="equivalence")
-def test_image_stages_agree_in_information_widths(request):
-    """Compare two MAP stages on the same noisy crop of a Gaussian image.
-
-    The decrement limit gives a radius of sqrt(2 * tol) posterior widths.
-    Measure separation in the full observed information at the fitted mode.
-    Each stage must also satisfy its own undamped decrement and move over a width.
-
-    Fails if the image head's expected-information route (a detector with a Fisher
-    root) and its observed route (a score-only detector, Hessian products) drive
-    the fit to different modes, or either stage stops short of its own decrement.
-    The quick tier holds the parts: the stage agreement of the two curvature kinds
-    (``test_product_only_stage_and_observed_stage_reach_the_stationary_point``),
-    the image Fisher information against its closed form
-    (``test_fisher_of_an_image_fit_equals_the_closed_form_on_a_linear_mean``), and
-    the observed information against the JAX Hessian
-    (``test_observed_equals_jax_hessian_of_the_negative_log_density``).
-    """
-    psf = GaussianCoronagraph(n=10)
-    pixel_scale = float(psf.grid.frame.lod_to_arcsec(550.0)) * psf.grid.step
-    scene = make_scene(contrast=1e-7, separation_arcsec=0.004)
-    exposure = make_exposure(time_s=300)
-    flux = "scenes[0].planets[0].flux_scale"
-    throughput = "observatory.instruments[imager].flux_scale"
-    free = {flux: Normal(1.0, 1.0), throughput: Normal(1.0, 1.0)}
-    start = {flux: jnp.array([0.8]), throughput: jnp.array(1.15)}
-    tol = 1e-9
-    modes = []
-    counts = None
-    key = jax.random.key(0)
-    for kind, cls in (("fisher", GaussianDetector), ("observed", _ScoreOnlyGaussian)):
-        detector = cls(
-            pixel_scale_arcsec=pixel_scale, shape=(5, 5), read_noise_e_rms=2.0
-        )
-        obs = make_observatory(detector, coronagraph=psf)
-        sampling = make_sampling(obs, exposure, scene)
-        model = ImageModel((scene,), obs, (exposure,), (sampling,))
-        if counts is None:
-            probe = ImageTerm(
-                jnp.zeros((1, 5, 5)),
-                jnp.ones((1, 5, 5), bool),
-                observatory=obs,
-                exposure=exposure,
-                sampling=sampling,
-            )
-            rates, _ = probe.split(scene)
-            counts = detector.draw(key, rates, exposure.plan)
-        term = ImageTerm(
-            make_data(obs, exposure, counts),
-            scene_path="scenes[0]",
-            observatory_path="observatory",
-            binding_detector=detector,
-            sampling_path="samplings[0]",
-        )
-        fit = Fit(model, free, (term,))
-        if kind == "fisher":
-            diagonal = np.diag(fit.information(start, kind=kind))
-            scale = {
-                "all": (1 / np.sqrt(diagonal[0]), jnp.array([1 / np.sqrt(diagonal[1])]))
-            }
-        stage = MAPStage(
-            24,
-            ("all",),
-            kind=kind,
-            fit=fit,
-            solver=newton_cg(tol=tol),
-            early_stopping=EarlyStopping(
-                2,
-                min_delta=tol,
-                check_every=1,
-                grad_scale=scale,
-                grad_tol=(2 * tol) ** 0.5,
-            ),
-        )
-        post = run(fit, MAP(stages=(stage,), init=start), key)
-        trace = post.info.stages[0]
-        assert trace.converged
-        point = jax.tree.map(lambda a: a[0], post.samples)
-        mode = np.asarray([point[throughput].item(), point[flux].item()])
-        modes.append(mode)
-        request.node.user_properties.append((kind, mode.tolist()))
-        local_info = np.asarray(fit.information(point, kind=kind))
-        gradient = jax.grad(fit.log_density)(point)
-        g = np.array([gradient[throughput].item(), gradient[flux].item()])
-        decrement = float(g @ np.linalg.solve(local_info, g) / 2)
-        assert 0 <= decrement <= tol
-        request.node.user_properties.append((kind + "_decrement", decrement))
-    information = local_info
-    widths = np.sqrt(np.diag(np.linalg.inv(information)))
-    request.node.user_properties.append(("widths", widths.tolist()))
-    separation = _assert_modes_agree(*modes, information, tol)
-    request.node.user_properties.append(("separation", float(separation)))
-    for kind, mode in zip(("fisher", "observed"), modes, strict=True):
-        shift = mode - [start[throughput].item(), start[flux].item()]
-        movement = float(np.sqrt(shift @ information @ shift))
-        request.node.user_properties.append((kind + "_movement", movement))
-        assert movement > 1.0
-
-
 class _BetaModel(eqx.Module):
     a: jax.Array
     x: jax.Array
@@ -468,93 +264,39 @@ def test_irls_stage_checks_the_product_only_for_the_fitted_parameters():
     assert float(post.samples["a"][0]) == 2.0
 
 
-class _SmoothDetector(PoissonDetector):
-    twice_differentiable: ClassVar[bool] = True
-    has_information: ClassVar[bool] = False
-    has_factor: ClassVar[bool] = False
-
-    def log_prob(self, observation, rates, *, offset=None):
-        return -0.5 * jnp.sum((rates.total() - observation.observed) ** 2)
-
-
-class _InstallDetector(AbstractBlock):
-    """Replace the detector at ``owns`` by one with a fitted dark current."""
-
-    owns: str
-    detector: PoissonDetector
-    reads = ()
-    coordinate_names = ("bias",)
-    unit_size = 1
-
-    @property
-    def writes(self):
-        return (self.owns,)
-
-    def forward(self, x, model):
-        where = lambda item: item.dark_current_e_per_pixel_s  # noqa: E731
-        return {self.owns: eqx.tree_at(where, self.detector, x["bias"])}
-
-    def inverse(self, model):
-        return {"bias": resolve(model, self.owns).dark_current_e_per_pixel_s}
-
-    def log_prob(self, x, model):
-        return -0.5 * x["bias"] ** 2
-
-    def sample(self, key, model):
-        return {"bias": jax.random.normal(key)}
-
-    def from_unit(self, c, model):
-        return {"bias": c[0] - 0.5}
-
-    def same_layout(self, other):
-        return type(self) is type(other) and self.owns == other.owns
-
-    def same_map(self, other):
-        return self.same_layout(other)
+@vv.case("scene-fits", "code-verification", basis="exact-algebra")
+def test_a_refused_stage_names_the_term_the_capability_and_the_stage():
+    """A score without expected information precludes a Fisher stage and forecast."""
+    fit = Fit(_Model(jnp.array(0.0)), {"x": Normal(0.0, 2.0)}, (_ScoreOnly(),))
+    with pytest.raises(
+        NotImplementedError, match=r"_ScoreOnly.*expected information.*fisher.*camera"
+    ):
+        MAPStage(1, ("all",), kind="fisher", fit=fit, name="camera")
+    with pytest.raises(
+        NotImplementedError, match=r"_ScoreOnly.*expected information.*forecast"
+    ):
+        fit.information({"x": jnp.array(1.0)}, kind="fisher")
+    MAPStage(1, ("all",), kind="observed", fit=fit)
 
 
-def _detector_swap_fit(stored, installed):
-    geometry = {"pixel_scale_arcsec": 0.01, "shape": (3, 3)}
-    obs = make_observatory(stored(**geometry))
-    scene, exposure = make_scene(), make_exposure()
-    sampling = make_sampling(obs, exposure, scene)
-    model = ImageModel((scene,), obs, (exposure,), (sampling,))
-    path = join("observatory", obs.select("imager").owner_path("detector"))
-    plane = jnp.ones((1, 3, 3))
-    term = ImageTerm(
-        plane,
-        plane > 0,
-        exposure=exposure,
-        scene_path="scenes[0]",
-        sampling=sampling,
-        observatory_path="observatory",
-    )
-    return Fit(model, {path: _InstallDetector(path, installed(**geometry))}, (term,))
+class _SmoothOnceFreed(_ScoreOnly):
+    def observed_unavailable(self, model, free_paths=()):
+        return None if "x" in free_paths else "the held x has a cusp"
 
 
-def test_observed_stage_judges_the_detector_a_block_installs():
-    """A block that replaces the detector decides smoothness, not the reference."""
-    swapped = _detector_swap_fit(_NonsmoothDetector, _SmoothDetector)
-    MAPStage(1, ("all",), kind="observed", fit=swapped)
+def test_an_observed_stage_tells_the_term_which_paths_are_free():
+    """A term that reads a leaf the fit writes must hear that it is written."""
+    model = _Model(jnp.array(0.0))
+    free = Fit(model, {"x": Normal(0.0, 2.0)}, (_SmoothOnceFreed(),))
+    MAPStage(1, ("all",), kind="observed", fit=free)
 
 
 def test_sheet_sum_inherits_the_observed_refusal_of_its_held_terms():
-    """The same image refuses an observed stage inside a SheetSum as outside it."""
+    """A score that refuses an observed stage refuses it inside a SheetSum too."""
     from photomancy.orbit.sheets import SheetSum
 
-    obs = make_observatory(_NonsmoothDetector(pixel_scale_arcsec=0.01, shape=(3, 3)))
-    scene, exposure = make_scene(), make_exposure()
-    sampling = make_sampling(obs, exposure, scene)
-    model = ImageModel((scene,), obs, (exposure,), (sampling,))
-    plane = jnp.ones((1, 3, 3))
-    term = ImageTerm(
-        plane,
-        plane > 0,
-        exposure=exposure,
-        scene_path="scenes[0]",
-        sampling=sampling,
-        observatory=obs,
-    )
-    wrapped = SheetSum((term,), orbit_path="scenes[0].dynamics.orbits")
+    term = _Nonsmooth()
+    model = _Model(jnp.array(0.0))
+    wrapped = SheetSum((term,), orbit_path="x")
     assert wrapped.observed_unavailable(model) == term.observed_unavailable(model)
     assert "second derivative" in wrapped.observed_unavailable(model)

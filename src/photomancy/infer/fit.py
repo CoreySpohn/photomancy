@@ -127,12 +127,11 @@ class AbstractTerm(eqx.Module):
     sums, not the sum of the product, so ``Fit`` refuses them.
 
     A term whose likelihood rests on a modeling assumption the data cannot check
-    (``ImageTerm(static_beyond_speckle=True)``, no speckle drift beyond the field)
-    names it in :attr:`assumptions`; ``Fit.assumptions`` collects them, and the
-    detection results copy them.
+    (no drift of the starlight between two exposures, say) names it in
+    :attr:`assumptions`, and ``Fit.assumptions`` collects them.
 
-    A term that cannot name what a build froze without the model (a spectral sampling
-    read by path, a coronagraph bound to hardware in the model) overrides
+    A term that cannot name what a build froze without the model (a sampling read
+    by path, a coronagraph bound to hardware in the model) overrides
     :meth:`resolved_reads` and :meth:`resolved_footprint`, which ``Fit`` calls with the
     model; the defaults return the static :attr:`reads` and :attr:`footprint_paths`, so
     a term that needs no model is unchanged. A term must not store a derived view of
@@ -150,8 +149,7 @@ class AbstractTerm(eqx.Module):
             A held term applies its own declaration recursively.
         own_vantage: True when the term's data are a record with its own stated
             observer, not a render through the model's observatory. False by
-            default; :func:`photomancy.bound_vs_background` compares its observer
-            only with the terms where it is False.
+            default.
         twice_differentiable: Whether observed stages can take Hessian products of
             the joint score.
         has_trial_status: Whether this term can return a nonzero linear-range word.
@@ -307,13 +305,11 @@ class AbstractTerm(eqx.Module):
         ``prediction`` is what the model renders (a PyTree whose inexact leaves are
         the numbers a source amplitude scales) and ``score`` is a PyTree of arrays
         that is callable, holding the data and everything else the likelihood reads.
-        It lets :func:`photomancy.detection.detect` render once at an amplitude of
-        zero and its derivative, and then score ``prediction + a * tangent`` at any
-        ``a`` without rendering again; that is exact only for a prediction linear in
-        the amplitude, which ``detect`` checks with one more render and answers by
-        Newton steps through the term when it fails. A term that does not offer it
-        keeps the default, which raises ``NotImplementedError``, and ``detect`` renders
-        at every Newton step for a fit that holds such a term.
+        A search over a source amplitude can render once at an amplitude of zero and
+        its derivative, and then score ``prediction + a * tangent`` at any ``a``
+        without rendering again; that is exact only for a prediction linear in the
+        amplitude. A term that does not offer it keeps the default, which raises
+        ``NotImplementedError``.
 
         Args:
             model: The model at one draw, every leaf an array.
@@ -1154,9 +1150,8 @@ class Fit(eqx.Module):
         held: Sorted paths that were free and are held at their values in ``model``
             (:meth:`hold`). For the density, the optimizers and the samplers a held
             path is the same as any other path absent from ``free``; the record is
-            what lets :func:`photomancy.infer.widths.widths` and
-            :func:`photomancy.detection.measure` refuse a width that would be
-            conditional on those values without saying so.
+            what lets :func:`photomancy.infer.widths.widths` refuse
+            a width that would be conditional on those values without saying so.
     """
 
     model: eqx.Module
@@ -2529,9 +2524,8 @@ class Fit(eqx.Module):
         (``Fit(joint.model_at(x), joint.free, joint.terms).hold(...)``). For the
         density, the optimizers and the samplers the held fit is the smaller fit with
         those paths absent from ``free``. A width taken on it is conditional on the
-        held values, so :func:`photomancy.infer.widths.widths` and
-        :func:`photomancy.detection.measure` refuse it unless they are given the fit
-        before the hold (``joint``) or the condition is named (``conditional_on``).
+        held values, so :func:`photomancy.infer.widths.widths` refuses it unless the
+        condition is named (``conditional_on``).
 
         Args:
             *keys: Free keys (or other spellings of their model paths) to hold.

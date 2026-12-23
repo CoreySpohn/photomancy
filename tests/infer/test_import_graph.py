@@ -106,7 +106,7 @@ def test_scan_catches_function_level_and_relative_imports(tmp_path, monkeypatch)
     module.write_text(
         "from . import model\n"
         "from .. import priors\n"
-        "from photomancy import detection\n"
+        "from photomancy import disk\n"
         "def run():\n"
         "    import orbix.system\n"
         "    from skyscapes.scene import Scene\n"
@@ -116,7 +116,7 @@ def test_scan_catches_function_level_and_relative_imports(tmp_path, monkeypatch)
         "photomancy",
         "photomancy.priors",
         "photomancy",
-        "photomancy.detection",
+        "photomancy.disk",
         "orbix.system",
         "skyscapes.scene",
         "skyscapes.scene.Scene",

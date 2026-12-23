@@ -100,8 +100,8 @@ photomancy is in early development, and the API may still change.
 ## Status
 
 Orbit fitting is implemented across radial-velocity, astrometry, photometry and
-detection-report data, and the pixel likelihood fits coronagraph images through the
-coronagraphoto forward model. Disk fitting and atmospheric retrieval are in progress. See
+detection-report data, and coronagraph frames are fitted and mapped against the
+coronagraphoto camera. Disk fitting and atmospheric retrieval are in progress. See
 the [architecture overview](explanation/architecture) for the design and the roadmap.
 
 ```{toctree}

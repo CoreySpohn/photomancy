@@ -235,8 +235,8 @@ class MaskedLogLikelihood(_FixedNoiseLikelihood):
 
         Args:
             data: An ``optixstuff.ExposureData`` with a variance (read by attribute;
-                this subpackage imports no astronomy library). Data without one takes
-                the detector law instead: :class:`photomancy.ImageTerm`.
+                this subpackage imports no astronomy library). Data without one are
+                refused.
             kind: ``"gaussian"``, ``"laplace"``, ``"huber"`` or ``"student_t"``.
             shape_param: ``delta`` for Huber (default 1.345), ``nu`` for Student-t
                 (default 4.0); not accepted for the other two.
@@ -529,8 +529,7 @@ class LowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
 
         Args:
             data: An ``optixstuff.ExposureData`` with a variance (read by attribute).
-                Data without one takes the detector law instead:
-                :class:`photomancy.ImageTerm`.
+                Data without one are refused.
             basis: Array of shape ``(data.image.data.size, rank)`` in flattened image
                 order and data units.
             mask: Optional boolean array broadcastable to the data, combined with
@@ -698,8 +697,8 @@ def _law_inputs(data, mask):
 def _law_arrays(values, variance, valid, mask):
     if variance is None:
         raise ValueError(
-            "the data states no variance: use ImageTerm for the detector's own noise "
-            "law, or build the data with a variance"
+            "the data states no variance: build the data with a variance, or fit "
+            "counted frames with photomancy.visit_fit, whose noise is the detector's"
         )
     used = valid if mask is None else valid & jnp.asarray(mask, dtype=bool)
     return values, jnp.sqrt(variance), used
