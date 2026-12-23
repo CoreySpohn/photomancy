@@ -53,7 +53,14 @@ import numpy as np
 from coronagraphoto.exposure import Exposure, Frame, for_each, prepare_all
 from coronagraphoto.observation import collect, read
 from coronagraphoto.observatory import Observatory
-from coronagraphoto.visit import FrameLaw, StarImage, State, law
+from coronagraphoto.visit import (
+    FrameLaw,
+    Shared,
+    StarImage,
+    State,
+    law,
+    settled,
+)
 from hwoutils.conversions import lambda_d_to_arcsec
 from hwoutils.leaves import as_float_leaf, is_concrete
 from hwoutils.linalg import eigh, pinv, svd
@@ -61,7 +68,7 @@ from hwoutils.numerics import roundoff
 from hwoutils.precision import float_dtype, require_float64
 from hwoutils.status import is_unknown
 from jax import Array
-from jax.scipy.linalg import solve_triangular
+from jax.scipy.linalg import block_diag, solve_triangular
 from jax.scipy.special import gammaln, ndtr, ndtri
 from jax.typing import ArrayLike
 from optixstuff.light import Wavefront
@@ -1411,6 +1418,102 @@ class Fitted(eqx.Module):
         """
         numbers = jnp.stack(list(self.misfits().values()))
         return jnp.any(numbers < -_MISFIT)
+
+    def model(self) -> tuple[Mapping[str, Scene], Mapping]:
+        """Return the sky and the observers with the free values at the end."""
+        return self.linear.fit._filled(self.linear.at.x)
+
+    def law(self) -> FrameLaw:
+        """Return the law of the frames at the end of the fit, to ask it more.
+
+        A map for one more planet is ``points.point_evidence(end.law(), table,
+        prepared, end.linear.fit.frames, reach_arcsec=...)``, with ``prepared`` and the
+        table made of the sky and the observers of :meth:`model`. A free value with a
+        normal prior is in it as a shared unknown: its prior stays where it was, the
+        frames are expanded about the end, and a map integrates it out. A value with
+        another prior, and an orbit, are held at the end.
+
+        **A second fit is needed for a planet above a significance of 10.** The fit did
+        not know the planet. The noise of this law lacks its photons, so the quoted
+        error is too small. And the free values have taken part of its light, so its
+        flux reads low, by less than 0.3 errors up to 10. In one trial at 82 the errors
+        were 1.7 times too small, and the pull was one quoted error. Put such a planet
+        into the sky and fit again.
+
+        Raises:
+            ValueError: If the fit has no images.
+        """
+        linear, fit = self.linear, self.linear.fit
+        if fit.images is None:
+            raise ValueError("a fit without images has no law of frames")
+        name = fit.images.observer
+
+        def pick(one, sky, observatory):
+            return one.where(sky, {**fit.observers, name: observatory})
+
+        shared = tuple(
+            Shared(one.name, partial(pick, one), one.prior)
+            for one in fit._leaves
+            if not isinstance(one.prior, AbstractDistribution)
+        )
+        # The centers of the priors are the values that the fit was built with.
+        state = settled(fit.sky, fit.observatory, shared)
+        if fit.state is not None:
+            old = fit.state.belief
+            new = state.belief.select(
+                [n for n in state.belief.names if n not in old.names]
+            )
+            belief = Gaussian(
+                (*old.names, *new.names),
+                jnp.concatenate((old.mean, new.mean)),
+                block_diag(old.root, new.root),
+            )
+            state = replace(
+                fit.state, shared=(*fit.state.shared, *shared), belief=belief
+            )
+        held = linear.fresh
+        return law(
+            *self._model,
+            fit.exposures,
+            state,
+            image=fit.image,
+            about=Gaussian(fit.windows, linear.at.drift_nm, held.spread_nm),
+            noise_charge=held.charge,
+            time_bins=fit.time_bins,
+        )
+
+    def residuals(self) -> dict[str, Array]:
+        """Return what the fit leaves of each frame, in standard deviations of a pixel.
+
+        What the pixels and the exposures share is taken out first: the drift and the
+        star image, as far as these frames show them. A pixel is divided by the scatter
+        of its own noise, so a number of 5 is a pixel that the model does not explain,
+        such as a source that the sky lacks or a hot pixel. Mark a bad pixel unknown in
+        the frame's status and fit again.
+
+        Returns:
+            One array ``(y, x)`` for each exposure, by its identity. NaN where a pixel
+            is unknown.
+
+        Raises:
+            ValueError: If the fit has no images.
+        """
+        linear, fit = self.linear, self.linear.fit
+        if fit.images is None:
+            raise ValueError("a fit without images has no frames")
+        pixels, groups = linear._restate(), linear.groups
+        miss = _misfit(fit, groups, pixels)
+        weighted = _each(pixels, _solve(linear.scored, miss))
+        status = _each(pixels, linear.data[1])
+        out = {}
+        for each, places, pull, words in zip(
+            _laws(pixels), groups, weighted, status, strict=True
+        ):
+            known = ~is_unknown(words | each.status)
+            z = jnp.where(known, pull * jnp.sqrt(each.noise.variance), jnp.nan)
+            for k, i in enumerate(places):
+                out[fit.exposures[i].identity] = z[k]
+        return {e.identity: out[e.identity] for e in fit.exposures}
 
     def held_by_prior(self, share: float = 0.1) -> list[dict[str, float]]:
         """Return the directions in which the prior knows more than the frames.

@@ -14,6 +14,7 @@ _LAZY = {
     "plot_corner": "photomancy.viz.corner",
     "plot_corner_overlay": "photomancy.viz.corner",
     "plot_eig": "photomancy.viz.eig",
+    "plot_residuals": "photomancy.viz.residuals",
 }
 
 _DATA = {

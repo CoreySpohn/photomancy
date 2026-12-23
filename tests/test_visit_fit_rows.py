@@ -259,6 +259,10 @@ def test_a_fit_of_rows_is_what_a_long_sampler_finds():
     """Fails if a fit without frames ends elsewhere, or quotes another width."""
     fit = Fit(sky(), OBSERVERS, list(drawn()), [ORBIT, MASS])
     end = maximize(fit)
+    with pytest.raises(ValueError, match="no law of frames"):
+        end.law()
+    with pytest.raises(ValueError, match="no frames"):
+        end.residuals()
     assert end.converged and float(end.second) < 1e-3
     assert end.fits, end.misfits()
     spread = jnp.linalg.inv(end._curvature)
