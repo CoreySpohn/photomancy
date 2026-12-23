@@ -18,12 +18,17 @@ def abundance_paths(pm):
     """The per-species ``log_mmr`` model paths, in species order (abundance target).
 
     Args:
-        pm: The atmosphere model; its ``species`` sequence sets the number of paths.
+        pm: A model with an ``atmosphere`` record (an ExoJAX model, or a sum of
+            them); the record's ``species`` sets the number of paths.
 
     Returns:
-        One model path string ``"species[k].profile.log_mmr"`` per species.
+        One model path string ``"atmosphere.species[k].profile.log_mmr"`` per
+        species.
     """
-    return tuple(f"species[{k}].profile.log_mmr" for k in range(len(pm.species)))
+    return tuple(
+        f"atmosphere.species[{k}].profile.log_mmr"
+        for k in range(len(pm.atmosphere.species))
+    )
 
 
 def default_abundance_prior(pm, *, paths=None, log_mmr_range=(-12.0, 0.0)):
