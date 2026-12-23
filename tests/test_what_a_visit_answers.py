@@ -3,6 +3,7 @@
 Frames come from the camera. The setting is small: a toy coronagraph on a few pixels.
 """
 
+import gc
 from dataclasses import replace
 
 import equinox as eqx
@@ -33,6 +34,14 @@ from photomancy.points import log_ratio_of_visits
 from photomancy.visit_fit import Fit, Free, maximize
 
 pytestmark = pytest.mark.float64_only(reason="log densities of millions of electrons")
+
+
+@pytest.fixture(autouse=True)
+def _release_programs():
+    """Drop the compiled programs of a question, so the file stays under 4 GB."""
+    yield
+    jax.clear_caches()
+    gc.collect()
 
 
 def frames_of(sky, observatory, exposures, key=0):

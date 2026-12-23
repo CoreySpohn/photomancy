@@ -35,7 +35,6 @@ from test_fit import (
     _Written,
 )
 
-from photomancy.detection import measure
 from photomancy.infer import (
     MAP,
     MCLMC,
@@ -938,37 +937,17 @@ def test_map_scales_its_coordinates_by_the_information(monkeypatch):
     b = run(rootless, MAP(n_steps=10, scale=False, **loose_r), jax.random.key(0))
     np.testing.assert_array_equal(a.samples["mu"], b.samples["mu"])
 
-    # Disable polishing to check the scaled stage's own convergence.
-    est = measure(fit, start, n_steps=budget, n_newton=0)
-    assert abs(top - float(est.log_likelihood)) < 1e-9
-    assert bool(est.stopped_early) and int(est.n_steps) < budget and bool(est.converged)
-    monkeypatch.setattr("photomancy.infer.backends.staged._GRAD_TOL", 1e-30)
-    shut = measure(fit, start, n_steps=budget, n_newton=0)
-    assert not bool(shut.stopped_early)
-    monkeypatch.undo()
-    rootless, start_r, best_r = _badly_scaled_fit(rootless=True)
-    top_r = float(rootless.log_likelihood({"mu": jnp.asarray(best_r)}))
-    est = measure(rootless, start_r, n_steps=200, n_newton=0)
-    assert int(est.n_steps) == 200 and not bool(est.stopped_early)
-    assert not bool(est.converged)
-    est = measure(rootless, start_r, n_steps=200, n_newton=4)
-    assert abs(top_r - float(est.log_likelihood)) < 1e-9 and bool(est.regular)
 
-
-@pytest.mark.medium(
-    reason="three short MAP runs and a measure with its information matrix, 7 s cold"
-)
-def test_map_refuses_a_capped_default_stage_and_measure_does_not():
-    """Two default L-BFGS steps cannot converge: ``MAP`` raises, ``measure`` reports.
+@pytest.mark.medium(reason="three short MAP runs, 7 s cold")
+def test_map_refuses_a_capped_default_stage():
+    """Two default L-BFGS steps cannot converge: ``MAP`` raises unless told not to.
 
     Truth source: the badly scaled linear fit of the scaling tests, whose scaled
     default stage needs far more than two steps, and the same fit without a Fisher
     root, whose unscaled stage cannot certify convergence at all.
     Tolerance basis: exact-algebra (statuses, flags and exceptions).
     Fails if: the default stage does not refuse at its cap, the opt-out is ignored or
-    reports convergence, the unscaled refusal does not name the missing Fisher root,
-    or ``measure`` lets the stage refusal escape instead of reporting
-    ``converged=False``.
+    reports convergence, or the unscaled refusal does not name the missing Fisher root.
     """
     fit, start, _ = _badly_scaled_fit()
     key = jax.random.key(0)
@@ -980,9 +959,6 @@ def test_map_refuses_a_capped_default_stage_and_measure_does_not():
     rootless, start_r, _ = _badly_scaled_fit(rootless=True)
     with pytest.raises(UnconvergedStageError, match="Fisher root"):
         run(rootless, MAP(n_steps=2, init=start_r), key)
-    est = measure(fit, start, n_steps=2, n_newton=0)
-    assert not bool(est.converged) and not bool(est.stopped_early)
-    assert int(est.n_steps) == 2
 
 
 @pytest.mark.medium(reason="three default MAP runs with their scale passes, 8 s cold")

@@ -6,7 +6,8 @@ skyscapes builds the scene, and photomancy divines the scene back from the data:
 posteriors over the scene parameters, the Bayesian evidence for model comparison,
 and the expected information gain of a candidate next observation. The engine is
 forward-model agnostic, so the same inference machinery serves orbit fitting today
-and disk, atmosphere, and image-domain fitting as those forward models come online.
+fits of coronagraph frames, and disk and atmosphere fitting as those forward models
+come online.
 
 For the rigorous treatment behind this overview, the fit, the posterior
 approximations, the evidence, and the information gain, see
@@ -245,9 +246,8 @@ The near-term direction extends the engine across more of the scene and scales u
 throughput, without changing the core contract.
 
 On the domain side, orbit fitting is implemented across radial-velocity, astrometry, and
-imaging data, disk fitting rides the scene engine, atmospheric retrieval is in progress,
-and image-domain fitting against a coronagraph forward is the next major target. Each
-arrives as plug-ins on the existing engine.
+imaging data, coronagraph frames are fitted and mapped from the law of a visit, disk
+fitting rides the scene engine, and atmospheric retrieval is in progress.
 
 On the backend side the menu is already broad enough that the gradient and nested samplers
 recover the curved, degenerate posteriors that arise in atmospheric retrieval, so the

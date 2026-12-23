@@ -1,7 +1,5 @@
 """``Fit.information``: the observed Hessian and the Fisher matrix of a fit."""
 
-from functools import partial
-
 import equinox as eqx
 import ineedvalidation as vv
 import jax
@@ -14,7 +12,6 @@ from hwoutils.precision import PrecisionError
 from priorities import Normal, Uniform
 from scipy import integrate
 
-from photomancy.detection import curvature_block, measure
 from photomancy.infer import MAP, AbstractTerm, Fit, ForwardTerm, Laplace, run
 from photomancy.infer._scale import SCALE_SPAN, information_scale
 from photomancy.infer.fit import _gauss_newton, observed_hessian
@@ -406,11 +403,6 @@ def test_information_scale_is_the_root_norm_in_unconstrained_coordinates():
     [
         ("Fit.information", lambda f, x: f.information(x, kind="observed")),
         ("Fisher scale", lambda f, x: information_scale(f, x, include_prior=True)),
-        ("measure", measure),
-        (
-            "curvature_block",
-            lambda f, x: curvature_block(f.log_density, x, lambda p: p["mu"]),
-        ),
         ("Laplace", lambda f, x: run(f, Laplace(init=x), jax.random.key(0))),
     ],
 )
@@ -420,76 +412,6 @@ def test_curvature_names_the_narrow_owner(operation, evaluate, owner, path):
     fit = eqx.tree_at(owner, fit, canonical(owner(fit), precision="float32"))
     with pytest.raises(PrecisionError, match=rf"{operation}.*{path}"):
         evaluate(fit, {"mu": jnp.ones(3)})
-
-
-@pytest.mark.parametrize(
-    "wrapper", ["partial", "eqx_partial", "unbound", "closure", "opaque_method"]
-)
-def test_curvature_block_checks_wrapped_density(wrapper):
-    """Bound densities expose their fit; a closure supplies its fit explicitly."""
-    fit = _fit(np.eye(2, dtype=np.float32), gaussian_loglike(np.zeros(2), 1.0))
-    owner = None
-    if wrapper == "closure":
-
-        def density(x):
-            return fit.log_density(x)
-
-        owner = fit
-    elif wrapper == "opaque_method":
-
-        class Adapter:
-            def __init__(self, forward_fit):
-                self.fit = forward_fit
-
-            def evaluate(self, x):
-                return self.fit.log_density(x)
-
-        density = Adapter(fit).evaluate
-        owner = fit
-    elif wrapper == "unbound":
-        density = partial(Fit.log_density, fit)
-    else:
-        wrap = partial if wrapper == "partial" else eqx.Partial
-        density = wrap(fit.log_density, batch_size=1)
-    with pytest.raises(
-        PrecisionError, match=r"curvature_block.*terms\[0\]\.forward\.matrix"
-    ):
-        curvature_block(density, {"mu": jnp.ones(2)}, lambda p: p["mu"], owner=owner)
-
-
-@pytest.mark.parametrize("wrap", [partial, eqx.Partial])
-@pytest.mark.parametrize("argument", ["module", "explicit_array", "unused_metadata"])
-def test_curvature_block_checks_partial_arguments(wrap, argument):
-    """A bound gain or response can set the precision of a generic density."""
-    params = _Model(jnp.ones(2))
-    owner = None
-    if argument == "unused_metadata":
-
-        def quadratic(model, metadata):
-            return -0.5 * jnp.sum(model.mu**2)
-
-        density = wrap(quadratic, metadata=jnp.float32(1))
-        np.testing.assert_array_equal(
-            curvature_block(density, params, lambda model: model.mu), np.eye(2)
-        )
-        return
-    if argument == "module":
-
-        def evaluate(response, model):
-            return -jnp.sum(response(model) ** 2)
-
-        density = wrap(evaluate, _Linear(jnp.eye(2, dtype=jnp.float32)))
-        path = r"args\[0\]\.matrix"
-    else:
-
-        def evaluate(model, *, gain):
-            return -jnp.sum((model.mu * gain) ** 2)
-
-        owner = jnp.float32(1)
-        density = wrap(evaluate, gain=owner)
-        path = "owner"
-    with pytest.raises(PrecisionError, match=rf"curvature_block.*{path}"):
-        curvature_block(density, params, lambda model: model.mu, owner=owner)
 
 
 @pytest.mark.parametrize("forward_dtype", [jnp.float32, jnp.float64])
