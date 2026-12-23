@@ -68,14 +68,14 @@ from orbix.system.charts import (
     AbstractChart,
     CartesianChart,
     ThieleInnesChart,
-    _interval,
-    _interval_inverse,
+    bounded_from_coordinate,
+    coordinate_from_bounded,
     disk_to_plane,
 )
 from orbix.system.core import enclosed_mu, jacobi_to_barycentric
 from orbix.system.frame_orbit import FrameOrbit
 from orbix.system.observables import offset_arcsec
-from skyscapes.population.orbit_law import AbstractOrbitLaw, size_term
+from skyscapes.population import AbstractOrbitLaw, size_term
 
 from photomancy.infer.blocks import AbstractBlock
 
@@ -856,7 +856,7 @@ class SkyPositionBlock(_SystemRowsBlock):
         if coords.ndim != 2:
             raise ValueError("SkyPositionBlock takes one draw; batch with jax.vmap")
         pairs = [
-            _interval(coords[:, k], *law.support())
+            bounded_from_coordinate(coords[:, k], *law.support())
             for k, (_, law) in enumerate(self._named_laws)
         ]
         return jnp.stack([v for v, _ in pairs], -1), sum(j for _, j in pairs)
@@ -865,7 +865,7 @@ class SkyPositionBlock(_SystemRowsBlock):
         """Coordinates of offsets of shape (len(rows), 2); a row outside is all NaN."""
         coords = jnp.stack(
             [
-                _interval_inverse(offsets[:, k], *law.support())
+                coordinate_from_bounded(offsets[:, k], *law.support())
                 for k, (_, law) in enumerate(self._named_laws)
             ],
             -1,

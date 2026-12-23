@@ -16,8 +16,8 @@ from skyscapes.population import OrbitLaw
 from photomancy.orbit import OrbitBlock, SkyPositionBlock, ThieleInnesBlock
 
 _REFERENCE = Path(__file__).parent / "reference"
-_GOLDEN = _REFERENCE / "system_blocks_golden.npz"
-_STRUCTURE = _REFERENCE / "system_blocks_structure.txt"
+_GOLDEN = _REFERENCE / "orbit_blocks_golden.npz"
+_STRUCTURE = _REFERENCE / "orbit_blocks_structure.txt"
 N_ULPS = 32  # tol: algorithm, 4x the Linux-vs-macOS drift of the block pins
 _E_LAW = priorities.Uniform(0.05, 0.8)
 _A_LAW = OrbitLaw(_E_LAW, a_AU=priorities.LogUniform(0.5, 10.0))

@@ -7,6 +7,7 @@ import numpy as np
 import priorities
 import pytest
 from hwoutils.constants import GM_SUN_AU3_PER_D2 as GM
+from hwoutils.epoch import Epoch
 from hwoutils.leaves import canonical
 from hwoutils.model_paths import assign, resolve
 from hwoutils.numerics import roundoff
@@ -23,7 +24,16 @@ from orbix.system import (
 )
 from orbix.system.charts import disk_to_plane
 from orbix.system.rotation import rotate
-from skyscapes.population import AbstractOrbitLaw, OrbitLaw
+from skyscapes.population import (
+    AbstractOrbitLaw,
+    HostStars,
+    OccurrencePopulation,
+    OccurrenceTable,
+    OrbitLaw,
+    PopulationConfig,
+    load_planet_types,
+)
+from skyscapes.scene import FlatStar
 
 from photomancy.infer.blocks import AbstractBlock
 from photomancy.orbit import OrbitBlock, SkyPositionBlock, ThieleInnesBlock
@@ -707,6 +717,48 @@ def test_a_two_row_block_is_the_sum_of_its_rows(model):
     draw = both.sample(KEY, model)
     assert all(v.shape == (2,) for v in draw.values())
     assert np.isfinite(both.log_prob(draw, model))
+
+
+def test_a_fit_takes_the_orbit_law_of_the_population_it_draws_from():
+    """Fails if a block's prior under a population's law is not that population's.
+
+    A drawn planet is the model. The block's prior draws have the mean ln(a) and
+    eccentricity of the law: two cells of equal rate in ln(a), and a uniform
+    eccentricity on [0.1, 0.4]. Four standard errors of 4096 draws.
+    """
+    a_edges = np.array([0.5, 2.0, 8.0])
+    population = OccurrencePopulation(
+        OccurrenceTable([[0.8, 0.2], [0.4, 0.6]], a_edges, [0.5, 2.0, 8.0]),
+        load_planet_types(),
+        PopulationConfig(eccentricity=priorities.Uniform(0.1, 0.4)),
+        Epoch(),
+    )
+    star = HostStars(
+        jnp.array([7], jnp.int32),
+        jnp.array([1.0]),
+        jnp.array([2.0]),
+        jnp.array([10.0]),
+        FlatStar(jnp.ones(3), jnp.zeros(3)),
+    )
+    scene = jax.tree.map(
+        lambda x: x[0],
+        eqx.filter_jit(population.mark_sample)(KEY, 1, star, dust_free=True),
+    )
+    law = population.orbit_law(star)
+    block = _block(EccentricityVectorChart(), (0,), law)
+
+    assert np.isfinite(block.log_prob(block.inverse(scene), scene))
+
+    def orbit_of(key):
+        written = _assign(scene, block.forward(block.sample(key, scene), scene))
+        orbit = written.dynamics.orbits
+        return jnp.log(orbit.a_AU[0]), jnp.hypot(orbit.ex, orbit.ey)[0]
+
+    draws = jax.jit(jax.vmap(orbit_of))(jax.random.split(KEY, 4096))
+    middles = np.log(np.sqrt(a_edges[:-1] * a_edges[1:]) * np.sqrt(2.0))
+    for values, known in zip(draws, (middles.mean(), 0.25), strict=True):
+        error = np.std(values, ddof=1) / np.sqrt(len(values))
+        assert abs(np.mean(values) - known) < 4 * error
 
 
 @pytest.mark.parametrize("shape", [(), (1,)])

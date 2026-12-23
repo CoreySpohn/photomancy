@@ -35,9 +35,6 @@ from hwoutils.model_paths import (
     paths_overlap,
     resolve,
 )
-from hwoutils.model_paths import (
-    apply_writes as apply_writes,
-)
 from jax import Array
 from jax.typing import ArrayLike
 
