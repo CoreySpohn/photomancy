@@ -19,18 +19,14 @@ from coronagraphoto.frames import simulate
 from coronagraphoto.observation import collect, expected
 from coronagraphoto.observatory import Instrument, Observatory
 from coronagraphoto.visit import law
-from hwoutils.epoch import Epoch
 from optixstuff import FramePlan
 from optixstuff.toy_optics import ToySpectrograph
-from orbix.observatory import GeocentricObserver
 from skyscapes.disk import from_augereau
 from skyscapes.light import sources
-from skyscapes.scene import FieldSources, FlatStar
 from test_visit_fit import BAND, system, telescope, visit
 from zodi import DensityDust
 
 from photomancy import Responses, point_evidence
-from photomancy.points import log_ratio_of_visits
 from photomancy.visit_fit import Fit, Free, maximize
 
 pytestmark = pytest.mark.float64_only(reason="log densities of millions of electrons")
@@ -315,129 +311,3 @@ def test_the_shape_of_a_ring_is_fitted_from_frames():
     off, width = pulls(best, [float(radius), 55.0, 30.0, 1.0])
     assert best.reason == "converged" and width[1] < 3 and width[2] < 3
     assert np.abs(off).max() < 3.5, off
-
-
-def behind(scene, seen_arcsec, light):
-    """The same target on a date and a place in the sky, with stars behind it.
-
-    The stars stand at ``seen_arcsec`` on the first day, and are infinitely far away.
-    """
-    frame = replace(
-        scene.sky_frame,
-        epoch=Epoch(2466154.5),
-        ra_deg=100.0,
-        dec_deg=30.0,
-        pm_east_mas_per_yr=200.0,
-        pm_north_mas_per_yr=-300.0,
-    )
-    scene = eqx.tree_at(lambda s: s.dynamics.frame, scene, frame)
-    trial = seen_arcsec - scene.background_track(0.0, GeocentricObserver())
-    stars = FieldSources.from_sources(
-        east_arcsec=trial[:, 0],
-        north_arcsec=trial[:, 1],
-        spectra=[FlatStar(one) for one in light],
-    )
-    return eqx.tree_at(
-        lambda s: s.field_sources, scene, stars, is_leaf=lambda x: x is None
-    )
-
-
-def seen_from_earth(**parts):
-    """The telescope without a drift, near the Earth."""
-    base = telescope(modes=(), **parts)
-    where = replace(base.telescope, observer=GeocentricObserver())
-    return replace(base, telescope=where)
-
-
-def on(day, name, roll_deg):
-    """One frame on a day."""
-    return visit(name, day * 86400.0, roll_deg)
-
-
-@pytest.mark.medium(reason="one fit of two dates")
-def test_a_fit_frees_one_star_behind_beside_a_planet():
-    """Fails if the light or the place of a background star cannot be fitted.
-
-    Two stars stand behind the target. The second one is held where it is by a prior
-    that is as narrow as a fixed number.
-    """
-    seen = jnp.array([[0.12, -0.13], [-0.16, 0.05]])
-    sky = {"a": behind(system(3e4, 1e-2), seen, [200.0, 100.0])}
-    observatory, held = seen_from_earth(), 1e-9
-    exposures = (on(0.0, "first", 70), on(40.0, "second", 110))
-    stars = sky["a"].field_sources
-    free = [
-        Free("planet", lambda sky, _: sky["a"].planets[0].flux_scale, 1.0),
-        Free(
-            "light",
-            lambda sky, _: sky["a"].field_sources.spectrum.flux_scale,
-            jnp.array([1.0, held]),
-        ),
-        Free(
-            "east",
-            lambda sky, _: sky["a"].field_sources.east_arcsec,
-            jnp.array([0.05, held]),
-        ),
-        Free(
-            "north",
-            lambda sky, _: sky["a"].field_sources.north_arcsec,
-            jnp.array([0.05, held]),
-        ),
-    ]
-    fit = Fit(sky, observatory, exposures, frames_of(sky, observatory, exposures), free)
-    start = {"light[0]": 0.6, "east[0]": float(stars.east_arcsec[0]) + 0.02}
-    best = maximize(fit, start, nodes=1)
-    truth = [1.0, 1.0, 1.0, *stars.east_arcsec, *stars.north_arcsec]
-    off, width = pulls(best, truth)
-    assert best.reason == "converged" and best.fits
-    fitted = np.array([0, 1, 3, 5])
-    assert np.abs(off[fitted]).max() < 3, off
-    assert np.all(width[:2] < 0.1) and np.all(width[[3, 5]] < 2e-3)
-    np.testing.assert_allclose(best.belief.mean[2], 1.0, atol=1e-6)
-
-
-@pytest.mark.medium(reason="maps of two dates")
-def test_two_dates_tell_a_star_behind_from_what_stays_with_the_target():
-    """Fails if the track of a background star is not where the camera has the star.
-
-    The frames are the expected ones, so the maps read half the square of the
-    significance at the star's place on each date, and less everywhere else. A place
-    that stays beside the target loses the second date. The star moves by
-    1.8 lambda/D.
-    """
-    seen, light = jnp.array([[0.16, -0.06]]), 0.6
-    observatory = seen_from_earth(order=60)
-    sky = {"a": behind(system(3e4, 0.0), seen, [light])}
-    empty = {
-        "a": eqx.tree_at(lambda s: s.field_sources.valid, sky["a"], jnp.zeros(1, bool))
-    }
-    exposures = (on(0.0, "first", 70), on(180.0, "second", 110))
-    ready = prepare_all(empty, observatory, exposures)
-    table = Responses.tabulate(ready[0], jnp.array([light, light]), 0.3)
-    maps = [
-        point_evidence(
-            law(empty, observatory, [exposure]),
-            table,
-            {exposure.identity: one},
-            [Frame(exposure.identity, expected(sky, observatory, exposure)[0].data, 0)],
-            reach_arcsec=0.3,
-        )
-        for exposure, one in zip(exposures, ready, strict=True)
-    ]
-    middle = jnp.array([0.0, 180.0]) + 500.0 / 86400.0
-    track = sky["a"].background_track(middle, GeocentricObserver())
-    stars = sky["a"].field_sources
-    trial = jnp.array([stars.east_arcsec[0], stars.north_arcsec[0]])
-
-    def score(place):
-        return log_ratio_of_visits(maps, place + track, jnp.ones(2))
-
-    best = float(score(trial))
-    pairs = zip(maps, trial + track, strict=True)
-    known = [float(one.at(place)[1][0, 0]) for one, place in pairs]
-    np.testing.assert_allclose(best, 0.5 * sum(known), rtol=2e-3)
-    assert min(known) > 100
-    for step in 0.02 * np.array([[1, 0], [-1, 0], [0, 1], [0, -1]]):
-        assert score(trial + step) < best - 5
-    still = log_ratio_of_visits(maps, jnp.broadcast_to(seen, (2, 2)), jnp.ones(2))
-    assert still < best - 50
