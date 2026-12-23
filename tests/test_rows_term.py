@@ -1,5 +1,6 @@
 """The likelihood of measured velocities and positions for the samplers."""
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -54,6 +55,9 @@ def test_velocities_and_positions_are_the_normal_density_of_their_rows():
     for place, offset in zip(places.T, offsets, strict=True):
         dense += multivariate_normal(place, covariance).logpdf(offset)
     np.testing.assert_allclose(term(system), dense, rtol=1e-10)
+    again = term.draw(jax.random.key(0), system)
+    assert np.all(np.abs(again.data[0].velocity_m_per_s - velocity) < 10.0)
+    assert np.all(np.abs(again.data[1].offset_arcsec - places.T) < 0.05)
 
 
 def test_rows_refuse_two_stars_and_a_wrong_observer():

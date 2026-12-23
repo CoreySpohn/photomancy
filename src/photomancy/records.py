@@ -13,6 +13,7 @@ Rows alone, without a camera, also go to any sampler of ``photomancy.infer``:
 
 import math
 from collections.abc import Iterable, Mapping
+from dataclasses import replace
 from functools import partial
 from typing import ClassVar
 
@@ -417,3 +418,32 @@ class RowsTerm(AbstractTerm):
         z, logdet, _ = _integrated(miss, variance, basis)
         constant = 0.5 * miss.size * math.log(2 * math.pi)
         return -0.5 * z @ z - logdet - units - constant
+
+    def draw(self, key, model) -> "RowsTerm":
+        """Return a copy with rows drawn about what ``model`` predicts of them.
+
+        Each row has its own noise. The constants that are integrated out are zero.
+
+        Args:
+            key: PRNG key.
+            model: The model holding the system at ``system_path``.
+
+        Returns:
+            The term with new velocities and offsets at the same dates.
+        """
+        system = resolve(model, self.system_path)
+        keys = jax.random.split(key, len(self.data))
+        data = []
+        for one, key in zip(self.data, keys, strict=True):
+            sky = {one.target: system}
+            if isinstance(one, Velocities):
+                miss, variance = _velocity_rows(one, sky, self.observers)
+                noise = jax.random.normal(key, miss.shape) * jnp.sqrt(variance)
+                values = one.velocity_m_per_s - miss + noise
+                data.append(replace(one, velocity_m_per_s=values))
+            else:
+                places = sky_positions(system, one.time_d)[:, one.planet].T
+                noise = jax.random.normal(key, places.shape)
+                noise = jnp.einsum("nij,nj->ni", one._root, noise)
+                data.append(replace(one, offset_arcsec=places + noise))
+        return replace(self, data=tuple(data))
