@@ -149,7 +149,8 @@ plt.show()
 ```
 
 The significance `b / sqrt(A)` is normal with unit width where there is no planet, so a
-value of 5 is five standard deviations of the noise. Blank places are those about which
+value of 5 is five standard deviations of the noise. Half its square is the gain in log
+likelihood that the best planet at that place brings. Blank places are those about which
 nothing is known, such as under the mask.
 
 ## The flux that the best place holds
@@ -175,6 +176,10 @@ places, fluxes = maps.measure(
 print(f"contrast {float(fluxes.mean()):.2e} +- {float(fluxes.std()):.1e}")
 ```
 
+That error says how well the flux is known, and not whether the planet is there. A brighter
+planet closer to the mask gives nearly the same light. So this planet is certain, at a
+significance of 13, while its flux is less than 3 times its error.
+
 ## Before there are frames
 
 The information `A` needs no data: it is the same for any frames of these exposures. Give
@@ -195,5 +200,5 @@ print(f"chance of a detection above 5: {float(chance):.2f}")
 ## Where to go next
 
 The peak is a start for [a fit of the scene](fit-a-scene), which also measures the values
-that a map holds fixed. An orbit fit uses `maps.log_ratio(place, flux)` for the place that
+that a map holds fixed. The law at the end of a fit gives a map for one more planet. An orbit fit uses `maps.log_ratio(place, flux)` for the place that
 an orbit gives at this visit, whether the planet was seen there or not.
