@@ -39,7 +39,7 @@ import numpy as np
 from hwoutils.files import difference, load, save
 from hwoutils.leaves import is_concrete
 from hwoutils.linalg import eigh, svd
-from hwoutils.model_paths import assign_many, resolve
+from hwoutils.model_paths import assign, resolve
 from hwoutils.numerics import roundoff
 from hwoutils.precision import require_float64
 from jax import Array
@@ -731,6 +731,7 @@ def maximize(
         start: Where to start. None for the values that stand in the model of the fit,
             ``{path: value}`` for others at some paths, a model, or a :class:`Peak`: of
             the same fit to go on with its climb, or of another one to start there.
+            A value in the outermost 1e-4 of its prior starts at the edge of that part.
         file: Where to write the climb, or None.
         save_every: Steps between two writes.
         tol: Gain in log probability that is not worth a step. A gain of 0.005 is a
@@ -795,11 +796,10 @@ def _begun(fit: Fit, start, flat: bool) -> Peak:
         def alike(new, old):
             return jnp.broadcast_to(jnp.asarray(new, old.dtype), old.shape)
 
-        start = {
-            path: jax.tree.map(alike, value, resolve(model, path))
-            for path, value in start.items()
-        }
-        model = assign_many(model, start)
+        for path, value in start.items():
+            model = assign(
+                model, path, jax.tree.map(alike, value, resolve(model, path))
+            )
     elif start is not None:
         model = start
     problem, place = at_model(fit, model, flat)
