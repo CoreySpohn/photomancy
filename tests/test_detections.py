@@ -53,7 +53,7 @@ def test_the_density_of_a_report_adds_up_to_the_chance_of_one():
 
     The object is expected at 5.6 times the noise, with a threshold of 5, and errors
     of place and brightness that go together. The nodes are Gaussian in the brightness
-    above the threshold and even in the place, over six standard deviations.
+    above the threshold and even in the place, over five standard deviations.
 
     Fails if the chance and the density use two thresholds, or if the correlation is
     left out of the norm.
@@ -67,7 +67,7 @@ def test_the_density_of_a_report_adds_up_to_the_chance_of_one():
     x, weight = np.polynomial.legendre.leggauss(16)
     low, high = 5 * error, contrast + 6 * error
     bright = low + (high - low) * (x + 1) / 2
-    steps = np.linspace(-6, 6, 13)
+    steps = np.linspace(-5, 5, 11)
     grid = np.stack(np.meshgrid(steps, steps, bright, indexing="ij"), axis=-1)
     grid[..., 0] = place[0] + 5e-3 * grid[..., 0]
     grid[..., 1] = place[1] + 4e-3 * grid[..., 1]
@@ -79,7 +79,7 @@ def test_the_density_of_a_report_adds_up_to_the_chance_of_one():
         covariance=np.broadcast_to(covariance, (len(dots), 3, 3)),
     )
     found = seen.trial(place, contrast)
-    each = np.exp(found.log_density).reshape(13, 13, 16) @ weight * cell
+    each = np.exp(found.log_density).reshape(11, 11, 16) @ weight * cell
     chance = float(_phi(contrast / error - 5))
     np.testing.assert_allclose(each.sum(), chance, rtol=1e-3)
     # The visit itself has the noise SEEN, which is that of the reports here.
@@ -243,7 +243,8 @@ def test_a_miss_counts_for_what_the_image_says(quiet):
     maps say how the frames look with it.
 
     Fails if a miss is one bit although the image is at hand, if the light of a dot
-    counts for another object, or if the dot is not where the planet is.
+    counts for another object, if the dot is not where the planet is, or if light of a
+    significance of four may be claimed twice because no list holds it.
     """
     setting, places = quiet
     frames = simulate(
@@ -252,21 +253,23 @@ def test_a_miss_counts_for_what_the_image_says(quiet):
     maps = point_evidence(
         setting.null, setting.table, setting.prepared, frames, reach_arcsec=REACH
     )
-    depth = Depth.from_maps(maps, places)
-    dots = find_dots(maps, places, 0.0, 5.0)
-    rule = {"threshold": 5.0, "searched_arcsec": (0.0, REACH), "false_alarms": 0.0}
+    depth = Depth.from_maps(maps, places, numbers=True)
+    dots = find_dots(maps, places, 0.0, 3.5)
+    rule = {"threshold": 3.5, "searched_arcsec": (0.0, REACH), "false_alarms": 0.0}
     seen = Visit("v", 0.0, 0.0, depth, **rule, **dots)
     assert seen.count == 1
     miss = np.append(seen.offset_arcsec[0] - setting.place, seen.contrast[0, 0] - 8.0)
     assert miss @ np.linalg.solve(np.asarray(seen.covariance[0]), miss) < 16
     far = np.array([0.03, -0.2])
-    flux = 2 / float(depth.snr(far, 1.0))
+    flux = 1.5 / float(depth.snr(far, 1.0))
     found = seen.trial(far, flux)
     np.testing.assert_allclose(found.log_missed, maps.log_ratio(far, flux), atol=0.05)
-    assert abs(float(found.log_missed) - math.log(_phi(5 - 2))) > 0.2
+    assert abs(float(found.log_missed) - math.log(_phi(3.5 - 1.5))) > 0.2
     beside = seen.trial(setting.place + 0.3 * LOD, 0.5)
     assert float(beside.log_missed) == 0.0
     blind = eqx.tree_at(lambda v: v.depth.score, seen, None)
     np.testing.assert_allclose(
-        blind.trial(far, flux).log_missed, np.log(_phi(5 - 2)), atol=1e-3
+        blind.trial(far, flux).log_missed, np.log(_phi(3.5 - 1.5)), atol=1e-3
     )
+    with pytest.raises(ValueError, match="claim one faint light"):
+        Visit("v", 0.0, 0.0, depth, **(rule | {"threshold": 5.0}))

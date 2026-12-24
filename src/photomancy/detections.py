@@ -49,6 +49,7 @@ __all__ = ["Depth", "Detections", "PlaceErrors", "Trial", "Visit", "find_dots"]
 _PARITY = -1  # as the camera of coronagraphoto draws the sky
 _BATCH = 2048
 _LIGHT_OF_A_DOT = 1.5  # tol: physical, lambda/D within which an image shows the dot
+_CLAIMED = 3.5  # tol: statistical, significance of light that has to be in the list
 _BLIND = 1e-6  # tol: physical, of the largest information, below which none is left
 _LOST = 1e6  # arcsec^2, where a point has no image
 
@@ -183,7 +184,8 @@ class Depth(eqx.Module):
         own: What an object of contrast 1 adds to that variance, as a share of it.
         lasting: The share of that variance that all visits of the star have in common.
         score: ``b`` of the maps of the frames, from which ``f b - f^2 information / 2``
-            is the log likelihood of an object over none. ``None`` without images.
+            is the log likelihood of an object over none. ``None`` where a miss counts
+            as nothing reported.
         step_arcsec: Distance of the points.
         places: How well a place is measured.
     """
@@ -270,14 +272,19 @@ class Depth(eqx.Module):
         return cls(information, own, common * lasting, None, step, places)
 
     @classmethod
-    def from_maps(cls, maps: PointEvidence, places: PlaceErrors) -> Self:
+    def from_maps(
+        cls, maps: PointEvidence, places: PlaceErrors, *, numbers: bool = False
+    ) -> Self:
         """Take the maps of the frames of a visit, with one flux.
 
         Args:
             maps: The maps, from :func:`~photomancy.points.point_evidence`, without the
-                objects that are asked about. A miss then counts for what the frames
-                say at the place, and not only as nothing reported.
+                objects that are asked about.
             places: How well a place is measured.
+            numbers: Whether a miss counts for what the frames say at the place, and not
+                only as nothing reported. Two objects could then both claim a faint
+                light that is in no list, so the list has to go down to a significance
+                of 3.5 or less. A dot belongs to one object only.
 
         Returns:
             The depth.
@@ -289,7 +296,9 @@ class Depth(eqx.Module):
         axis = np.arange(-side, side + 1) * step
         at = jnp.stack([jnp.ravel(x) for x in jnp.meshgrid(axis, axis)], axis=-1)
         near = jnp.hypot(*at.T) <= maps.reach_arcsec
-        values = [maps.A[0, 0], maps.own[0], *([] if maps.b is None else [maps.b[0]])]
+        if numbers and maps.b is None:
+            raise ValueError("there are no frames yet, so there are no numbers in them")
+        values = [maps.A[0, 0], maps.own[0], *([maps.b[0]] if numbers else [])]
 
         @eqx.filter_jit
         def read(places):
@@ -305,7 +314,7 @@ class Depth(eqx.Module):
         some = information > _BLIND * jnp.max(information)
         own = jnp.where(some, fields[1] / jnp.where(some, information, 1.0), 0.0)
         own = jnp.maximum(own, 0.0)
-        score = None if maps.b is None else fields[2]
+        score = fields[2] if numbers else None
         return cls(information, own, 0 * own, score, step, places)
 
     @property
@@ -509,6 +518,11 @@ class Visit(eqx.Module):
             false_alarms = depth.false_alarms(threshold, searched_arcsec)
         self.false_alarms = as_float_leaf(false_alarms)
         require_range("threshold", self.threshold, 0.0, open_low=True)
+        if depth.score is not None and threshold > _CLAIMED:
+            raise ValueError(
+                f"{identity}: with the numbers of an image the list has to go down to "
+                f"a significance of {_CLAIMED}, or two objects claim one faint light"
+            )
         require_range("false_alarms", self.false_alarms, 0.0)
         apart = depth.places.lod_arcsec if apart_arcsec is None else apart_arcsec
         self.apart_arcsec = as_float_leaf(apart)
@@ -893,9 +907,7 @@ def find_dots(
         ``offset_arcsec``, ``contrast``, ``covariance`` and ``significance`` as a
         :class:`Visit` takes them, the most significant first.
     """
-    depth = Depth.from_maps(maps, places)
-    if depth.score is None:
-        raise ValueError("there are no frames yet, so there is nothing to find")
+    depth = Depth.from_maps(maps, places, numbers=True)
     information = np.asarray(depth.information)
     known = information > float(depth._floor)
     height = np.where(known, np.asarray(depth.score), -np.inf)
