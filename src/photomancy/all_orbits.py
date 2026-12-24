@@ -1617,11 +1617,6 @@ def _remarked(result: Orbits, visits, size: int, settled: bool) -> tuple[str, ..
                     "The search went by maps that do not hold here, so neither draws "
                     "nor camera.draws are to be trusted"
                 )
-                if len(result.fit._orbits) > 1:
-                    told += (
-                        ". Maps know the light that two bright planets of one image "
-                        "share only roughly"
-                    )
             out.append(told)
     shared = [name for visit in visits for name in set(visit.exact[0].unknowns)]
     twice = {name for name in shared if shared.count(name) > 1}
