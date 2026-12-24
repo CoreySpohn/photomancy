@@ -45,8 +45,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from coronagraphoto.exposure import prepare_all
+from coronagraphoto.leftover import Leftover
 from coronagraphoto.observation import place_responses
-from coronagraphoto.visit import FrameScore, StarImage, law
+from coronagraphoto.visit import FrameScore, law
 from hwoutils.constants import d2s, mas2arcsec
 from hwoutils.leaves import as_array_leaf, as_float_leaf
 from hwoutils.precision import require_float64
@@ -263,9 +264,9 @@ def _sorted_visits(fit: Fit, gap_d: float) -> list[tuple[int, ...]]:
     return [g for g in groups if any(fit.exposures[i].target == target for i in g)]
 
 
-def _part_of(image, names) -> tuple[StarImage, ...]:
-    """Return the star images of some exposures."""
-    images = (image,) if isinstance(image, StarImage) else tuple(image or ())
+def _part_of(image, names) -> tuple[Leftover, ...]:
+    """Return the leftover light of some exposures."""
+    images = (image,) if isinstance(image, Leftover) else tuple(image or ())
     parts = [
         replace(one, exposures=tuple(n for n in one.exposures if n in names))
         for one in images

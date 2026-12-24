@@ -12,8 +12,9 @@ from chargedup import IntegratingDetector as Hardware
 from chargedup.integration import IntegratingDetector
 from coronagraphoto.exposure import Exposure, Frame
 from coronagraphoto.frames import simulate
+from coronagraphoto.leftover import Leftover
 from coronagraphoto.observatory import Instrument, Observatory, Telescope
-from coronagraphoto.visit import Shared, StarImage, settled
+from coronagraphoto.visit import Shared, settled
 from optixstuff import FramePlan, Pointing
 from optixstuff.light import BandRule, Pose
 from optixstuff.spectral import Band, Transmission
@@ -189,7 +190,9 @@ def planet_fit():
         Free("star", lambda sky, _: sky["a"].star.flux_scale, 0.02),
         Free("ref", lambda sky, _: sky["ref"].star.flux_scale, 0.02),
     ]
-    image = StarImage([exposure.identity for exposure in EXPOSURES], 1e-8)
+    image = Leftover(
+        [exposure.identity for exposure in EXPOSURES], floor=1e-8, common=1
+    )
     return make_fit([*PLANET, *stars, STATIC], image=image)
 
 
@@ -221,7 +224,7 @@ def test_the_slope_and_its_transpose_are_those_of_the_camera():
         Free("disk", lambda sky, _: sky["a"].disk.flux_scale, 0.5),
         Free("mask", lambda _, o: optic(o["hwo"]).period_arcsec, 0.01),
     ]
-    image = StarImage(["r1", "r2"], 1e-8)
+    image = Leftover(["r1", "r2"], floor=1e-8, common=1)
     small = telescope(pixels=5, order=24, nodes=1)
     fit = make_fit(free, sky=sky, exposures=TWO_ROLLS, observatory=small, image=image)
     size = len(fit.names)
@@ -295,7 +298,7 @@ def test_a_trial_changes_the_light_and_nothing_else(linear):
         )[..., 0]
         - record
     )
-    star = np.asarray(pixels.image).reshape(exposures, size)
+    star = np.asarray(pixels.image.size).reshape(exposures, size)
     shared = np.einsum("ip,jp->ijp", star, star)
     covariance = np.zeros((exposures, size, exposures, size))
     at = np.arange(size)

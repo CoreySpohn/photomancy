@@ -11,8 +11,9 @@ from chargedup import IntegratingDetector as Hardware
 from chargedup import InterpixelCapacitance
 from chargedup.integration import IntegratingDetector
 from coronagraphoto.exposure import Frame, prepare_all
+from coronagraphoto.leftover import Leftover
 from coronagraphoto.observatory import Observatory
-from coronagraphoto.visit import StarImage, law
+from coronagraphoto.visit import law
 from hwoutils.status import PIXEL_UNKNOWN
 from orbix.system import FrameOrbit
 from priorities import GridNoise, ReadOffsets
@@ -54,7 +55,7 @@ def found():
     The frames have no noise, so what a map reads less what is there is a bias.
     """
     observatory = telescope(order=60)
-    image = StarImage([e.identity for e in EXPOSURES], 1e-8)
+    image = Leftover([e.identity for e in EXPOSURES], floor=1e-8, common=1)
 
     def expected(sky):
         out = law(sky, observatory, EXPOSURES, image=image)
@@ -158,7 +159,7 @@ STARS = (
 
 def one_planet():
     """Return a fit of one planet, and frames that the camera took of that sky."""
-    image = StarImage([e.identity for e in EXPOSURES], 1e-8)
+    image = Leftover([e.identity for e in EXPOSURES], floor=1e-8, common=1)
     free = [*PLANET, *STARS, STATIC]
     fit = make_fit(free, observatory=telescope(order=60), image=image)
     return fit, fit.data[0].frames
@@ -265,7 +266,7 @@ def test_a_window_of_coupled_pixels_with_a_star_image_is_asked_too():
     plain = make_fit(STARS, observatory=observatory)
     rms = jnp.sqrt(jnp.mean(plain._camera(plain._start(plain.x0)[0])[2]))
     exposures = [replace(e, noise=SharedOffsets(rms, 0 * rms)) for e in EXPOSURES]
-    image = StarImage([e.identity for e in EXPOSURES], 1e-8)
+    image = Leftover([e.identity for e in EXPOSURES], floor=1e-8, common=1)
     end = maximize(
         make_fit(STARS, observatory=observatory, exposures=exposures, image=image)
     )
