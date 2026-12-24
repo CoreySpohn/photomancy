@@ -9,13 +9,14 @@ import numpy as np
 import pytest
 from coronagraphoto.exposure import Frame, prepare_all
 from coronagraphoto.frames import simulate
+from coronagraphoto.leftover import Follows, Leftover
 from coronagraphoto.observation import collect, read
 from coronagraphoto.visit import Shared, law, settled
 from jax.scipy.special import ndtr, ndtri
 from optixstuff.history import WavefrontHistory
 from optixstuff.light import Wavefront
 from orbix.system.charts import EccentricityVectorChart
-from priorities import Gaussian, Normal, Process, Uniform
+from priorities import Gaussian, Grain, Normal, Process, Uniform
 from scipy.stats import norm
 from skyscapes.light import sources
 from skyscapes.population import OrbitLaw
@@ -339,6 +340,50 @@ def test_a_sampler_on_frames_finds_what_the_climb_found(lacking):
         np.testing.assert_allclose(mine.mean(), ends.mean[i], atol=0.35 * width[i])
         np.testing.assert_allclose(mine.mean(), weighted.mean[i], atol=0.35 * width[i])
         np.testing.assert_allclose(mine.std(), width[i], rtol=0.2)
+
+
+@pytest.mark.medium(reason="two climbs with one value, and a law of a visit")
+def test_a_climb_is_told_of_starlight_that_no_model_explains():
+    """Fails if a climb loses the share, the grain or what follows the pointing.
+
+    Four exposures of one roll with a dither of 10 mas. A twentieth of the starlight is
+    not that of the model, in patches, and as much again moves with the pointing. The
+    flux and its error are those of a law that holds the flux as a shared value, at the
+    light where the climb ended. Without the entry the error is several times smaller.
+    """
+    observatory = telescope(pixels=11, order=24, nodes=1)
+    places_mas = [[10.0, 0.0], [-10.0, 0.0], [0.0, 10.0], [0.0, -10.0]]
+    exposures = []
+    for i, place in enumerate(places_mas):
+        one = visit(f"e{i}", 1100.0 * i, 70)
+        pointing = replace(one.pointing, offset_mas=jnp.array(place))
+        exposures.append(replace(one, pointing=pointing))
+    names, sky = [one.identity for one in exposures], {"a": system(3e3, 1e-4)}
+    patches = Grain(np.exp(-0.5 * np.hypot(*np.mgrid[-4:5, -4:5]) ** 2))
+    moves = Follows("pointing", width=100.0)
+    truth = Leftover(names, 0.05, grain=patches, follows=moves)
+    key = jax.random.key(4)
+    frames = simulate(sky, observatory, exposures, key, image=truth, windows=4)
+    told = replace(truth, follows=(Follows("pointing"),))
+
+    def climb(image):
+        images = Images("hwo", exposures, frames, image=image)
+        world = World(sky, {"hwo": observatory})
+        return maximize_any(Fit(world, {FLUX: Normal(1.0, 1.0)}, (images,)))
+
+    peak, blind = climb(told), climb(None)
+    assert peak.converged
+    flux = Shared("flux", lambda sky, _: sky["a"].planets[0].flux_scale, 1.0)
+    state = settled(sky, observatory, [flux])
+    charge = peak.fit.terms[0].noise_charge
+    joint = law(sky, observatory, exposures, state, image=told, noise_charge=charge)
+    belief = joint.given(frames)[0].belief
+    width = jnp.linalg.norm(belief.root[0])
+    away = (peak.mean[FLUX][0] - belief.mean[0]) / width
+    print(peak.mean, peak.sd, blind.mean, blind.sd, belief.mean[0], width)
+    np.testing.assert_allclose(away, 0, atol=0.02)
+    np.testing.assert_allclose(peak.sd[FLUX][0] / width, 1, atol=0.01)
+    assert peak.sd[FLUX][0] > 2 * blind.sd[FLUX][0]
 
 
 ELEMENTS = OrbitLaw(Uniform(0.0, 0.4), a_AU=Normal(2.2, 0.1))

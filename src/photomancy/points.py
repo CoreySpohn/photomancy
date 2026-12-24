@@ -360,6 +360,36 @@ class PointEvidence(eqx.Module):
             snr = _safe_sqrt(jnp.einsum("...f,...fg,...g", f, A, f))
         return ndtr(snr - threshold)
 
+    def scatter(self, offset_arcsec) -> Array:
+        """Return how far the light at empty places is from none, in quoted errors.
+
+        It is 1 where the quoted errors hold. Where it is 2 they are half of the real
+        ones there, and a planet has to be twice as bright to be as sure. That is so
+        where starlight holds what the law does not state, such as speckles that are no
+        normal noise. Ask places as far from the star as the planet, and around another
+        star if the law was made for this one: with ``n`` places that lie a lambda/D
+        apart, chance moves the number by ``1 / sqrt(2 n)``.
+
+        Args:
+            offset_arcsec: Places (east, north) without a planet, shape (..., 2).
+
+        Returns:
+            Root mean square of ``b / sqrt(A)`` over the places where it is known.
+
+        Raises:
+            ValueError: Before there are frames, or if nothing is known at any place.
+        """
+        if self.b is None:
+            raise ValueError("there are no frames yet, so no light was seen")
+        b, A, status = self.at(offset_arcsec)
+        known = ~is_unknown(status)
+        A = jnp.where(known[..., None, None], A, jnp.eye(len(self.fluxes)))
+        squares = jnp.einsum("...f,...f", b, jnp.linalg.solve(A, b[..., None])[..., 0])
+        total = eqx.error_if(
+            jnp.sum(known), ~known.any(), "nothing is known at any of these places"
+        )
+        return jnp.sqrt(jnp.sum(squares * known) / total / len(self.fluxes))
+
     def measure(
         self, key, center_arcsec, radius_arcsec: float, draws: int = 1000
     ) -> tuple[Array, Array]:

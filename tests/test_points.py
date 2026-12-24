@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 from chargedup import IntegratingDetector as Hardware
 from chargedup.integration import IntegratingDetector
-from coronagraphoto.exposure import Exposure, prepare_all
+from coronagraphoto.exposure import Exposure, Frame, prepare_all
 from coronagraphoto.frames import simulate
 from coronagraphoto.leftover import Leftover
 from coronagraphoto.observation import detector_places, source_response
@@ -360,6 +360,38 @@ def test_two_rolls_at_places_between_the_points(drifting, drifting_maps):
         z, z0 = b[seen] / np.sqrt(A[seen]), b0[seen] / np.sqrt(A0[seen])
         np.testing.assert_allclose(z, z0, rtol=0, atol=2e-4)
     assert drifting_maps.unknowns == ("drift", "leftover")
+
+
+def test_light_at_empty_places_says_whether_errors_hold(steady):
+    """Fails if a scatter beyond the law goes unseen, or a blind place counts.
+
+    The frames of the law without a planet, and frames that scatter twice as much. The
+    places lie on a ring, about ten of them a lambda/D apart, so chance moves the
+    number by a fifth.
+    """
+    frames, _ = steady.null.sample(jax.random.key(5))
+    center = steady.null.pixels.center
+    wild = [
+        Frame(frame.exposure, mean + 2 * (frame.data - mean), frame.status)
+        for frame, mean in zip(frames, center, strict=True)
+    ]
+    angle = np.linspace(0, 2 * np.pi, 24, endpoint=False)
+    ring = np.hypot(*steady.place) * np.stack((np.cos(angle), np.sin(angle)), -1)
+    maps = [
+        point_evidence(
+            steady.null, steady.table, steady.prepared, some, reach_arcsec=REACH
+        )
+        for some in (frames, wild)
+    ]
+    calm, twice = (one.scatter(ring) for one in maps)
+    print(calm, twice)
+    assert 0.5 < calm < 1.5
+    np.testing.assert_allclose(twice, 2 * calm, rtol=1e-6)
+    beyond = np.array([[0.0, 1.2 * REACH]])
+    both = maps[0].scatter(np.concatenate((ring, beyond)))
+    np.testing.assert_allclose(both, calm, rtol=1e-12)
+    with pytest.raises(eqx.EquinoxRuntimeError, match="nothing is known at any"):
+        maps[0].scatter(beyond)
 
 
 @pytest.mark.medium(reason="maps of two rolls")
