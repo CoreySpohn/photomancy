@@ -419,6 +419,7 @@ def dense_questions(fit, x, curvature, name, observers):
     return norm.isf(-np.expm1(len(each) * np.log1p(-one))), rest
 
 
+@pytest.mark.medium(reason="a climb, and its questions beside matrices")
 def test_the_questions_to_rows_are_those_of_one_normal_law():
     """Fails if what the others predict of a row is not what a normal law has.
 
@@ -519,7 +520,17 @@ def test_images_velocities_and_positions_fit_together():
     fit = with_frames(fit, fit.x0, jax.random.key(0))
     end = maximize(fit)
     assert end.converged and end.fits, (end.reason, end.misfits())
-    assert {"harps", "hwo", "sum"} <= set(end.misfits())
+    good = end.misfits()
+    assert {"harps", "hwo", "sum"} <= set(good)
+    # North of the other camera is off by 0.6 rad. Its positions still lie on an orbit,
+    # and only what the frames say of the same planet denies it.
+    turn = jnp.array([[np.cos(0.6), -np.sin(0.6)], [np.sin(0.6), np.cos(0.6)]])
+    turned = eqx.tree_at(
+        lambda f: f.data[2].offset_arcsec, fit, fit.data[2].offset_arcsec @ turn
+    )
+    bad, asked = maximize(turned).misfits(), "images: against the rest"
+    assert good[asked] < 1 and bad[asked] > good[asked] + 2.5, (good, bad)
+    assert abs(bad["hwo"] - good["hwo"]) < 1
     parents = end.posterior(["flux[0]"], count=0).parents
     assert "r1" in parents
     assert any(name.startswith("harps: velocity of a at") for name in parents)
