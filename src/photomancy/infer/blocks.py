@@ -217,6 +217,39 @@ class AbstractBlock(eqx.Module):
         """
         raise NotImplementedError(f"{type(self).__name__} has no unit-cube map")
 
+    def forward_unit(self, c: ArrayLike, model) -> dict[str, object]:
+        """Return what :meth:`forward` writes at a point of the unit cube.
+
+        A block whose coordinates have places without a slope, as the angles of a
+        circular orbit are one, goes past its coordinates here.
+
+        Args:
+            c: Point of the unit cube, shape ``(unit_size,)``.
+            model: The model whose paths the block reads.
+        """
+        return self.forward(self.from_unit(c, model), model)
+
+    def unit_of(self, model, base) -> Array | None:
+        """Return the point of the unit cube at which the node of a model is written.
+
+        ``forward_unit(unit_of(model, base), base)`` writes what ``model`` holds. A
+        climb moves a block that says so in the quantiles of its prior, and any other
+        one in its own coordinates, for which None is returned here.
+
+        Args:
+            model: The model holding the owned node.
+            base: The model on which :meth:`from_unit` will be called.
+        """
+        return None
+
+    @property
+    def unit_circles(self) -> tuple[bool, ...]:
+        """Whether each coordinate of the unit cube is an angle over a full turn.
+
+        :meth:`from_unit` takes any value of such a one, one turn apart being the same.
+        """
+        return (False,) * self.unit_size
+
     @abstractmethod
     def same_layout(self, other) -> bool:
         """Whether ``other`` is equal to this block in everything but the law.

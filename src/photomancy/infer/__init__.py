@@ -38,6 +38,7 @@ from photomancy.infer.blocks import (
     check_writers,
 )
 from photomancy.infer.chains import ChainAgreement, check_chains, compare_chains
+from photomancy.infer.climb import Peak, maximize
 from photomancy.infer.diagnostics import (
     khat_threshold,
     kish_ess,
@@ -56,6 +57,7 @@ from photomancy.infer.eig import (
     eig_nested,
 )
 from photomancy.infer.evidence import importance_evidence, sigma_from_log_bayes_factor
+from photomancy.infer.expansion import AbstractExpansion, AbstractProblem
 from photomancy.infer.fit import (
     AbstractLinearGaussianTerm,
     AbstractProposingTerm,
@@ -89,7 +91,9 @@ __all__ = [
     "AbstractBackend",
     "AbstractBlock",
     "AbstractDensityProposal",
+    "AbstractExpansion",
     "AbstractLinearGaussianTerm",
+    "AbstractProblem",
     "AbstractProposal",
     "AbstractProposingTerm",
     "AbstractTerm",
@@ -116,6 +120,7 @@ __all__ = [
     "NestedSampling",
     "Pathfinder",
     "PathfinderInfo",
+    "Peak",
     "Posterior",
     "PriorProposal",
     "ReweightInfo",
@@ -135,6 +140,7 @@ __all__ = [
     "khat_threshold",
     "kish_ess",
     "kish_temperature",
+    "maximize",
     "mc_se",
     "midpoint_rule",
     "pareto_khat",

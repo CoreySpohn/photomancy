@@ -1,15 +1,11 @@
 """Fit free values of the sky and the observers to the data of one system.
 
 The data are frames of one visit or several, velocities and brightness of the star and
-positions of a planet (:mod:`photomancy.records`). All but the frames are rows: what the
-sky does not predict, its covariance and the columns of the constants that are
-integrated out. A step adds their slope and their curvature to those of the frames, and
-no camera is called for them. A fit may hold rows only.
-
-The law of a visit gives the probability of all its frames together, with the drift of
-the wavefront, small calibration errors and unmodeled starlight integrated out. A
-:class:`Fit` says which values are free, :func:`maximize` moves them to the largest
-probability, and :class:`Fitted` says how well each is known::
+positions of a planet (:mod:`photomancy.records`). The law of a visit gives the
+probability of all its frames together, with the drift of the wavefront, small
+calibration errors and unmodeled starlight integrated out. A :class:`Fit` says which
+values are free, :func:`maximize` moves them to the largest probability, and
+:class:`Fitted` says how well each is known::
 
     observers = {"hwo": observatory}
     data = [Images("hwo", exposures, frames)]
@@ -17,28 +13,10 @@ probability, and :class:`Fitted` says how well each is known::
     best = maximize(Fit(sky, observers, data, free))
     best.reason, best.belief, best.misfits()
 
-**What a step compares.** A fit stands at a :class:`Point`: the free values ``x``, in
-widths of their priors, and the mean wavefront ``w`` of each exposure. There it takes
-the law, expanded about ``w``. A trial moves both, and only the camera is asked again::
-
-    log p(frames | x, w) + log p(w) - |x - tilt|**2 / 2
-
-with the noise, the width of the star image, the light that the drift adds inside a
-window and the tilt of the law that is held (:class:`Held`). So the two numbers that
-are compared differ by what the model predicts and by nothing else. They are values of
-the camera and not of the line that the law draws through it.
-
-**Why the drift moves along.** A static error and the same drift in every window are
-one wavefront. With the point of expansion held, moving light from one to the other
-looks like a misfit of second order, and a fit creeps.
-
-**Where the line lies.** The law is linear in the drift. It is taken anew after every
-accepted step, about the drift that the fit found, and its mean is averaged over the
-width that the last score left to each window mean.
-
-**The tilt.** The most probable ``x`` and ``w`` together are not the most probable
-``x``. How much room the frames leave to the drift depends on ``x`` too, and the
-derivative of the log of that volume shifts the centers of the priors.
+The climb is that of :mod:`photomancy.infer.climb`, which serves every fit, and
+:mod:`photomancy.frames` says what it does with frames. A fit stands at a
+:class:`Point`: the free values ``x``, in widths of their priors, and the mean wavefront
+of each exposure.
 """
 
 import math
@@ -52,8 +30,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from coronagraphoto.exposure import Exposure, Frame, for_each, prepare_all
-from coronagraphoto.observation import collect, read
+from coronagraphoto.exposure import Exposure, Frame, prepare_all
 from coronagraphoto.observatory import Observatory
 from coronagraphoto.visit import (
     MISFIT_LIMIT,
@@ -67,16 +44,15 @@ from coronagraphoto.visit import (
 from hwoutils.constants import deg2rad, rad2deg
 from hwoutils.conversions import lambda_d_to_arcsec
 from hwoutils.leaves import as_float_leaf, is_concrete
-from hwoutils.linalg import eigh, pinv, svd
+from hwoutils.linalg import eigh, pinv
 from hwoutils.numerics import roundoff
 from hwoutils.precision import float_dtype, require_float64
-from hwoutils.status import LEFT_OUT_BITS, is_unknown, status_names
+from hwoutils.status import is_unknown
 from jax import Array
 from jax.flatten_util import ravel_pytree
 from jax.scipy.linalg import block_diag, solve_triangular
 from jax.scipy.special import gammaln, ndtr, ndtri
 from jax.typing import ArrayLike
-from optixstuff.light import Wavefront
 from orbix.system import FrameOrbit
 from orbix.system.core import enclosed_mu
 from priorities import (
@@ -88,7 +64,6 @@ from priorities import (
     LogNormal,
     Normal,
     Scored,
-    SetLaw,
     TruncatedDistribution,
     Uniform,
     pixel_root,
@@ -96,8 +71,27 @@ from priorities import (
 from skyscapes.population import AbstractOrbitLaw, IsotropicInclination
 from skyscapes.scene import Scene
 
-from photomancy.drift import DriftBlock, history_during
-from photomancy.infer._cg import _cg
+from photomancy.frames import (
+    FrameExpansion,
+    Frames,
+    FrameState,
+    cameras_overlap,
+    each_of,
+    gain_of,
+    laws_of,
+    solve,
+)
+from photomancy.infer.climb import (
+    REASONS,
+    ClimbState,
+    begin,
+    climb,
+    compiled,
+    expand,
+    placed,
+    unsettled,
+)
+from photomancy.infer.expansion import AbstractProblem, TermExpansion
 from photomancy.orbit.blocks import at_epoch
 from photomancy.posterior import Posterior, Validity
 from photomancy.records import (
@@ -107,6 +101,7 @@ from photomancy.records import (
     Images,
     Photometer,
     Positions,
+    RowsTerm,
     Velocimeter,
     Velocities,
     World,
@@ -118,8 +113,7 @@ from photomancy.records import (
     _questions,
     _row_names,
     _row_observers,
-    _row_terms,
-    _spot_covariance,
+    _row_parts,
 )
 
 __all__ = [
@@ -133,34 +127,12 @@ __all__ = [
     "maximize",
 ]
 
-_SOLVED = 1e-2  # tol: algorithm, residual of a step over the slope
-_WORTH = 1e-3  # tol: algorithm, share of the promised gain that a step has to give
-_GROW = 10.0  # factor by which the damping changes
-_LEAST = 1e-2  # tol: algorithm, damping that counts as none, in prior widths
-_SHARE = 1 / 128  # tol: algorithm, least part of the way that a tilt is taken
-_UPWARD = 1e-2  # tol: algorithm, upward curvature that counts, in prior widths
 _EVEN = 1e-3  # tol: algorithm, share of its light that a sign of the drift may change
 _DRAWN = 100  # tol: statistical, independent draws that a result is made from, least
-_STALE = 8  # tol: algorithm, products of a solve after which the slopes are retaken
-_TRIES = 12  # dampings that one step may try
-_BATCH = 32  # images that are pushed or solved for at a time
-_FAINT_E = 1.0  # tol: physical, electrons, least light that forms the noise of a pixel
 _EXACT = 1024  # tol: algorithm, solves for the own scatter of each residual
 _EDGE = 1e-4  # tol: algorithm, a start is this share of its law from the law's ends
 _ASKED_EDGE = 1e-12  # tol: algorithm, the same for a start that a caller states
 _ROW_LIMIT = 3.0  # tol: statistical, standard deviations by which rows stand out
-_TIED = 1e-7  # tol: algorithm, share of a width at which two values are one
-
-REASONS = (
-    "it has not ended",
-    "converged",
-    "no step raises the probability",
-    "the score is refused",
-    "too many steps",
-    "the volume of the drift does not settle",
-    "the probability still curves upward along the drift",
-)
-"""Why a fit ended, in the order of ``Fitted.stop``."""
 
 
 def _prior(prior):
@@ -380,69 +352,6 @@ class Point(eqx.Module):
     drift_nm: Array
 
 
-class Held(eqx.Module):
-    """What a law takes from the point before it, and not from the values tried.
-
-    Attributes:
-        charge: Charge at which the noise is formed: the light of the model, and what
-            the frames show of the star image.
-        image: Response to the star image, in its prior widths, or None.
-        spread_nm: Root of what is left of the variance of each mean in ``drift_nm``,
-            over which the light is averaged.
-        tilt: Shift of the prior centers of the free values, as ``Linear.tilt``.
-        shift: That of the unknowns of the law, as ``Linear.shift``.
-        share: How far the next tilt goes from the last to the one found at its
-            point. It is halved when a step goes back on the one before, or two tilts
-            would answer each other for ever, and doubled when it does not.
-    """
-
-    charge: Array
-    image: Array | None
-    spread_nm: Array
-    tilt: Array
-    shift: Array
-    share: Array
-
-
-# The law of a visit keeps one stack of images for each group of its pixels, which is
-# one detector and one star image. Data, status, records and images of them are an array
-# for one group and a tuple for several. So they are read and written as trees.
-
-
-def _laws(pixels: SetLaw | GroupedLaw) -> tuple[SetLaw, ...]:
-    """Return the law of each group of pixels."""
-    return pixels.groups if isinstance(pixels, GroupedLaw) else (pixels,)
-
-
-def _each(pixels: SetLaw | GroupedLaw, x) -> tuple:
-    """Return arrays for each group of pixels as a tuple, also for one group."""
-    return x if isinstance(pixels, GroupedLaw) else (x,)
-
-
-def _changed(pixels: SetLaw | GroupedLaw, **fields) -> SetLaw | GroupedLaw:
-    """Return a law with other fields, each given with one entry for each group."""
-    if not isinstance(pixels, GroupedLaw):
-        return replace(pixels, **fields)
-    laws = [
-        replace(law, **{name: value[g] for name, value in fields.items()})
-        for g, law in enumerate(pixels.groups)
-    ]
-    return GroupedLaw(laws, pixels.belief)
-
-
-def _images(pixels: SetLaw | GroupedLaw):
-    """Return the star image of each group, as ``_changed`` takes it."""
-    if not isinstance(pixels, GroupedLaw):
-        return pixels.image
-    return tuple(law.image for law in pixels.groups)
-
-
-def _solve(scored: Scored, images):
-    """Apply the inverse covariance of the data to one image of each exposure."""
-    back = scored.solve(jax.tree.map(lambda image: image[..., None], images))
-    return jax.tree.map(lambda image: image[..., 0], back)
-
-
 @eqx.filter_jit
 def _precision_diagonal(scored: Scored, variance) -> Array:
     """Return the diagonal of the inverse covariance, times each pixel's own variance.
@@ -459,7 +368,7 @@ def _precision_diagonal(scored: Scored, variance) -> Array:
     scale, unravel = ravel_pytree(jax.tree.map(jnp.sqrt, variance))
 
     def apply(v):
-        return scale * ravel_pytree(_solve(scored, unravel(scale * v)))[0]
+        return scale * ravel_pytree(solve(scored, unravel(scale * v)))[0]
 
     size = scale.size
     exact = size <= _EXACT
@@ -470,22 +379,6 @@ def _precision_diagonal(scored: Scored, variance) -> Array:
     taken = probes * jax.lax.map(apply, probes, batch_size=64)
     diagonal = jnp.sum(taken, axis=0) if exact else jnp.mean(taken, axis=0)
     return unravel(jnp.maximum(diagonal, 0.05))
-
-
-def _stacked(images: list) -> Array | tuple[Array, ...]:
-    """Stack one image per exposure, if they have one shape, as the law holds charge."""
-    if len({image.shape for image in images}) == 1:
-        return jnp.stack(images)
-    return tuple(images)
-
-
-def _photograph(item, modes, options):
-    """Return the record of one exposure at one wavefront, its status and charge."""
-    ready, nm = item
-    light = collect(ready, Wavefront(modes, nm) if modes else None, **options)
-    charge = light.charge.weigh("component", jnp.ones(len(light.missing_e)))
-    record = read(ready, charge)
-    return record.data, record.status, charge.data
 
 
 class Fit(eqx.Module):
@@ -585,13 +478,8 @@ class Fit(eqx.Module):
         return tuple(out)
 
     def _row_parts(self, x: Array) -> tuple:
-        """Return the rows at ``x``, as ``records._integrated`` takes them.
-
-        Beside them, the log determinant that the units of the positions take out.
-        """
-        sky, observers = self._filled(x)
-        *rows, units = _row_terms(self.rows, sky, observers)
-        return (*rows, _spot_covariance(self.rows, sky, observers)), units
+        """Return the rows at ``x``, as ``records._row_parts`` gives them."""
+        return _row_parts(self.rows, *self._filled(x))
 
     def _row_white(self, x: Array) -> tuple:
         """Return the rows at ``x`` with their constants and the spots integrated out.
@@ -614,18 +502,6 @@ class Fit(eqx.Module):
         z, half, q = self._row_white(x)
         count = len(q) * jnp.log(2 * jnp.pi)
         return -0.5 * (z @ z + count) - half
-
-    def _row_slope(self, x: Array) -> Array:
-        """Return the slope of :meth:`_row_log_prob`."""
-        if not self.rows:
-            return jnp.zeros_like(x)
-        return jax.grad(self._row_log_prob)(x)
-
-    def _row_information(self, x: Array) -> Array:
-        """Return the information of the rows, ``(n, n)``."""
-        if not self.rows:
-            return jnp.zeros((x.size, x.size), x.dtype)
-        return _information(lambda x: self._row_parts(x)[0], x)
 
     def __check_init__(self):
         """Refuse values that a fit cannot move, and data that do not fit."""
@@ -848,38 +724,14 @@ class Fit(eqx.Module):
         return np.array(out)
 
     @property
-    def modes(self) -> tuple[str, ...]:
-        """Names of the drifting modes."""
-        images = self.images
-        drift = None if images is None else self.observatory.telescope.drift
-        return () if drift is None else drift.names
-
-    @property
-    def states(self) -> tuple[str, ...]:
-        """Names of what a belief about the drift holds: the modes come first."""
-        images = self.images
-        drift = None if images is None else self.observatory.telescope.drift
-        return () if drift is None else drift.states
-
-    @property
     def windows(self) -> tuple[str, ...]:
         """Name of each mean in ``Point.drift_nm``, as a belief calls it."""
-        names = [exposure.identity for exposure in self.exposures]
-        return tuple(f"{name}:{state}" for name in names for state in self.states)
+        return () if self.images is None else self._frames.windows
 
     @property
     def records(self) -> tuple[Array, Array]:
         """Records and their status, in the order of the exposures."""
-        return self._data(None)
-
-    def _data(self, groups: tuple[tuple[int, ...], ...] | None) -> tuple:
-        """Return records and status as a law with these ``groups`` takes them."""
-        frames = {frame.exposure: frame for frame in self.frames}
-        ordered = [frames[exposure.identity] for exposure in self.exposures]
-        return tuple(
-            _arrange([getattr(frame, name) for frame in ordered], groups)
-            for name in ("data", "status")
-        )
+        return self._frames.data(None)
 
     def _model(self, x: Array) -> tuple[Mapping[str, Scene], Observatory]:
         """Return the sky and the observatory of the images at ``x``."""
@@ -915,378 +767,132 @@ class Fit(eqx.Module):
                 sky = one.written(sky, one.cube(self.sky, x[at]))
         return sky, observers
 
-    def _law(self, at: Point, held: Held | None = None) -> FrameLaw:
-        """Return the joint law of the frames, expanded about a point.
+    def _problem(self, nodes: int | None = 2) -> "_Widths":
+        """Return the fit as a climb sees it."""
+        return _Widths(self, nodes)
 
-        Args:
-            at: The point.
-            held: What the law takes from an earlier point, or None. Then it is expanded
-                about the predicted drift, whatever ``at`` says, with noise at the
-                charge of its own model.
-        """
-        about = charge = None
-        if held is not None:
-            about = Gaussian(self.windows, at.drift_nm, held.spread_nm)
-            charge = held.charge
-        return law(
-            *self._model(at.x),
-            self.exposures,
-            self.state,
-            image=self.image,
-            about=about,
-            noise_charge=charge,
-            time_bins=self.time_bins,
-        )
+    @property
+    def _frames(self) -> Frames:
+        """The images with what a climb asks of them."""
+        problem = self._problem()
+        return Frames(problem.terms[0], problem)
 
-    def _camera(
-        self,
-        at: Point,
-        nodes: int | None = None,
-        groups: tuple[tuple[int, ...], ...] | None = None,
-    ) -> tuple:
-        """Return the record at a point, its status, and its charge, from the camera.
+    def _law(self, at: Point, state: FrameState) -> FrameLaw:
+        """Return the joint law of the frames, expanded about a point."""
+        return self._frames.law(at.x, replace(state, drift_nm=at.drift_nm))
 
-        The wavefront holds still in each window. The light that its scatter adds is in
-        the law, and hardly depends on the point.
+    def _camera(self, at: Point) -> tuple:
+        """Return the record at a point, its status, and its charge, from the camera."""
+        return self._frames.camera(at.x, at.drift_nm)
 
-        Args:
-            at: The point.
-            nodes: Wavelength nodes, for a preconditioner. None takes all of them.
-            groups: The ``groups`` of a law of these exposures: the places of the
-                exposures of each. None for one group of all of them.
-
-        Returns:
-            Record and status arranged as that law takes data, and the charge of the
-            exposures: a stack, or a tuple where the detectors differ in shape.
-        """
-        prepared = prepare_all(*self._model(at.x), self.exposures)
-        means = at.drift_nm.reshape(len(prepared), len(self.states))
-        wavefronts_nm = means[:, : len(self.modes)]
-        items = list(zip(prepared, wavefronts_nm, strict=True))
-        options = dict(nodes=nodes, time_bins=self.time_bins)
-        if groups is None or len(groups) == 1:
-            return for_each(_photograph, items, self.modes, options)
-        # Detectors differ in shape, so each one is a stack of its own.
-        detectors = [
-            self.observatory.instruments[exposure.instrument].detector
-            for exposure in self.exposures
-        ]
-        results = [None] * len(items)
-        for name in dict.fromkeys(detectors):
-            places = [i for i, other in enumerate(detectors) if other == name]
-            some = [items[i] for i in places]
-            out = for_each(_photograph, some, self.modes, options)
-            for k, i in enumerate(places):
-                results[i] = jax.tree.map(lambda x, k=k: x[k], out)
-        record, status, charge = map(list, zip(*results, strict=True))
-        return _arrange(record, groups), _arrange(status, groups), _stacked(charge)
-
-    def _start(self, x: Array) -> tuple[Point, Held]:
+    def _start(self, x: Array) -> tuple[Point, FrameState | None]:
         """Return the point at some free values and the predicted drift.
 
         Args:
             x: Free values as in ``Point``.
         """
         if self.images is None:
-            none = jnp.zeros(0, float_dtype())
-            held = Held(
-                none, None, none, jnp.zeros_like(x), none, jnp.ones((), float_dtype())
-            )
-            return Point(x, none), held
-        joint = self._law(Point(x, jnp.zeros(0)))
-        rows = _rows(joint, self)
-        at = Point(x, joint.belief.mean[rows])
-        scored = joint.pixels.given(*self._data(joint.groups))
-        charge = self._seen(at, joint.groups, joint.pixels, scored, joint.charge)
-        none = jnp.zeros_like(x), jnp.zeros_like(joint.belief.mean)
-        spread = joint.belief.root[rows]
-        held = Held(
-            charge, _images(joint.pixels), spread, *none, jnp.ones((), float_dtype())
-        )
-        return at, held
+            return Point(x, jnp.zeros(0, float_dtype())), None
+        state = self._frames.begin(x)
+        return Point(x, state.drift_nm), state
 
-    def _linearize(self, at: Point, held: Held) -> "Linear":
-        """Return the law about a point, ready for steps away from it.
+    def _linearize(self, at: Point, state: FrameState | None) -> "Linear":
+        """Return the fit about a point, ready for steps away from it.
 
         Args:
             at: The point.
-            held: What the law takes from the point before.
+            state: What the law takes from the point before.
         """
-        if self.images is None:
-            zero = jnp.zeros_like(at.x)
-            held = replace(held, tilt=zero)
-            value = self._row_log_prob(at.x) - 0.5 * at.x @ at.x
-            return Linear(
-                self, at, None, None, zero, held.shift, None, None, held, value, ()
-            )
-
-        def log_volume(at):
-            joint = self._law(at, held)
-            pixels = _changed(joint.pixels, image=held.image)
-            scored = pixels.given(*self._data(joint.groups))
-            if not self.windows:
-                return 0.0, (joint, pixels, scored)
-            middle = jnp.zeros(len(self.windows))
-            room = Gaussian(
-                self.windows, middle, scored.belief.root[_rows(joint, self)]
-            )
-            return -room.log_prob(middle), (joint, pixels, scored)
-
-        slope, (joint, pixels, scored) = jax.grad(log_volume, has_aux=True)(at)
-        # The slope in the window means moves every unknown that goes with them.
-        root = pixels.belief.root
-        tilt, shift = slope.x, root @ (root[_rows(joint, self)].T @ slope.drift_nm)
-        tilt = held.tilt + held.share * (tilt - held.tilt)
-        shift = held.shift + held.share * (shift - held.shift)
-        record, status, charge = self._camera(at, groups=joint.groups)
-        words = jax.tree.map(jnp.bitwise_or, pixels.status, status)
-        pixels = _changed(pixels, status=words)
-        scored = scored.rescore(pixels, *self._data(joint.groups))
-        scatter = jax.tree.map(jnp.subtract, joint.charge, charge)
-        fresh = replace(held, image=_images(joint.pixels), tilt=tilt, shift=shift)
-        value, groups = scored.log_prob, joint.groups
-        linear = Linear(
-            self, at, pixels, scored, tilt, shift, record, scatter, fresh, value, groups
-        )
-        here = scored.rescore(linear._restate(), *linear.data)
-        return replace(linear, value=linear._value(here, at.x, at.drift_nm))
-
-    def _seen(self, at, groups, pixels, scored, charge) -> Array | tuple[Array, ...]:
-        """Return the charge with that of the star image that the other frames show.
-
-        An exposure does not judge its own noise. Where its light came out high by
-        chance, or the image did, its weight would fall, and light that covers many
-        pixels would be read too faint: by several quoted errors in a faint disk. With
-        one exposure the image is left out, and its variance holds what it does.
-        """
-        if all(law.image is None for law in _laws(pixels)):
-            return charge
-        backs = _each(pixels, _solve(scored, _misfit(self, groups, pixels)))
-        prepared = prepare_all(*self._model(at.x), self.exposures)
-        words = _each(pixels, self._data(groups)[1])
-        seen = [jnp.zeros_like(image) for image in charge]
-        each = zip(_laws(pixels), groups, backs, words, strict=True)
-        for each_law, places, back, word in each:
-            if each_law.image is None:
-                continue
-            used = ~is_unknown(word | each_law.status)
-            weight = jnp.where(used, 1.0 / each_law.noise.variance, 0.0)
-            light, shown, known = [], [], []
-            for k, i in enumerate(places):
-                gain, pull = _gain(prepared[i], charge[i])
-                light.append(each_law.image[k] / gain)
-                shown.append(light[-1] * pull(back[k])[0])
-                known.append(light[-1] ** 2 * gain * pull(weight[k])[0])
-            # The image in its prior widths, from all frames and then without each.
-            mean, information = sum(shown), 1.0 + sum(known)
-            for i, image, own, knows in zip(places, light, shown, known, strict=True):
-                seen[i] = image * (mean - own / (information - knows))
-
-        # An image takes light away as often as it adds some, and the noise follows
-        # both. The frames may even show less than none, where the noise would vanish.
-        both = jax.tree.map(jnp.add, charge, _stacked(seen))
-        return jax.tree.map(jnp.maximum, both, _least(charge))
+        if state is not None:
+            state = replace(state, drift_nm=at.drift_nm)
+        problem, states = self._problem(), (state, None)
+        parts = [
+            term.expand(problem, at.x, own, 1.0)
+            for term, own in zip(problem.terms, states[state is None :], strict=False)
+        ]
+        return _linear(self, at.x, parts)
 
 
-def _least(charge) -> Array | tuple[Array, ...]:
-    """Return the least charge that forms the noise where the model has this one."""
-    return jax.tree.map(lambda image: jnp.minimum(image, _FAINT_E), charge)
+class _Widths(AbstractProblem):
+    """A fit as a climb sees it: a density of its values in widths of their priors.
 
+    Attributes:
+        fit: The fit.
+        nodes: Wavelength nodes of the matrix that preconditions a step.
+    """
 
-def _gain(one, charge: Array) -> tuple:
-    """Return what an electron adds to the record, and the transpose of the readout."""
-    record, pull = jax.vjp(partial(one.detector.read_out, plan=one.plan), charge)
-    # The response is one of the record, and an electron may add less than one.
-    return jnp.max(pull(jnp.ones_like(record))[0]), pull
+    fit: Fit
+    nodes: int | None = eqx.field(static=True)
 
+    @property
+    def model(self) -> World:
+        """The sky and the observers."""
+        return World(self.fit.sky, self.fit.observers)
 
-def _arrange(images: list, groups) -> Array | tuple[Array, ...]:
-    """Stack one image per exposure as the law with these groups takes them."""
-    if groups is None:
-        groups = (range(len(images)),)
-    stacks = tuple(jnp.stack([images[i] for i in places]) for places in groups)
-    return stacks if len(stacks) > 1 else stacks[0]
+    @property
+    def terms(self) -> tuple:
+        """The images, and all velocities and positions as one entry."""
+        images, rows = self.fit.images, self.fit.rows
+        terms = [RowsTerm(rows)] if rows else []
+        if images is not None:
+            terms.insert(0, replace(images, noise_charge=None, coarse_nodes=self.nodes))
+        return tuple(terms)
 
+    def model_at(self, place):
+        """Return the sky and the observers at a point."""
+        return World(*self.fit._filled(place))
 
-def _rows(joint: FrameLaw, fit: Fit) -> np.ndarray:
-    """Return where the window means are in the belief of a law."""
-    return np.array([joint.names.index(name) for name in fit.windows], dtype=int)
-
-
-def _misfit(fit: Fit, groups, pixels: SetLaw | GroupedLaw):
-    """Return the data less their mean, and zero where there is no data."""
-    data, status = fit._data(groups)
-
-    def left(data, status, word, center):
-        return jnp.where(is_unknown(status | word), 0.0, data - center)
-
-    return jax.tree.map(left, data, status, pixels.status, pixels.center)
-
-
-def _form(slopes, scored: Scored) -> Array:
-    """Return the information about the values that the slopes belong to."""
-
-    def against(image):
-        back = _solve(scored, image)
-        products = jax.tree.map(lambda a, b: jnp.tensordot(a, b, 3), slopes, back)
-        return sum(jax.tree.leaves(products))
-
-    # A solve holds several copies of its images, and there may be thousands.
-    size = len(jax.tree.leaves(slopes)[0])
-    formed = jax.lax.map(against, slopes, batch_size=min(_BATCH, size))
-    return (formed + formed.T) / 2
+    def log_prior(self, place):
+        """Return the standard normal density, without its constant."""
+        return -0.5 * place @ place
 
 
 class Linear(eqx.Module):
-    """The law about a point, and what the camera does near it.
+    """The fit about a point.
 
     Attributes:
         fit: The fit.
         at: The point.
-        pixels: The law of the records, with the noise and the star image held. With
-            several groups of pixels it is a ``GroupedLaw``, and records and images are
-            tuples with one stack for each group.
-        scored: The score of the frames in it. Its ``solve`` applies the inverse
-            covariance.
-        tilt: Shift of the prior centers of the free values, for the volume that the
-            frames leave to the drift.
-        shift: That shift of the prior mean of the unknowns of ``pixels``.
-        record: Record of the camera at the point.
-        scatter: Charge that the scatter of the drift adds to that of the camera at
-            the point.
-        fresh: What this law was made with, and for the next one its star image, tilt
-            and shift. Its charge is that at which the noise of ``pixels`` is formed.
+        frames: The law of the frames there, and the camera beside it, or None.
+        rows: The velocities and positions there, or None.
         value: Log probability of the point, as :meth:`trial` gives it for others.
-        groups: The places of the exposures of each group of pixels.
     """
 
     fit: Fit
     at: Point
-    pixels: SetLaw | GroupedLaw | None
-    scored: Scored | None
-    tilt: Array
-    shift: Array
-    record: Array | tuple[Array, ...]
-    scatter: Array | tuple[Array, ...] | None
-    fresh: Held
+    frames: FrameExpansion | None
+    rows: TermExpansion | None
     value: Array
-    groups: tuple[tuple[int, ...], ...] = eqx.field(static=True)
 
     @property
-    def data(self) -> tuple:
-        """Records of the frames and their status, as ``pixels`` takes them."""
-        return self.fit._data(self.groups)
-
-    def _camera(self, at: Point, nodes: int | None = None) -> tuple:
-        """Return the camera's record, status and charge at a point."""
-        return self.fit._camera(at, nodes, self.groups)
+    def parts(self) -> tuple:
+        """The frames and the rows, those that there are."""
+        return tuple(part for part in (self.frames, self.rows) if part is not None)
 
     @property
-    def _windows(self) -> slice:
-        """Where the window means are in the belief of ``pixels``: at its end."""
-        size = len(self.pixels.belief.names)
-        return slice(size - len(self.fit.windows), size)
+    def scored(self) -> Scored | None:
+        """The score of the frames."""
+        return None if self.frames is None else self.frames.scored
 
-    def push(self, v: Array, nodes: int | None = None) -> Array:
-        """Return the change of the records along a change of the free values.
-
-        Args:
-            v: Change of ``x``, shape ``(n,)``.
-            nodes: Wavelength nodes, or None for all.
-        """
-
-        def record(x):
-            return self._camera(replace(self.at, x=x), nodes)[0]
-
-        return jax.jvp(record, (self.at.x,), (v,))[1]
-
-    def pull(self, images: Array) -> Array:
-        """Apply the transpose of :meth:`push` to images of the shape of the records."""
-
-        def record(x):
-            return self._camera(replace(self.at, x=x))[0]
-
-        return jax.vjp(record, self.at.x)[1](images)[0]
-
-    def slopes(self, nodes: int | None = None) -> Array:
-        """Return the change of the records along each free value, ``(n, E, ny, nx)``.
-
-        Args:
-            nodes: Wavelength nodes, or None for all.
-        """
-        units = jnp.eye(self.at.x.size)
-        push = partial(self.push, nodes=nodes)
-        return jax.lax.map(push, units, batch_size=min(_BATCH, len(units)))
-
-    def curvature(self, nodes: int | None = None) -> Array:
-        """Return the curvature of the negative log probability, ``(n, n)``.
-
-        It is the information of the data about the free values, with the drift and the
-        constants of the rows integrated out, plus one for the prior of each.
-
-        Args:
-            nodes: Wavelength nodes, or None for all. Only those give a width.
-        """
-        out = self.fit._row_information(self.at.x) + jnp.eye(self.at.x.size)
-        if self.fit.images is None:
-            return out
-        return _form(self.slopes(nodes), self.scored) + out
+    @property
+    def record(self) -> Array | tuple[Array, ...]:
+        """Record of the camera at the point."""
+        return self.frames.record
 
     @property
     def slope(self) -> Array:
         """Slope of the log probability in the free values, with the drift following."""
-        if self.fit.images is None:
-            return self.fit._row_slope(self.at.x) - (self.at.x - self.tilt)
-        return self._slope(self._restate(), self.scored)
+        return sum(part.line(jnp.zeros(())).slope for part in self.parts) - self.at.x
 
-    def _slope(self, pixels, scored) -> Array:
-        back = _solve(scored, _misfit(self.fit, self.groups, pixels))
-        rows = self.fit._row_slope(self.at.x)
-        return self.pull(back) + rows - (self.at.x - self.tilt)
+    def curvature(self, coarse: bool = False) -> Array:
+        """Return the curvature of the negative log probability, ``(n, n)``.
 
-    def _restate(self, light=None, step_nm=0.0, damping=0.0) -> SetLaw | GroupedLaw:
-        """Return the held law with some light added, about a drift that has moved.
-
-        Its unknown is the drift less the step. So the law stays a line through the
-        camera at the new point, and what was the prior of the drift moves the other
-        way. A damping makes that prior tighter, about the drift at the point.
+        It is the information of the data about the free values, with the drift and the
+        constants of the rows integrated out, plus one for the prior of each.
         """
-        belief, at = self.pixels.belief, self._windows
-        mean = (belief.mean + self.shift).at[at].add(-step_nm)
-        root = belief.root
-        if self.fit.windows:
-            # The penalty acts on the window means. All that goes with them follows.
-            u, size, vt = svd(root[at], full_matrices=False)
-            kept = size > roundoff(jnp.max(size), n_ops=len(size))
-            size = jnp.where(kept, size, 1.0)
-            away = jnp.where(kept, u.T @ (self.at.drift_nm - mean[at]) / size, 0.0)
-            along = root @ (vt.T * kept)
-            mean = mean + damping / (1 + damping) * (along @ away)
-            root = root - (1 - 1 / jnp.sqrt(1 + damping)) * (
-                along @ (vt * kept[:, None])
-            )
-        pixels = self.pixels
-        if light is not None:
-            pixels = _changed(pixels, mean=jax.tree.map(jnp.add, pixels.mean, light))
-        return replace(pixels, belief=Gaussian(belief.names, mean, root))
+        return sum(part.form(coarse) for part in self.parts) + jnp.eye(self.at.x.size)
 
-    def _drift(self, scored) -> Gaussian:
-        """Return the belief about the window means after the frames."""
-        belief, at = scored.belief, self._windows
-        return Gaussian(self.fit.windows, belief.mean[at], belief.root[at])
-
-    def _value(self, scored, x, drift_nm) -> Array:
-        """Return the log density of the data, the drift and the free values."""
-        value = scored.log_prob - 0.5 * jnp.sum((x - self.tilt) ** 2)
-        value = value + self.fit._row_log_prob(x)
-        if not self.fit.windows:
-            return value
-        # The density of a drift and the frames is that of the frames times that of the
-        # drift after them. The room left to the drift is the same for every trial.
-        found = self._drift(scored)
-        return value + found.log_prob(drift_nm) - found.log_prob(found.mean)
-
-    def trial(self, at: Point) -> tuple[Array, Held]:
+    def trial(self, at: Point) -> tuple[Array, FrameState | None]:
         """Score a point with the camera there, and with all else of this law.
 
         Args:
@@ -1294,125 +900,30 @@ class Linear(eqx.Module):
 
         Returns:
             Its log probability, which compares with others of this object only, and
-            what the law at that point holds.
+            what the law at that point takes from here.
         """
-        if self.fit.images is None:
-            value = self.fit._row_log_prob(at.x) - 0.5 * at.x @ at.x
-            return value, self.fresh
-        record, status, charge = self._camera(at)
-        step_nm = at.drift_nm - self.at.drift_nm
-        light = jax.tree.map(jnp.subtract, record, self.record)
-        pixels = self._restate(light, step_nm)
-        words = jax.tree.map(jnp.bitwise_or, pixels.status, status)
-        pixels = _changed(pixels, status=words)
-        scored = self.scored.rescore(pixels, *self.data)
-        charge = jax.tree.map(jnp.add, charge, self.scatter)
-        charge = self.fit._seen(at, self.groups, pixels, scored, charge)
-        spread = scored.belief.root[self._windows]
-        held = replace(self.fresh, charge=charge, spread_nm=spread)
-        return self._value(scored, at.x, self.at.drift_nm), held
-
-    def step(
-        self,
-        information: Array | None,
-        damping: ArrayLike = 0.0,
-        *,
-        enough: float = 1e-3,
-        tol: float = _SOLVED,
-        max_products: int = 200,
-    ) -> tuple[Point, Array, Array, Array]:
-        """Solve for the point where the line through the camera has its maximum.
-
-        Args:
-            information: Information about the values that preconditions the solve, such
-                as that of a few nodes or of an earlier point, or None. The products of
-                the solve take all nodes of this point in any case.
-            damping: Added to the information of each prior, the drift's too, about the
-                point.
-            enough: Gain that is not worth a step.
-            tol: Residual of the solve over the slope, both preconditioned.
-            max_products: Most products of the solve.
-
-        Returns:
-            The new point, the gain that the line promises, the most that can still be
-            gained, and the number of products, which is negative if the solve did not
-            end. The last gain is then infinite.
-        """
-        if self.fit.images is None:
-            return _row_step(self, damping)
-        x, (data, status) = self.at.x, self.data
-        of_rows = self.fit._row_information(x)
-        tight = self._restate(damping=damping)
-        # A damping narrows the prior of the drift, which needs a factorization of
-        # its own. Without one, that of the point serves.
-        scored = jax.lax.cond(
-            jnp.asarray(damping) > 0,
-            lambda: tight.given(data, status),
-            lambda: self.scored.rescore(tight, data, status),
-        )
-        coarse = (1 + damping) * jnp.eye(x.size) + of_rows
-        if information is not None:
-            coarse = coarse + information
-        root = jnp.linalg.cholesky(coarse)
-
-        def product(y):
-            v = solve_triangular(root.T, y)
-            back = self.pull(_solve(scored, self.push(v)))
-            back = back + of_rows @ v
-            return solve_triangular(root, back + (1 + damping) * v, lower=True)
-
-        slope = self._slope(tight, scored)
-        rhs = solve_triangular(root, slope, lower=True)
-        y, count, _, capped, _ = _cg(product, rhs, tol, max_products)
-        dx = solve_triangular(root.T, y)
-        new = x + dx
-
-        light = self.push(dx)
-        shifted = jax.tree.map(jnp.subtract, data, light)
-        drift_nm = self._drift(scored.rescore(tight, shifted, status)).mean
-
-        # The gain of the line, from its curvature. The difference of two values of it
-        # would lose a small gain between two large numbers.
-        promised = 0.5 * jnp.dot(slope, dx) + 0.5 * damping * jnp.dot(dx, dx)
-        if self.fit.windows:
-            found, prior = self._drift(scored), self._drift(self.pixels)
-            old = self.at.drift_nm
-            moved = prior.mean + drift_nm - old
-            promised += found.log_prob(found.mean) - found.log_prob(old)
-            promised += damping * (prior.log_prob(prior.mean) - prior.log_prob(moved))
-        # What the solve left. Every curvature is at least one, so it can gain no
-        # more than half its square, and damping hides no more than its factor.
-        miss = _misfit(self.fit, self.groups, tight)
-        miss = jax.tree.map(jnp.subtract, miss, light)
-        rest = self.pull(_solve(scored, miss)) - (new - self.tilt) - damping * dx
-        rest = rest + self.fit._row_slope(x) - of_rows @ dx
-
-        # Every curvature is at least one, so half the square of the rest bounds it.
-        # Where that bound stands in the way of an end, the rest is solved for too.
-        def solved(rest):
-            small = solve_triangular(root, rest, lower=True)
-            more, _, _, capped, _ = _cg(product, small, 0.1, max_products)
-            return jnp.where(capped, jnp.inf, 0.5 * jnp.dot(small, more))
-
-        bound = 0.5 * jnp.dot(rest, rest)
-        near = ((1 + damping) * promised < enough) & ((1 + damping) * bound >= enough)
-        bound = jax.lax.cond(near, solved, lambda rest: bound, rest)
-        left = (1 + damping) * (promised + bound)
-        left = jnp.where(capped, jnp.inf, left)
-        products = jnp.where(capped, -count, count)
-        return Point(new, drift_nm), promised, left, products
+        value, state = -0.5 * at.x @ at.x, None
+        if self.frames is not None:
+            value -= 0.5 * self.frames.state.tilt @ self.frames.state.tilt
+            state = replace(self.frames.state, drift_nm=at.drift_nm)
+            score, state = self.frames.trial(at.x, state)
+            value += score
+        if self.rows is not None:
+            value += self.rows.trial(at.x, None)[0]
+        return value, state
 
 
-def _row_step(linear: Linear, damping) -> tuple:
-    """Run :meth:`Linear.step` for rows alone, which are solved at once."""
-    x = linear.at.x
-    curved = linear.fit._row_information(x) + (1 + damping) * jnp.eye(x.size)
-    slope = linear.slope
-    dx = jnp.linalg.solve(curved, slope)
-    promised = 0.5 * jnp.dot(slope, dx) + 0.5 * damping * jnp.dot(dx, dx)
-    left = (1 + damping) * promised
-    there = Point(x + dx, linear.at.drift_nm)
-    return there, promised, left, jnp.zeros((), jnp.int32)
+def _linear(fit: Fit, x: Array, parts) -> Linear:
+    """Put what a climb knows of each entry of the data together."""
+    parts = list(parts)
+    frames = parts.pop(0) if fit.images is not None else None
+    value = sum(part.value for part in parts) - 0.5 * x @ x
+    at = Point(x, jnp.zeros(0, x.dtype))
+    if frames is not None:
+        at = Point(x, frames.state.drift_nm)
+        # The tilt moves the center of the prior: this is its square.
+        value += frames.value - 0.5 * frames.state.tilt @ frames.state.tilt
+    return Linear(fit, at, frames, parts[0] if parts else None, value)
 
 
 class Draws(eqx.Module):
@@ -1566,20 +1077,10 @@ class Fitted(eqx.Module):
     @property
     def _refusal(self) -> str:
         """What the law holds against the frames, or that the rows are at fault."""
-        linear = self.linear
-        status = 0 if linear.scored is None else linear.scored.status
-        if not is_unknown(status):
+        frames = self.linear.frames
+        if frames is None or not is_unknown(frames.scored.status):
             return "the velocities and positions have no density there"
-        said = ", ".join(status_names(status & ~LEFT_OUT_BITS))
-        lost = []
-        laws = _laws(linear.pixels)
-        words = _each(linear.pixels, linear.data[1])
-        for each, places, word in zip(laws, linear.groups, words, strict=True):
-            bad = np.asarray(~is_unknown(word) & is_unknown(each.status))
-            for i, count in zip(places, bad.sum(axis=(1, 2)), strict=True):
-                if count:
-                    lost.append(f"{count} of {linear.fit.exposures[i].identity!r}")
-        return said + (f" at recorded pixels: {', '.join(lost)}" if lost else "")
+        return frames.frames.images.refusal(frames.faults())
 
     @property
     def _model(self) -> tuple[Mapping[str, Scene], Observatory]:
@@ -1595,7 +1096,8 @@ class Fitted(eqx.Module):
         on all have their noise at this light, and none at the light of a value that
         is tried. Empty for a fit without images.
         """
-        return self.linear.fresh.charge
+        frames = self.linear.frames
+        return jnp.zeros(0) if frames is None else frames.state.charge
 
     @property
     def belief(self) -> Gaussian:
@@ -1655,13 +1157,13 @@ class Fitted(eqx.Module):
         free values. :meth:`remarks` puts what stands out into words.
         """
         values, asked = {}, {}
+        frames, rows = _compiled_asked, _compiled_row_asked
+        if _overlap(self.linear.fit):
+            frames, rows = _asked, _row_asked
         if self.linear.fit.images is not None:
-            if _cameras_overlap(self.linear.fit):
-                values, asked = _asked(self.linear, self._curvature)
-            else:
-                values, asked = _compiled_asked(self.linear, self._curvature)
+            values, asked = frames(self.linear, self._curvature)
         if self.linear.fit.rows:
-            more, can = _compiled_row_asked(self.linear, self._curvature)
+            more, can = rows(self.linear, self._curvature)
             values, asked = {**values, **more}, {**asked, **can}
         if not is_concrete(asked):
             return values
@@ -1802,7 +1304,7 @@ class Fitted(eqx.Module):
             state = replace(
                 fit.state, shared=(*fit.state.shared, *shared), belief=belief
             )
-        held = linear.fresh
+        held = linear.frames.state
         return law(
             *self._model,
             fit.exposures,
@@ -1835,16 +1337,17 @@ class Fitted(eqx.Module):
         linear, fit = self.linear, self.linear.fit
         if fit.images is None:
             raise ValueError("a fit without images has no frames")
-        pixels, groups = linear._restate(), linear.groups
-        miss = _misfit(fit, groups, pixels)
-        weighted = _each(pixels, _solve(linear.scored, miss))
-        variance = tuple(each.noise.variance for each in _laws(pixels))
+        near = linear.frames
+        pixels, groups = near.restate(), near.groups
+        miss = near.frames.misfit(groups, pixels)
+        weighted = each_of(pixels, solve(near.scored, miss))
+        variance = tuple(each.noise.variance for each in laws_of(pixels))
         variance = variance if isinstance(pixels, GroupedLaw) else variance[0]
-        share = _each(pixels, _precision_diagonal(linear.scored, variance))
-        status = _each(pixels, linear.data[1])
+        share = each_of(pixels, _precision_diagonal(near.scored, variance))
+        status = each_of(pixels, near.data[1])
         out = {}
         for each, places, pull, part, words in zip(
-            _laws(pixels), groups, weighted, share, status, strict=True
+            laws_of(pixels), groups, weighted, share, status, strict=True
         ):
             known = ~is_unknown(words | each.status)
             z = pull * jnp.sqrt(each.noise.variance / part)
@@ -1895,64 +1398,20 @@ class Fitted(eqx.Module):
         linear, mine = self.linear, self.linear.fit
         point, size = linear.at.x, linear.at.x.size
         root = solve_triangular(jnp.linalg.cholesky(self._curvature).T, jnp.eye(size))
-        blocks = [b for b in fit.blocks.values() if isinstance(b, DriftBlock)]
-        if blocks and mine.windows:
-            follows, left = _compiled_following(linear)
-            point = jnp.concatenate((point, linear.at.drift_nm))
+        shown = None if linear.frames is None else _shown(linear.frames)
+        if shown is not None:
+            means, along, left = shown
+            point = jnp.concatenate((point, means))
             above = jnp.hstack((root, jnp.zeros((size, left.shape[1]))))
-            root = jnp.vstack((above, jnp.hstack((follows @ root, left))))
-            ready = prepare_all(*mine._model(linear.at.x), mine.exposures)
-            order = np.argsort([float(one.start_s) for one in ready])
+            root = jnp.vstack((above, jnp.hstack((along @ root, left))))
 
-        def place(point):
-            sky, observers = mine._filled(point[:size])
-            if blocks and mine.windows:
-                name = mine.images.observer
-                states = point[size:].reshape(len(order), -1)
-                past = history_during(
-                    mine.observatory.telescope,
-                    blocks[0].windows_s,
-                    states[order, : len(mine.modes)],
-                )
-                observers = {
-                    **observers,
-                    name: eqx.tree_at(
-                        lambda o: o.telescope.history,
-                        observers[name],
-                        past,
-                        is_leaf=lambda x: x is None,
-                    ),
-                }
-            return fit.to_flat(fit.entries_at(World(sky, observers)))
+        def model_at(point):
+            model = World(*mine._filled(point[:size]))
+            if shown is None:
+                return model
+            return linear.frames.frames.images.written(model, point[size:])
 
-        middle, push = jax.linearize(place, point)
-        if not bool(jnp.all(jnp.isfinite(middle))):
-            raise ValueError("this end lies outside the priors of the other fit")
-        root = jax.vmap(push, 1, 1)(root)
-        if not bool(jnp.all(jnp.isfinite(root))):
-            raise ValueError(
-                "a coordinate of the other fit has no slope at this end, as the angles "
-                "of a circular orbit have none. Take another chart there"
-            )
-        width = jnp.linalg.norm(root, axis=1)
-        segments = zip(*fit.flat_layout(), strict=True)
-        names = [
-            key if name is None else f"{key}.{name}"
-            for (key, name), count in segments
-            for _ in range(count)
-        ]
-        still = sorted({n for n, w in zip(names, width, strict=True) if not w > 0})
-        if still:
-            raise ValueError(
-                f"{still} did not move in this fit, so it does not know their widths. "
-                "Free them here too, or hold them there"
-            )
-        if svd(root / width[:, None])[1][-1] < _TIED:
-            raise ValueError(
-                "some values of the other fit went together here, as size and period "
-                "do where a mass is held, so their widths are not known one by one"
-            )
-        return middle, root
+        return placed(fit, model_at, point, root)
 
     def held_by_prior(self, share: float = 0.1) -> list[dict[str, float]]:
         """Return the directions in which the prior knows more than the frames.
@@ -1994,19 +1453,18 @@ class Fitted(eqx.Module):
         at = np.array([fit.names.index(name) for name in _wanted(fit, names)])
         covariance = jnp.linalg.inv(self._curvature)[:, at]
         along = covariance / jnp.sqrt(covariance[at, np.arange(len(at))])
-        data, status = (None, None) if fit.images is None else linear.data
+        lines = [part.line(jnp.zeros(())) for part in linear.parts]
+        here = (
+            sum(part.value for part in linear.parts) - 0.5 * linear.at.x @ linear.at.x
+        )
 
         def miss(step, share):
             step = share * step
-            if fit.images is None:
-                there = Point(linear.at.x + step, linear.at.drift_nm)
-                normal = linear.value - (share * out_to) ** 2 / 2
-                return jnp.abs(linear.trial(there)[0] - normal)
-            shifted = jax.tree.map(jnp.subtract, data, linear.push(step))
-            moved = linear.scored.rescore(linear._restate(), shifted, status)
-            there = Point(linear.at.x + step, linear._drift(moved).mean)
-            normal = linear.value - (share * out_to) ** 2 / 2
-            return jnp.abs(linear.trial(there)[0] - normal)
+            there, value = linear.at.x + step, -0.5 * jnp.sum((linear.at.x + step) ** 2)
+            for part, line in zip(linear.parts, lines, strict=True):
+                value += part.trial(there, line.follow(step)[0])[0]
+            normal = here - (share * out_to) ** 2 / 2
+            return jnp.abs(value - normal)
 
         def one(step):
             def nearer(carry):
@@ -2074,7 +1532,7 @@ class Fitted(eqx.Module):
         if is_concrete(self.stop) and not bool(self.converged):
             raise ValueError(f"nothing to draw about: {self.reason}")
         key = jax.random.key(0) if key is None else key
-        if _cameras_overlap(self.linear.fit):
+        if _overlap(self.linear.fit):
             return _draw(self.linear, key, count, noise_charge)
         return _compiled_draw(self.linear, key, count, noise_charge)
 
@@ -2267,12 +1725,14 @@ def _row_draw(linear: Linear, key: Array, count: int) -> Draws:
     logs = jax.lax.map(fit._row_log_prob, points, batch_size=min(256, count))
     logs = jnp.where(jnp.isfinite(logs), logs, -jnp.inf)
     logs = logs + _standard(points) - _student(points, x0, lower)
-    return Draws(fit.names, fit.values(points), logs, linear.fresh.charge)
+    return Draws(fit.names, fit.values(points), logs, jnp.zeros(0))
 
 
 def _at_light(linear: Linear, noise_charge) -> Linear:
     """Return the law about the same point with its noise formed at another charge."""
-    held = replace(linear.fresh, charge=noise_charge)
+    if linear.frames is None:
+        return linear
+    held = replace(linear.frames.state, charge=noise_charge)
     return linear.fit._linearize(linear.at, held)
 
 
@@ -2282,28 +1742,29 @@ def _draw(linear: Linear, key: Array, count: int, noise_charge=None) -> Draws:
         return _row_draw(linear, key, count)
     if noise_charge is not None:
         linear = _at_light(linear, noise_charge)
-    fit, pixels = linear.fit, linear.pixels
-    data, status = (_each(pixels, x) for x in linear.data)
+    fit, near = linear.fit, linear.frames
+    pixels, modes = near.pixels, near.frames.modes
+    data, status = (each_of(pixels, x) for x in near.data)
     belief, x0 = pixels.belief, linear.at.x
-    n, rank, at = x0.size, belief.root.shape[1], linear._windows
-    found = linear.scored.rescore(linear._restate(), *linear.data).belief.mean
+    n, rank, at = x0.size, belief.root.shape[1], near.at_end
+    found = near.scored.rescore(near.restate(), *near.data).belief.mean
     z0 = pinv(belief.root) @ (found - belief.mean)
     # The unknowns at the point of the camera's record.
     there = (belief.mean + belief.root @ z0).at[at].set(linear.at.drift_nm)
     # The means of the modes among them: the camera sees no lead of a drive.
     seen = np.arange(len(belief.mean))[at].reshape(len(fit.exposures), -1)
-    seen = seen[:, : len(fit.modes)].ravel()
+    seen = seen[:, : len(modes)].ravel()
 
-    record, _, charge = linear._camera(linear.at)
-    record, slopes = _each(pixels, record), _each(pixels, linear.slopes())
-    still = _still(linear, charge)
+    record, _, charge = near.camera(linear.at.x, linear.at.drift_nm)
+    record, slopes = each_of(pixels, record), each_of(pixels, near.slopes())
+    still = near.still(charge)
     size = n + rank
     standard = Gaussian(
         tuple(map(str, range(size))), jnp.zeros(size, x0.dtype), jnp.eye(size)
     )
     words, linear_laws, centers = [], [], []
     for each, inner, word, slope in zip(
-        _laws(pixels), _laws(still.pixels), status, slopes, strict=True
+        laws_of(pixels), laws_of(still.pixels), status, slopes, strict=True
     ):
         reads = np.asarray(each.reads, dtype=int)
         shared = jnp.einsum("eyxk,ekm->eyxm", each.response, belief.root[reads])
@@ -2321,7 +1782,9 @@ def _draw(linear: Linear, key: Array, count: int, noise_charge=None) -> Draws:
     known = GroupedLaw(linear_laws, standard).given(data, words).belief
     back = jnp.linalg.inv(known.root)
     precision = back.T @ back
-    precision = precision.at[:n, :n].add(fit._row_information(x0))
+    precision = precision.at[:n, :n].add(
+        0.0 if linear.rows is None else linear.rows.matrix
+    )
     lower = jnp.linalg.cholesky(precision)
     moved = _moved(key, count, lower)
     middle = jnp.concatenate((x0, z0))
@@ -2338,15 +1801,14 @@ def _draw(linear: Linear, key: Array, count: int, noise_charge=None) -> Draws:
     def likelihood(point, both):
         x, z = point[:n], point[n:]
         unknowns = belief.mean + belief.root @ z
-        place = Point(x, unknowns[at])
-        light, said, _ = linear._camera(place)
-        light, said = _each(pixels, light), _each(pixels, said)
+        light, said, _ = near.camera(x, unknowns[at])
+        light, said = each_of(pixels, light), each_of(pixels, said)
         # Light is even in a wavefront: on the other side its slope changes sign.
         across = jnp.vdot(unknowns[seen], there[seen]) < 0
         side = jnp.where(both & across, -1.0, 1.0)
         rest = (side * unknowns - there).at[at].set(0.0)
         refused, laws = False, []
-        for g, each in enumerate(_laws(pixels)):
+        for g, each in enumerate(laws_of(pixels)):
             reads = np.asarray(each.reads, dtype=int)
             mean = centers[g] + light[g] - record[g]
             mean += jnp.einsum("eyxk,ek->eyx", each.response, rest[reads])
@@ -2370,7 +1832,7 @@ def _draw(linear: Linear, key: Array, count: int, noise_charge=None) -> Draws:
     # the draws take each.
     probe = jnp.linalg.norm(belief.root[at], axis=1)
     lights = [
-        _each(pixels, linear._camera(replace(linear.at, drift_nm=sign * probe))[0])
+        each_of(pixels, near.camera(linear.at.x, sign * probe)[0])
         for sign in (0.0, 1.0, -1.0)
     ]
     changed, lit = 0.0, 0.0
@@ -2392,7 +1854,7 @@ def _draw(linear: Linear, key: Array, count: int, noise_charge=None) -> Draws:
     # A solve for pixels that share noise fills the memory by itself.
     linked = any(
         each.noise.kernel is not None or each.noise.offsets is not None
-        for each in _laws(pixels)
+        for each in laws_of(pixels)
     )
     logs = jax.lax.map(
         lambda point: likelihood(point, both),
@@ -2400,142 +1862,10 @@ def _draw(linear: Linear, key: Array, count: int, noise_charge=None) -> Draws:
         batch_size=1 if linked else min(16, count),
     )
     values = fit.values(points[:, :n])
-    return Draws(fit.names, values, logs + prior - proposal, linear.fresh.charge)
+    return Draws(fit.names, values, logs + prior - proposal, near.state.charge)
 
 
 _compiled_draw = eqx.filter_jit(_draw)
-
-
-def _still(linear: Linear, charge) -> FrameLaw:
-    """Return the law at the point without the light of what is unknown of the drift.
-
-    The camera at a drift gives the light of that drift. So a law that is compared with
-    it adds only the light of the drift inside a window, and none for what is left
-    unknown of its mean.
-    """
-    none = jnp.zeros_like(linear.fresh.spread_nm)
-    held = replace(linear.fresh, charge=charge, spread_nm=none)
-    return linear.fit._law(linear.at, held)
-
-
-@eqx.filter_jit
-def _compiled_following(linear: Linear) -> tuple[Array, Array]:
-    """Return how the window means follow the free values, and what is left of them.
-
-    Returns:
-        The change of each mean with each value, ``(windows, n)``, and a root of the
-        covariance of the means where the values are known.
-    """
-    law, (data, status) = linear._restate(), linear.data
-
-    def found(v):
-        shifted = jax.tree.map(jnp.subtract, data, linear.push(v))
-        return linear._drift(linear.scored.rescore(law, shifted, status)).mean
-
-    none = jnp.zeros_like(linear.at.x)
-    units = jnp.eye(none.size)
-    along = jax.lax.map(
-        lambda v: jax.jvp(found, (none,), (v,))[1],
-        units,
-        batch_size=min(_BATCH, none.size),
-    )
-    return along.T, linear._drift(linear.scored).root
-
-
-class _Saddle(eqx.Module):
-    """Directions of the drift in which a point is no maximum.
-
-    Attributes:
-        step_nm: The drift of each direction times the step that suits its curvature,
-            ``(windows, r)``.
-        flat: Whether the light has no slope there and the probability curves upward.
-    """
-
-    step_nm: Array
-    flat: Array
-
-
-def _saddle(linear: Linear) -> _Saddle:
-    """Find where the light is quadratic in the drift and the probability curves up.
-
-    The curvature is that of the frames at the drift of the point: the information of
-    the line through the camera, one for the prior, and less the second derivative of
-    the record against what the record does not explain.
-    """
-    belief, at, w = linear.pixels.belief, linear._windows, linear.at.drift_nm
-    exposures, states = len(linear.fit.exposures), len(linear.fit.states)
-
-    # The prior of the window means, in coordinates in which it is standard.
-    u, size, _ = svd(belief.root[at], full_matrices=False)
-    kept = size > roundoff(jnp.max(size), n_ops=len(size))
-    root = u * jnp.where(kept, size, 0.0)
-    back = (u / jnp.where(kept, size, 1.0)).T * kept[:, None]
-    found = linear._drift(linear.scored)
-    after = back @ found.root
-    precision = jnp.linalg.inv(after @ after.T + jnp.diag(1.0 * ~kept))
-
-    still = _still(linear, linear._camera(linear.at)[2])
-    seen = linear.scored.rescore(linear._restate(), *linear.data).belief.mean
-    there = seen.at[at].set(w)
-    data, status = (_each(linear.pixels, x) for x in linear.data)
-    miss = []
-    for each, inner, x, words in zip(
-        _laws(linear.pixels), _laws(still.pixels), data, status, strict=True
-    ):
-        reads = np.asarray(each.reads, dtype=int)
-        light = jnp.einsum("eyxk,ek->eyx", inner.response, there[reads])
-        unknown = is_unknown(each.status | words)
-        miss.append(jnp.where(unknown, 0.0, x - inner.mean - light))
-    miss = tuple(miss) if len(miss) > 1 else miss[0]
-
-    def record(drift_nm):
-        return linear._camera(replace(linear.at, drift_nm=drift_nm))[0]
-
-    def against(a, b):
-        products = jax.tree.map(jnp.vdot, a, _solve(linear.scored, b))
-        return sum(jax.tree.leaves(products))
-
-    z = _solve(linear.scored, miss)
-
-    def weighed(drift_nm):
-        products = jax.tree.map(jnp.vdot, z, record(drift_nm))
-        return sum(jax.tree.leaves(products))
-
-    # The light of an exposure depends on its own window alone.
-    def column(state):
-        unit = jnp.zeros((exposures, states), w.dtype).at[:, state].set(1.0)
-        return jax.jvp(jax.grad(weighed), (w,), (unit.ravel(),))[1]
-
-    blocks = jax.lax.map(column, jnp.arange(states))
-    blocks = blocks.reshape(states, exposures, states).transpose(1, 2, 0)
-    parts = root.reshape(exposures, states, -1)
-    bent = jnp.einsum("emr,emn,ens->rs", parts, blocks, parts)
-    values, vectors = eigh(precision - 0.5 * (bent + bent.T))
-
-    def one(i):
-        v = vectors[:, i]
-        step = root @ v
-
-        def upward():
-            def push(drift_nm):
-                return jax.jvp(record, (drift_nm,), (step,))[1]
-
-            second = jax.jvp(push, (w,), (step,))[1]
-            data = against(second, second)
-            curved = data > roundoff(1.0, n_ops=len(w))
-            data = jnp.where(curved, data, 1.0)
-            size = jnp.minimum(jnp.sqrt(2 * -values[i] / data), 1.0)
-            information = v @ precision @ v - 1
-            return size, curved & (information < data * size**2)
-
-        def not_upward():
-            return jnp.zeros((), w.dtype), jnp.zeros((), bool)
-
-        size, flat = jax.lax.cond(values[i] < -_UPWARD, upward, not_upward)
-        return step * size, flat
-
-    steps, flat = jax.lax.map(one, jnp.arange(len(values)))
-    return _Saddle(steps.T, flat)
 
 
 def _radius_pix(fit: Fit, exposure: Exposure) -> Array:
@@ -2612,25 +1942,30 @@ def _row_asked(linear: Linear, curvature: Array) -> tuple[dict, dict]:
     Beside the numbers of each observer of rows, the frames are held against what the
     rows and the prior say of the free values.
     """
-    fit, x = linear.fit, linear.at.x
-    known, slope = jnp.eye(x.size), fit._row_slope(x) - x
+    fit, x, known = linear.fit, linear.at.x, jnp.eye(linear.at.x.size)
     # The information of the frames alone, and their slope.
-    form, pull = curvature - known - fit._row_information(x), linear.slope - slope
-    if fit.images is None:
-        form, pull = jnp.zeros_like(form), jnp.zeros_like(pull)
+    form, pull = jnp.zeros_like(known), jnp.zeros_like(x)
+    if linear.frames is not None:
+        form = curvature - known - linear.rows.form(coarse=False)
+        pull = linear.frames.line(jnp.zeros(())).slope
+
+    def rows(x):
+        return fit._row_parts(x)[0]
+
+    slope = jax.grad(fit._row_log_prob)
     # A climb ends a small part of a quoted error below the top. That is far where the
     # rest knows a value a hundred times worse, so the rows are asked at the top.
     bend = form + known - jax.hessian(fit._row_log_prob)(x)
-    step = jnp.linalg.solve(bend, pull + slope)
+    step = jnp.linalg.solve(bend, pull + slope(x) - x)
     top, pull = x + step, pull - form @ step
-    (miss, *others), _ = fit._row_parts(top)
-    slopes = jax.jacfwd(lambda x: fit._row_parts(x)[0][0])(top)
-    curvature = form + known + fit._row_information(top)
+    slopes = jax.jacfwd(lambda x: rows(x)[0])(top)
+    curvature = form + known + _information(rows, top)
     # What is left of the slope is small, and goes to zero in the law that is asked.
-    rest = jnp.linalg.solve(curvature, pull + fit._row_slope(top) - top)
-    rows = (miss + slopes @ rest, *others)
-    values, asked = _questions(rows, slopes, curvature, _row_observers(fit.rows))
-    if fit.images is None:
+    rest = jnp.linalg.solve(curvature, pull + slope(top) - top)
+    miss, *others = rows(top)
+    asks = (miss + slopes @ rest, *others)
+    values, asked = _questions(asks, slopes, curvature, _row_observers(fit.rows))
+    if linear.frames is None:
         if len(asked) == 3:
             # One observer has nothing beside it but the prior.
             asked = {name: ok & ("rest" not in name) for name, ok in asked.items()}
@@ -2680,24 +2015,25 @@ def _frame_offsets(noise: GridNoise) -> tuple[GridNoise, Array]:
 
 def _asked(linear: Linear, curvature: Array) -> tuple[dict, dict]:
     """Return the numbers of :meth:`Fitted.misfits`, and which of them can be asked."""
-    fit, pixels, groups = linear.fit, linear.pixels, linear.groups
-    slopes = _each(pixels, linear.slopes())
-    miss = _each(pixels, _misfit(fit, groups, pixels))
+    fit, near = linear.fit, linear.frames
+    pixels, groups = near.pixels, near.groups
+    slopes = each_of(pixels, near.slopes())
+    miss = each_of(pixels, near.frames.misfit(groups, pixels))
     prepared = prepare_all(*fit._model(linear.at.x), fit.exposures)
-    charge = linear._camera(linear.at)[2]
+    charge = near.camera(linear.at.x, linear.at.drift_nm)[2]
     size, rank = len(curvature), pixels.belief.root.shape[1]
 
     # A root of the noise and the star image of each pixel. What couples pixels, and
     # what lines share, counts here as noise of each pixel by itself. The sum below
     # does without it. What a whole frame shares is a column, beside those of the drift.
-    split = [_frame_offsets(each.noise) for each in _laws(pixels)]
+    split = [_frame_offsets(each.noise) for each in laws_of(pixels)]
     ends = np.cumsum([0, *(images.shape[-1] for _, images in split)])
     rank += int(ends[-1])
     used, roots, whites = [], [], []
     for g, (each, places, gap, slope) in enumerate(
-        zip(_laws(pixels), groups, miss, slopes, strict=True)
+        zip(laws_of(pixels), groups, miss, slopes, strict=True)
     ):
-        ok = ~is_unknown(each.status | fit._data((places,))[1])
+        ok = ~is_unknown(each.status | near.frames.data((places,))[1])
         noise, frames = split[g]
         frames = jnp.pad(frames, ((0, 0),) * 3 + ((ends[g], ends[-1] - ends[g + 1]),))
         variance = noise.variance
@@ -2731,10 +2067,10 @@ def _asked(linear: Linear, curvature: Array) -> tuple[dict, dict]:
 
     counts, maps = [], []
     for each, (noise, _), places, ok, root in zip(
-        _laws(pixels), split, groups, used, roots, strict=True
+        laws_of(pixels), split, groups, used, roots, strict=True
     ):
         own = jnp.where(ok, noise.variance, 1.0)
-        gains = jnp.stack([_gain(prepared[i], charge[i])[0] for i in places])
+        gains = jnp.stack([gain_of(prepared[i], charge[i])[0] for i in places])
         before = jnp.where(ok, _recorded(each.noise.before, own), 0.0)
         counts.append(gains[:, None, None] ** 2 * before / own**2)
         unit = jnp.eye(len(places), dtype=own.dtype)[:, None, None]
@@ -2745,11 +2081,11 @@ def _asked(linear: Linear, curvature: Array) -> tuple[dict, dict]:
         return _number(u, fitted, maps, mask, none, counts)
 
     # The sum is asked under the whole law, with all that pixels share.
-    left = _misfit(fit, groups, linear._restate())
-    pull = _solve(linear.scored, left)
+    left = near.frames.misfit(groups, near.restate())
+    pull = solve(near.scored, left)
     chi = sum(
         jnp.sum(a * b)
-        for a, b in zip(*(_each(pixels, x) for x in (left, pull)), strict=True)
+        for a, b in zip(*(each_of(pixels, x) for x in (left, pull)), strict=True)
     )
     taken = jnp.eye(size) - inverse @ inverse.T
     whole = (chi, jnp.trace(taken), jnp.sum(taken**2))
@@ -2814,20 +2150,17 @@ def _asked(linear: Linear, curvature: Array) -> tuple[dict, dict]:
 _compiled_asked = eqx.filter_jit(_asked)
 
 
-def _cameras_overlap(fit: Fit) -> bool:
+@eqx.filter_jit
+def _shown(near: FrameExpansion) -> tuple | None:
+    """Return the window means, how they follow the values, and what is left of them."""
+    return near.shown()
+
+
+def _overlap(fit: Fit) -> bool:
     """Say whether exposures of two detectors run at the same time."""
     if fit.images is None:
         return False
-    detectors = {
-        fit.observatory.instruments[exposure.instrument].detector
-        for exposure in fit.exposures
-    }
-    if len(detectors) < 2 or not is_concrete(fit):
-        return False
-    prepared = prepare_all(fit.sky, fit.observatory, fit.exposures)
-    spans = sorted((float(one.start_s), float(one.stop_s)) for one in prepared)
-    ends = np.maximum.accumulate([stop for _, stop in spans])
-    return any(start < end for (start, _), end in zip(spans[1:], ends, strict=False))
+    return cameras_overlap(fit.sky, fit.observatory, fit.exposures)
 
 
 def maximize(
@@ -2895,9 +2228,26 @@ def maximize(
 
 def _climb(fit: Fit, x: Array, settings: dict) -> Fitted:
     """Run the steps from ``x``."""
-    if _cameras_overlap(fit):
-        return eqx.filter_jit(lambda x: _ascend(fit, x, **settings))(x)
-    return _compiled(fit, x, **settings)
+    nodes, most = settings["nodes"], settings["max_steps"]
+    problem = fit._problem(nodes)
+    state = climb(
+        problem,
+        begin(problem, x),
+        until=most,
+        formed=nodes != 0,
+        tol=settings["tol"],
+        max_products=settings["max_products"],
+    )
+    return compiled(_ended, problem, state)
+
+
+def _ended(problem: _Widths, state: ClimbState) -> Fitted:
+    """Return what a climb found, with the full curvature there."""
+    linear = _linear(problem.fit, state.place, expand(problem, state))
+    stop = unsettled(state)
+    curvature = jnp.where(stop == 3, jnp.nan, linear.curvature())
+    none = jnp.zeros((), float_dtype())
+    return Fitted(linear, curvature, stop, state.left, state.trace, none)
 
 
 # Places of the node that are tried for the orbit of the other tilt.
@@ -2922,7 +2272,7 @@ def _odds(one: Fitted, other: Fitted) -> Array:
         return _weight(linear.value, linear.curvature())
 
     linear, charge = one.linear, other.noise_charge
-    if _cameras_overlap(linear.fit):
+    if _overlap(linear.fit):
         first = eqx.filter_jit(lambda charge: weight(linear, charge))(charge)
     else:
         first = eqx.filter_jit(weight)(linear, charge)
@@ -2973,73 +2323,6 @@ def _other_tilt(end: Fitted, one: FreeOrbit, span: slice, settings: dict) -> Fit
     return replace(best, second=jnp.maximum(best.second, share))
 
 
-def _off(fit: Fit, at: Point, held: Held, tol: float) -> tuple[Point, Held]:
-    """Step off along values in which the light is quadratic and has no slope.
-
-    Such a point is a saddle or a maximum between two, and no step would leave it.
-    The size of the step comes from the second derivative of the record, not from
-    the prior.
-    """
-    if fit.images is None:
-        return at, held
-    linear = fit._linearize(at, held)
-    slope, scored = linear.slope, linear.scored
-    miss = _misfit(fit, linear.groups, linear._restate())
-    drift_nm = linear.at.drift_nm
-
-    def against(a, b):
-        products = jax.tree.map(jnp.vdot, a, _solve(scored, b))
-        return sum(jax.tree.leaves(products))
-
-    def one(i):
-        unit = jnp.zeros_like(at.x).at[i].set(1.0)
-
-        def record(x):
-            return linear._camera(replace(linear.at, x=x))[0]
-
-        def bent():
-            def push(x):
-                return jax.jvp(record, (x,), (unit,))[1]
-
-            first, second = jax.jvp(push, (at.x,), (unit,))
-            data, information = against(second, second), against(first, first)
-            downhill = against(second, miss) - 1 - information
-            curved = data > roundoff(1.0, n_ops=at.x.size)
-            data = jnp.where(curved, data, 1.0)
-            size = jnp.where(
-                downhill > 0,
-                jnp.sqrt(2 * jnp.maximum(downhill, 0.0) / data),
-                data**-0.25,
-            )
-            size = jnp.minimum(size, 1.0)
-            # The second order has to lead over the step, or the value is linear.
-            flat = curved & (information < data * size**2)
-
-            def scored_at(x):
-                value = linear.trial(Point(x, drift_nm))[0]
-                return jnp.where(jnp.isfinite(value), value, -jnp.inf)
-
-            def side():
-                up, down = scored_at(at.x + size * unit), scored_at(at.x - size * unit)
-                return jnp.where(up >= down, size, -size)
-
-            return jax.lax.cond(flat, side, lambda: 0.0 * size)
-
-        still = slope[i] ** 2 <= tol
-        return jax.lax.cond(still, bent, lambda: jnp.zeros((), at.x.dtype))
-
-    # An orbit is no value in which light is quadratic.
-    leaf = np.ones(at.x.size, dtype=bool)
-    for entry, span in zip(fit._entries, fit._places, strict=True):
-        if isinstance(entry, FreeOrbit):
-            leaf[span] = False
-    moves = jax.lax.map(one, jnp.arange(at.x.size))
-    moves = jnp.where(leaf, moves, 0.0)
-    return jax.lax.cond(
-        jnp.any(moves != 0), lambda: fit._start(at.x + moves), lambda: (at, held)
-    )
-
-
 def _in_widths(fit: Fit, start) -> tuple[Fit, Array]:
     """Return a fit and its ``x`` for a start in the units of the values.
 
@@ -3088,127 +2371,3 @@ def _in_widths(fit: Fit, start) -> tuple[Fit, Array]:
         x = x.at[at].set(jnp.where(circle, 0.0, ndtri(cube)))
     moved = eqx.tree_at(lambda f: f.sky, fit, sky)
     return moved, x
-
-
-def _ascend(fit, x, *, nodes, tol, max_steps, max_products) -> Fitted:
-    """Run the steps of :func:`maximize`."""
-    if fit.images is None:
-        nodes = 0
-    elif nodes is not None:
-        instruments = fit.observatory.instruments
-        sizes = [instruments[e.instrument].rule.nodes_nm.size for e in fit.exposures]
-        nodes = min(nodes, *sizes)
-    count, no = jnp.zeros((), jnp.int32), jnp.zeros((), bool)
-    names = ("gain", "promised", "left", "damping", "tries", "products")
-    trace = {name: jnp.full(max_steps, jnp.nan, float_dtype()) for name in names}
-
-    def advance(carry):
-        at, held, damping, quiet, k, ended, was, trace, _, last, coarse, off = carry
-        linear = fit._linearize(at, held)
-        # The steps are used up. This pass only takes the law anew where the last led.
-        done = ended < 0
-        information, age = coarse
-        if nodes != 0:
-            # The slopes are the dearest part of a step. Their information serves as
-            # long as the solves stay short.
-            information = jax.lax.cond(
-                (age > _STALE) & ~done,
-                lambda: _form(linear.slopes(nodes), linear.scored),
-                lambda: information,
-            )
-
-        def attempt(carry):
-            tries, damping, *_ = carry
-            damping = jnp.where(tries == 0, damping, jnp.maximum(damping * _GROW, 1.0))
-            there, promised, left, products = linear.step(
-                None if nodes == 0 else information,
-                damping,
-                enough=tol,
-                max_products=max_products,
-            )
-            # A tilt taken a part of the way hides the rest of its step.
-            left = left / held.share**2
-            small = left < tol
-            there = jax.tree.map(lambda a, b: jnp.where(small, a, b), at, there)
-            new, fresh = linear.trial(there)
-            gain = new - linear.value
-            taken = small | (gain > _WORTH * promised)
-            row = (gain, promised, left, damping, tries + 1.0, products * 1.0)
-            most = jnp.maximum(carry[7], jnp.abs(products))
-            return tries + 1, damping, there, fresh, small, taken, row, most
-
-        scores = jnp.isfinite(linear.value)  # or there is nothing to try
-        row = (jnp.asarray(jnp.nan),) * len(names)
-        first = (count, damping, at, held, no, no, row, jnp.zeros(()))
-        _, damping, there, fresh, small, taken, row, most = jax.lax.while_loop(
-            lambda carry: ~carry[5] & (carry[0] < _TRIES) & scores & ~done,
-            attempt,
-            first,
-        )
-        trace = {name: trace[name].at[k].set(row[i]) for i, name in enumerate(names)}
-        gain, promised, left, *_ = row
-        left = jnp.where(done, was, left)
-        less, more = damping / _GROW, jnp.maximum(damping * _GROW, 1.0)
-        less = jnp.where(less < _LEAST, 0.0, less)
-        change = jnp.where(gain < 0.25 * promised, more, damping)
-        change = jnp.where(gain > 0.75 * promised, less, change)
-        damping = jnp.where(small, damping, change)
-        # Too many steps, with the tilt held back as far as it goes, is its own end.
-        # Below zero, one more pass is to come.
-        stop = jnp.where(k + 1 == max_steps, jnp.where(held.share <= _SHARE, -5, -4), 0)
-        stop = jnp.where(small & quiet, 1, stop)
-        stop = jnp.where(~taken, 2, stop)
-        stop = jnp.where(done, -ended, stop)
-        stop = jnp.where(scores, stop, 3).astype(jnp.int32)
-        before = at.x
-        at, held = jax.tree.map(
-            lambda a, b: jnp.where(stop <= 0, a, b), (there, fresh), (at, held)
-        )
-        if fit.windows:
-            # A drift can rest on a saddle, where no step would leave it. It is put off
-            # it once, to either side: both are alike to second order.
-            def look():
-                saddle = _saddle(linear)
-                offset = jnp.where(saddle.flat, saddle.step_nm, 0.0).sum(axis=1)
-                return jnp.any(saddle.flat), offset
-
-            none = jnp.zeros_like(at.drift_nm)
-            flat, offset = jax.lax.cond(stop == 1, look, lambda: (no, none))
-            leave = flat & ~off & (k + 1 < max_steps)
-            stop = jnp.where(flat, jnp.where(leave, 0, 6), stop)
-            at = replace(at, drift_nm=at.drift_nm + jnp.where(leave, offset, 0.0))
-            # The spread at a saddle is that of the prior. Its light would pull the
-            # drift straight back, so the first law off the saddle is taken without it.
-            held = replace(held, spread_nm=jnp.where(leave, 0.0, held.spread_nm))
-            small, off = small & ~leave, off | leave
-        linear = replace(linear, fit=None)  # the loop need not carry it
-        step = jnp.where(stop <= 0, at.x - before, last)
-        if fit.windows:  # without a drift there is no tilt to hold back
-            back = jnp.dot(step, last) < 0
-            share = jnp.where(back, held.share / 2, 2 * held.share)
-            held = replace(held, share=jnp.clip(share, _SHARE, 1.0))
-        coarse = information, most
-        carry = at, held, damping, small, k + 1, stop, left, trace, linear, step
-        return *carry, coarse, off
-
-    at, held = _off(fit, *fit._start(x), tol)
-    shapes = jax.eval_shape(lambda: replace(fit._linearize(at, held), fit=None))
-    blank = jax.tree.map(lambda leaf: jnp.zeros(leaf.shape, leaf.dtype), shapes)
-    left = jnp.full((), jnp.inf, float_dtype())
-    still = jnp.zeros_like(at.x)
-    # An age above the most that serves asks the first step to form it.
-    size = len(fit.names)
-    coarse = (
-        jnp.zeros((size, size), float_dtype()),
-        jnp.full((), jnp.inf, float_dtype()),
-    )
-    start = (at, held, jnp.zeros(()), no, count, count, left, trace, blank, still)
-    *_, stop, left, trace, linear, _, _, _ = jax.lax.while_loop(
-        lambda carry: carry[5] <= 0, advance, (*start, coarse, no)
-    )
-    linear = replace(linear, fit=fit)
-    curvature = jnp.where(stop == 3, jnp.nan, linear.curvature())
-    return Fitted(linear, curvature, stop, left, trace, jnp.zeros((), float_dtype()))
-
-
-_compiled = eqx.filter_jit(_ascend)

@@ -385,7 +385,7 @@ def dense_questions(fit, x, curvature, name, observers):
     the constants integrated out the data have the covariance ``C``. What the others
     predict of some of them is the mean and covariance of these given the others.
     """
-    slope = jax.jit(lambda x: fit._row_slope(x))
+    slope = jax.jit(jax.grad(fit._row_log_prob))
     for _ in range(20):
         # The top itself, where the climb ends only near it.
         x = x + jnp.linalg.solve(curvature, slope(x) - x)

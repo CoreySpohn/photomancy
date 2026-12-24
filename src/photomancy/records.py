@@ -44,7 +44,15 @@ from jax.scipy.special import gammaincc, ndtr, ndtri
 from orbix.system import System, sky_design
 from skyscapes.scene import Scene, SpotLaw
 
-from photomancy.drift import DriftBlock
+from photomancy.drift import DriftBlock, history_during
+from photomancy.frames import (
+    FrameExpansion,
+    Frames,
+    FrameState,
+    cameras_overlap,
+    said_of,
+)
+from photomancy.infer.expansion import TermExpansion
 from photomancy.infer.fit import (
     AbstractLinearGaussianTerm,
     AbstractTerm,
@@ -86,17 +94,18 @@ class World(eqx.Module):
 class Images(AbstractTerm):
     """Frames of the exposures of one observatory.
 
-    A climb (``photomancy.visit_fit``) takes them among its data. They are an entry of
-    ``photomancy.infer.Fit``, too, on a model with the fields of :class:`World`. The
-    entry is then the likelihood of all its frames together, which is the law of the
+    They are an entry of ``photomancy.infer.Fit`` on a model with the fields of
+    :class:`World`: the likelihood of all its frames together, which is the law of the
     visit (:func:`coronagraphoto.visit.law`) at the model.
 
     **The noise is formed at a stated light**, ``noise_charge``, and not at that of the
     values that a sampler tries. With the noise of the light tried, more light makes a
     misfit look smaller, and a fit whose sky lacks something adds light to excuse it: by
-    ``(chi square - 1) / 2`` electrons in each pixel. The images of a finished climb
-    have theirs stated (``Fitted.images``), and :meth:`lit_by` takes that of a model.
-    The evidences of two fits compare only if their images state one light.
+    ``(chi square - 1) / 2`` electrons in each pixel. A climb
+    (``photomancy.infer.maximize``) forms it at the light of each place where it stands,
+    and the images of its end have theirs stated (``peak.fit``). So climb first, or take
+    the light of a model with :meth:`lit_by`. A climb holds a light that is stated. The
+    evidences of two fits compare only if their images state one light.
 
     **A drift of the telescope** is integrated by the law, which takes light as a line
     in it, about the prediction and not about what the frames show. That holds for a
@@ -114,8 +123,9 @@ class Images(AbstractTerm):
         image: Star image that exposures share, or several of them, or None.
         time_bins: As for ``coronagraphoto.observation.collect``.
         noise_charge: Charge of each exposure at which its noise is formed, as
-            ``FrameLaw.charge`` has it, or None for entries of a climb, which forms it
-            where it stands.
+            ``FrameLaw.charge`` has it, or None for a climb to find.
+        coarse_nodes: Wavelength nodes on which a climb forms the matrix that
+            preconditions its steps, or None for all. The answer is the same.
         reads: Empty: the entry reads the model directly.
         forward_fields: Empty tuple because no stored field is differentiated.
     """
@@ -129,6 +139,7 @@ class Images(AbstractTerm):
     noise_charge: Array | tuple[Array, ...] | None = eqx.field(
         default=None, converter=lambda x: jax.tree.map(as_float_leaf, x)
     )
+    coarse_nodes: int | None = eqx.field(static=True, default=2)
     reads: ClassVar[tuple[str, ...]] = ()
     forward_fields: ClassVar[tuple[str, ...]] = ()
 
@@ -216,17 +227,66 @@ class Images(AbstractTerm):
         if self.noise_charge is None:
             raise ValueError(
                 f"the images of {self.observer!r} do not say at which light their "
-                "noise is formed. Take those of a finished climb, end.images, or "
-                "images.lit_by(model) with a model near the best one"
+                "noise is formed. Climb first and take the fit of the end, "
+                "maximize(fit).fit, or state the light of a model near the best one, "
+                "images.lit_by(model)"
             )
 
     def check(self, model) -> None:
-        """Refuse images that do not say at which light their noise is formed.
+        """Refuse a model without the observatory of the frames.
 
         Args:
-            model: Not read.
+            model: The model, with the fields of :class:`World`.
         """
-        self._require_light()
+        self._observatory(model)
+
+    # ----- what a climb asks ------------------------------------------------------
+
+    def begin(self, problem, place) -> FrameState:
+        """Return the drift that is predicted, and the light of the model."""
+        return Frames(self, problem).begin(place)
+
+    def expand(self, problem, place, state, share) -> FrameExpansion:
+        """Return the law of the frames about a place, and the camera beside it."""
+        return FrameExpansion.about(Frames(self, problem), place, state, share)
+
+    def needs_numbers(self, model) -> bool:
+        """Say whether exposures of two detectors run at the same time.
+
+        The law then has to know their times as numbers.
+        """
+        return cameras_overlap(model.sky, self._observatory(model), self.exposures)
+
+    def nodes_of(self, observatory) -> int | None:
+        """Return the nodes of the coarse matrix, or None where all are needed."""
+        instruments = [observatory.instruments[e.instrument] for e in self.exposures]
+        if self.coarse_nodes is None or any(i.camera is not None for i in instruments):
+            return None
+        return min(self.coarse_nodes, *(i.rule.nodes_nm.size for i in instruments))
+
+    def stated(self, state) -> "Images":
+        """Return the images with the light of their noise stated."""
+        return replace(self, noise_charge=state.charge)
+
+    def refusal(self, faults) -> str:
+        """Name what the law holds against the frames, and the pixels that it lost."""
+        return said_of(faults, self.exposures)
+
+    def written(self, model, integrated):
+        """Return a model whose telescope has the wavefront that the frames show.
+
+        Args:
+            model: The model.
+            integrated: Mean of each state of the drift in each window.
+        """
+        observatory = self._observatory(model)
+        ready = prepare_all(model.sky, observatory, self.exposures)
+        windows_s = jnp.stack([jnp.stack((one.start_s, one.stop_s)) for one in ready])
+        order = jnp.argsort(windows_s[:, 0])
+        modes = len(observatory.telescope.drift.names)
+        states = integrated.reshape(len(ready), -1)[order, :modes]
+        past = history_during(observatory.telescope, windows_s[order], states)
+        return assign(model, f"{self._telescope}.history", past)
 
     def check_block(self, block, model) -> None:
         """Refuse a drift that was made free for other exposures than these.
@@ -739,6 +799,15 @@ def _row_terms(
     )
 
 
+def _row_parts(entries: tuple, sky: Mapping, observers: Mapping) -> tuple:
+    """Return the rows of a fit as :func:`_integrated` takes them.
+
+    Beside them, the log determinant that the units of the positions take out.
+    """
+    *rows, units = _row_terms(entries, sky, observers)
+    return (*rows, _spot_covariance(entries, sky, observers)), units
+
+
 def _whitener(variance: Array, spots: Array | None) -> tuple:
     """Return a function that puts rows in units of their noise, and its log volume.
 
@@ -907,10 +976,15 @@ def _questions(rows: tuple, slopes: Array, curvature: Array, observers) -> tuple
 class RowsTerm(AbstractLinearGaussianTerm):
     """The likelihood of velocities, brightness and positions for a general fit.
 
-    It is the density that ``visit_fit.Fit`` gives the same rows, with the zero of
-    each instrument, a slope and a bend, the spots of the star, and the north and scale
-    of an astrometer integrated out. So a fit of an orbit to measured places and
-    velocities, with no camera, runs with every sampler of ``photomancy.infer``::
+    The zero of each instrument, a slope and a bend, the spots of a star, and the north
+    and scale of an astrometer are integrated out. On a :class:`World` the rows alone
+    are enough: each entry names its star and its observer there, and the noise of an
+    observer can be free. So the rows of all stars of a fit go into one term::
+
+        Fit(World(sky, observers), free, (images, RowsTerm([positions, velocities])))
+
+    A fit of an orbit to measured places and velocities, with no camera and no world,
+    says who measured them, and runs with every sampler of ``photomancy.infer``::
 
         data = RowsTerm([positions, velocities], {"ccd": Astrometer(), "es": rv})
         run(Fit(system, {"orbits": block}, (data,)), NUTS(), key)
@@ -921,16 +995,17 @@ class RowsTerm(AbstractLinearGaussianTerm):
     of their own, ``SheetSum((RowsTerm([velocities], observers),), "orbits")``.
 
     Attributes:
-        data: ``Velocities``, ``Brightness`` and ``Positions`` of one star.
+        data: ``Velocities``, ``Brightness`` and ``Positions``, of one star if
+            ``observers`` are given.
         observers: The ``Velocimeter``, ``Photometer`` or ``Astrometer`` of each entry,
-            by name.
-        system_path: Model path of the star's scene, or of a bare orbix ``System``.
-            The empty path is the model itself. The ``target`` of the entries is this
-            system.
+            by name, or None for those of the model.
+        system_path: Model path of the star's scene, or of a bare orbix ``System``, if
+            ``observers`` are given. The empty path is the model itself. The ``target``
+            of the entries is this system.
     """
 
     data: tuple = eqx.field(converter=tuple)
-    observers: dict
+    observers: dict | None = None
     system_path: str = eqx.field(static=True, default="")
     forward_fields = ()
     reads: ClassVar[tuple[str, ...]] = ()
@@ -941,21 +1016,47 @@ class RowsTerm(AbstractLinearGaussianTerm):
             raise TypeError(
                 "data takes one or more Velocities, Brightness and Positions"
             )
+        if self.observers is None:
+            return
         if len({one.target for one in self.data}) > 1:
             raise ValueError("one RowsTerm holds the rows of one star")
+        self._check_observers(self.observers)
+
+    def _check_observers(self, observers) -> None:
         for one in self.data:
             kind = _MEASURED_BY[type(one)]
-            if not isinstance(self.observers.get(one.observer), kind):
+            if not isinstance(observers.get(one.observer), kind):
                 raise TypeError(f"observer {one.observer!r} must be a {kind.__name__}")
 
+    def _seen(self, model) -> tuple[Mapping, Mapping, dict[str, str]]:
+        """Return the stars and the observers of the rows, and the path of each star."""
+        targets = dict.fromkeys(one.target for one in self.data)
+        if self.observers is None:
+            return model.sky, model.observers, {t: f"sky[{t}]" for t in targets}
+        system = resolve(model, self.system_path)
+        return (
+            dict.fromkeys(targets, system),
+            self.observers,
+            dict.fromkeys(targets, self.system_path),
+        )
+
     def check(self, model) -> None:
-        """Refuse a star whose spots cannot be told, or are asked for and missing.
+        """Refuse a model without the stars, the observers or the spots of the rows.
 
         Args:
-            model: The model holding the system at ``system_path``.
+            model: The model of the fit, a :class:`World` for a term without observers.
         """
+        if self.observers is None:
+            known = getattr(model, "sky", {})
+            lost = sorted({one.target for one in self.data} - set(known))
+            if lost:
+                raise ValueError(
+                    f"{lost} are no scenes of this model. On a model that is no World, "
+                    "say who measured the rows, and the path of the star"
+                )
+            self._check_observers(model.observers)
         for one in self.data:
-            _check_spots(one, resolve(model, self.system_path))
+            _check_spots(one, self._seen(model)[0][one.target])
 
     def integrates(self, model) -> dict[str, object]:
         """Return what several terms could share: spots, a trend, the north of a camera.
@@ -965,18 +1066,19 @@ class RowsTerm(AbstractLinearGaussianTerm):
         rows.
 
         Args:
-            model: The model holding the system at ``system_path``.
+            model: The model of the fit.
         """
+        sky, observers, paths = self._seen(model)
         widths = {}
-        law = _spot_law(resolve(model, self.system_path))
         for one in self.data:
+            star, law = paths[one.target], _spot_law(sky[one.target])
             if law is not None and not isinstance(one, Positions):
-                widths[f"spots:{self.system_path}"] = law.strength
+                widths[f"spots:{star}"] = law.strength
             if isinstance(one, Velocities):
-                widths[f"slope:{self.system_path}"] = one.slope_sd_m_per_s_per_yr
-                widths[f"bend:{self.system_path}"] = one.bend_sd_m_per_s_per_yr2
+                widths[f"slope:{star}"] = one.slope_sd_m_per_s_per_yr
+                widths[f"bend:{star}"] = one.bend_sd_m_per_s_per_yr2
             elif isinstance(one, Positions):
-                camera = self.observers[one.observer]
+                camera = observers[one.observer]
                 widths[f"north:{one.observer}"] = camera.north_sd_deg
                 widths[f"scale:{one.observer}"] = camera.scale_sd
         return dict.fromkeys(name for name, sd in widths.items() if _wide(sd))
@@ -987,6 +1089,15 @@ class RowsTerm(AbstractLinearGaussianTerm):
         read = [name for one in self.data for name in getattr(one, "parents", ())]
         rows = [name for one in self.data for name in _row_names(one)]
         return (*dict.fromkeys(read), *rows)
+
+    def expand(self, problem, place, state, share) -> TermExpansion:
+        """Return the rows about a place of a climb, with their information."""
+
+        def rows(place):
+            seen = self._seen(problem.model_at(place))
+            return _row_parts(self.data, *seen[:2])[0]
+
+        return TermExpansion.of(self, problem, place, _information(rows, place))
 
     def __call__(self, model) -> Array:
         """Return the log density of the rows at ``model``.
@@ -1001,12 +1112,9 @@ class RowsTerm(AbstractLinearGaussianTerm):
             PrecisionError: If float64 is unavailable.
         """
         require_float64("RowsTerm log likelihood")
-        system = resolve(model, self.system_path)
-        sky = {one.target: system for one in self.data}
-        miss, variance, basis, units = _row_terms(self.data, sky, self.observers)
-        spots = _spot_covariance(self.data, sky, self.observers)
-        z, logdet, _ = _integrated(miss, variance, basis, spots)
-        constant = 0.5 * miss.size * math.log(2 * math.pi)
+        rows, units = _row_parts(self.data, *self._seen(model)[:2])
+        z, logdet, _ = _integrated(*rows)
+        constant = 0.5 * rows[0].size * math.log(2 * math.pi)
         return -0.5 * z @ z - logdet - units - constant
 
     def spots(self, model, time_d: Array) -> dict[str, tuple[Array, Array]]:
@@ -1087,7 +1195,10 @@ class RowsTerm(AbstractLinearGaussianTerm):
             )
         if any(one.planet != planet for one in self.data):
             raise ValueError(f"a position belongs to another planet than {planet}")
-        system = resolve(model, self.system_path)
+        sky, observers, _ = self._seen(model)
+        if len(sky := {one.target: sky[one.target] for one in self.data}) > 1:
+            raise ValueError("positions of two stars belong to two orbits")
+        [system] = sky.values()
         dynamics = system if isinstance(system, System) else system.dynamics
         if dynamics.orbits.a_AU.shape[-1] > 1:
             raise ValueError(
@@ -1101,7 +1212,7 @@ class RowsTerm(AbstractLinearGaussianTerm):
             # The design, the offsets, and one north and scale for each camera.
             design = sky_design(shape, one.time_d) / dynamics.frame.dist_pc
             both = jnp.concatenate((design, one.offset_arcsec[..., None]), axis=-1)
-            columns = _camera_columns(one, self.observers)
+            columns = _camera_columns(one, observers)
             shared = [
                 columns if name == one.observer else jnp.zeros_like(columns)
                 for name in cameras
@@ -1136,10 +1247,8 @@ class RowsTerm(AbstractLinearGaussianTerm):
         Returns:
             The term with new values at the same dates.
         """
-        system = resolve(model, self.system_path)
-        sky = {one.target: system for one in self.data}
-        miss, variance, _, _ = _row_terms(self.data, sky, self.observers)
-        spots = _spot_covariance(self.data, sky, self.observers)
+        sky, observers, _ = self._seen(model)
+        (miss, variance, _, spots), _ = _row_parts(self.data, sky, observers)
         shared = jnp.zeros_like(miss)
         if spots is not None:
             values, vectors = eigh(spots)
@@ -1154,7 +1263,7 @@ class RowsTerm(AbstractLinearGaussianTerm):
                 values = getattr(one, name) - miss[at] + shared[at] + noise
                 data.append(replace(one, **{name: values}))
             else:
-                places = sky_positions(system, one.time_d)[:, one.planet].T
+                places = sky_positions(sky[one.target], one.time_d)[:, one.planet].T
                 noise = jax.random.normal(key, places.shape)
                 noise = jnp.einsum("nij,nj->ni", one._root, noise)
                 data.append(replace(one, offset_arcsec=places + noise))

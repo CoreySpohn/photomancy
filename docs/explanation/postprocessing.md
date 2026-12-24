@@ -53,13 +53,12 @@ Use it when you need to publish a detection significance or compare with communi
 ```
 photomancy/postproc/
 ├── contracts.py   # DetectionStats
-├── core/          # Low-level JAX primitives
-│   ├── geometry.py      # Radial distances, aperture coordinates
-│   ├── photometry.py    # Convolution kernels, flux maps
-│   ├── detection/      # Composable detection and named configurations
-│   ├── pca.py           # Snapshot KLIP
-│   └── statistics.py    # Masked mean, std, small-sample correction
-└── calibration/   # Candidate finding, null counting, injection throughput
+└── core/          # Low-level JAX primitives
+    ├── geometry.py      # Radial distances, aperture coordinates
+    ├── photometry.py    # Convolution kernels, flux maps
+    ├── detection/      # Composable detection and named configurations
+    ├── pca.py           # Snapshot KLIP
+    └── statistics.py    # Masked mean, std, small-sample correction
 ```
 
 The `core/` modules use JAX functions and Equinox modules. An estimator precomputes its convolution kernel when constructed and can be reused across images.
