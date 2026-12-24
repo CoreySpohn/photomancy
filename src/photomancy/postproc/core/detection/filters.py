@@ -211,7 +211,13 @@ class GaussianFilter(AbstractFilter):
         Returns:
             Scalar bool marking a fully usable measurement.
         """
-        return _stencil_validity(prepared_validity, position_yx, self.order)
+        return _stencil_validity(
+            prepared_validity, self._on_the_grid(position_yx), self.order
+        )
+
+    def _on_the_grid(self, position_yx: jnp.ndarray) -> jnp.ndarray:
+        """Index in the filtered image, half a pixel on where the kernel is even."""
+        return position_yx + 0.5 * (len(self.kernel_1d) % 2 == 0)
 
     def evaluate(self, filtered: jnp.ndarray, position_yx: jnp.ndarray) -> jnp.ndarray:
         """Sample the filtered image at one position.
@@ -223,4 +229,5 @@ class GaussianFilter(AbstractFilter):
         Returns:
             Scalar filtered-image value interpolated at the position.
         """
-        return map_coordinates(filtered, position_yx.reshape(2, 1), order=self.order)[0]
+        index = self._on_the_grid(position_yx)
+        return map_coordinates(filtered, index.reshape(2, 1), order=self.order)[0]

@@ -161,7 +161,8 @@ class AnnulusSampler(AbstractSampler):
         Args:
             filtered: Prepared image whose pixels are the noise samples.
             position_yx: (2,) candidate position (y, x) in pixels.
-            filt: Unused; the samples are the prepared image's own pixels.
+            filt: Filter whose detector_shape() says where the pixels of the
+                prepared image lie on the detector.
             validity_map: Propagated (ny, nx) footprint validity from
                 filt.prepare_validity(), usable above 0.5.
             center_yx: (2,) star center (y, x) in pixels.
@@ -171,13 +172,16 @@ class AnnulusSampler(AbstractSampler):
             flattened boolean mask of valid annulus pixels, and a scalar bool that is
             always True.
         """
-        del filt  # Annulus samples are the prepared image's own pixels.
         ny, nx = filtered.shape
         cy, cx = center_yx[0], center_yx[1]
         py, px = position_yx[0], position_yx[1]
         max_radius = jnp.minimum(ny, nx) / 2 - 1
 
-        y_coords, x_coords = jnp.meshgrid(jnp.arange(ny), jnp.arange(nx), indexing="ij")
+        # An even kernel makes one pixel more, each half a pixel before its index.
+        shift = 0.5 * (ny - filt.detector_shape(filtered)[0])
+        y_coords, x_coords = jnp.meshgrid(
+            jnp.arange(ny) - shift, jnp.arange(nx) - shift, indexing="ij"
+        )
         r_grid = jnp.sqrt((y_coords - cy) ** 2 + (x_coords - cx) ** 2)
         r_planet = jnp.sqrt((py - cy) ** 2 + (px - cx) ** 2)
 
