@@ -850,7 +850,8 @@ def shared_light(
     """Make the table of what two planets share of their information in one visit.
 
     It takes 4 bytes for each pair of the points at which a planet can be seen, 0.375
-    lambda/D apart.
+    lambda/D apart: 5 MB for a frame of 13 by 13 pixels of half a lambda/D, and 3.6 GB
+    for one of 100 by 100.
 
     Args:
         law: The law of the frames without the planets, as for :func:`point_evidence`.

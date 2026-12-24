@@ -32,8 +32,10 @@ A group that only some of the populations hold is reported: then take a larger `
 
 **Two planets in one image.** What their light has in common depends on both places,
 and not on their distance alone. A table for all pairs of places holds it
-(:class:`~photomancy.points.SharedLight`). For two planets of S/N 50 each, anywhere in
-the image, the maps are then within 0.5 of the camera in log likelihood.
+(:class:`~photomancy.points.SharedLight`). For two planets of S/N 50 each the maps are
+then within about 0.5 of the camera in log likelihood. The table takes 5 MB for each
+visit with 13 by 13 pixels of half a lambda/D, 0.14 GB with 40 by 40 and 3.6 GB with 100
+by 100. Planets of different colors have one for each pair.
 """
 
 import math
