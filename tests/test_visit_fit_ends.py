@@ -11,9 +11,9 @@ from chargedup import IntegratingDetector as Hardware
 from chargedup import InterpixelCapacitance
 from chargedup.integration import IntegratingDetector
 from coronagraphoto.exposure import Frame, prepare_all
+from coronagraphoto.leftover import Leftover
 from coronagraphoto.observation import collect, read
 from coronagraphoto.observatory import Instrument, Observatory
-from coronagraphoto.visit import StarImage
 from optixstuff.light import BandRule, Pose
 from optixstuff.spectral import Band, Transmission
 from optixstuff.toy_optics import ToyCoronagraph
@@ -124,7 +124,7 @@ def test_a_pointing_and_a_shift_of_the_detector_need_a_prior():
         ),
     ]
     # Some 60 electrons in a pixel, beside 150 that the optics predict.
-    image = StarImage(["r1", "r2"], 1e-8)
+    image = Leftover(["r1", "r2"], floor=1e-8, common=1)
     observatory = telescope(modes=())
     end = maximize(
         make_fit(free, exposures=TWO_ROLLS, image=image, observatory=observatory)
@@ -201,7 +201,11 @@ def two_cameras():
         for camera in ("band", "red")
     ]
     images = [
-        StarImage([e.identity for e in exposures if e.instrument == camera], 1e-8)
+        Leftover(
+            [e.identity for e in exposures if e.instrument == camera],
+            floor=1e-8,
+            common=1,
+        )
         for camera in ("band", "red")
     ]
     blank = [
@@ -497,7 +501,7 @@ def test_frames_that_scatter_less_do_not_ask_for_smaller_errors():
     size = jnp.sqrt(jnp.mean(jnp.square(jnp.stack(changes)), axis=0))
     names = [exposure.identity for exposure in parts["exposures"]]
     fits = [
-        make_fit([planet], image=StarImage(names, share * size), **parts)
+        make_fit([planet], image=Leftover(names, floor=share * size, common=1), **parts)
         for share in (1.0, 1 / 3)
     ]
     camera, numbers, away = eqx.filter_jit(with_frames), [], []
@@ -529,14 +533,16 @@ def test_an_exposure_does_not_judge_its_own_noise():
     grows where the frame came out high, and a faint disk is read too faint.
     """
     observatory = telescope(modes=())
-    image = StarImage([exposure.identity for exposure in EXPOSURES], 1e-8)
+    image = Leftover(
+        [exposure.identity for exposure in EXPOSURES], floor=1e-8, common=1
+    )
     star = Free("star", lambda sky, _: sky["a"].star.flux_scale, 0.02)
     end = maximize(make_fit([star], observatory=observatory, image=image))
     assert bool(end.converged), end.reason
 
     pixels = end.linear.pixels
     variance, mean = map(np.asarray, (pixels.noise.variance, pixels.center))
-    width = np.asarray(pixels.image)
+    width = np.asarray(pixels.image.size)
     left = np.stack([frame.data for frame in end.linear.fit.frames]) - mean
     dark, read = 10.0, 2.0**2  # electrons in 1000 s, and the variance of a read
     light = mean - 3.0 - dark  # a record of electrons, with an offset of three

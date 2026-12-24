@@ -6,7 +6,7 @@ For a planet of flux ``f`` at a place, and a normal law of the frames,
 
 ``b`` is the image of the planet times the weighted residual of the frames, and ``A``
 the information about the flux. The inverse covariance in both has every other unknown
-of the law integrated out: the drift of the wavefront, the star image and the shared
+of the law integrated out: the drift of the wavefront, leftover light and the shared
 values. So the two maps hold all that the visit says about any one planet, and nothing
 that is read from them needs the frames again::
 
@@ -221,14 +221,14 @@ class PointEvidence(eqx.Module):
         epoch: Day zero of those times.
         parents: Identities of all exposures of the law.
         unknowns: Names of what was integrated out and can appear in another visit:
-            each shared value, ``"drift"`` and ``"star_image"``.
+            each shared value, ``"drift"`` and ``"leftover"``.
         reach_arcsec: Distance from the star up to which places are answered.
         moved: What the starlight that the line of the law leaves out adds to ``b``,
             in the shape of ``b``, or None before there are frames.
         misfit: Chi square of the frames less its mean, over its scatter, with the one
             planet that fits best taken out. None before there are frames.
         parted_arcsec: Distance from the star from which on the rolls of a visit move a
-            planet by half a lambda/D over a star image, 0 without a star image or with
+            planet by half a lambda/D over leftover light, 0 without any or with
             a reference star, and infinite for a single roll.
     """
 
@@ -264,12 +264,13 @@ class PointEvidence(eqx.Module):
           photons are in no error here, which was 2.5 times too small at a significance
           of 130 and 9 times at 2500. It was 1.5 times too small at 13 and 1.9 times at
           50, without a mark. Put such a planet into the sky of the law.
-        - The rolls move a planet there by less than half a lambda/D, and the law has a
-          star image, which takes speckles for smaller than they are.
+        - The rolls move a planet there by less than half a lambda/D, and the law has
+          leftover light without a grain, which takes speckles for smaller than they
+          are.
 
-        **A star image that stands for an error of a few shapes** spoils the errors with
-        any rolls, by a factor of 2 to 3, and no mark says so. State such an error as
-        modes of the drift (:class:`~coronagraphoto.visit.StarImage`).
+        **Leftover light that stands for an error of a few shapes** spoils the errors
+        with any rolls, by a factor of 2 to 3, and no mark says so. State such an error
+        as modes of the drift (:class:`~coronagraphoto.leftover.Leftover`).
 
         Before there are frames only the third one can be seen. Behind a live vortex
         real errors were 1.01 times the quoted ones for a drift of 0.01 nm, without a
@@ -424,7 +425,7 @@ def _unknowns(law: FrameLaw) -> tuple[str, ...]:
     pixels = law.pixels
     groups = pixels.groups if isinstance(pixels, GroupedLaw) else (pixels,)
     if any(group.image is not None for group in groups):
-        names.append("star_image")
+        names.append("leftover")
     return tuple(names)
 
 
@@ -646,7 +647,7 @@ def point_evidence(
 
     scored, sums = _b_and_A(law, frames, batches(), gains)
     b, A, own, moved = (x[..., :number] for x in sums)
-    # A star image has to tell a speckle from a planet, and those are as wide.
+    # Leftover light has to tell a speckle from a planet, and those are as wide.
     parted = 0.0
     if float(law.turned) < math.inf:
         lod_arcsec = 2 / cutoff

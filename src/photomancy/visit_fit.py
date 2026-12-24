@@ -53,13 +53,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from coronagraphoto.exposure import Exposure, Frame, for_each, prepare_all
+from coronagraphoto.leftover import Leftover
 from coronagraphoto.observation import collect, read
 from coronagraphoto.observatory import Observatory
 from coronagraphoto.visit import (
     MISFIT_LIMIT,
     FrameLaw,
     Shared,
-    StarImage,
     State,
     law,
     settled,
@@ -87,6 +87,7 @@ from priorities import (
     GroupedLaw,
     LogNormal,
     Normal,
+    Patterns,
     Scored,
     SetLaw,
     TruncatedDistribution,
@@ -535,8 +536,8 @@ class Fit(eqx.Module):
         return None if images is None else images.state
 
     @property
-    def image(self) -> StarImage | tuple[StarImage, ...] | None:
-        """Star images that exposures share."""
+    def image(self) -> Leftover | tuple[Leftover, ...] | None:
+        """Leftover light that exposures share."""
         images = self.images
         return None if images is None else images.image
 
@@ -1067,11 +1068,24 @@ class Fit(eqx.Module):
             if each_law.image is None:
                 continue
             used = ~is_unknown(word | each_law.status)
+            if not each_law.image.is_one:
+                # Many pixels say what the light in one is, and its own noise is few
+                # of them, so no exposure is left out here.
+                gains, pulls = zip(
+                    *(_gain(prepared[i], charge[i]) for i in places), strict=True
+                )
+                size = each_law.image.size / jnp.stack(gains)[:, None, None]
+                image = replace(each_law.image, size=size, free=None)
+                own = [pull(back[k])[0] for k, pull in enumerate(pulls)]
+                shown = image.shine(image.collect(jnp.stack(own)[..., None]))
+                for i, found in zip(places, shown[..., 0], strict=True):
+                    seen[i] = found
+                continue
             weight = jnp.where(used, 1.0 / each_law.noise.variance, 0.0)
             light, shown, known = [], [], []
             for k, i in enumerate(places):
                 gain, pull = _gain(prepared[i], charge[i])
-                light.append(each_law.image[k] / gain)
+                light.append(each_law.image.size[k] / gain)
                 shown.append(light[-1] * pull(back[k])[0])
                 known.append(light[-1] ** 2 * gain * pull(weight[k])[0])
             # The image in its prior widths, from all frames and then without each.
@@ -1669,14 +1683,14 @@ class Fitted(eqx.Module):
         """Say in words what stands out in :meth:`misfits`, and what it does not say.
 
         **A low number is no reason to state a smaller error of the star.** A
-        :class:`~coronagraphoto.visit.StarImage` states an error for each pixel by
-        itself. A real one is a few patterns, which leave most pixels below their error
-        together, so frames scatter less than the law allows where all is stated right.
-        That was so in most fits to two toys with an unknown static error and a star
-        image of its true size. In 18 fits to one of them the real errors of the
-        planet's light were 1.1 times the quoted ones. In 18 to the other they were 2.4
-        times, most of it from one fit that was off by 7.5 quoted errors. With a third
-        of the true size stated, those 2.4 became 3.5.
+        :class:`~coronagraphoto.leftover.Leftover` without a grain states an error for
+        each pixel by itself. A real one is a few patterns, which leave most pixels
+        below their error together, so frames scatter less than the law allows where all
+        is stated right. That was so in most fits to two toys with an unknown static
+        error and a star image of its true size. In 18 fits to one of them the real
+        errors of the planet's light were 1.1 times the quoted ones. In 18 to the other
+        they were 2.4 times, most of it from one fit that was off by 7.5 quoted errors.
+        With a third of the true size stated, those 2.4 became 3.5.
 
         Returns:
             One sentence for each number beyond 5 on either side, or none.
@@ -2643,7 +2657,11 @@ def _asked(linear: Linear, curvature: Array) -> tuple[dict, dict]:
         frames = jnp.pad(frames, ((0, 0),) * 3 + ((ends[g], ends[-1] - ends[g + 1]),))
         variance = noise.variance
         noise = GridNoise(jnp.zeros_like(variance), variance)
-        root = pixel_root(noise, _recorded(each.image, variance), ok)
+        image = each.image
+        if image is not None:
+            size = _recorded(image.size, variance)
+            image = Patterns(size, image.loads, image.free)
+        root = pixel_root(noise, image, ok)
         reads = np.asarray(each.reads, dtype=int)
         shared = jnp.einsum("eyxk,ekm->eyxm", each.response, pixels.belief.root[reads])
         slope = jnp.moveaxis(slope, 0, -1)
