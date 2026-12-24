@@ -135,7 +135,7 @@ def test_a_fit_frees_one_star_behind_beside_a_planet():
     empty = [names.index(n) for n in ("light[2]", "east[2]")]
     np.testing.assert_array_equal(off[empty], 0.0)
     np.testing.assert_allclose(width[empty], [1.0, 0.05], rtol=1e-9)
-    slopes = np.asarray(best.linear.slopes())
+    slopes = np.asarray(best.linear.frames.slopes())
     assert not slopes[empty].any()
     assert np.all(slopes[fitted].any(axis=(1, 2, 3)))
     unknown = {name for direction in best.held_by_prior() for name in direction}

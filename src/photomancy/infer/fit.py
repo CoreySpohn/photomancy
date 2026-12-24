@@ -321,6 +321,19 @@ class AbstractTerm(eqx.Module):
         """
         raise NotImplementedError(f"{type(self).__name__} integrates nothing to state")
 
+    misfit_limit: ClassVar[float] = 3.0
+    """A number of ``misfits`` above this, in standard deviations, stands out."""
+
+    def remarks(self, problem, found, numbers) -> tuple[str, ...]:
+        """Say what else stands out at the end of a climb, one sentence each.
+
+        Args:
+            problem: The density that was climbed. It holds the model as it was stated.
+            found: The model at the end.
+            numbers: Those of ``misfits``, by name.
+        """
+        return ()
+
     def refusal(self, faults) -> str:
         """Say why the term has no density at a place.
 

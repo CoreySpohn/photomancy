@@ -43,25 +43,32 @@ import jax.numpy as jnp
 import numpy as np
 from coronagraphoto.exposure import for_each, prepare_all
 from coronagraphoto.observation import collect, read
-from coronagraphoto.visit import FrameLaw, law
+from coronagraphoto.visit import FrameLaw, law, settled
+from hwoutils.conversions import lambda_d_to_arcsec
 from hwoutils.leaves import is_concrete
 from hwoutils.linalg import eigh, svd
 from hwoutils.numerics import roundoff
 from hwoutils.status import LEFT_OUT_BITS, is_unknown, status_names
 from jax import Array
+from jax.flatten_util import ravel_pytree
+from jax.scipy.linalg import block_diag, solve_triangular
 from optixstuff.light import Wavefront
-from priorities import Gaussian, GroupedLaw, Scored, SetLaw
+from priorities import Gaussian, GridNoise, GroupedLaw, Scored, SetLaw, pixel_root
 
 from photomancy.infer.expansion import (
+    AGAINST,
     AbstractExpansion,
     AbstractProblem,
     Line,
+    against_the_rest,
     columns,
+    in_sigmas,
 )
 
 _FAINT_E = 1.0  # tol: physical, electrons, least light that forms the noise of a pixel
 _UPWARD = 1e-2  # tol: algorithm, upward curvature that counts, in prior widths
 _BATCH = 32  # images that are solved for at a time
+_EXACT = 1024  # tol: algorithm, solves for the own scatter of each residual
 
 
 class FrameState(eqx.Module):
@@ -352,6 +359,24 @@ class Frames(eqx.Module):
         # both. The frames may even show less than none, where the noise would vanish.
         both = jax.tree.map(jnp.add, charge, _stacked(seen))
         return jax.tree.map(jnp.maximum, both, _least(charge))
+
+    def moving(self, place: Array, target: str, planet: int) -> Array:
+        """Say which free values change a planet or its orbit, ``(n,)``.
+
+        Args:
+            place: The place.
+            target: The scene of the planet, by name.
+            planet: Its place among the planets of the scene.
+        """
+
+        def parts(place):
+            scene = self.problem.model_at(place).sky[target]
+            row = scene.body_index[planet]
+            orbit = jax.tree.map(lambda x: x[row], scene.dynamics.orbits)
+            both = eqx.filter((scene.planets[planet], orbit), eqx.is_inexact_array)
+            return ravel_pytree(both)[0]
+
+        return jnp.any(jax.jacfwd(parts)(place) != 0, axis=0)
 
     def misfit(self, groups, pixels: SetLaw | GroupedLaw):
         """Return the data less their mean, and zero where there is no data."""
@@ -714,6 +739,16 @@ class FrameExpansion(AbstractExpansion):
         along = columns(lambda step: jax.jvp(found, (none,), (step,))[1], none.size)
         return self.state.drift_nm, along.T, self.drift(self.scored).root
 
+    def misfits(self, curvature, step):
+        """Return the numbers of :func:`misfits_of`, and the frames against the rest."""
+        name = self.frames.images.observer + AGAINST
+        out = misfits_of(self, curvature)
+        return {**out, name: against_the_rest(self, curvature, step)}
+
+    def residuals(self):
+        """Return the images of :func:`residuals_of`."""
+        return residuals_of(self)
+
     def faults(self):
         """Return the status of the score, and lost pixels of each exposure."""
         lost = jnp.zeros(len(self.frames.images.exposures), int)
@@ -724,6 +759,40 @@ class FrameExpansion(AbstractExpansion):
             bad = ~is_unknown(word) & is_unknown(each.status)
             lost = lost.at[np.array(places)].set(bad.sum(axis=(1, 2)))
         return self.scored.status, lost
+
+
+def law_with(images, end, centers, state: FrameState, shared) -> FrameLaw:
+    """Return the law of frames at the end of a climb, with free values as unknowns.
+
+    Args:
+        images: The entry of the data, a ``photomancy.records.Images``.
+        end: The sky and the observatory at the end.
+        centers: The same with the free values at the centers of their priors.
+        state: What the climb found of the drift, and the light of the noise.
+        shared: The free values, each a ``coronagraphoto.visit.Shared``.
+    """
+    before, held = settled(*centers, shared), images.state
+    if held is not None:
+        old, new = held.belief, before.belief
+        new = new.select([name for name in new.names if name not in old.names])
+        both = Gaussian(
+            (*old.names, *new.names),
+            jnp.concatenate((old.mean, new.mean)),
+            block_diag(old.root, new.root),
+        )
+        before = replace(held, shared=(*held.shared, *shared), belief=both)
+    drift = end[1].telescope.drift
+    states = () if drift is None else drift.states
+    windows = tuple(f"{e.identity}:{s}" for e in images.exposures for s in states)
+    return law(
+        *end,
+        images.exposures,
+        before,
+        image=images.image,
+        about=Gaussian(windows, state.drift_nm, state.spread_nm),
+        noise_charge=state.charge,
+        time_bins=images.time_bins,
+    )
 
 
 def said_of(faults, exposures) -> str:
@@ -749,3 +818,291 @@ def cameras_overlap(sky, observatory, exposures) -> bool:
     spans = sorted((float(one.start_s), float(one.stop_s)) for one in prepared)
     ends = np.maximum.accumulate([stop for _, stop in spans])
     return any(start < end for (start, _), end in zip(spans[1:], ends, strict=False))
+
+
+def _precision_diagonal(scored: Scored, variance) -> Array:
+    """Return the diagonal of the inverse covariance, times each pixel's own variance.
+
+    It is 1 for a pixel that shares nothing, less for one of which the shared unknowns
+    take a part, and more for one whose noise its neighbors or its row tell. Above
+    ``_EXACT`` pixels it is read from that many random signs, which leaves it uncertain
+    by a few hundredths.
+
+    Args:
+        scored: The data under their law.
+        variance: Noise of each pixel, in the shape of the data.
+    """
+    scale, unravel = ravel_pytree(jax.tree.map(jnp.sqrt, variance))
+
+    def apply(v):
+        return scale * ravel_pytree(solve(scored, unravel(scale * v)))[0]
+
+    size = scale.size
+    exact = size <= _EXACT
+    if exact:
+        probes = jnp.eye(size)
+    else:
+        probes = jax.random.rademacher(jax.random.key(0), (_EXACT, size), scale.dtype)
+    taken = probes * jax.lax.map(apply, probes, batch_size=64)
+    diagonal = jnp.sum(taken, axis=0) if exact else jnp.mean(taken, axis=0)
+    return unravel(jnp.maximum(diagonal, 0.05))
+
+
+def radius_pix(observatory, exposure) -> Array:
+    """Return 1.5 wavelengths over the diameter of one exposure, in pixels."""
+    instrument = observatory.instruments[exposure.instrument]
+    detector = observatory.detectors[instrument.detector]
+    telescope = observatory.telescope
+    area_m2 = instrument.collecting_area_m2(telescope)
+    if telescope.diameter_m is not None:
+        # Pixels are in the drawing of the optics, and so is this radius.
+        area_m2 = area_m2 * (instrument.optics.diameter_m / telescope.diameter_m) ** 2
+    diameter_m = 2 * jnp.sqrt(area_m2 / jnp.pi)
+    band = instrument.passband(detector)
+    counted = band.weights_nm * band.response
+    wavelength_nm = jnp.sum(counted * band.nodes_nm) / jnp.sum(counted)
+    radius = lambda_d_to_arcsec(1.5, wavelength_nm, diameter_m)
+    return radius / detector.hardware.pixel_scale_arcsec
+
+
+def _number(u, columns, maps, mask, even, counts, whole=None) -> tuple[Array, Array]:
+    """Return how rare the chi square of some pixels is, and whether it can be asked.
+
+    The whitened residual is ``Q (1 - G G') B e`` of raw noise ``e`` with unit
+    variance in each pixel of each exposure, plus what is normal in any case. ``Q``
+    takes out of each pixel what lies along ``even``. A photon count adds its fourth
+    moment times the square of ``M_ee``, the diagonal of the form in ``e``.
+
+    Args:
+        u: The residual, ``Q`` applied, for each group ``(E, ny, nx)``.
+        columns: ``Q G``: what was fitted, ``(E, ny, nx, r)``.
+        maps: ``Q B`` of each pixel, ``(E, ny, nx, E)``.
+        mask: The pixels asked about.
+        even: Whether something was taken out along ``even``, for each pixel.
+        counts: Fourth moment of ``e`` less that of a normal one.
+        whole: Chi square under the whole law, with all that pixels share, and the
+            trace of ``G G'`` and of its square there, in place of those found here.
+    """
+    masked = [
+        (c * m[..., None]).reshape(m.size, -1)
+        for c, m in zip(columns, mask, strict=True)
+    ]
+    masked = jnp.concatenate(masked)
+    inner = masked.T @ masked
+    trace, square = jnp.trace(inner), jnp.sum(inner**2)
+    size = sum(jnp.sum(m) for m in mask) - sum(
+        jnp.sum(jnp.any(m, axis=0) & out) for m, out in zip(mask, even, strict=True)
+    )
+    excess, chi = 0.0, 0.0
+    for x, m, own, b, kappa in zip(u, mask, columns, maps, counts, strict=True):
+        # The exposures of a pixel share the star image, so the diagonal sums them.
+        h = jnp.einsum("fyxe,fyxr->eyxr", b, own)
+        hm = jnp.einsum("fyxe,fyxr->eyxr", b, own * m[..., None])
+        diagonal = jnp.einsum("fyxe,fyx->eyx", b**2, m.astype(b.dtype))
+        diagonal += jnp.sum((h @ inner - 2 * hm) * h, axis=-1)
+        excess = excess + jnp.sum(diagonal**2 * kappa)
+        chi = chi + jnp.sum((x * m) ** 2)
+    if whole is not None:
+        chi, trace, square = whole
+    spread = 2 * (size - 2 * trace + square) + excess
+    # Below this, less than a tenth of one pixel is left free of what was fitted. A
+    # NaN is a fault, and stays.
+    asked = ~(spread <= 0.02)
+    return in_sigmas(chi, size - trace, spread, asked)
+
+
+def _recorded(charge: Array | None, record: Array) -> Array | None:
+    """Cut off the margin that charge has around the recorded pixels, if any."""
+    if charge is None:
+        return None
+    (y, x), (ny, nx) = charge.shape[-2:], record.shape[-2:]
+    top, left = (y - ny) // 2, (x - nx) // 2
+    return charge[..., top : top + ny, left : left + nx]
+
+
+def _frame_offsets(noise: GridNoise) -> tuple[GridNoise, Array]:
+    """Take out of a noise the offsets that all pixels of an integration share.
+
+    The level is one number for each integration, and so is the offset that alternates
+    from column to column. They are few, so a chi square can take them out as it does a
+    drift.
+
+    Returns:
+        The noise without them, and their images for unit normal values, of shape
+        ``(E, ny, nx, k)``.
+    """
+    offsets = noise.offsets
+    exposures, *frame = noise.after.shape
+    if offsets is None:
+        return noise, jnp.zeros((exposures, *frame, 0), noise.after.dtype)
+    count = offsets.count(tuple(frame))
+    places = np.arange(exposures * offsets.integrations * count).reshape(-1, count)
+    kept = places[:, sum(frame) :].ravel()  # behind the rows and the columns
+    units = jnp.zeros((places.size, len(kept)), noise.after.dtype)
+    units = units.at[kept, np.arange(len(kept))].set(1.0)
+    lines = replace(offsets, alternating=0 * offsets.alternating, level=None)
+    return replace(noise, offsets=lines), offsets.images(units, tuple(frame))
+
+
+def misfits_of(near: FrameExpansion, curvature: Array) -> dict:
+    """Return how much worse the frames fit than expected, asked in several ways.
+
+    See :func:`photomancy.infer.misfits`.
+
+    Args:
+        near: The frames about the end of a climb.
+        curvature: Curvature of minus the log density there, ``(n, n)``.
+
+    Returns:
+        For each question the number, and whether it can be asked.
+    """
+    pixels, groups, exposures = near.pixels, near.groups, near.frames.images.exposures
+    sky, observatory = near.frames.scene(near.place)
+    slopes = each_of(pixels, near.slopes())
+    miss = each_of(pixels, near.frames.misfit(groups, pixels))
+    prepared = prepare_all(sky, observatory, exposures)
+    charge = near.camera(near.place, near.state.drift_nm)[2]
+    size, rank = len(curvature), pixels.belief.root.shape[1]
+
+    # A root of the noise and the star image of each pixel. What couples pixels, and
+    # what lines share, counts here as noise of each pixel by itself. The sum below
+    # does without it. What a whole frame shares is a column, beside those of the drift.
+    split = [_frame_offsets(each.noise) for each in laws_of(pixels)]
+    ends = np.cumsum([0, *(images.shape[-1] for _, images in split)])
+    rank += int(ends[-1])
+    used, roots, whites = [], [], []
+    for g, (each, places, gap, slope) in enumerate(
+        zip(laws_of(pixels), groups, miss, slopes, strict=True)
+    ):
+        ok = ~is_unknown(each.status | near.frames.data((places,))[1])
+        noise, frames = split[g]
+        frames = jnp.pad(frames, ((0, 0),) * 3 + ((ends[g], ends[-1] - ends[g + 1]),))
+        variance = noise.variance
+        noise = GridNoise(jnp.zeros_like(variance), variance)
+        root = pixel_root(noise, _recorded(each.image, variance), ok)
+        reads = np.asarray(each.reads, dtype=int)
+        shared = jnp.einsum("eyxk,ekm->eyxm", each.response, pixels.belief.root[reads])
+        slope = jnp.moveaxis(slope, 0, -1)
+        both = jnp.concatenate((gap[..., None], slope, shared, frames), axis=-1)
+        used.append(ok)
+        roots.append(root)
+        whites.append(root.whiten(both))
+
+    # ``L L'`` is what the drift takes of the whitened pixels, and ``b b'`` what the
+    # fit takes after it.
+    drift = [w[..., size + 1 :] for w in whites]
+    flat = jnp.concatenate([a.reshape(a.size // max(rank, 1), rank) for a in drift])
+    chol = jnp.linalg.cholesky(jnp.eye(rank) + flat.T @ flat)
+    turn = solve_triangular(chol, jnp.eye(rank), lower=True).T
+    lower = [a @ turn for a in drift]
+    pairs = list(zip(lower, whites, strict=True))
+    along = sum(jnp.einsum("eyxr,eyx->r", a, w[..., 0]) for a, w in pairs)
+    u = [w[..., 0] - a @ along for a, w in zip(lower, whites, strict=True)]
+    over = sum(jnp.einsum("eyxr,eyxn->rn", a, w[..., 1 : size + 1]) for a, w in pairs)
+    values = jnp.linalg.cholesky(curvature)
+    inverse = solve_triangular(values, jnp.eye(size), lower=True).T
+    fitted = [
+        jnp.concatenate((a, (w[..., 1 : size + 1] - a @ over) @ inverse), axis=-1)
+        for a, w in zip(lower, whites, strict=True)
+    ]
+
+    counts, maps = [], []
+    for each, (noise, _), places, ok, root in zip(
+        laws_of(pixels), split, groups, used, roots, strict=True
+    ):
+        own = jnp.where(ok, noise.variance, 1.0)
+        gains = jnp.stack([gain_of(prepared[i], charge[i])[0] for i in places])
+        before = jnp.where(ok, _recorded(each.noise.before, own), 0.0)
+        counts.append(gains[:, None, None] ** 2 * before / own**2)
+        unit = jnp.eye(len(places), dtype=own.dtype)[:, None, None]
+        maps.append(root.whiten(unit * jnp.sqrt(own)[..., None]))
+    none = [False] * len(used)
+
+    def number(mask):
+        return _number(u, fitted, maps, mask, none, counts)
+
+    # The sum is asked under the whole law, with all that pixels share.
+    left = near.frames.misfit(groups, near.restate())
+    pull = solve(near.scored, left)
+    chi = sum(
+        jnp.sum(a * b)
+        for a, b in zip(*(each_of(pixels, x) for x in (left, pull)), strict=True)
+    )
+    taken = jnp.eye(size) - inverse @ inverse.T
+    whole = (chi, jnp.trace(taken), jnp.sum(taken**2))
+    name = near.frames.images.observer
+    out = {name: _number(u, fitted, maps, used, none, counts, whole)}
+
+    # What differs between exposures: the part in proportion to their time is taken
+    # out of each pixel.
+    rest_u, rest_g, rest_maps, out_of = [], [], [], []
+    for places, ok, root, x, out_g, b in zip(
+        groups, used, roots, u, fitted, maps, strict=True
+    ):
+        time = jnp.stack([prepared[i].stop_s - prepared[i].start_s for i in places])
+        time = jnp.broadcast_to(time[:, None, None], ok.shape)
+        even = root.whiten(time[..., None])[..., 0]
+        length = jnp.sqrt(jnp.sum(even**2, axis=0))
+        even = even / jnp.where(length > 0, length, 1.0)
+        rest_u.append(x - even * jnp.sum(even * x, axis=0))
+        over = jnp.sum(even[..., None] * out_g, axis=0)
+        rest_g.append(out_g - even[..., None] * over)
+        rest_maps.append(b - even[..., None] * jnp.sum(even[..., None] * b, axis=0))
+        out_of.append(length > 0)
+    out[f"{name} differences"] = _number(
+        rest_u, rest_g, rest_maps, used, out_of, counts
+    )
+
+    sizes = [jnp.abs(jnp.nan_to_num(slope)) for slope in slopes]
+    for target, scene in sky.items():
+        for i in range(len(scene.planets)):
+            own = near.frames.moving(near.place, target, i)
+            masks = []
+            for places, ok, stack in zip(groups, used, sizes, strict=True):
+                seen = jnp.tensordot(1.0 * own, stack, 1)
+                ny, nx = ok.shape[1:]
+                y, x = jnp.mgrid[:ny, :nx]
+                mask = []
+                for k, e in enumerate(places):
+                    row, column = jnp.divmod(jnp.argmax(seen[k]), nx)
+                    beside = (y - row) ** 2 + (x - column) ** 2
+                    beside = beside <= radius_pix(observatory, exposures[e]) ** 2
+                    mask.append(beside & (exposures[e].target == target))
+                masks.append(ok & jnp.stack(mask))
+            value, can = number(masks)
+            # Frames that know nothing of a planet do not say where it is.
+            told = jnp.max(jnp.where(own, jnp.diag(curvature), 0.0)) > 1.01
+            out[f"{name} planet {target}.{i}"] = (
+                jnp.where(told, value, 0.0),
+                can & told,
+            )
+    return out
+
+
+def residuals_of(near: FrameExpansion) -> dict[str, Array]:
+    """Return what is left of each frame, in standard deviations, ``(y, x)`` for each.
+
+    See :func:`photomancy.infer.residuals`.
+    """
+    pixels, groups, exposures = (
+        near.restate(),
+        near.groups,
+        near.frames.images.exposures,
+    )
+    weighted = each_of(pixels, solve(near.scored, near.frames.misfit(groups, pixels)))
+    variance = tuple(each.noise.variance for each in laws_of(pixels))
+    variance = variance if isinstance(pixels, GroupedLaw) else variance[0]
+    share = each_of(pixels, _precision_diagonal(near.scored, variance))
+    out = {}
+    for each, places, pull, part, words in zip(
+        laws_of(pixels),
+        groups,
+        weighted,
+        share,
+        each_of(pixels, near.data[1]),
+        strict=True,
+    ):
+        known = ~is_unknown(words | each.status)
+        z = jnp.where(known, pull * jnp.sqrt(each.noise.variance / part), jnp.nan)
+        out |= {exposures[i].identity: z[k] for k, i in enumerate(places)}
+    return {exposure.identity: out[exposure.identity] for exposure in exposures}
