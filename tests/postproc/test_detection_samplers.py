@@ -126,6 +126,21 @@ class TestAnnulusSampler:
         np.testing.assert_array_equal(np.asarray(samples), np.asarray(filtered.ravel()))
         assert bool(geom_ok)
 
+    def test_the_annulus_is_at_the_radius_of_the_candidate(self):
+        """A star off the middle and a candidate farther out than half the image.
+
+        Fails if the annulus is cut at the half width of the image: its pixels are
+        then nearer to the star than the candidate, where the noise is another.
+        """
+        filt = GaussianFilter(kernel_1d=gaussian_kernel_1d(5.0), order=3)
+        star, at = jnp.array([20.0, 20.0]), jnp.array([70.0, 70.0])
+        ones = jnp.ones((101, 101))
+        _, mask, _ = AnnulusSampler(fwhm=5.0)(ones, at, filt, ones, star)
+        y, x = np.mgrid[:101, :101]
+        far = np.hypot(y - 20.0, x - 20.0)[np.asarray(mask).reshape(101, 101)]
+        radius = 50.0 * 2**0.5
+        assert radius - 5.0 <= far.min() < far.max() <= radius + 5.0
+
     def test_explicit_annulus_bounds_override_defaults(self):
         """Non-negative annulus bounds replace the automatic ones."""
         n = 101
