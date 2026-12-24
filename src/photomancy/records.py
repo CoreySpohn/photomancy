@@ -360,10 +360,13 @@ class Photometer(eqx.Module):
             quadrature. The flicker of the star is in it.
         darkness: Share of its light that the surface loses under a spot in this band,
             or None for that of the law of the spots. Spots are fainter in the red.
+        faculae: Light of the bright regions around a spot in this band, or None for
+            that of the law. They are fainter in the red too.
     """
 
     extra: Array = eqx.field(converter=as_float_leaf, default=0.0)
     darkness: Array | None = eqx.field(converter=_optional, default=None)
+    faculae: Array | None = eqx.field(converter=_optional, default=None)
 
 
 def _wide(sd) -> bool:
@@ -434,9 +437,9 @@ class Brightness(eqx.Module):
     and what a planet adds is left out. The usual brightness of the star is one constant
     for each entry of this kind, integrated out with the width ``level_sd``.
 
-    The law knows no light of the bright regions around spots. On a star like the Sun
-    they give back what the spots take, and a fit that trusts the brightness then quotes
-    an error up to 1.8 times too small.
+    **The bright regions around spots** give back light, on a star like the Sun about as
+    much as the spots take. State or free ``faculae`` of the law there: with it at zero,
+    a fit that trusts the brightness quotes an error up to 1.8 times too small.
 
     The time of a fit grows as the cube of the number of its rows. Spots turn in days,
     so average a dense series over a few hours.
@@ -637,8 +640,8 @@ def _spot_covariance(
             if isinstance(entry, Velocities):
                 seen.append(law.velocity_m_per_s(entry.time_d, system.star_radius_m))
             else:
-                darkness = observers[entry.observer].darkness
-                seen.append(-law.light(entry.time_d, darkness))
+                band = observers[entry.observer]
+                seen.append(-law.light(entry.time_d, band.darkness, band.faculae))
             dates.append(entry.time_d)
             mine.append(at)
         if mine:
