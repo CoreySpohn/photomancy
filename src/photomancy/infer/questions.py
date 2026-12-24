@@ -14,7 +14,8 @@ of the data answers for itself (``AbstractExpansion.misfits`` and ``residuals``)
 nothing here knows what it holds.
 
 All but :func:`reach` can be asked of the draws of a sampler too. They are then asked at
-the most probable draw, with the covariance of the draws as what the fit knows.
+the most probable draw. :func:`held_by_prior` reads what is known from the covariance of
+the draws.
 """
 
 from collections import Counter
@@ -38,7 +39,7 @@ from photomancy.infer.climb import (
     expand,
 )
 from photomancy.infer.diagnostics import weighted_cov
-from photomancy.infer.expansion import AGAINST
+from photomancy.infer.expansion import AGAINST, downward
 from photomancy.infer.fit import AbstractTerm
 from photomancy.infer.place import at_model
 from photomancy.infer.posterior import Posterior
@@ -116,16 +117,16 @@ def misfits(end: Peak | Posterior) -> dict[str, Array]:
     **Where several sets of data meet,** each has ``<name>: against the rest``. It holds
     what the set says of the free values against what all else says of them, the prior
     included. Two instruments that contradict each other can each fit well by itself.
+    It holds at a top only, so draws are not asked it: ask ``maximize(fit)``.
 
     **A number above 5, or above 3 for rows and for one set against the rest,** says
     that the climb sits on a wrong top, or that the data hold something that the model
     lacks, or less noise than they are said to: then the free values can be anywhere.
     :func:`remarks` knows the limits. **No such number does not mean that nothing is
-    missing.** A
-    planet that the sky lacks can pass unseen in frames, and a companion with a period
-    longer than the velocities span can spoil a mass and stay unseen. A second top that
-    fits as well passes too. A number below -5 says that the data scatter less than
-    their law allows, and nothing about the errors of the free values.
+    missing.** A planet that the sky lacks can pass unseen in frames, and a companion
+    with a period longer than the velocities span can spoil a mass and stay unseen. A
+    second top that fits as well passes too. A number below -5 says that the data
+    scatter less than their law allows, and nothing about the errors of the free values.
 
     A question that cannot be asked is not in the result, such as ``differences`` of one
     exposure. Inside a compiled function all are there, and such a one is zero. A name
@@ -134,9 +135,26 @@ def misfits(end: Peak | Posterior) -> dict[str, Array]:
     Args:
         end: The end of a climb, or the draws of a sampler.
     """
-    problem, *place = _place_of(end)
-    numbers = told(compiled(_misfits, problem, *place), problem.terms)
-    return {name: value for name, (value, _) in numbers.items()}
+    return {name: value for name, (value, _) in _numbers(end)[0].items()}
+
+
+def _numbers(end) -> tuple[dict, object, object]:
+    """Return the numbers with their limits, the density, and the place."""
+    problem, state, curvature = _place_of(end)
+    if isinstance(end, Posterior):
+        # What one set of data adds is a difference of two curvatures. That of draws is
+        # known to a few per cent, which is more than a set that says little.
+        curvature = compiled(_bend, problem, state)
+    each = compiled(_misfits, problem, state, curvature)
+    if isinstance(end, Posterior):
+        each = _by_themselves(each)
+    return told(each, problem.terms), problem, state.place
+
+
+def _bend(problem, state) -> Array:
+    """Return the curvature at a place that need not be the top."""
+    forms = [downward(near.form(coarse=False)) for near in expand(problem, state)]
+    return problem.precision(state.place) + sum(forms)
 
 
 def told(each: tuple, terms: tuple) -> dict[str, tuple[Array, float]]:
@@ -169,7 +187,12 @@ def answers(nears: tuple, slope: Array, curvature: Array) -> tuple:
     if sum(name.endswith(AGAINST) for one in out for name in one) > 1:
         return out
     # One set of data has nothing beside it but the prior.
-    return tuple({k: v for k, v in x.items() if not k.endswith(AGAINST)} for x in out)
+    return _by_themselves(out)
+
+
+def _by_themselves(each: tuple) -> tuple:
+    """Leave out what holds one set of data against the rest."""
+    return tuple({k: v for k, v in x.items() if not k.endswith(AGAINST)} for x in each)
 
 
 def _misfits(problem, state, curvature) -> tuple:
@@ -338,9 +361,8 @@ def remarks(end: Peak | Posterior) -> tuple[str, ...]:
         One sentence for each number that stands out, for data that scatter too little,
         for frames of which no pixel counts, and for a noise that grew. Or none.
     """
-    problem, state, curvature = _place_of(end)
-    numbers = told(compiled(_misfits, problem, state, curvature), problem.terms)
-    found = problem.model_at(state.place)
+    numbers, problem, place = _numbers(end)
+    found = problem.model_at(place)
     more = [term.remarks(problem, found, numbers) for term in problem.terms]
     return in_words(numbers) + sum(more, ())
 
