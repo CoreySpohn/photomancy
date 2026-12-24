@@ -123,6 +123,27 @@ constants from their exact conditional (a collapsed, or Rao-Blackwellized, propo
 `AdaptiveImportance` refits a Gaussian mixture to the weighted cloud over the following
 rounds. The returned draws and the evidence come from the last round alone.
 
+**This is the way for few epochs.** Its draws are independent, so none can be stuck. For
+three positions good to 12 mas over a third of an orbit, with semi-major axes from 0.5 to
+10 AU and eccentricities to 0.9, the 16, 50 and 84 percent points were:
+
+| Method | Semi-major axis [AU] | Eccentricity |
+|---|---|---|
+| A hundred million orbits from the prior, weighed | 1.32, 1.70, 2.16 | 0.10, 0.36, 0.63 |
+| `any_epoch()`, 2 s | 1.30, 1.66, 2.16 | 0.11, 0.39, 0.66 |
+| `NUTS`, four chains, one key | 1.33, 1.86, **5.21** | 0.16, 0.55, 0.71 |
+| `NUTS`, another key | **0.65**, 1.23, 1.89 | 0.25, 0.80, 0.89 |
+
+Both runs of `NUTS` are marked, see [Fits and posteriors](fit-and-posterior). `any_epoch`
+gave no evidence here, because it refuses one where the mass of the star is known far better
+than the positions fix it. The draws hold, and were worth about 730 independent ones.
+
+It takes positions as a `RelativeAstrometryTerm` or as a `RowsTerm` with `Positions` of one
+planet, and the orbit has to be freed by a `ThieleInnesBlock`. The law may be one of the
+period or of the semi-major axis. With one of the axis, the mass of the star needs finite
+bounds above zero, because the two together bound the period. Velocities go in as
+`SheetSum((RowsTerm((velocities,), observers),), "orbits")`, for the reason below.
+
 ## One orbit, two sheets
 
 Relative astrometry sees the orbit only in projection. An orbit and its reflection

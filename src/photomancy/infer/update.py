@@ -18,6 +18,7 @@ def _dynamic(posterior):
         posterior.log_target,
         posterior.log_evidence,
         posterior.log_evidence_se,
+        posterior.status,
     )
 
 
@@ -161,7 +162,7 @@ def update(
         return fresh, new.info
 
     placeholder = jax.tree.map(_filled, eqx.filter_eval_shape(refit)[1])
-    (samples, lw, target, evidence, evidence_se), refit_info = jax.lax.cond(
+    (samples, lw, target, evidence, evidence_se, status), refit_info = jax.lax.cond(
         refused, refit, lambda: (kept, placeholder)
     )
     return Posterior(
@@ -173,4 +174,5 @@ def update(
         fit=moved.fit,
         info=UpdateInfo(reweight=moved.info, refit=refit_info),
         kind=moved.kind,
+        status=status,
     )

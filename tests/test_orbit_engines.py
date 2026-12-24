@@ -5,6 +5,7 @@ shared by every test; the structures compiled are the completed sample, the vmap
 completed run and the two backends.
 """
 
+from dataclasses import replace
 from typing import ClassVar
 
 import equinox as eqx
@@ -12,10 +13,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.constants import GM_SUN_AU3_PER_D2
 from hwoutils.model_paths import resolve  # noqa: F401
 from orbix.system import System
 from orbix.system.core import Body, SkyFrame
-from priorities import LogUniform, Uniform
+from priorities import LogUniform, Normal, Uniform
 from skyscapes.population import OrbitLaw, kipping_eccentricity
 
 from photomancy.infer import (
@@ -25,6 +27,7 @@ from photomancy.infer import (
     Importance,
     run,
     update,
+    weighted_quantile,
 )
 from photomancy.measurements import AstrometryData, RelativeAstrometryTerm
 from photomancy.orbit import ThieleInnesBlock, eig_astrometry
@@ -34,9 +37,20 @@ from photomancy.orbit.completion import (
     Completion,
     _log_reference,
 )
-from photomancy.orbit.proposals import ScaleRotateProposal, ShapePriorProposal
+from photomancy.orbit.proposals import (
+    ScaleRotateProposal,
+    ShapePriorProposal,
+    log_rate_bounds,
+)
+from photomancy.records import Astrometer, Positions, RowsTerm
 
 TIMES = np.array([31.0, 120.0, 290.0, 470.0])
+# Places of one planet on a short arc, in arcsec east and north.
+PLACES = [
+    [-0.16166342, -0.077963444],
+    [-0.191534038, -0.033709791],
+    [-0.103586737, 0.076963887],
+]
 KEY = jax.random.key(0)
 
 
@@ -378,6 +392,53 @@ def test_any_epoch_and_few_epoch_agree_and_vmap_equals_the_loop():
     loop = [imp._run(f, key).log_weights for f in fits]
     np.testing.assert_allclose(batched, jnp.stack(loop), rtol=1e-9)
     assert np.all(np.isfinite(batched[:2]).any(-1)) and np.isnan(batched[2]).all()
+
+
+@pytest.mark.medium(reason="the default run of the engine on a short arc, 10 s cold")
+def test_a_short_arc_with_a_law_of_the_axis_matches_a_brute_force():
+    """Fails if the density of the mean motion, or that of measured places, is wrong.
+
+    Three places good to 12 mas over 260 days, semi-major axes even in their log from
+    0.5 to 10 AU, eccentricities to 0.9 and a star of one solar mass. The reference are
+    1e8 orbits from the prior, each weighed with its likelihood, in NumPy with its own
+    Kepler solver. They are worth 789 independent draws, as many as this run, so a
+    percentile of either is good to 0.02 to 0.03 in both values. The limit is four times
+    the two together. The log evidence of the reference is 6.41 +- 0.04. NUTS gave an
+    upper point of 5.2 AU here, and a lower one of 0.65.
+    """
+    places = np.array(PLACES)
+    data = Positions("s", "c", [0.0, 120.0, 260.0], 0, places, 0.012**2 * np.eye(2))
+    law = OrbitLaw(a_AU=LogUniform(0.5, 10.0), eccentricity=Uniform(0.0, 0.9))
+    block = ThieleInnesBlock(law, Uniform(0.995, 1.005), rows=(0,), system="")
+    term = RowsTerm((data,), {"c": Astrometer()})
+    fit = Fit(_system(), {"orbits": block}, (term,))
+    backend = any_epoch()
+    ungated = eqx.tree_at(
+        lambda b: b.proposal, backend, replace(backend.proposal, min_pool_fraction=0.0)
+    )
+    post = run(fit, ungated, KEY)
+    orbits = jax.vmap(post.fit.model_at)(post.samples).orbits.to_classical()
+    for name, expected in (
+        ("a_AU", [1.320, 1.698, 2.158]),
+        ("e", [0.104, 0.363, 0.632]),
+    ):
+        found = weighted_quantile(
+            post.log_weights, orbits[name][:, 0], jnp.array([0.16, 0.5, 0.84])
+        )
+        np.testing.assert_allclose(found, expected, atol=0.14)
+    np.testing.assert_allclose(post.log_evidence, 6.41, atol=0.2)
+    # Later rounds hide a wrong density of the first. Alone it is worth 150 draws.
+    first = run(fit, replace(ungated, n_rounds=1), KEY)
+    np.testing.assert_allclose(first.log_evidence, 6.41, atol=0.4)
+    slowest, fastest = 0.995 / 10.0**3, 1.005 / 0.5**3
+    np.testing.assert_allclose(
+        log_rate_bounds(block, fit.model),
+        0.5 * np.log(GM_SUN_AU3_PER_D2 * np.array([slowest, fastest])),
+        rtol=1e-12,
+    )
+    endless = ThieleInnesBlock(law, Normal(1.0, 0.05), rows=(0,), system="")
+    with pytest.raises(Exception, match="finite bounds above zero"):
+        log_rate_bounds(endless, fit.model)
 
 
 def test_any_epoch_refits_with_over_dispersed_kernels_in_every_round():

@@ -169,11 +169,16 @@ should. Each number is in standard deviations.
 for name, value in best.misfits().items():
     print(f"{name:20s} {float(value):+.1f}")
 print("fits:", bool(best.fits))
+print("remarks:", best.remarks())
 print("held by the prior:", best.held_by_prior())
 ```
 
 `fits` is true when the fit converged and no number is above 5. It does not say that
-nothing is missing, which is the question of the next section. `held_by_prior` lists the
+nothing is missing, which is the question of the next section. `remarks` puts each number
+beyond 5 on either side into words. A number below -5 means that the frames scatter less
+than the stated errors allow. It does not say whether the errors of the free values are right,
+and it is no reason to state a smaller error of the star: real speckles are a few patterns and
+often scatter less than an error stated for each pixel. `held_by_prior` lists the
 combinations of values that the frames say less about than the prior did: their quoted
 widths come from you, not from the data.
 

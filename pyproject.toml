@@ -56,7 +56,7 @@ docs = [
     # The post-processing example builds a template provider from a yippy coronagraph.
     "yippy>=5.0.0",
     # The example notebooks run the sampler backends.
-    "blackjax>=1.6",
+    "blackjax>=1.7",
     "jaxctx>=1.2.0",
     "jaxns>=3.0.0",
     "tfp-nightly>=0.26.0.dev20260621",
@@ -78,7 +78,7 @@ test = [
     "tfp-nightly>=0.26.0.dev20260621",
     "eyepiece>=0.16.0",
     "matplotlib>=3.11",
-    "blackjax>=1.6",
+    "blackjax>=1.7",
     "jaxctx>=1.2.0",
     "jaxns>=3.0.0",
     # The post-processing tests build a template provider from a yippy coronagraph.
@@ -90,7 +90,7 @@ test = [
 # Sampler backends. The Laplace backend needs neither.
 # >=1.6: the MCLMC tuner requires logdensity_fn from 1.6 on, and 1.5 does
 # not accept the keyword, so the two cannot be supported by one call.
-blackjax = ["blackjax>=1.6"]  # NUTS, MCLMC and Pathfinder
+blackjax = ["blackjax>=1.7"]  # NUTS, MCLMC and Pathfinder
 # jaxctx supplies the prior interface the jaxns 3 adapter subclasses. The chart
 # nested prior takes the chi quantile of the quaternion radius from
 # tensorflow_probability (jaxns uses the same provider).
@@ -100,7 +100,7 @@ jaxns = [
     "tfp-nightly>=0.26.0.dev20260621",
 ]  # nested sampling
 samplers = [
-    "blackjax>=1.6",
+    "blackjax>=1.7",
     "jaxctx>=1.2.0",
     "jaxns>=3.0.0",
     "tfp-nightly>=0.26.0.dev20260621",

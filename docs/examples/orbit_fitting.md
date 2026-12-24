@@ -342,6 +342,8 @@ the whole prior and gives the evidence. NUTS and MCLMC then start their chains a
 of that result, which they take with its weights.
 
 ```{code-cell} ipython3
+:tags: [remove-stderr]
+
 from photomancy.infer import MCLMC, NUTS, NestedSampling
 
 nested = run(orbit_fit, NestedSampling(), jax.random.key(41))
@@ -365,5 +367,19 @@ for name, one in [("nested", nested), ("NUTS", nuts), ("MCLMC", mclmc)]:
     print(name, summary(one))
 ```
 
-The three agree where each has converged. For a chain sampler, compare the chains before
-the numbers are used (see [Fits and posteriors](../explanation/fit-and-posterior)).
+Before the numbers of a chain sampler are used, its chains have to agree with each other.
+`run` compares them and warns if they do not. `reason` says how it went, and
+`info.agreement` holds the numbers for each value, see
+[Fits and posteriors](../explanation/fit-and-posterior).
+
+```{code-cell} ipython3
+print("NUTS:", nuts.reason)
+print("MCLMC:", mclmc.reason)
+```
+
+The medians of all three look alike, and still only the chains of NUTS pass. Those of MCLMC
+walk so slowly here that ten times as many draws did not pass either, so its numbers are not
+the ones to quote.
+
+With few epochs and no velocities, chains get stuck. Then use `any_epoch`, as above, on a
+`RowsTerm` of the positions alone and a `ThieleInnesBlock`.

@@ -31,6 +31,8 @@ closed-form density of the leaf draw, ``f / q``: the record changes the variance
 weights, never their mean. It is never a target.
 """
 
+from functools import reduce
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -67,7 +69,8 @@ def _block_of(fit):
     blocks = [(k, e) for k, e in fit.free.items() if isinstance(e, ThieleInnesBlock)]
     if len(blocks) != 1:
         raise ValueError(
-            f"a completion needs exactly one ThieleInnesBlock, found {len(blocks)}"
+            f"a completion needs exactly one ThieleInnesBlock, found {len(blocks)}: "
+            "free the orbit with it, and not with an OrbitBlock"
         )
     return blocks[0]
 
@@ -144,7 +147,8 @@ class Completion(eqx.Module):
         )
         if not linear:
             raise ValueError(
-                "a completion needs a linear term (AbstractLinearGaussianTerm)"
+                "a completion needs a linear term (AbstractLinearGaussianTerm): "
+                "positions of the planet"
             )
         target = resolve(fit.model, block.system)
         for term in linear:
@@ -431,17 +435,7 @@ def _data_scale_AU(terms, system):
     ``system`` is the block's orbix system. A world with no valid row has no scale, and
     the NaN refuses its slice (under ``vmap`` the other worlds are untouched).
     """
-    sep = jnp.zeros(())
-    for term in terms:
-        data = term.data
-        sep = jnp.maximum(
-            sep,
-            jnp.max(
-                jnp.where(
-                    data.valid, jnp.hypot(data.east_arcsec, data.north_arcsec), 0.0
-                )
-            ),
-        )
+    sep = reduce(jnp.maximum, [term.widest_arcsec for term in terms])
     # arcsec times parsec is AU
     return jnp.where(sep > 0, sep * system.frame.dist_pc, jnp.nan)
 

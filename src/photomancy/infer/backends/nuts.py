@@ -34,6 +34,8 @@ class NUTSInfo(eqx.Module):
         tree_depth: Number of subtrajectory expansions of that transition ``(N,)``.
         step_size: Adapted step size of each chain ``(n_chains,)``.
         thin: Thinning factor: every ``thin``-th transition is stored.
+        agreement: The :class:`~photomancy.infer.ChainAgreement` on each value, or
+            ``None`` for chains on several devices until ``check_chains`` compares them.
     """
 
     chain: jax.Array = eqx.field(converter=as_leaf)
@@ -41,6 +43,7 @@ class NUTSInfo(eqx.Module):
     tree_depth: jax.Array = eqx.field(converter=as_leaf)
     step_size: jax.Array = eqx.field(converter=as_float_leaf)
     thin: int = eqx.field(static=True)
+    agreement: eqx.Module | None = None
 
 
 @eqx.filter_jit

@@ -406,7 +406,8 @@ class LinearGaussian(eqx.Module):
     in the units of the data: the design is in arcsec per AU, the target in arcsec and
     the precision in arcsec^-2. A density computed from the form is therefore the
     density of the data as the term reports it. Padded records have zero precision.
-    Forms concatenate along the record axis.
+    Forms concatenate along the record axis. Records whose noise is shared are first
+    turned by a matrix of determinant one, after which it is not.
 
     Attributes:
         design: Shape ``(T, 2, 4)``.
@@ -427,6 +428,11 @@ class AbstractLinearGaussianTerm(AbstractTerm):
     term's records depend on the constants through the planet's own orbit; a term
     refuses the models for which that fails.
     """
+
+    @property
+    @abstractmethod
+    def widest_arcsec(self) -> jax.Array:
+        """Largest offset from the star among the records, zero without a record."""
 
     @abstractmethod
     def linear_gaussian(self, model, planet: int = 0) -> LinearGaussian:
