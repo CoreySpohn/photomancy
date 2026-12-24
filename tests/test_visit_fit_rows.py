@@ -14,8 +14,9 @@ from scipy.stats import norm
 from skyscapes.population import OrbitLaw
 from skyscapes.scene import FlatStar, Planet, Scene
 from system_helpers import with_empty_rows
-from test_visit_fit import EXPOSURES, telescope, with_frames
+from test_visit_fit import EXPOSURES, TWO_ROLLS, telescope, with_frames
 
+from photomancy.frames import misfits_of
 from photomancy.infer import Fit as GeneralFit
 from photomancy.infer.expansion import in_sigmas
 from photomancy.orbit import OrbitBlock
@@ -536,6 +537,46 @@ def test_what_rows_cannot_be_is_refused():
         Fit(sky(), OBSERVERS, [kept], [ORBIT, MASS])
     with pytest.raises(ValueError, match="needs data"):
         Fit(sky(), OBSERVERS, [], [ORBIT, MASS])
+
+
+@pytest.mark.medium(reason="one law of two frames beside rows, compiled")
+def test_frames_are_not_asked_with_what_rows_know():
+    """Rows that know the orbit and the mass far better than two frames of 25 pixels.
+
+    Then the fit takes nothing from the frames, and their chi square counts all pixels.
+    Fails if the free values count as fitted to the frames, or if a planet without any
+    light is asked at a hot pixel in the corner, where no planet is.
+    """
+    observatory = telescope((), 5, order=24, nodes=1)
+    observers = {**OBSERVERS, "camera": observatory}
+    blank = [Frame(e.identity, jnp.zeros((5, 5)), 0) for e in TWO_ROLLS]
+    rows = drawn(noise=1e-3)
+    fit = Fit(
+        sky(), observers, [Images("camera", TWO_ROLLS, blank), *rows], [ORBIT, MASS]
+    )
+    fit = with_frames(fit, fit.x0, jax.random.key(0))
+
+    @eqx.filter_jit
+    def asked(fit):
+        """The frames at the start of the fit, their noise, and what is asked there."""
+        linear = fit._linearize(*fit._start(fit.x0))
+        near = linear.frames
+        miss = near.frames.misfit(near.groups, near.pixels)
+        return miss, near.pixels.noise, misfits_of(near, linear.curvature())
+
+    miss, noise, told = asked(fit)
+    # Each pixel is a Poisson count and read noise by itself. No drift, no star image.
+    fourth = noise.before / noise.variance**2
+    chi = jnp.sum(miss**2 / noise.variance)
+    expected, _ = in_sigmas(chi, 50.0, jnp.sum(2 + fourth), True)
+    np.testing.assert_allclose(told["camera"][0], expected, atol=0.01)
+
+    dark = eqx.tree_at(lambda f: f.sky["a"].planets[0].flux_scale, fit, jnp.zeros(1))
+    first, second = dark.frames
+    hot = replace(first, data=first.data.at[0, 0].add(300.0))
+    dark = eqx.tree_at(lambda f: f.data[0].frames, dark, (hot, second))
+    *_, told = asked(dark)
+    assert float(told["camera"][0]) > 8 and not bool(told["camera planet a.0"][1])
 
 
 @pytest.mark.medium(reason="a fit of frames, velocities and positions")

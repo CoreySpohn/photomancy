@@ -986,6 +986,8 @@ def misfits_of(near: FrameExpansion, curvature: Array) -> dict:
     prepared = prepare_all(sky, observatory, exposures)
     charge = near.camera(near.place, near.state.drift_nm)[2]
     size, rank = len(curvature), pixels.belief.root.shape[1]
+    # What the frames alone know of the free values: without other data and priors.
+    known = near.form(coarse=False)
 
     # A root of the noise and the star image of each pixel. What couples pixels, and
     # what lines share, counts here as noise of each pixel by itself. The sum below
@@ -1055,7 +1057,7 @@ def misfits_of(near: FrameExpansion, curvature: Array) -> dict:
         jnp.sum(a * b)
         for a, b in zip(*(each_of(pixels, x) for x in (left, pull)), strict=True)
     )
-    taken = jnp.eye(size) - inverse @ inverse.T
+    taken = inverse.T @ known @ inverse
     whole = (chi, jnp.trace(taken), jnp.sum(taken**2))
     name = near.frames.images.observer
     out = {name: _number(u, fitted, maps, used, none, counts, whole)}
@@ -1094,11 +1096,12 @@ def misfits_of(near: FrameExpansion, curvature: Array) -> dict:
                     row, column = jnp.divmod(jnp.argmax(seen[k]), nx)
                     beside = (y - row) ** 2 + (x - column) ** 2
                     beside = beside <= radius_pix(observatory, exposures[e]) ** 2
+                    beside = beside & (seen[k, row, column] > 0)
                     mask.append(beside & (exposures[e].target == target))
                 masks.append(ok & jnp.stack(mask))
             value, can = number(masks)
             # Frames that know nothing of a planet do not say where it is.
-            told = jnp.max(jnp.where(own, jnp.diag(curvature), 0.0)) > 1.01
+            told = jnp.max(jnp.where(own, jnp.diag(known), 0.0)) > 0.01
             out[f"{name} planet {target}.{i}"] = (
                 jnp.where(told, value, 0.0),
                 can & told,
