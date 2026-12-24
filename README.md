@@ -134,6 +134,10 @@ Every backend is passed to `run(fit, backend, key)` and returns a `Posterior`.
 | `NestedSampling` | jaxns nested sampling | yes |
 | `Grid` | quadrature on a product grid | yes, without a standard error |
 
+`run` compares the chains of `NUTS` and `MCLMC` with each other. Where they do not agree,
+it warns and marks the result, `posterior.reason` names the values, and the mark stays with
+the draws.
+
 When an evidence is finite and when it is NaN is one contract, stated on
 `Posterior.log_evidence` and explained in the Fits and posteriors page of the
 documentation.

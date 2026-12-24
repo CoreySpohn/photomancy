@@ -2,7 +2,6 @@
 
 from collections.abc import Sequence
 
-import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -34,15 +33,18 @@ def _fill(draws, shape):
         *(np.minimum(np.arange(n), m - 1) for n, m in zip(shape, old, strict=True))
     )
     value = {name: x[index] for name, x in draws.value.items()}
-    return Draws(
-        value, _pad(draws.log_weight, shape, -jnp.inf), draws.log_reference[index]
-    )
+    weight = _pad(draws.log_weight, shape, -jnp.inf)
+    status = draws.status
+    if status.ndim:
+        status = _pad(status, shape[:-1])
+    return Draws(value, weight, draws.log_reference[index], status)
 
 
 def _no_object(star):
     """Return one filled place for a star without objects, at a draw of its reach."""
-    first = jax.tree.map(lambda x: x[:1][None], star.reach.draws)
-    return eqx.tree_at(lambda d: d.log_weight, first, jnp.full((1, 1), -jnp.inf))
+    draws = star.reach.draws
+    value = {name: x[:1][None] for name, x in draws.value.items()}
+    return Draws(value, jnp.full((1, 1), -jnp.inf), draws.log_reference[:1][None])
 
 
 def stack(stars: Sequence[Posterior]) -> Posterior:

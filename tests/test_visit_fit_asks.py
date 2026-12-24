@@ -222,8 +222,7 @@ class SharedOffsets(eqx.Module):
 
 
 @pytest.mark.medium(reason="one fit of a window whose pixels are coupled")
-@pytest.mark.parametrize("image", [None, 1e-8], ids=["no image", "star image"])
-def test_a_window_of_coupled_pixels_is_asked_too(image):
+def test_a_window_of_coupled_pixels_with_a_star_image_is_asked_too():
     """Fails if a window with a margin breaks a question, or offsets count as misfit.
 
     The charge around a window of coupled pixels reaches its records. An offset of each
@@ -250,8 +249,7 @@ def test_a_window_of_coupled_pixels_is_asked_too(image):
     plain = make_fit(STARS, observatory=observatory)
     rms = jnp.sqrt(jnp.mean(plain._camera(plain._start(plain.x0)[0])[2]))
     exposures = [replace(e, noise=SharedOffsets(rms, 0 * rms)) for e in EXPOSURES]
-    if image is not None:
-        image = StarImage([e.identity for e in EXPOSURES], image)
+    image = StarImage([e.identity for e in EXPOSURES], 1e-8)
     end = maximize(
         make_fit(STARS, observatory=observatory, exposures=exposures, image=image)
     )

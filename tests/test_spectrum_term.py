@@ -14,6 +14,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from chargedup import IntegratingDetector as Hardware
+from chargedup.counting import CountingDetector
 from chargedup.integration import IntegratingDetector
 from coronachrome.lenslets import LensletSpectrograph
 from coronachrome.measure import measure_spectrum
@@ -186,6 +187,64 @@ def test_a_depth_and_its_error_from_a_scene():
     assert 0 < sd < 0.2
     np.testing.assert_allclose(mean, DEPTH, atol=0.3 * sd)
     assert abs(found["held"][0] - DEPTH) > 3 * sd
+
+
+@pytest.mark.medium(reason="300 visits of a dispersed frame, counted photon by photon")
+def test_spectra_from_counted_frames_scatter_as_quoted():
+    """Bright channels beside two that a band leaves a tenth of the light.
+
+    With 0.7 electrons per frame in the brightest pixel a third of its light is missed.
+    The planet is 5 percent brighter than the sky of the law and the response has it.
+    The whitened errors of the five channels and of the dust have to be unit normals
+    within five standard deviations. Fails if the response is that of a dark detector,
+    or if the noise is not that of counts.
+    """
+    count, obs, sky = 300, observatory(), {"a": scene(0.9, 30.0)}
+    brighter = eqx.tree_at(
+        lambda s: s["a"].planets[0].flux_scale, sky, jnp.full(1, 1.05)
+    )
+    hardware = eqx.tree_at(
+        lambda h: (h.read_noise_e_rms, h.clock_induced_charge_e_per_pixel_frame),
+        obs.detectors["chip"].hardware,
+        (jnp.array(60.0), jnp.array(1e-3)),
+    )
+    chip = CountingDetector(hardware, oversample=2, em_gain=1000.0, threshold_e=300.0)
+    obs = Observatory(obs.telescope, {"chip": chip}, obs.instruments)
+    visit = Exposure(
+        "one",
+        target="a",
+        instrument="ifs",
+        start_s=0.0,
+        pointing=Pointing(0.0),
+        plan=FramePlan(200.0, 400),
+    )
+    one, response = law(sky, obs, [visit]), [source_response(sky, obs, visit, planet=0)]
+    charge = law(brighter, obs, [visit]).charge[0]
+    assert 0.5 < charge.max() / 400 < 1
+
+    def measure(frame):
+        spectrum = measure_spectrum(
+            one.pixels,
+            frame[None],
+            one.pixels.status,
+            response,
+            name="o2",
+            edges_nm=[600.0, 626.0, IN, OUT, 697.0, 720.0],
+            held=["a.local_sky"],
+        )
+        return spectrum.measurements[0].factor
+
+    keys = jax.random.split(jax.random.key(0), count)
+    frames = jax.lax.map(lambda key: chip.draw(key, charge, visit.plan), keys)
+    factors = jax.lax.map(measure, frames)
+    (rows, *_), (point, *_) = factors.rows, factors.point
+    # The mean of the law gives back its planet, and the channels are linear in it.
+    due = 1.05 * measure(one.pixels.mean[0]).gaussian().mean
+    score = np.asarray(factors.rhs - (due - point) @ rows.T)
+    np.testing.assert_allclose(score.mean(0), 0, atol=5 / math.sqrt(count))
+    found = score.T @ score / count
+    allowed = 5 * np.sqrt((1 + np.eye(6)) / count)
+    assert np.all(np.abs(found - np.eye(6)) < allowed)
 
 
 def test_a_level_that_the_data_leave_open_is_refused():

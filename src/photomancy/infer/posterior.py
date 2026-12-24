@@ -34,6 +34,7 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import as_float_leaf, is_traced
 from hwoutils.precision import PrecisionError
+from hwoutils.status import as_status, is_unknown
 from jax.flatten_util import ravel_pytree
 from priorities import AbstractDistribution, Mixture, MultivariateNormal
 
@@ -383,6 +384,11 @@ class Posterior(eqx.Module):
         kind: Describes the draws: ``"monte_carlo"`` (random draws, so a random
             estimator) or ``"quadrature"`` (a positive-weight rule whose error is
             judged by refinement). A resampled grid is ``"monte_carlo"``.
+        status: Status word of the draws ``(*batch,)``, as in ``hwoutils.status``. It is
+            ``OBJECT_UNRESOLVED`` where the chains that made them do not agree or were
+            not compared, and :attr:`reason` says it in words. It stays with the draws
+            when they are resampled or reweighted. Zero says nothing of draws that no
+            chain made: for those read the numbers in ``info``.
     """
 
     samples: dict
@@ -393,6 +399,7 @@ class Posterior(eqx.Module):
     fit: Fit
     info: eqx.Module | None
     kind: str = eqx.field(static=True)
+    status: jax.Array = eqx.field(converter=as_status, default=0)
 
     def __check_init__(self):
         """Refuse a malformed posterior on the host.
@@ -424,11 +431,29 @@ class Posterior(eqx.Module):
                     f"{name} has shape {jnp.shape(getattr(self, name))}, "
                     f"expected the batch shape {batch}"
                 )
+        if jnp.shape(self.status) not in ((), batch):
+            raise ValueError(f"status has shape {jnp.shape(self.status)}, not {batch}")
         if self.samples and leading != shape:
             key = next(iter(self.samples))
             raise ValueError(
                 f"samples[{key!r}] has leading axes {leading}, expected {shape}"
             )
+
+    @property
+    def reason(self) -> str:
+        """What the chains behind the draws say of each other, in words."""
+        self._require_slice("reason")
+        agreement = getattr(self.info, "agreement", None)
+        if agreement is not None:
+            return agreement.reason
+        if not is_unknown(self.status):
+            return "no chains were compared, and none is marked"
+        if hasattr(self.info, "agreement"):
+            return (
+                "the chains lie on several devices and were not compared: copy the "
+                "result to every device and call photomancy.infer.check_chains"
+            )
+        return "the chains that these draws came from do not agree"
 
     # ----- draws -----------------------------------------------------------------
 
@@ -500,6 +525,7 @@ class Posterior(eqx.Module):
             fit=self.fit,
             info=None,
             kind="monte_carlo",
+            status=self.status,
         )
 
     # ----- reweighting -----------------------------------------------------------
@@ -580,6 +606,7 @@ class Posterior(eqx.Module):
             fit=new_fit,
             info=info,
             kind=self.kind,
+            status=self.status,
         )
 
     def with_priors(self, priors, *, min_n_eff, max_khat, batch_size=None):

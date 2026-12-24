@@ -1,11 +1,15 @@
 """``run``: the one constructor of a :class:`~photomancy.infer.posterior.Posterior`."""
 
+from dataclasses import replace
+
 import jax.numpy as jnp
 from hwoutils.precision import require_float64
+from hwoutils.status import OBJECT_UNRESOLVED
 from jax.scipy.special import logsumexp
 
 from photomancy.infer._precision import _as_wide
 from photomancy.infer.backends.base import AbstractBackend
+from photomancy.infer.chains import check_chains, warn_of_chains
 from photomancy.infer.fit import Fit, _wide_coordinates
 from photomancy.infer.posterior import Posterior
 
@@ -39,6 +43,9 @@ def run(
     with no evidence gives NaN. When the evidence is refused,
     the draws and weights are still returned; what a finite ``log_evidence`` means is
     stated once, on :attr:`~photomancy.infer.posterior.Posterior.log_evidence`.
+    The chains of ``NUTS`` and ``MCLMC`` are compared with each other. Where they do not
+    agree the result is marked in its ``status``, its ``reason`` names the values, and
+    outside of compiled code a warning says so.
     The active process must support float64 when evaluating the backend.
 
     The function is traceable. A stack of worlds is a stacked ``Fit`` mapped with
@@ -74,7 +81,7 @@ def run(
         else draws.log_target
     )
     log_target = _as_wide(log_target)
-    return Posterior(
+    posterior = Posterior(
         samples=samples,
         log_weights=_normalized(draws.log_weights),
         log_target=log_target,
@@ -84,3 +91,11 @@ def run(
         info=draws.info,
         kind=draws.kind,
     )
+    if hasattr(draws.info, "agreement"):
+        # Chains on several devices are compared only by one that has them all.
+        if backend.chain_axis is None:
+            posterior = check_chains(posterior)
+        else:
+            posterior = replace(posterior, status=OBJECT_UNRESOLVED)
+        warn_of_chains(posterior)
+    return posterior
