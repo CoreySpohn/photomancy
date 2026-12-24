@@ -1181,10 +1181,16 @@ class Fitted(eqx.Module):
         That is one above 5 for frames, or above 3 for the numbers of rows, which come
         by chance once in 700. Then the data hold something that the model does not
         have, and the values can be anywhere. It does not say that nothing is missing: a
-        map of :meth:`law` looks for one more planet.
+        map of :meth:`law` looks for one more planet. Frames of which no pixel counts do
+        not fit either.
         """
-        numbers = [value < self._limit(k) for k, value in self.misfits().items()]
-        return self.converged & jnp.all(jnp.stack(numbers))
+        misfits = self.misfits()
+        numbers = [value < self._limit(k) for k, value in misfits.items()]
+        return self.converged & jnp.all(jnp.array([self._counts(misfits), *numbers]))
+
+    def _counts(self, misfits: dict) -> bool:
+        """Say whether any pixel counts, if there are frames."""
+        return self.linear.fit.images is None or "sum" in misfits
 
     def remarks(self) -> tuple[str, ...]:
         """Say in words what stands out in :meth:`misfits`, and what it does not say.
@@ -1205,7 +1211,7 @@ class Fitted(eqx.Module):
             noise that grew. Or none.
         """
         out, misfits = [], self.misfits()
-        if self.linear.fit.images is not None and "sum" not in misfits:
+        if not self._counts(misfits):
             out.append(
                 "no pixel of the frames counts in this fit: see their status. What it "
                 "says comes from the prior and the other data"
