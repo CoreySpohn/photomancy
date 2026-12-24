@@ -202,11 +202,18 @@ def _search(kind, sky, table, one, nodes, log_floor, key, size):
     # The carried draws, twice each, or those around them: the better of the two.
     where = jnp.arange(count) % (_POPULATIONS * size)
     group = where // size
+    # A source that would be missed may be in a corner that no draw is in. Of what no
+    # draw in N does, the share is below 3 / N at 95 percent. So a set that such a corner
+    # could make larger than it was found has a bound and no evidence.
+    corner = logsumexp(found.log_reports) - math.log(_POPULATIONS**2 * size / 3)
+    whole = logsumexp(found.log_evidence) - math.log(_POPULATIONS)
+    above = found.above | (whole < corner)
     log_z = found.log_evidence
+    log_z = jnp.where(above, jnp.logaddexp(log_z, corner), log_z)
     share = jnp.exp(log_z - logsumexp(log_z))
     carried = jnp.sqrt(_POPULATIONS / (_POPULATIONS - 1) * _excess(share))
     around = jnp.sqrt(_excess(jnp.exp(log_near - logsumexp(log_near))))
-    better = ~found.above & (around < carried)
+    better = ~above & (around < carried)
     flat = found.values.reshape(-1, found.values.shape[-1])[where]
     values = jnp.where(better, near, flat)
     log_weight = jnp.where(better, log_near, log_z[group]) - math.log(count)
@@ -222,8 +229,8 @@ def _search(kind, sky, table, one, nodes, log_floor, key, size):
 
     path, snr, tilt = jax.vmap(read)(values)
     # One value of the common error has at most all of a bound.
-    tilt = jnp.where(found.above, -log_node, tilt)
-    return found.above, found.log_reports, _Row(log_weight, batch, path, snr, tilt)
+    tilt = jnp.where(above, -log_node, tilt)
+    return above, found.log_reports, _Row(log_weight, batch, path, snr, tilt)
 
 
 def _excess(share) -> Array:
@@ -423,7 +430,7 @@ class Objects(eqx.Module):
         if float(self.left_out) > 0.01:
             out.append(
                 f"sets that were given up could add {float(self.left_out):.2g} to the "
-                "log evidence: ask again with a smaller tolerance"
+                "log evidence: ask again with more draws"
             )
         poor = np.asarray(self.probability) * np.asarray(self.evidence_error)
         if poor.size and poor.max() > 0.1:
@@ -616,7 +623,7 @@ class _Engine:
             most[g, k] = -np.inf
             return
         used = np.isfinite(row.log_weight)
-        self.error[g, k] = _batch_error(row.log_weight, row.batch, used)
+        error = _batch_error(row.log_weight, row.batch, used)
         self.above[g, k] = bool(above)
         self.tilt[g, k] = logsumexp(
             row.log_weight[:, None] + row.tilt - self.log_evidence[g, k], axis=0
@@ -626,6 +633,10 @@ class _Engine:
         spread = part.std(ddof=1) / math.sqrt(part.size) / part.mean()
         reports = logsumexp(reports) - math.log(part.size)
         most[g, k] = reports + math.log1p(5 * spread)
+        self.error[g, k] = error
+        if not above:
+            corner = math.exp(reports - self.log_evidence[g, k]) / (part.size * size)
+            self.error[g, k] = np.hypot(error, corner)
         if len(group) == 1:
             self.told[k, group[0]] = peak[k][group[0]] - reports
         if k == 0:

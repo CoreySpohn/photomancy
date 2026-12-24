@@ -63,7 +63,7 @@ class Carried(eqx.Module):
         log_evidence: Log evidence of each population, shape (P,), or of the bound.
         log_reports: The same without the visits that have no report, shape (P,). It
             bounds what any larger set of reports can reach.
-        above: Whether some population gave up, so that the evidences are bounds.
+        above: Whether the search was given up, so that the evidences are bounds.
         powers: Number of powers of each population.
         taken: Share of the steps that were taken.
     """
@@ -97,7 +97,8 @@ def carry(
         turn: A step that is its own way back and keeps volumes, or None.
         precision: Inverse variance of the prior of each value, roughly, for the steps.
         log_peak: Log of the largest likelihood of the reports, and of the misses.
-        log_floor: Give up when the bound of the evidence falls below this.
+        log_floor: Give up when the bound of the evidence, the mean over the
+            populations, falls below this.
         populations: Number of populations.
         size: Draws of each.
 
@@ -187,8 +188,21 @@ def carry(
 
     def open_still(state):
         _, _, _, stage, log_sum, _, count, _ = state
-        above = bound(stage, log_sum) >= log_floor
-        return (stage < 2) & above & (count < _POWERS) & jnp.isfinite(log_sum)
+        return (stage < 2) & (count < _POWERS) & jnp.isfinite(log_sum)
+
+    def go_on(states):
+        """Give up on what all populations together say, and not on the word of one."""
+        most = jax.vmap(bound)(states[3], states[4])
+        most = logsumexp(most) - jnp.log(populations)
+        return jnp.any(jax.vmap(open_still)(states)) & (most >= log_floor)
+
+    def raise_all(states):
+        still = jax.vmap(open_still)(states)
+
+        def pick(new, old):
+            return jnp.where(still.reshape(-1, *(1,) * (new.ndim - 1)), new, old)
+
+        return jax.tree.map(pick, jax.vmap(raise_power)(states), states)
 
     def one(key):
         key, first, pick = jax.random.split(key, 3)
@@ -205,20 +219,19 @@ def carry(
         values, point = values[at], jax.tree.map(lambda x: x[at], point)
         zero = jnp.zeros(())
         most, none = log_sum + log_peak[0], jnp.zeros((), jnp.int32)
-        state = key, values, point, zero, log_sum, most, none, zero
-        state = jax.lax.while_loop(open_still, raise_power, state)
-        _, values, _, stage, log_sum, log_reports, count, taken = state
-        return Carried(
-            values,
-            bound(stage, log_sum),
-            log_reports,
-            stage < 2,
-            count,
-            taken / jnp.maximum(count, 1),
-        )
+        return key, values, point, zero, log_sum, most, none, zero
 
-    found = jax.vmap(one)(jax.random.split(key, populations))
-    return eqx.tree_at(lambda x: x.above, found, jnp.any(found.above))
+    states = jax.vmap(one)(jax.random.split(key, populations))
+    states = jax.lax.while_loop(go_on, raise_all, states)
+    _, values, _, stage, log_sum, log_reports, count, taken = states
+    return Carried(
+        values,
+        jax.vmap(bound)(stage, log_sum),
+        log_reports,
+        jnp.any((stage < 2) & jnp.isfinite(log_sum)),
+        count,
+        taken / jnp.maximum(count, 1),
+    )
 
 
 def spread(

@@ -130,11 +130,6 @@ class Divisions(eqx.Module):
         """Probability that each set is part of the division, shape ``(G,)``."""
         return self.weight * self._share_without(self._mask)
 
-    @property
-    def leverage(self) -> Array:
-        """Change of the total relative to it, for a weight of one of each set."""
-        return self._share_without(self._mask) * jnp.exp(-(self.sets @ self.log_scale))
-
     def _share_without(self, mask) -> Array:
         """Return the sum over divisions of all things but some, over the total."""
         everything = self._all
