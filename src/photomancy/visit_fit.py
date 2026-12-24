@@ -111,9 +111,11 @@ from photomancy.records import (
     Velocities,
     World,
     _check_spots,
+    _disagreement,
     _information,
     _integrated,
     _one_images,
+    _questions,
     _row_names,
     _row_observers,
     _row_terms,
@@ -146,6 +148,7 @@ _FAINT_E = 1.0  # tol: physical, electrons, least light that forms the noise of 
 _EXACT = 1024  # tol: algorithm, solves for the own scatter of each residual
 _EDGE = 1e-4  # tol: algorithm, a start is this share of its law from the law's ends
 _ASKED_EDGE = 1e-12  # tol: algorithm, the same for a start that a caller states
+_ROW_LIMIT = 3.0  # tol: statistical, standard deviations by which rows stand out
 _TIED = 1e-7  # tol: algorithm, share of a width at which two values are one
 
 REASONS = (
@@ -1620,21 +1623,29 @@ class Fitted(eqx.Module):
         In the other two, what neighbors couple and lines share counts as noise of each
         pixel by itself. Where lines share most of the noise, those two see little, and
         can be beyond 5 on either side where all is right.
-        Each observer of velocities or positions adds the chi square of its rows under
-        its own name.
+
+        Each observer of velocities, brightness or positions adds three numbers in
+        standard deviations. ``<name>`` is the chi square of its rows by themselves.
+        ``<name>: worst row`` is the row that is farthest from what all other data
+        predict for it, for the number of its rows. ``<name>: against the rest`` is what
+        the observer says of the free values against what everything else says of them.
+        Frames beside rows get that number too, ``images: against the rest``. No row is
+        dropped or weighed down: see which one it is, and decide.
 
         **A fault can spoil a mass and stay unseen**, above all a companion that is not
         in the sky, with a period longer than the velocities span. If a mass matters,
         state ``slope_sd_m_per_s_per_yr`` and ``bend_sd_m_per_s_per_yr2`` of the
-        velocities, fit again and compare the two.
+        velocities, fit again and compare the two. A free noise hides a fault as well,
+        since it grows until the chi square is right: :meth:`remarks` says so.
 
         A question that cannot be asked is not in the result: ``differences`` of one
         exposure, or a planet of which no pixel is known or the frames say nothing.
         Inside a compiled function all are there, and such a one is zero.
 
-        A number above 5 says that the fit sits on a wrong maximum, or that the frames
-        hold something that neither the model nor the law knows, or less noise than it
-        says: see :attr:`fits`. **None above 5 does not say that nothing is missing.**
+        A number above 5, or above 3 for rows, says that the fit sits on a wrong
+        maximum, or that the data hold something that neither the model nor the law
+        knows, or less noise than they are said to: see :attr:`fits`. **None above it
+        does not say that nothing is missing.**
         A planet that the sky lacks can pass unseen, and a map of :meth:`law` shows it.
         A second maximum that fits as well can pass too, such as a static error of the
         other sign, which the frames cannot tell apart. A number below -5 says that the
@@ -1648,22 +1659,28 @@ class Fitted(eqx.Module):
             else:
                 values, asked = _compiled_asked(self.linear, self._curvature)
         if self.linear.fit.rows:
-            more, can = _row_asked(self.linear.fit, self.linear.at.x, self._curvature)
+            more, can = _compiled_row_asked(self.linear, self._curvature)
             values, asked = {**values, **more}, {**asked, **can}
         if not is_concrete(asked):
             return values
         return {name: value for name, value in values.items() if bool(asked[name])}
 
+    def _limit(self, name: str) -> float:
+        """Return where a number of :meth:`misfits` stands out."""
+        rows = {*_row_observers(self.linear.fit.rows), "images"}
+        return _ROW_LIMIT if name.split(":")[0] in rows else MISFIT_LIMIT
+
     @property
     def fits(self) -> Array:
-        """Whether the fit has converged and no number of :meth:`misfits` is above 5.
+        """Whether the fit has converged and no number of :meth:`misfits` stands out.
 
-        Above it the frames hold something that the model does not have, and the values
-        can be anywhere. It does not say that nothing is missing: a map of :meth:`law`
-        looks for one more planet.
+        That is one above 5 for frames, or above 3 for the numbers of rows, which come
+        by chance once in 700. Then the data hold something that the model does not
+        have, and the values can be anywhere. It does not say that nothing is missing: a
+        map of :meth:`law` looks for one more planet.
         """
-        numbers = jnp.stack(list(self.misfits().values()))
-        return self.converged & jnp.all(numbers < MISFIT_LIMIT)
+        numbers = [value < self._limit(k) for k, value in self.misfits().items()]
+        return self.converged & jnp.all(jnp.stack(numbers))
 
     def remarks(self) -> tuple[str, ...]:
         """Say in words what stands out in :meth:`misfits`, and what it does not say.
@@ -1679,11 +1696,12 @@ class Fitted(eqx.Module):
         of the true size stated, those 2.4 became 3.5.
 
         Returns:
-            One sentence for each number beyond 5 on either side, or none.
+            One sentence for each number that stands out, as in :attr:`fits`, one for
+            frames that scatter too little, and one for a noise that grew. Or none.
         """
         out = []
         for name, value in self.misfits().items():
-            if value > MISFIT_LIMIT:
+            if value > self._limit(name):
                 out.append(
                     f"{name!r} is {value:.1f}: these data hold something that neither "
                     "the model nor the law has, or less noise than they are said to. "
@@ -1696,6 +1714,27 @@ class Fitted(eqx.Module):
                     "does not say whether the errors of the free values are right, and "
                     "is no reason to state a smaller error"
                 )
+        return (*out, *self._grown())
+
+    def _grown(self) -> tuple[str, ...]:
+        """Say which noise of rows is found to be most of their scatter."""
+        out, fit = [], self.linear.fit
+        found = fit._filled(self.linear.at.x)[1]
+        for name in dict.fromkeys(_row_observers(fit.rows)):
+            for extra, quoted in (("extra_m_per_s", "sd_m_per_s"), ("extra", "sd")):
+                if not hasattr(found[name], extra):
+                    continue
+                stated = getattr(fit.observers[name], extra)
+                grown = getattr(found[name], extra)
+                mine = [getattr(e, quoted) for e in fit.rows if e.observer == name]
+                usual = jnp.mean(jnp.concatenate([jnp.ravel(sd) for sd in mine]) ** 2)
+                if grown**2 > 2 * stated**2 + usual:
+                    out.append(
+                        f"the extra noise of {name!r} grew to {float(grown):.3g}, from "
+                        f"{float(stated):.3g} as stated, and is most of the scatter of "
+                        "its rows. A free noise takes up what the model lacks, and "
+                        "then no number of misfits shows it"
+                    )
         return tuple(out)
 
     def model(self) -> tuple[Mapping[str, Scene], Mapping]:
@@ -2555,35 +2594,37 @@ def _number(u, columns, maps, mask, even, counts, whole=None) -> tuple[Array, Ar
     return jnp.where(asked, value, 0.0), asked
 
 
-def _row_asked(fit: Fit, x: Array, curvature: Array) -> tuple[dict, dict]:
-    """Return the chi square of the rows of each observer, and whether it can be asked.
+def _row_asked(linear: Linear, curvature: Array) -> tuple[dict, dict]:
+    """Return what the rows say in :meth:`Fitted.misfits`, and which can be asked.
 
-    Each observer is asked by itself, with what the spots do to its rows as part of
-    their noise. Its degrees of freedom are its rows, less the share of them that the
-    integrated constants and the free values take.
+    Beside the numbers of each observer of rows, the frames are held against what the
+    rows and the prior say of the free values.
     """
-    (miss, variance, basis, spots), _ = fit._row_parts(x)
+    fit, x = linear.fit, linear.at.x
+    (miss, *others), _ = fit._row_parts(x)
     slopes = jax.jacfwd(lambda x: fit._row_parts(x)[0][0])(x)
-    observers = np.array(_row_observers(fit.rows))
-    values, asked = {}, {}
-    for name in dict.fromkeys(observers.tolist()):
-        mine = np.flatnonzero(observers == name)
-        shared = None if spots is None else spots[np.ix_(mine, mine)]
+    # A climb ends a small part of a quoted error below the top. That is far where the
+    # rest knows a value a hundred times worse, so the last step is taken first.
+    slope = linear.slope
+    step = jnp.linalg.solve(curvature, slope)
+    rows = (miss + slopes @ step, *others)
+    values, asked = _questions(rows, slopes, curvature, _row_observers(fit.rows))
+    if fit.images is None:
+        if len(asked) == 3:
+            # One observer has nothing beside it but the prior.
+            asked = {name: ok & ("rest" not in name) for name, ok in asked.items()}
+        return values, asked
+    rest = fit._row_information(x) + jnp.eye(x.size)
+    form = curvature - rest
+    # The slope of the frames alone, at the top.
+    pull = slope - fit._row_slope(x) + x - form @ step
+    ahead = form @ jnp.linalg.inv(rest)
+    name = "images: against the rest"
+    values[name] = _disagreement(pull + ahead @ pull, form + ahead @ form)
+    return values, {**asked, name: jnp.asarray(True)}
 
-        def white(rows, mine=mine, shared=shared):
-            return _integrated(rows, variance[mine], basis[mine], shared)
 
-        z, _, q = white(miss[mine])
-        turned = jax.vmap(lambda rows: white(rows)[0], 1, 1)(slopes[mine])[: mine.size]
-        taken = jnp.sum(q**2) + jnp.sum(
-            turned.T * jnp.linalg.solve(curvature, turned.T)
-        )
-        dof = mine.size - taken
-        asked[name] = dof > 0.1
-        dof = jnp.where(asked[name], dof, 1.0)
-        chi = jnp.sum(z[: mine.size] ** 2)
-        values[name] = jnp.where(asked[name], (chi - dof) / jnp.sqrt(2 * dof), 0.0)
-    return values, asked
+_compiled_row_asked = eqx.filter_jit(_row_asked)
 
 
 def _recorded(charge: Array | None, record: Array) -> Array | None:

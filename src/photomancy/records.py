@@ -39,6 +39,7 @@ from hwoutils.model_paths import assign, resolve
 from hwoutils.precision import require_float64
 from jax import Array
 from jax.scipy.linalg import solve_triangular
+from jax.scipy.special import gammaincc, ndtr, ndtri
 from orbix.system import System, sky_design
 from skyscapes.scene import Scene, SpotLaw
 
@@ -48,6 +49,9 @@ from photomancy.infer.fit import (
     AbstractTerm,
     LinearGaussian,
 )
+
+_SAID = 1e-9  # tol: algorithm, share of the largest variance that says something
+_ALONE = 1e-14  # tol: algorithm, share of the precision of a row that no other predicts
 
 __all__ = [
     "Astrometer",
@@ -614,6 +618,35 @@ def _check_spots(entry, system) -> None:
             )
 
 
+def _spot_rows(entries: tuple, target: str, system, observers: Mapping) -> tuple | None:
+    """Return the rows that see the spots of a star, their dates, and what they see.
+
+    Args:
+        entries: The rows of a fit.
+        target: Name of the star.
+        system: Its scene.
+        observers: The observers.
+
+    Returns:
+        Places among all rows ``(k,)``, dates ``(k,)`` and what each strength of
+        ``SpotLaw.process`` does to each, ``(k, M)``. Or None if no row sees spots.
+    """
+    law, mine, dates, seen = _spot_law(system), [], [], []
+    for entry, at in zip(entries, _row_places(entries), strict=True):
+        if law is None or entry.target != target or isinstance(entry, Positions):
+            continue
+        if isinstance(entry, Velocities):
+            seen.append(law.velocity_m_per_s(entry.time_d, system.star_radius_m))
+        else:
+            band = observers[entry.observer]
+            seen.append(-law.light(entry.time_d, band.darkness, band.faculae))
+        dates.append(entry.time_d)
+        mine.append(at)
+    if not mine:
+        return None
+    return np.concatenate(mine), jnp.concatenate(dates), jnp.concatenate(seen)
+
+
 def _spot_covariance(
     entries: tuple, sky: Mapping[str, Scene], observers: Mapping
 ) -> Array | None:
@@ -629,26 +662,15 @@ def _spot_covariance(
     Returns:
         The covariance, in the order of :func:`_row_terms`, or None without spots.
     """
-    places = _row_places(entries)
-    total = None
+    total, size = None, sum(map(len, _row_places(entries)))
     for target in dict.fromkeys(entry.target for entry in entries):
-        law, system = _spot_law(sky[target]), sky[target]
-        dates, seen, mine = [], [], []
-        for entry, at in zip(entries, places, strict=True):
-            if law is None or entry.target != target or isinstance(entry, Positions):
-                continue
-            if isinstance(entry, Velocities):
-                seen.append(law.velocity_m_per_s(entry.time_d, system.star_radius_m))
-            else:
-                band = observers[entry.observer]
-                seen.append(-law.light(entry.time_d, band.darkness, band.faculae))
-            dates.append(entry.time_d)
-            mine.append(at)
-        if mine:
-            rows, size = np.concatenate(mine), sum(map(len, places))
-            shared = law.covariance(jnp.concatenate(dates), jnp.concatenate(seen))
-            total = jnp.zeros((size, size)) if total is None else total
-            total = total.at[np.ix_(rows, rows)].set(shared)
+        found = _spot_rows(entries, target, sky[target], observers)
+        if found is None:
+            continue
+        rows, dates, seen = found
+        total = jnp.zeros((size, size)) if total is None else total
+        shared = _spot_law(sky[target]).covariance(dates, seen)
+        total = total.at[np.ix_(rows, rows)].set(shared)
     return total
 
 
@@ -758,6 +780,19 @@ def _integrated(
     return b - q @ (q.T @ b), logdet, q[: miss.size]
 
 
+def _precision(variance: Array, basis: Array, spots: Array | None = None) -> Array:
+    """Return the inverse of the covariance of rows, ``(m, m)``.
+
+    Args:
+        variance: Variance of the noise of each row, ``(m,)``.
+        basis: The columns of the constants, ``(m, k)``.
+        spots: As :func:`_spot_covariance` gives it.
+    """
+    root = _whitener(variance, spots)[0](jnp.eye(variance.size))
+    q = _integrated(jnp.zeros_like(variance), variance, basis, spots)[2]
+    return root.T @ (root - q @ (q.T @ root))
+
+
 def _information(rows, x: Array) -> Array:
     """Return the information of rows about some values, ``(n, n)``.
 
@@ -771,10 +806,7 @@ def _information(rows, x: Array) -> Array:
     """
     _, variance, basis, spots = rows(x)
     slopes = jax.jacfwd(lambda x: _integrated(rows(x)[0], variance, basis, spots)[0])(x)
-    white, _ = _whitener(variance, spots)
-    root = white(jnp.eye(variance.size))
-    q = _integrated(*rows(x))[2]
-    inverse = root.T @ (root - q @ (q.T @ root))
+    inverse = _precision(variance, basis, spots)
 
     def covariance(x):
         _, variance, _, spots = rows(x)
@@ -782,6 +814,93 @@ def _information(rows, x: Array) -> Array:
 
     bends = jnp.einsum("ab,bci->aci", inverse, jax.jacfwd(covariance)(x))
     return slopes.T @ slopes + 0.5 * jnp.einsum("abi,baj->ij", bends, bends)
+
+
+def _sigmas(chance: Array) -> Array:
+    """Return the chance to be this far off or more in standard deviations.
+
+    Zero for even odds, negative for data that fit better than most, and 37 at most.
+    """
+    return -ndtri(jnp.clip(chance, 1e-300, 1.0 - 1e-16))
+
+
+def _disagreement(pull: Array, spread: Array) -> Array:
+    """Return how far some data are from what all others say, in standard deviations.
+
+    Args:
+        pull: What they say of the free values, less what the others predict that they
+            say, ``(n,)``.
+        spread: The covariance that this should have, ``(n, n)``. Where it is zero the
+            data say nothing.
+    """
+    scale = jnp.sqrt(jnp.maximum(jnp.diagonal(spread), 0.0))
+    scale = jnp.where(scale > 0, scale, 1.0)
+    values, vectors = eigh(spread / jnp.outer(scale, scale))
+    said = values > _SAID
+    along = vectors.T @ (pull / scale)
+    chi = jnp.sum(jnp.where(said, along**2 / jnp.where(said, values, 1.0), 0.0))
+    count = jnp.maximum(jnp.sum(said), 1)
+    return _sigmas(gammaincc(count / 2, chi / 2))
+
+
+def _questions(rows: tuple, slopes: Array, curvature: Array, observers) -> tuple:
+    """Ask the rows of each observer three questions at the top of a density.
+
+    All follow from the residuals at the top, and hold where the data are linear in the
+    free values. The sum is asked of each observer by itself. The other two hold its
+    rows against what everything else predicts, the prior included: each row against all
+    other rows, and what an observer says of the free values against what the rest says.
+
+    Args:
+        rows: As :func:`_integrated` takes them, at the top.
+        slopes: Change of ``rows[0]`` along each free value, ``(m, n)``.
+        curvature: Curvature of the whole density at the top, ``(n, n)``.
+        observers: Name of the observer of each row.
+
+    Returns:
+        The numbers by name, and whether each can be asked.
+    """
+    miss, variance, basis, spots = rows
+    observers = np.array(observers)
+    known = jnp.linalg.inv(curvature)
+    inverse = _precision(variance, basis, spots)
+    # With the free values and their prior integrated out too, ``left`` is the precision
+    # of the rows, and ``pull`` that times what is left of them about the prior mean.
+    pull, against = inverse @ miss, inverse @ slopes
+    left = inverse - against @ known @ against.T
+    alone = jnp.maximum(jnp.diagonal(left), _ALONE * jnp.diagonal(inverse))
+    each = jnp.abs(pull) / jnp.sqrt(alone)
+    values, asked = {}, {}
+    for name in dict.fromkeys(observers.tolist()):
+        mine = np.flatnonzero(observers == name)
+        block = np.ix_(mine, mine)
+
+        def white(rows, mine=mine, block=block):
+            shared = None if spots is None else spots[block]
+            z, _, q = _integrated(rows, variance[mine], basis[mine], shared)
+            return z[: mine.size], q
+
+        z, q = white(miss[mine])
+        turned = jax.vmap(lambda rows: white(rows)[0], 1, 1)(slopes[mine])
+        # The covariance that ``z`` should have, and the chi square of its size.
+        spread = jnp.eye(mine.size) - q @ q.T - turned @ known @ turned.T
+        square = jnp.sum(spread**2)
+        asked[name] = square > 0.1
+        unit = jnp.where(asked[name], square, 1.0) / jnp.trace(spread)
+        off = _sigmas(gammaincc(jnp.trace(spread) / unit / 2, z @ z / unit / 2))
+        values[name] = jnp.where(asked[name], off, 0.0)
+
+        one = 2 * ndtr(-jnp.max(each[mine]))
+        # That any of them is as far off.
+        chance = -jnp.expm1(mine.size * jnp.log1p(-jnp.minimum(one, 1 - 1e-16)))
+        values[f"{name}: worst row"] = _sigmas(chance)
+        says = jnp.linalg.solve(left[block], against[mine]).T
+        values[f"{name}: against the rest"] = _disagreement(
+            says @ pull[mine], says @ against[mine]
+        )
+        asked[f"{name}: worst row"] = asked[name]
+        asked[f"{name}: against the rest"] = jnp.asarray(True)
+    return values, asked
 
 
 class RowsTerm(AbstractLinearGaussianTerm):
@@ -888,6 +1007,52 @@ class RowsTerm(AbstractLinearGaussianTerm):
         z, logdet, _ = _integrated(miss, variance, basis, spots)
         constant = 0.5 * miss.size * math.log(2 * math.pi)
         return -0.5 * z @ z - logdet - units - constant
+
+    def spots(self, model, time_d: Array) -> dict[str, tuple[Array, Array]]:
+        """Return what the rows say that the spots of the star did at some dates.
+
+        Args:
+            model: The model holding the system at ``system_path``, such as that at the
+                end of a fit.
+            time_d: Dates in days from the scene's epoch, ``(T,)``.
+
+        Returns:
+            ``"light"``, the change of the brightness as a share of the light, in the
+            band of the law, and ``"velocity_m_per_s"``. Each is the mean and the
+            standard deviation, ``(T,)``, with the model held. The constant part of both
+            cannot be told from the zero of an instrument.
+
+        Raises:
+            ValueError: If the star has no law of its spots, or no row sees them.
+        """
+        system = resolve(model, self.system_path)
+        law, target = _spot_law(system), self.data[0].target
+        found = _spot_rows(self.data, target, system, self.observers)
+        if found is None:
+            raise ValueError("no row here sees the spots of a star with a law of them")
+        rows, dates, seen = found
+        miss, variance, basis, _ = _row_terms(
+            self.data, {target: system}, self.observers
+        )
+        time_d = jnp.asarray(time_d)
+        ask = -law.light(time_d), law.velocity_m_per_s(time_d, system.star_radius_m)
+        # The asked values and the rows are one normal law.
+        whole = law.covariance(
+            jnp.concatenate((time_d, time_d, dates)), jnp.concatenate((*ask, seen))
+        )
+        count = 2 * time_d.size
+        across, shared = whole[:count, count:], whole[count:, count:]
+        inverse = _precision(variance[rows], basis[rows], shared)
+        mean = across @ inverse @ miss[rows]
+        spread = jnp.diagonal(whole)[:count] - jnp.sum(across @ inverse * across, 1)
+        sd = jnp.sqrt(jnp.maximum(spread, 0.0))
+        return {
+            name: (mean[at], sd[at])
+            for name, at in (
+                ("light", slice(time_d.size)),
+                ("velocity_m_per_s", slice(time_d.size, count)),
+            )
+        }
 
     @property
     def widest_arcsec(self) -> Array:

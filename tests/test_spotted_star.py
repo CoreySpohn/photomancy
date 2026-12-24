@@ -329,6 +329,50 @@ def test_a_term_draws_light_and_velocity_of_one_star():
     np.testing.assert_allclose(found[0, 1:], [0.0, -0.388], atol=0.08)
 
 
+def test_the_rows_say_what_the_spots_did():
+    """Fails if what the spots did is not the normal law given the rows.
+
+    Three velocities and four values of the brightness in another band, asked at two
+    other dates. The covariances are written out by hand, the noise and the wide zeros
+    of the instruments with them. The agreement is that of the sum over a turn, 1e-6.
+    """
+    sky = scene(OTHER)
+    dates_v, dates_b = np.array([0.0, 2.0, 7.0]), np.array([1.0, 3.0, 5.0, 6.0])
+    speed = sky.star_radial_velocity(jnp.asarray(dates_v))
+    data = (
+        Velocities("b", "harps", dates_v, speed + jnp.array([1.0, 3.0, -2.0]), 0.5,
+                   perspective_removed=True, zero_sd_m_per_s=20.0),
+        Brightness("b", "tess", dates_b, 1 + np.array([1, -4, 2, 3]) * 1e-4, 1e-4,
+                   level_sd=0.01),
+    )  # fmt: skip
+    ask = jnp.array([4.0, 11.0])
+    found = RowsTerm(data, OBSERVERS).spots(sky, ask)
+
+    def shared(which, one, two, band=(0.6, 0.7)):
+        return waves(OTHER, RADIUS_M, band, (one[:, None], two))[which]
+
+    tess, t = (0.5, 0.4), np.asarray(ask)
+    rows = np.zeros((7, 7))
+    rows[:3, :3] = shared(2, dates_v, dates_v) + 0.5**2 * np.eye(3) + 20.0**2
+    rows[3:, 3:] = shared(0, dates_b, dates_b, tess) + (1e-4**2 + 2e-5**2) * np.eye(4)
+    rows[3:, 3:] += 0.01**2
+    rows[3:, :3] = -shared(1, dates_b, dates_v, tess)
+    rows[:3, 3:] = rows[3:, :3].T
+    unit = np.array([1.0] * 3 + [1e-4] * 4)
+    miss = np.array([1.0, 3.0, -2.0, 1.0, -4.0, 2.0, 3.0])
+    inverse = np.linalg.inv(rows / np.outer(unit, unit))
+    across = np.concatenate((shared(2, t, dates_v), -shared(1, dates_b, t, tess).T), 1)
+    across = across / unit
+    mean, sd = found["velocity_m_per_s"]
+    np.testing.assert_allclose(mean, across @ inverse @ miss, rtol=1e-6)
+    left = np.diag(shared(2, t, t)) - np.diag(across @ inverse @ across.T)
+    np.testing.assert_allclose(sd, np.sqrt(left), rtol=1e-6)
+    # Between the dates the rows know more than the law does.
+    assert sd[0] < 0.8 * np.sqrt(shared(2, t, t)[0, 0])
+    with pytest.raises(ValueError, match="no row here sees"):
+        RowsTerm(data[:1], OBSERVERS).spots(scene(None), ask)
+
+
 def test_spots_that_cannot_be_told_are_refused():
     """Fails if spots are left out in silence, or counted twice."""
     dates = np.array([0.0, 1.0])

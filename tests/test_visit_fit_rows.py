@@ -9,6 +9,7 @@ import pytest
 from coronagraphoto.exposure import Frame
 from orbix.system.charts import EccentricityVectorChart
 from priorities import LogUniform, Normal, Uniform
+from scipy.stats import chi2, norm
 from skyscapes.population import OrbitLaw
 from skyscapes.scene import FlatStar, Planet, Scene
 from test_visit_fit import EXPOSURES, telescope, with_frames
@@ -357,6 +358,125 @@ def test_a_slope_and_a_bend_take_up_a_companion_that_is_not_in_the_sky():
     sd = width_of(clean)
     assert abs(spoiled.belief.mean[-1] - clean.belief.mean[-1]) > 2 * sd
     assert abs(freed.belief.mean[-1] - PLANET) < 3 * width_of(freed)
+
+
+def seasons(seed):
+    """Return velocities of two instruments and five positions of one sky."""
+    rng = np.random.default_rng(seed)
+    dates = [rng.uniform(0, 220, 8) + YEAR_D * k for k in range(4)]
+    velocities, positions = drawn(seed, dates_v=np.sort(np.concatenate(dates)[:30]))
+
+    def part(name, take, offset):
+        speed = velocities.velocity_m_per_s[take] + offset
+        return replace(velocities, observer=name, time_d=velocities.time_d[take],
+                       velocity_m_per_s=speed)  # fmt: skip
+
+    return [part("harps", slice(16), 0.0), part("es", slice(16, 30), -30.0), positions]
+
+
+PAIR = {**OBSERVERS, "es": Velocimeter()}
+
+
+def dense_questions(fit, x, curvature, name, observers):
+    """Return the three numbers of an observer from matrices written out.
+
+    The data and the free values are one normal law about the top. With the values and
+    the constants integrated out the data have the covariance ``C``. What the others
+    predict of some of them is the mean and covariance of these given the others.
+    """
+    miss, variance, basis, _ = (None if a is None else np.asarray(a)
+                                for a in fit._row_parts(x)[0])  # fmt: skip
+    slopes = np.asarray(jax.jacfwd(lambda x: fit._row_parts(x)[0][0])(x))
+    noise = np.diag(variance) + basis @ basis.T
+    slope = -slopes.T @ np.linalg.solve(noise, miss) - np.asarray(x)
+    step = np.linalg.solve(curvature, slope)
+    # What the data differ by from the mean of the prior.
+    data = miss + slopes @ step - slopes @ (np.asarray(x) + step)
+    whole = noise + slopes @ slopes.T
+    mine = np.array([o == name for o in observers])
+    gain = whole[np.ix_(mine, ~mine)] @ np.linalg.inv(whole[np.ix_(~mine, ~mine)])
+    ahead = data[mine] - gain @ data[~mine]
+    cover = whole[np.ix_(mine, mine)] - gain @ whole[np.ix_(~mine, mine)]
+    own = np.linalg.inv(noise[np.ix_(mine, mine)])
+    says = slopes[mine].T @ own
+    middle = says @ cover @ says.T
+    unit = np.sqrt(np.diag(middle))
+    unit = np.where(unit > 0, unit, 1.0)
+    values, vectors = np.linalg.eigh(middle / np.outer(unit, unit))
+    good = values > 1e-9
+    along = vectors[:, good].T @ (says @ ahead / unit)
+    rest = norm.isf(chi2.sf(np.sum(along**2 / values[good]), good.sum()))
+    each = []
+    for i in np.flatnonzero(mine):
+        others = np.arange(len(data)) != i
+        gain = whole[i, others] @ np.linalg.inv(whole[np.ix_(others, others)])
+        width = np.sqrt(whole[i, i] - gain @ whole[others, i])
+        each.append((data[i] - gain @ data[others]) / width)
+    one = 2 * norm.sf(np.abs(each).max())
+    return norm.isf(-np.expm1(len(each) * np.log1p(-one))), rest
+
+
+def test_the_questions_to_rows_are_those_of_one_normal_law():
+    """Fails if what the others predict of a row is not what a normal law has.
+
+    The matrices are written out, with every row and every observer left out in turn.
+    The slopes are those of the fit. The zero of an instrument is only 60 noises wide,
+    since what is left of a row is the small difference of large numbers here. The two
+    agree to 1e-4.
+    """
+    data = [replace(e, zero_sd_m_per_s=jnp.asarray(30.0)) if e.observer != "hwo" else e
+            for e in seasons(0)]  # fmt: skip
+    end = maximize(Fit(sky(), PAIR, data, [ORBIT, MASS]), other_tilt=False)
+    fit, x = end.linear.fit, end.linear.at.x
+    observers = ["harps"] * 16 + ["es"] * 14 + ["hwo"] * 10
+    numbers = end.misfits()
+    curvature = np.asarray(end._curvature)
+    assert len(numbers) == 9
+    for name in ("harps", "es", "hwo"):
+        row, rest = dense_questions(fit, x, curvature, name, observers)
+        found = [numbers[f"{name}: worst row"], numbers[f"{name}: against the rest"]]
+        np.testing.assert_allclose(found, [row, rest], atol=1e-4)
+
+
+@pytest.mark.medium(reason="six climbs of one structure")
+def test_a_fault_of_one_observer_stands_out_and_its_absence_does_not():
+    """Fails if a fault is not told, or told of data that are right.
+
+    One of 30 velocities is off by 12 of its errors, and one spectrograph jumps by 8.
+    Seed 13 of the good data had once a number of 6: the climb ends 0.02 errors below
+    the top, which is far for data that know a value a hundred times worse.
+    """
+    for seed in (0, 1, 13):
+        end = maximize(Fit(sky(), PAIR, seasons(seed), [ORBIT, MASS]), other_tilt=False)
+        numbers = end.misfits()
+        assert end.fits and max(numbers.values()) < 3.5, numbers
+        assert end.remarks() == ()
+    first, second, positions = seasons(0)
+    speed = first.velocity_m_per_s.at[5].add(12 * NOISE_M_PER_S)
+    off = replace(first, velocity_m_per_s=speed)
+    end = maximize(Fit(sky(), PAIR, [off, second, positions], [ORBIT, MASS]))
+    numbers = end.misfits()
+    assert numbers["harps: worst row"] > 5 and not end.fits, numbers
+    assert numbers["es: worst row"] < 3, numbers
+    late = second.time_d > jnp.median(second.time_d)
+    jump = second.velocity_m_per_s + 8 * NOISE_M_PER_S * late
+    jumped = replace(second, velocity_m_per_s=jump)
+    end = maximize(Fit(sky(), PAIR, [first, jumped, positions], [ORBIT, MASS]))
+    numbers = end.misfits()
+    assert numbers["es: against the rest"] > 5, numbers
+    assert any("'es: against the rest'" in one for one in end.remarks())
+
+
+def test_a_noise_that_grew_is_told():
+    """Fails if a free noise takes up a fault and nothing is said."""
+    velocities, positions = drawn()
+    jumps = velocities.velocity_m_per_s + 4.0 * (velocities.time_d > 700.0)
+    data = [replace(velocities, velocity_m_per_s=jumps), positions]
+    extra = Free("extra", lambda _, o: o["harps"].extra_m_per_s, LogUniform(1e-3, 30.0))
+    observers = {**OBSERVERS, "harps": Velocimeter(0.1)}
+    end = maximize(Fit(sky(), observers, data, [ORBIT, MASS, extra]), other_tilt=False)
+    assert end.misfits()["harps"] < 3
+    assert any("extra noise of 'harps' grew" in one for one in end.remarks())
 
 
 def test_what_rows_cannot_be_is_refused():
