@@ -80,6 +80,7 @@ _BLIND = 1e-8  # tol: physical, of the largest A, below which b is error of read
 _TAPS = 6  # points along each axis from which the light that two planets share is read
 _FILTER = 12  # points on each side that the values of such a read are filtered over
 _PIXELS = 512  # pixels whose images are filtered together
+_PLACES = 1024  # places at which they are read together
 
 
 def _lattice(cutoff, reach_arcsec, step=_STEP, half=_HALF) -> Lattice:
@@ -791,8 +792,12 @@ def _filtered(table: Responses, places, scale, along, kept) -> Array:
     Returns:
         One row for each pixel, one column for each kept point.
     """
-    images = _images(table, places, 1.0) * scale[..., None]
-    images = images.reshape(-1, *along.shape)
+    images = jax.lax.map(
+        lambda one: _images(table, one[:, None], 1.0)[..., 0] * scale,
+        jnp.moveaxis(places, 1, 0),
+        batch_size=_PLACES,
+    )
+    images = images.reshape(len(images), -1).T.reshape(-1, *along.shape)
     return (along @ images @ along.T).reshape(len(images), -1)[:, kept]
 
 
