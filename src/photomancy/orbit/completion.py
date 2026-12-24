@@ -38,6 +38,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.constants import two_pi
+from hwoutils.leaves import is_concrete
 from hwoutils.model_paths import resolve
 from jax.scipy.linalg import solve_triangular
 from jax.scipy.special import logsumexp
@@ -137,9 +138,10 @@ class Completion(eqx.Module):
         Raises:
             ValueError: With no linear term, when a term's system is not the
                 block's system (named in the message), when two terms propose one
-                leaf, when a proposed leaf holds more than one value, or when a free
-                entry is in none of the three groups (a free leaf no term offers a
-                conditional for, or a second block), named in the message.
+                leaf, when a proposed leaf holds more than one value or has a law
+                without an upper end, or when a free entry is in none of the three
+                groups (a free leaf no term offers a conditional for, or a second
+                block), named in the message.
         """
         key, block = _block_of(fit)
         linear = tuple(
@@ -179,6 +181,12 @@ class Completion(eqx.Module):
             at = names.index((path, None))
             if sizes[at] != 1:
                 raise ValueError(f"the proposed leaf {path!r} must hold a single value")
+            high = fit.leaf_laws[path].support()[1]
+            if is_concrete(high) and not np.all(np.isfinite(high)):
+                raise ValueError(
+                    f"the law of the proposed leaf {path!r} has no upper end, and a "
+                    "share of its draws is uniform between its ends: truncate it"
+                )
             leaf_terms.append(i)
             leaf_paths.append(path)
             leaf_idx.append(int(edges[at]))
