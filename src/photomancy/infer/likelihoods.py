@@ -347,7 +347,7 @@ class LowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
         )
         data, sigma, basis = np.asarray(data), np.asarray(sigma), np.asarray(basis)
         mask = np.asarray(True if mask is None else mask, dtype=bool)
-        data, sigma, mask = np.broadcast_arrays(data, sigma, mask)
+        sigma, mask = (np.broadcast_to(each, data.shape) for each in (sigma, mask))
         if basis.ndim != 2 or basis.shape[0] != data.size:
             raise ValueError("basis must have shape (data.size, rank)")
         if not np.all(np.isfinite(sigma[mask]) & (sigma[mask] > 0)):
@@ -503,10 +503,9 @@ def _build(data, sigma, mask, kind, shape_param=0.0):
     data = data.astype(dtype)
     sigma = sigma.astype(dtype)
     mask = jnp.ones((), bool) if mask is None else jnp.asarray(mask, dtype=bool)
-    shape = jnp.broadcast_shapes(data.shape, sigma.shape, mask.shape)
-    data = jnp.broadcast_to(data, shape)
-    sigma = jnp.broadcast_to(sigma, shape)
-    mask = jnp.broadcast_to(mask, shape)
+    # Not the common shape: a sigma of (n, 1) would count n data n times each.
+    sigma = jnp.broadcast_to(sigma, data.shape)
+    mask = jnp.broadcast_to(mask, data.shape)
 
     data = jnp.where(mask, data, 0)
     sigma = jnp.where(mask, sigma, 1)

@@ -1,6 +1,7 @@
 """Masked, normalized likelihood builders against closed forms."""
 
 import math
+from functools import partial
 
 import equinox as eqx
 import ineedvalidation as vv
@@ -160,6 +161,22 @@ def test_huber_density_integrates_to_one(delta):
         for lo, hi in [(-np.inf, a), (a, b), (b, np.inf)]
     )
     np.testing.assert_allclose(total, 1.0, rtol=1e-9, atol=0.0)
+
+
+@pytest.mark.parametrize("name", [*BUILDERS, "low_rank"])
+def test_noise_and_mask_do_not_repeat_the_data(name):
+    """A column of sigmas or two masks for three data are refused.
+
+    Fails if each datum is counted three times or twice, which makes the errors of a
+    fit too small by the root of that number.
+    """
+    build, data = BUILDERS.get(name), np.array([0.2, -1.0, 0.7])
+    if name == "low_rank":
+        build = partial(low_rank_gaussian_loglike, basis=np.zeros((9, 1)))
+    with pytest.raises(ValueError, match=r"broadcast|dimensions"):
+        build(data, np.ones((3, 1)))
+    with pytest.raises(ValueError, match=r"broadcast|dimensions"):
+        build(data, 1.0, mask=np.ones((2, 3), bool))
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
