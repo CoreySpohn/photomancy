@@ -845,6 +845,7 @@ class _Table(eqx.Module):
         alone = said + jnp.log1p(-jnp.minimum(hidden, 1 - 1e-16))
         some = hidden > 0
         both = jnp.logaddexp(jnp.log(jnp.where(some, hidden, 1.0)), alone)
+        both = jnp.where(self.imaged, both, jnp.minimum(both, 0.0))  # of roundoff
         return log_shown, jnp.where(some, both, said)
 
     def density(self, dot, place, contrast, common) -> Array:
