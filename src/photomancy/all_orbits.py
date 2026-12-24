@@ -167,8 +167,9 @@ def _log_ratio(b, A, own, flux, largest) -> Array:
 
     There is no smallest ``A`` below which nothing counts. A planet behind the mask that
     would have a significance of 3000 beside it loses 45 in log likelihood where ``A``
-    is 1e-5 of its largest value. But a map is right to 4e-9 of that value only, so
-    close to it ``b`` says nothing, or the error of a read would pass for light.
+    is 1e-5 of its largest value. But a map is right to 4e-9 of that value only. Below
+    it ``b`` says nothing, or the error of a read would pass for light, and neither does
+    what the planet shares with another one, which ``b`` holds too.
 
     Args:
         b: Evidence at the place of each planet, shape (K,).
@@ -181,7 +182,9 @@ def _log_ratio(b, A, own, flux, largest) -> Array:
     some = alone > _FLOOR * largest
     scatter = jnp.maximum(flux * own, 0.0) / jnp.where(some, alone, 1.0) ** 2
     scatter = jnp.where(some, scatter, 0.0)
-    left = jnp.where(alone > _BLIND * largest, b, 0.0) - A @ flux
+    told = alone > _BLIND * largest
+    A = jnp.where(told[:, None] & told | jnp.eye(told.size, dtype=bool), A, 0.0)
+    left = jnp.where(told, b, 0.0) - A @ flux
     ratio = flux @ left + 0.5 * flux @ A @ flux
     for k in range(flux.size):
         more = scatter[k] * jnp.maximum(A[k, k], 0.0)

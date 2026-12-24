@@ -540,6 +540,21 @@ def test_photons_of_all_planets_scatter_their_light_together():
     np.testing.assert_allclose(alike([0.1, 0.2]), alike([0.3]), rtol=1e-10)
 
 
+def test_a_planet_that_no_map_can_read_takes_nothing_from_another():
+    """Fails if the light it shares counts where the evidence for it does not.
+
+    Both hold the light of the other planet there, and only together do they cancel.
+    """
+    peak, dim = 100.0, 1e-7
+    b, flux = jnp.array([40.0, -3e-3]), jnp.array([4.0, 3000.0])
+    A = jnp.array([[10.0, -7e-4], [-7e-4, dim]])
+    told = search._log_ratio(b, A, jnp.zeros(2), flux, jnp.full(2, peak))
+    alone = search._log_ratio(
+        b[:1], A[:1, :1], jnp.zeros(1), flux[:1], jnp.full(1, peak)
+    )
+    np.testing.assert_allclose(told, alone - 0.5 * flux[1] ** 2 * dim, rtol=1e-12)
+
+
 @pytest.mark.medium(reason="maps and laws of four frames")
 def test_bright_planets_of_one_image_are_weighed_as_the_camera_does():
     """Fails if light that two planets have in common is counted twice, or not at all.
