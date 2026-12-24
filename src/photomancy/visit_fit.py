@@ -1467,6 +1467,10 @@ class Fitted(eqx.Module):
         of the normal law by 0.5, the reach ends. The difference is taken to grow as the
         cube of the distance.
 
+        **A short reach does not say that a quoted error is wrong.** In 12 fits of two
+        planets, of a kind whose errors held over 200 skies, six to ten of the values
+        had a reach below 1.5: along a curved ridge the widths can still be right.
+
         Args:
             names: Names of free values, or None for all of them. Each takes two images
                 of all exposures.
