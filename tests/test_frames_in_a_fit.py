@@ -1,0 +1,427 @@
+"""Frames in the general fit: their density, the drift as an entry, and a sampler."""
+
+from dataclasses import replace
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from coronagraphoto.exposure import Frame, prepare_all
+from coronagraphoto.frames import simulate
+from coronagraphoto.observation import collect, read
+from coronagraphoto.visit import Shared, law, settled
+from jax.scipy.special import ndtr, ndtri
+from optixstuff.history import WavefrontHistory
+from optixstuff.light import Wavefront
+from orbix.system.charts import EccentricityVectorChart
+from priorities import Gaussian, Normal, Process, Uniform
+from scipy.stats import norm
+from skyscapes.light import sources
+from skyscapes.population import OrbitLaw
+from test_visit_fit import (
+    MODES,
+    PLANET,
+    STATIC,
+    TWO_ROLLS,
+    Ring,
+    make_fit,
+    optic,
+    system,
+    telescope,
+    visit,
+)
+from test_visit_fit_rows import sky as tilted_system
+
+from photomancy import Responses, point_evidence
+from photomancy.drift import DriftBlock
+from photomancy.infer import NUTS, AbstractTerm, Fit, run
+from photomancy.infer.blocks import AbstractBlock
+from photomancy.orbit import OrbitBlock
+from photomancy.records import (
+    Astrometer,
+    Images,
+    Positions,
+    RowsTerm,
+    Velocimeter,
+    Velocities,
+    World,
+    sky_positions,
+)
+from photomancy.visit_fit import Fit as VisitFit
+from photomancy.visit_fit import FreeOrbit, maximize
+
+pytestmark = pytest.mark.float64_only(reason="log densities of thousands of electrons")
+
+FLUX = "sky[a].planets[0].flux_scale"
+STATIC_PATH = "observers[hwo].instruments[band].optics.wavefront_nm"
+DRIFT = "observers[hwo].telescope.drift"
+STATIC_NM = jnp.array([0.0, 20.0, 30.0])
+FAINT = {"a": system(60.0, 3e-4)}
+
+
+def free_values():
+    """The planet's light and the static error, with the priors of the climbs here."""
+    return {FLUX: Normal(1.0, 1.0), STATIC_PATH: Normal(STATIC_NM, 5.0)}
+
+
+def toy(pixels=5):
+    """A small camera with one drifting mode, and what it recorded of two rolls."""
+    observatory = telescope(pixels=pixels, order=24, nodes=1)
+    frames = simulate(FAINT, observatory, TWO_ROLLS, jax.random.key(0), windows=4)
+    light = jnp.full((2, pixels, pixels), 20.0)
+    return observatory, Images("hwo", TWO_ROLLS, frames, noise_charge=light)
+
+
+@pytest.mark.medium(reason="the law of a visit, the camera and a fit of one visit")
+def test_the_density_of_frames_is_that_of_the_camera_at_the_wavefront():
+    """Fails if the noise follows the light, or the drift loses light or its ties.
+
+    The reference is written out: the camera at the mean wavefront of each exposure with
+    the scatter that a drift has inside it, and independent normal pixels with the noise
+    of the stated light. The means are tied as the averages of ``exp(-lag / tau)``.
+    """
+    observatory, images = toy()
+    fit = Fit(World(FAINT, {"hwo": observatory}), free_values(), (images,))
+    fit = fit.expose(DRIFT)
+    history = "observers[hwo].telescope.history"
+    block = fit.free[history]
+    sigma, share = 3.0, 1000.0 / 3000.0  # nm, and the exposure over the memory
+    fades = 1 - np.exp(-share)
+    within = 2 * sigma**2 * (share - fades) / share**2
+    across = sigma**2 * (fades / share) ** 2 * np.exp(-100.0 / 3000.0)
+    covariance = block.root_nm @ block.root_nm.T
+    np.testing.assert_allclose(covariance, [[within, across], [across, within]])
+
+    dark, read_e2 = 10.0, 2.0**2  # electrons in 1000 s, and the variance of a read
+    scores = []
+    for flux, x in ((1.0, [0.3, -1.0]), (40.0, [2.0, 1.5])):
+        point = {
+            FLUX: jnp.array([flux]),
+            STATIC_PATH: STATIC_NM + 2.0,
+            history: {"x": jnp.array(x)},
+        }
+        model = fit.model_at(point)
+        mean_nm, by_hand, own = block.root_nm @ jnp.array(x), 0.0, 0.0
+        there = eqx.tree_at(
+            lambda o: optic(o).wavefront_nm, observatory, point[STATIC_PATH]
+        )
+        for i, one in enumerate(prepare_all(model.sky, there, TWO_ROLLS)):
+            moves = Wavefront(MODES, mean_nm[i : i + 1], [[(sigma**2 - within) ** 0.5]])
+            seen = collect(one, moves).total()
+            miss = np.asarray(images.frames[i].data - read(one, seen).data)
+            by_hand += norm.logpdf(miss, scale=(20.0 + dark + read_e2) ** 0.5).sum()
+            scale = np.sqrt(np.asarray(seen.data) + dark + read_e2)
+            own += norm.logpdf(miss, scale=scale).sum()
+        np.testing.assert_allclose(fit.log_likelihood(point), by_hand, rtol=1e-9)
+        assert abs(own - by_hand) > 3
+        scores.append(by_hand)
+        # What a model holds is read back, from any table of the same means.
+        found = fit.entries_at(model)[history]["x"]
+        np.testing.assert_allclose(found, x, atol=1e-9)
+    assert abs(scores[0] - scores[1]) > 3
+    drawn = images.draw(jax.random.key(1), model)
+    assert drawn.parents == ("r1", "r2") and drawn.noise_charge is images.noise_charge
+
+
+@pytest.mark.medium(reason="two laws of a visit with slews")
+@pytest.mark.parametrize("settle_s", [None, 500.0], ids=["rough", "smooth"])
+def test_a_free_drift_has_the_law_that_the_visit_integrates(settle_s):
+    """Fails if the prior of a free drift is another one than that of the visit's law.
+
+    With a slew between the exposures, a mode that never forgets, and a known history of
+    a mode that does not drift. The reference is the belief of the law.
+    """
+    modes = ("astigmatism", "defocus")
+    settle_s = None if settle_s is None else jnp.full(2, settle_s)
+    drift = Process(modes, jnp.array([3.0, 2.0]), jnp.array([3e3, jnp.inf]), settle_s)
+    base = telescope(pixels=3, order=24, nodes=1)
+    drifting = replace(base, telescope=replace(base.telescope, drift=drift))
+    kick = Gaussian(("astigmatism",), jnp.array([4.0]), jnp.array([[1.5]]))
+    exposures = (TWO_ROLLS[1], replace(visit("r3", 5000.0, 70), slew_kick_nm=kick))
+    joint = law(FAINT, drifting, exposures)
+    names = [f"{e.identity}:{mode}" for e in exposures for mode in modes]
+    belief = joint.belief.select(names)
+
+    table = jnp.array([[1.0], [3.0], [-2.0]])
+    past = WavefrontHistory(("tip",), [0.0, 1500.0, 2500.0, 7e3], table, held="bins")
+    known = replace(base, telescope=replace(drifting.telescope, history=past))
+    for observatory in (drifting, known):
+        # In any order of the call.
+        block = DriftBlock.during(
+            "observers[hwo].telescope", FAINT, observatory, exposures[::-1]
+        )
+        moving = np.array([name in modes for name in block.names] * 2)
+        np.testing.assert_allclose(
+            block.mean_nm.ravel()[moving], belief.mean, atol=1e-9
+        )
+        covariance = (block.root_nm @ block.root_nm.T)[np.ix_(moving, moving)]
+        np.testing.assert_allclose(covariance, belief.root @ belief.root.T, atol=1e-9)
+        assert block.unit_size == 3  # defocus is one number for both exposures
+        [written] = block.forward({"x": jnp.zeros(3)}, None).values()
+        window = written.over(*block.windows_s[1]).match(block.names)
+        inside = window.spread_nm @ window.spread_nm.T
+        state = joint.before.predicted
+        if settle_s is None:  # the slew came before it, and fades during the exposure
+            state = drift.kick(drift.stationary(), kick)
+            expected = drift.spread(state, 1000.0)
+            np.testing.assert_allclose(inside[:2, :2], expected @ expected.T, atol=1e-9)
+    # The second exposure sees the last bin of the known history alone.
+    np.testing.assert_allclose(block.mean_nm[:, 2], [(400 * 1 + 600 * 3) / 1e3, -2.0])
+    assert abs(float(inside[2, 2])) < 1e-9
+
+
+def frames_of_nothing(name="r1", start_s=0.0, observer="hwo", **parts):
+    """One entry of images that is never scored."""
+    one = visit(name, start_s, 70)
+    blank = Frame(name, jnp.zeros((3, 3)), 0)
+    light = parts.pop("noise_charge", jnp.ones((1, 3, 3)))
+    return Images(observer, (one,), (blank,), noise_charge=light, **parts)
+
+
+def test_an_unknown_has_one_prior_and_a_frame_counts_once():
+    """Fails if a frame counts twice, or an unknown that is free and integrated."""
+    observatory = telescope(pixels=3, order=24, nodes=1)
+    world, images = World(FAINT, {"hwo": observatory}), frames_of_nothing()
+    fit = Fit(world, {FLUX: Normal(1.0, 1.0)}, (images,))
+    with pytest.raises(ValueError, match="'r1' would count twice"):
+        fit.append_term(images)
+    # Two entries see one drift.
+    with pytest.raises(ValueError, match=r"both marginalize 'observers.hwo..telescope"):
+        fit.append_term(frames_of_nothing("r2", 1100.0))
+
+    freed = fit.expose(DRIFT)
+    assert freed.model.observers["hwo"].telescope.drift is None
+    history = "observers[hwo].telescope.history"
+    both = eqx.tree_at(
+        lambda w: w.observers["hwo"].telescope.drift,
+        freed.model,
+        observatory.telescope.drift,
+        is_leaf=lambda x: x is None,
+    )
+    with pytest.raises(ValueError, match=f"is free as '{history}'.* integrates it"
+                       .replace("[", r"\[").replace("]", r"\]")):  # fmt: skip
+        Fit(both, freed.free, freed.terms)
+    with pytest.raises(ValueError, match="no term integrates"):
+        freed.expose(DRIFT)
+    two = Fit(world, {}, (toy(3)[1],)).expose(DRIFT)
+    with pytest.raises(ValueError, match=r"says nothing of \['r9'\]"):
+        two.append_term(frames_of_nothing("r9", 550.0))
+
+    # A shared value of the state is integrated, and is a path of the model too.
+    shared = [Shared("light", lambda sky, _: sky["a"].planets[0].flux_scale, 0.1)]
+    state = settled(FAINT, observatory, shared)
+    images = frames_of_nothing(state=state)
+    with pytest.raises(ValueError, match=r"'light of .*' is free as 'sky.a..planets"):
+        Fit(world, {FLUX: Normal(1.0, 1.0)}, (images,))
+    kept = Fit(world, {STATIC_PATH: Normal(0.0, 5.0)}, (images,)).expose(DRIFT)
+    assert kept.terms[0].state.belief.names == ("light[0]",)
+    with pytest.raises(ValueError, match="shared value"):
+        kept.expose("light of observers[hwo]")
+
+    with pytest.raises(ValueError, match="at which light"):
+        Fit(world, {}, (frames_of_nothing(noise_charge=None),))
+    with pytest.raises(ValueError, match="no observer"):
+        Fit(world, {}, (frames_of_nothing(observer="jwst"),))
+
+
+def test_a_trend_of_a_star_is_integrated_once():
+    """Fails if two terms of rows have a slope each, or two norths of one camera."""
+    observers = {"es": Velocimeter(), "ccd": Astrometer(north_sd_deg=0.5)}
+
+    def velocities(date, slope):
+        entry = Velocities("a", "es", [date], [0.0], 1.0, perspective_removed=True,
+                           slope_sd_m_per_s_per_yr=slope)  # fmt: skip
+        return RowsTerm((entry,), observers, "sky[a]")
+
+    def positions(date):
+        entry = Positions("a", "ccd", [date], 0, jnp.zeros((1, 2)), jnp.eye(2))
+        return RowsTerm((entry,), observers, "sky[a]")
+
+    world = World(FAINT, {})
+    fit = Fit(world, {}, (velocities(0.0, 1.0), positions(0.0)))
+    fit.append_term(velocities(1.0, None))
+    for again, what in ((velocities(1.0, 1.0), "slope"), (positions(1.0), "north")):
+        with pytest.raises(ValueError, match=f"both marginalize '{what}"):
+            fit.append_term(again)
+
+
+class RingBlock(AbstractBlock):
+    """The orbit of ``Ring`` in the coordinates of a climb: a size and a longitude."""
+
+    owns = "sky[a].dynamics.orbits"
+    reads = ()
+    writes = ("sky[a].dynamics.orbits",)
+    coordinate_names = ("x",)
+
+    def forward(self, x, model):
+        """Return the orbit at ``x``."""
+        held = model.sky["a"].dynamics.orbits
+        mu, epoch_d = held.mu_AU3_per_d2, held.epoch_d
+        one = Ring().from_unit(ndtr(x["x"])[None], mu_AU3_per_d2=mu, epoch_d=epoch_d)
+        return {self.owns: one}
+
+    def inverse(self, model):
+        """Return the coordinates of a circle that is seen face on."""
+        held = model.sky["a"].dynamics.orbits
+        (east, north, _), size = held.to_cartesian()[0][0], held.a_AU[0]
+        elements = jnp.stack((size, jnp.arctan2(east, north)))
+        return {"x": ndtri(Ring().unit_of(elements))}
+
+    def log_prob(self, x, model):
+        """Return the standard normal density."""
+        return jnp.sum(-0.5 * x["x"] ** 2 - 0.5 * jnp.log(2 * jnp.pi))
+
+    def sample(self, key, model):
+        """Draw from it."""
+        return {"x": jax.random.normal(key, (2,))}
+
+    def same_layout(self, other):
+        """Any other one is this one."""
+        return type(other) is type(self)
+
+    same_map = same_layout
+
+
+@pytest.mark.slow(reason="a climb, 2000 draws and four chains on frames, 150 s")
+@pytest.mark.parametrize("lacking", [0.0, 0.4], ids=["right", "lacking"])
+def test_a_sampler_on_frames_finds_what_the_climb_found(lacking):
+    """Fails if climb, draws and sampler of one fit answer three questions.
+
+    Eight unknowns, 10 to 40 electrons in a pixel. In the second case the frames hold a
+    checkerboard that neither the model nor the law has. With the noise of the light
+    tried the flux is then 0.7 widths higher.
+    """
+    observatory = telescope(order=24, nodes=1)
+    parts = dict(sky=FAINT, exposures=TWO_ROLLS, observatory=observatory)
+    climb = make_fit([*PLANET, STATIC], **parts)
+    y, x = np.mgrid[:9, :9]
+    pattern = lacking * jnp.where((x + y) % 2, 1.0, -1.0)
+    model = climb._camera(climb._start(climb.x0)[0])[0]
+    frames = tuple(
+        replace(frame, data=frame.data + pattern * image)
+        for frame, image in zip(climb.frames, model, strict=True)
+    )
+    climb = eqx.tree_at(lambda f: f.data[0].frames, climb, frames)
+    end = maximize(climb, nodes=1)
+    assert bool(end.converged) and bool(end.fits) == (lacking == 0)
+
+    ring = RingBlock()
+    free = {**free_values(), ring.owns: ring}
+    fit = Fit(World(FAINT, {"hwo": observatory}), free, (end.images,)).expose(DRIFT)
+    middle, root = end.place_in(fit)
+    slope = jax.grad(lambda z: fit.real_log_prob(fit.unravel(z)))(middle)
+    assert jnp.linalg.norm(root.T @ slope) < 0.3  # in widths: it is the same top
+
+    drawn = run(fit, NUTS(start=end, n_draws=200), jax.random.key(1))
+    agreement = drawn.info.agreement
+    assert jnp.max(agreement.r_hat) < 1.03 and jnp.min(agreement.bulk_draws) > 300
+    assert drawn.info.gradients_per_draw < 15
+    weighted = end.draws(2000)
+    ends, width = end.belief, jnp.linalg.norm(end.belief.root, axis=1)
+    flux, static = drawn.samples[FLUX], drawn.samples[STATIC_PATH]
+    for i, mine in ((0, flux[:, 0]), (4, static[:, 1]), (5, static[:, 2])):
+        np.testing.assert_allclose(mine.mean(), ends.mean[i], atol=0.35 * width[i])
+        np.testing.assert_allclose(mine.mean(), weighted.mean[i], atol=0.35 * width[i])
+        np.testing.assert_allclose(mine.std(), width[i], rtol=0.2)
+
+
+ELEMENTS = OrbitLaw(Uniform(0.0, 0.4), a_AU=Normal(2.2, 0.1))
+WHO = {"es": Velocimeter(), "ccd": Astrometer()}
+ORBITS = "sky[a].dynamics.orbits"
+"""The orbit of the planet in a world."""
+
+
+def measured(scene, seed=0):
+    """Thirty velocities before and around the visit, and three positions."""
+    rng = np.random.default_rng(seed)
+    dates = np.linspace(-900.0, 400.0, 30)
+    v = scene.ephemeris(jnp.asarray(dates)).radial_velocity_m_per_s(0)
+    v = v + 12.0 + 0.5 * rng.normal(size=30)
+    velocities = Velocities("a", "es", dates, v, 0.5, perspective_removed=True)
+    dates = np.array([-600.0, -250.0, 300.0])
+    p = np.asarray(sky_positions(scene, jnp.asarray(dates)))[:, 0].T
+    p = p + 5e-3 * rng.normal(size=(3, 2))
+    return velocities, Positions("a", "ccd", dates, 0, p, 25e-6 * np.eye(2))
+
+
+class MapOfAVisit(AbstractTerm):
+    """What a map says at the place of the planet, in units of its first brightness."""
+
+    maps: object
+    reads = ()
+    forward_fields = ()
+    parents = property(lambda self: self.maps.parents)
+
+    def __call__(self, model):
+        """Return the log likelihood ratio of the planet."""
+        scene, day = model.sky["a"], self.maps.windows_s.mean() / 86400.0
+        place = sky_positions(scene, day[None])[:, 0, 0]
+        return self.maps.log_ratio(place, scene.planets[0].flux_scale[0])
+
+    def draw(self, key, model):
+        """Not needed here."""
+        raise NotImplementedError
+
+
+def a_map(scene, exposures):
+    """The map of some frames, of a law that knows no planet."""
+    fine = telescope(order=60, nodes=1)
+    frames = simulate({"a": scene}, fine, exposures, jax.random.key(9), windows=4)
+    dark = {"a": eqx.tree_at(lambda s: s.planets[0].flux_scale, scene, jnp.zeros(1))}
+    ready = prepare_all({"a": scene}, fine, exposures)
+    one = ready[0]
+    light = sources(one.scene, one.passband, one.start_s, one.stop_s)
+    table = Responses.tabulate(one, light.flux[1], 0.2)
+    prepared = {e.identity: r for e, r in zip(exposures, ready, strict=True)}
+    joint = law(dark, fine, exposures)
+    return MapOfAVisit(point_evidence(joint, table, prepared, frames, reach_arcsec=0.2))
+
+
+@pytest.mark.slow(reason="a climb and two samplers on frames, rows and a map, 400 s")
+def test_frames_velocities_positions_and_a_map_are_one_fit():
+    """Fails if one kind of data does not reach the density of the others.
+
+    The climb states the orbit at the mean date of the rows and in another chart than
+    the general fit. A map of two later frames, near the place where the planet is
+    closest to the star, narrows the light and the size. The map of a frame of the
+    images is refused.
+    """
+    sky, observatory = tilted_system(), telescope(order=24, nodes=1)
+    frames = simulate(sky, observatory, TWO_ROLLS, jax.random.key(5), windows=4)
+    data, rows = [Images("hwo", TWO_ROLLS, frames)], measured(sky["a"])
+    free = [PLANET[0], STATIC, FreeOrbit("planet", "a", 0, ELEMENTS)]
+    observers = {"hwo": observatory, **WHO}
+    end = maximize(VisitFit(sky, observers, [*data, *rows], free), nodes=1)
+    assert end.converged and end.fits
+
+    chart = OrbitBlock(EccentricityVectorChart(), ELEMENTS, (0,), "sky[a].dynamics")
+    entries = (end.images, RowsTerm(rows, WHO, "sky[a]"))
+    world = World(sky, observers)
+    fit = Fit(world, {**free_values(), ORBITS: chart}, entries).expose(DRIFT)
+    middle, root = end.place_in(fit)
+    slope = jax.grad(lambda z: fit.real_log_prob(fit.unravel(z)))(middle)
+    assert jnp.linalg.norm(root.T @ slope) < 0.5
+
+    start_s = 680 * 86400.0
+    late = visit("late 1", start_s, 70), visit("late 2", start_s + 1100.0, 110)
+    with pytest.raises(ValueError, match="'r1' would count twice"):
+        fit.append_term(a_map(sky["a"], TWO_ROLLS))
+    more = fit.append_term(a_map(sky["a"], late))
+
+    def sampled(fit):
+        out = run(fit, NUTS(start=end, n_draws=200), jax.random.key(2))
+        assert jnp.max(out.info.agreement.r_hat) < 1.05
+        scene = jax.vmap(fit.model_at)(out.samples).sky["a"]
+        values = out.samples[FLUX], scene.dynamics.orbits.a_AU
+        return [(value.mean(), value.std()) for value in values]
+
+    ends, width = end.belief, jnp.linalg.norm(end.belief.root, axis=1)
+    place = ends.names.index("planet.a_AU")
+    (flux, size), (flux_more, size_more) = sampled(fit), sampled(more)
+    np.testing.assert_allclose(size[0], ends.mean[place], atol=0.5 * width[place])
+    np.testing.assert_allclose(size[1], width[place], rtol=0.25)
+    assert abs(flux[0] - ends.mean[0]) < 0.6 * width[0]
+    assert flux_more[1] < 0.6 * flux[1] and size_more[1] < 0.6 * size[1]
+    assert abs(flux_more[0] - 1) < 3.5 * flux_more[1]
+    assert abs(size_more[0] - 2.2) < 3.5 * size_more[1]
