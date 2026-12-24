@@ -33,7 +33,15 @@ from jax.scipy.linalg import solve_triangular
 from orbix.system import System, sky_design
 from skyscapes.scene import Scene
 
-from photomancy.drift import DriftBlock
+from photomancy.drift import DriftBlock, history_during
+from photomancy.frames import (
+    FrameExpansion,
+    Frames,
+    FrameState,
+    cameras_overlap,
+    said_of,
+)
+from photomancy.infer.expansion import TermExpansion
 from photomancy.infer.fit import (
     AbstractLinearGaussianTerm,
     AbstractTerm,
@@ -70,17 +78,18 @@ class World(eqx.Module):
 class Images(AbstractTerm):
     """Frames of the exposures of one observatory.
 
-    A climb (``photomancy.visit_fit``) takes them among its data. They are an entry of
-    ``photomancy.infer.Fit``, too, on a model with the fields of :class:`World`. The
-    entry is then the likelihood of all its frames together, which is the law of the
+    They are an entry of ``photomancy.infer.Fit`` on a model with the fields of
+    :class:`World`: the likelihood of all its frames together, which is the law of the
     visit (:func:`coronagraphoto.visit.law`) at the model.
 
     **The noise is formed at a stated light**, ``noise_charge``, and not at that of the
     values that a sampler tries. With the noise of the light tried, more light makes a
     misfit look smaller, and a fit whose sky lacks something adds light to excuse it: by
-    ``(chi square - 1) / 2`` electrons in each pixel. The images of a finished climb
-    have theirs stated (``Fitted.images``), and :meth:`lit_by` takes that of a model.
-    The evidences of two fits compare only if their images state one light.
+    ``(chi square - 1) / 2`` electrons in each pixel. A climb
+    (``photomancy.infer.maximize``) forms it at the light of each place where it stands,
+    and the images of its end have theirs stated (``peak.fit``). So climb first, or take
+    the light of a model with :meth:`lit_by`. A climb holds a light that is stated. The
+    evidences of two fits compare only if their images state one light.
 
     **A drift of the telescope** is integrated by the law, which takes light as a line
     in it, about the prediction and not about what the frames show. That holds for a
@@ -98,8 +107,9 @@ class Images(AbstractTerm):
         image: Star image that exposures share, or several of them, or None.
         time_bins: As for ``coronagraphoto.observation.collect``.
         noise_charge: Charge of each exposure at which its noise is formed, as
-            ``FrameLaw.charge`` has it, or None for entries of a climb, which forms it
-            where it stands.
+            ``FrameLaw.charge`` has it, or None for a climb to find.
+        coarse_nodes: Wavelength nodes on which a climb forms the matrix that
+            preconditions its steps, or None for all. The answer is the same.
         reads: Empty: the entry reads the model directly.
         forward_fields: Empty tuple because no stored field is differentiated.
     """
@@ -113,6 +123,7 @@ class Images(AbstractTerm):
     noise_charge: Array | tuple[Array, ...] | None = eqx.field(
         default=None, converter=lambda x: jax.tree.map(as_float_leaf, x)
     )
+    coarse_nodes: int | None = eqx.field(static=True, default=2)
     reads: ClassVar[tuple[str, ...]] = ()
     forward_fields: ClassVar[tuple[str, ...]] = ()
 
@@ -200,17 +211,66 @@ class Images(AbstractTerm):
         if self.noise_charge is None:
             raise ValueError(
                 f"the images of {self.observer!r} do not say at which light their "
-                "noise is formed. Take those of a finished climb, end.images, or "
-                "images.lit_by(model) with a model near the best one"
+                "noise is formed. Climb first and take the fit of the end, "
+                "maximize(fit).fit, or state the light of a model near the best one, "
+                "images.lit_by(model)"
             )
 
     def check(self, model) -> None:
-        """Refuse images that do not say at which light their noise is formed.
+        """Refuse a model without the observatory of the frames.
 
         Args:
-            model: Not read.
+            model: The model, with the fields of :class:`World`.
         """
-        self._require_light()
+        self._observatory(model)
+
+    # ----- what a climb asks ------------------------------------------------------
+
+    def begin(self, problem, place) -> FrameState:
+        """Return the drift that is predicted, and the light of the model."""
+        return Frames(self, problem).begin(place)
+
+    def expand(self, problem, place, state, share) -> FrameExpansion:
+        """Return the law of the frames about a place, and the camera beside it."""
+        return FrameExpansion.about(Frames(self, problem), place, state, share)
+
+    def needs_numbers(self, model) -> bool:
+        """Say whether exposures of two detectors run at the same time.
+
+        The law then has to know their times as numbers.
+        """
+        return cameras_overlap(model.sky, self._observatory(model), self.exposures)
+
+    def nodes_of(self, observatory) -> int | None:
+        """Return the nodes of the coarse matrix, or None where all are needed."""
+        instruments = [observatory.instruments[e.instrument] for e in self.exposures]
+        if self.coarse_nodes is None or any(i.camera is not None for i in instruments):
+            return None
+        return min(self.coarse_nodes, *(i.rule.nodes_nm.size for i in instruments))
+
+    def stated(self, state) -> "Images":
+        """Return the images with the light of their noise stated."""
+        return replace(self, noise_charge=state.charge)
+
+    def refusal(self, faults) -> str:
+        """Name what the law holds against the frames, and the pixels that it lost."""
+        return said_of(faults, self.exposures)
+
+    def written(self, model, integrated):
+        """Return a model whose telescope has the wavefront that the frames show.
+
+        Args:
+            model: The model.
+            integrated: Mean of each state of the drift in each window.
+        """
+        observatory = self._observatory(model)
+        ready = prepare_all(model.sky, observatory, self.exposures)
+        windows_s = jnp.stack([jnp.stack((one.start_s, one.stop_s)) for one in ready])
+        order = jnp.argsort(windows_s[:, 0])
+        modes = len(observatory.telescope.drift.names)
+        states = integrated.reshape(len(ready), -1)[order, :modes]
+        past = history_during(observatory.telescope, windows_s[order], states)
+        return assign(model, f"{self._telescope}.history", past)
 
     def check_block(self, block, model) -> None:
         """Refuse a drift that was made free for other exposures than these.
@@ -598,6 +658,25 @@ def _integrated(miss: Array, variance: Array, basis: Array) -> tuple:
     return b - q @ (q.T @ b), logdet, q[: miss.size]
 
 
+def _information(rows, x: Array) -> Array:
+    """Return the information of rows about some values, ``(n, n)``.
+
+    It is that of Gauss and Newton, and that of Fisher for a free noise.
+
+    Args:
+        rows: Returns what is not predicted, its variance and the columns of the
+            constants at values ``(n,)``.
+        x: The values.
+    """
+    _, variance, basis = rows(x)
+    slopes = jax.jacfwd(lambda x: _integrated(rows(x)[0], variance, basis)[0])(x)
+    q = _integrated(*rows(x))[2]
+    scale = 1 / jnp.sqrt(variance)
+    inverse = scale[:, None] * (jnp.eye(len(q)) - q @ q.T) * scale
+    bends = jax.jacfwd(lambda x: rows(x)[1])(x)
+    return slopes.T @ slopes + 0.5 * bends.T @ (inverse**2 @ bends)
+
+
 class RowsTerm(AbstractLinearGaussianTerm):
     """The likelihood of velocities and positions for ``photomancy.infer.Fit``.
 
@@ -668,6 +747,20 @@ class RowsTerm(AbstractLinearGaussianTerm):
         rows = [name for one in self.data for name in _row_names(one)]
         return (*dict.fromkeys(read), *rows)
 
+    def _terms(self, model) -> tuple[Array, Array, Array, Array]:
+        """Return the rows at a model, as :func:`_row_terms` gives them."""
+        system = resolve(model, self.system_path)
+        sky = {one.target: system for one in self.data}
+        return _row_terms(self.data, sky, self.observers)
+
+    def expand(self, problem, place, state, share) -> TermExpansion:
+        """Return the rows about a place of a climb, with their information."""
+
+        def rows(place):
+            return self._terms(problem.model_at(place))[:3]
+
+        return TermExpansion.of(self, problem, place, _information(rows, place))
+
     def __call__(self, model) -> Array:
         """Return the log density of the rows at ``model``.
 
@@ -681,9 +774,7 @@ class RowsTerm(AbstractLinearGaussianTerm):
             PrecisionError: If float64 is unavailable.
         """
         require_float64("RowsTerm log likelihood")
-        system = resolve(model, self.system_path)
-        sky = {one.target: system for one in self.data}
-        miss, variance, basis, units = _row_terms(self.data, sky, self.observers)
+        miss, variance, basis, units = self._terms(model)
         z, logdet, _ = _integrated(miss, variance, basis)
         constant = 0.5 * miss.size * math.log(2 * math.pi)
         return -0.5 * z @ z - logdet - units - constant
