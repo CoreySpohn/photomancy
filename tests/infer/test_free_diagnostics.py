@@ -123,6 +123,19 @@ def test_a_heavy_tail_behind_a_plateau_is_still_refused():
     assert float(jit_khat(jnp.asarray(log_w))) > khat_threshold(1000)
 
 
+@pytest.mark.parametrize("width", [1e-1, 1e-2, 1e-3, 1e-5])
+def test_weights_that_rest_on_one_draw_are_refused_at_any_width(width):
+    """Draws of a unit normal under a likelihood of ``width`` never pass by its size.
+
+    Fails if the exceedances are formed as numbers, which underflow where the tail
+    spans more than 700 nats: the fit then reads the zeros as a light tail. The mean
+    log exceedance ratio of such a tail is hundreds of nats, so its index is too.
+    """
+    x = np.random.default_rng(0).normal(3.0, 1.0, size=(4, 1000))
+    khat = np.asarray(jit_khat(jnp.asarray(-0.5 * (x / width) ** 2)))
+    assert np.all(khat > 0.1 / width)
+
+
 def test_the_max_bound_misses_a_true_pareto_tail_rarely():
     """For exact Pareto k = 0.8 ratios the bound is below 0.8 in at most 2 of 200 seeds.
 
@@ -142,6 +155,11 @@ def test_khat_edge_cases_with_the_max_bound():
     short = np.zeros(500)
     short[:4] = [1.0, 2.0, 3.0, 4.0]
     assert jnp.isnan(jit_khat(jnp.asarray(short)))
+    # Four values in nine copies each are four exceedances, and an endless weight
+    # is no weight.
+    copies = np.repeat([0.0, 1.0, 2.0, 3.0, 4.0], [500, 9, 9, 9, 9])
+    assert jnp.isnan(jit_khat(jnp.asarray(copies)))
+    assert jnp.isnan(jit_khat(jnp.asarray(np.append(_near_plateau(0), np.inf))))
     plateau = np.zeros(500)
     plateau[:6] = [0.5, 0.8, 1.1, 1.4, 1.7, 2.0]
     got = float(jit_khat(jnp.asarray(plateau)))
