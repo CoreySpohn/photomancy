@@ -1,0 +1,302 @@
+"""Which dots are one object, against sums over plain draws and by hand.
+
+A star at 10 pc is seen three times, 90 and 110 days apart, with the telescope rolled by
+20 degrees in between. One lambda/D is 28.6 mas.
+"""
+
+import math
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from jax.scipy.special import logsumexp
+from optixstuff import Pointing
+from priorities import LogUniform, Uniform
+from skyscapes.population import OrbitLaw
+
+from photomancy.detections import Depth, Detections, PlaceErrors, Visit
+from photomancy.infer.divisions import Divisions
+from photomancy.kinds import Background, Planets, Speckles, sky_of
+from photomancy.objects import find_objects
+
+pytestmark = pytest.mark.float64_only(reason="log evidences")
+
+DAYS, ROLLS, LOD, REACH = (0.0, 90.0, 200.0), (0.0, 20.0, 40.0), 0.0286, 0.25
+PLACES = PlaceErrors.even(LOD, 0.8, 1.0, REACH)
+R = np.linspace(0.0, REACH, 120)
+# A mask that hides what is closer than one lambda/D, without an edge.
+DEPTH = Depth.from_curve(R, 2e-11 / np.clip((R / LOD - 1) / 2, 1e-3, 1.0), PLACES)
+LAW = OrbitLaw(Uniform(0.0, 0.1), a_AU=LogUniform(0.5, 2.0))
+
+
+def planets(rate=2.0, law=LAW):
+    """One to four Earth radii, seen in reflected light."""
+    radius, star = LogUniform(1.0, 4.0), {"star_mass_Msun": 1.0, "dist_pc": 10.0}
+    return Planets(rate, law, radius, {"contrast": 0.3}, **star)
+
+
+def speckles(rate):
+    """Speckles as bright as any planet here."""
+    return Speckles(rate, LogUniform(1e-11, 1e-9))
+
+
+def star(places, error=3e-3, depth=DEPTH, searched=(0.0, REACH), contrasts=None):
+    """Three visits with the dots at these places."""
+    visits = []
+    for k, (day, roll) in enumerate(zip(DAYS, ROLLS, strict=True)):
+        dots = {}
+        if len(places[k]):
+            covariance = np.tile(error**2 * np.eye(2), (len(places[k]), 1, 1))
+            dots = {"offset_arcsec": places[k], "covariance": covariance}
+            if contrasts is not None:
+                full = np.zeros((len(places[k]), 3, 3))
+                full[:, :2, :2] = covariance
+                full[:, 2, 2] = 4e-22
+                dots |= {"contrast": contrasts[k], "covariance": full}
+        rule = {"threshold": 5.0, "searched_arcsec": searched, "false_alarms": 0.2}
+        visits.append(Visit(f"visit {k}", day, roll, depth, **rule, **dots))
+    return Detections(tuple(visits))
+
+
+@pytest.fixture(scope="module")
+def plain():
+    """Four dots of rough places, all sets of them, and their evidences by hand."""
+    dots = star([[[0.10, 0.02], [-0.06, 0.12]], [[0.01, 0.11]], [[-0.09, 0.05]]], 0.02)
+    return dots, find_objects(dots, planets(), [speckles(0.3)], jax.random.key(0))
+
+
+@pytest.mark.medium(reason="two compiled searches and four million plain planets")
+def test_evidences_are_those_of_plain_draws(plain):
+    """Compare every set of dots with a mean over four million drawn planets.
+
+    The places have errors of 20 mas, so that plain draws reach sets of three dots.
+    The chance of each dot and miss is worked out here from the signal-to-noise ratio.
+
+    Fails if the density of an orbit in the values of the search is off by a factor, if
+    a planet behind the star is as bright as one before it, if a miss is left out, or
+    if a planet beside a dot of another one is a miss.
+    """
+    dots, found = plain
+    sky, kind, sums = sky_of(dots), planets(), 0.0
+    at = np.concatenate([np.asarray(v.offset_arcsec) for v in dots.visits])
+    visit_of, sets = dots.visit_of, np.asarray(found.sets)
+
+    @jax.jit
+    def batch(key):
+        path = kind.sample(key, sky, 250_000)
+        snr = jax.vmap(DEPTH.snr, 1, 1)(path.place, path.contrast[..., 0])
+        shown = jax.scipy.stats.norm.cdf(snr - 5)
+        shown *= jnp.hypot(path.place[..., 0], path.place[..., 1]) < REACH
+        beside = jnp.linalg.norm(path.place[:, visit_of] - at, axis=-1) < LOD
+        hidden = jnp.stack([jnp.any(beside[:, visit_of == v], 1) for v in range(3)], 1)
+        missed = jnp.where(hidden, 1.0, 1 - shown)
+        off = (path.place[:, visit_of] - at) / 0.02
+        dense = jnp.exp(-0.5 * jnp.sum(off**2, axis=-1)) / (2 * jnp.pi * 0.02**2)
+        dense *= shown[:, visit_of]
+        out = []
+        for held in sets:
+            blank = np.setdiff1d(np.arange(3), visit_of[held])
+            each = jnp.prod(dense[:, np.flatnonzero(held)], axis=1)
+            each *= jnp.prod(missed[:, blank], axis=1)
+            out.append(jnp.stack((each.sum(), (each**2).sum())))
+        return jnp.stack(out), jnp.mean(1 - jnp.prod(missed, axis=1))
+
+    seen = []
+    for key in jax.random.split(jax.random.key(1), 16):
+        one, reach = batch(key)
+        sums, seen = sums + np.asarray(one), [*seen, float(reach)]
+    mean = sums[:, 0] / 4e6
+    error = np.sqrt(sums[:, 1]) / sums[:, 0]
+    mine = np.asarray(found.log_evidence[:, 0])
+    checked = (error < 0.2) & ~np.asarray(found.above[:, 0])
+    assert checked.sum() >= 8 and checked[sets.sum(axis=1) == 3].any()
+    pull = (mine - np.log(mean)) / np.hypot(
+        error, np.asarray(found.evidence_error[:, 0])
+    )
+    np.testing.assert_array_less(np.abs(pull[checked]), 4.5)
+    np.testing.assert_allclose(found.shown[0], np.mean(seen), atol=0.02)
+    # What was given up lies above what plain draws find.
+    bound = np.asarray(found.above[:, 0])
+    assert np.all(mine[bound] > np.log(mean[bound] + 1e-300))
+
+
+def test_a_speckle_has_the_evidence_of_a_place_on_the_detector(plain):
+    """Integrate two dots over the place of one speckle and its brightness by hand.
+
+    The dots of the first two visits are turned back by the roll. A speckle that is
+    bright enough is missed at the third visit with the chance that is left.
+
+    Fails if a speckle turns against the roll, or if the field has another area.
+    """
+    dots, found = plain
+    faint = np.exp(np.linspace(math.log(1e-11), math.log(1e-9), 400))
+    for pair in ((0, 2), (1, 2)):
+        at = [dots.visits[0].offset_arcsec[pair[0]], dots.visits[1].offset_arcsec[0]]
+        home = [
+            np.array(Pointing(roll).detector_offsets_arcsec(*place, -1))
+            for place, roll in zip(at, ROLLS, strict=False)
+        ]
+        middle, away = (home[0] + home[1]) / 2, home[0] - home[1]
+        log_e = -0.25 * away @ away / 0.02**2 - math.log(4 * math.pi * 0.02**2)
+        log_e -= math.log(math.pi * REACH**2)
+        r = np.hypot(*middle)
+        chance = jax.scipy.stats.norm.cdf(
+            np.array([float(DEPTH.snr([r, 0.0], f)) for f in faint]) - 5
+        )
+        log_e += math.log(float(np.mean(chance**2 * (1 - chance))))
+        g = found.find(*pair)
+        if not found.above[g, 1]:
+            np.testing.assert_allclose(found.log_evidence[g, 1], log_e, atol=0.25)
+        else:
+            assert found.log_evidence[g, 1] > log_e
+
+
+def test_the_star_hands_on_what_was_found(plain):
+    """Ask the result of the star again, and with ten times as many planets.
+
+    Fails if the sum, the bounds or the other kinds get lost on the way to a survey, or
+    if the sensitivity is not what a new rate gives.
+    """
+    _, found = plain
+    ask = {"min_draws": 20, "max_khat": 1.0}
+    again = found.posterior.evidence(rate=2.0, **ask)
+    np.testing.assert_allclose(again.log_prob, found.log_prob, rtol=1e-10)
+    assert again.left_out < 1e-3 and int(again.status) == 0
+    for d in range(4):
+        for i, rate in enumerate((0.2, 20.0)):
+            planet = found.posterior.detection_weights(d, rate=rate, **ask).sum()
+            np.testing.assert_allclose(
+                found.sensitivity.origin[0, i, d, 0], planet, rtol=1e-9
+            )
+    np.testing.assert_allclose(found.origin.sum(axis=1), 1.0, rtol=1e-10)
+    np.testing.assert_allclose(found.number.sum(), 1.0, rtol=1e-10)
+    np.testing.assert_allclose(
+        found.number @ np.arange(5), found.probability[:, 0].sum(), rtol=1e-9
+    )
+    # Every division listed in turn, for the planets and speckles together.
+    rates = jnp.log(jnp.array([2.0, 0.3]))
+    known = jnp.where(found.above, -jnp.inf, found.log_evidence + rates)
+    noise = jnp.where(found.sets.sum(1) == 1, found.sets @ found.log_noise, -jnp.inf)
+    weight = logsumexp(jnp.concatenate((known, noise[:, None]), axis=1), axis=1)
+    total = Divisions(weight, found.sets).log_total - 0.6 - jnp.exp(rates) @ found.shown
+    np.testing.assert_allclose(total, found.log_prob, rtol=1e-10)
+    assert "false reports" in str(found)
+
+
+@pytest.mark.medium(reason="three searches for planets out to 20 AU")
+def test_a_speckle_that_stays_is_not_a_planet():
+    """Turn one place of the detector with the roll, as a speckle does.
+
+    The three dots are 0.2 arcsec from the star and 3 mas off. A planet at 2 AU that is
+    seen from above goes around as fast as the telescope is rolled.
+
+    Fails if a speckle turns the wrong way on the sky, or has no rate of its own.
+    """
+    wide = planets(2.5, OrbitLaw(Uniform(0.0, 0.1), a_AU=LogUniform(0.5, 20.0)))
+    even = Depth.from_curve([0.0, 1.0], [1e-15, 1e-15], PLACES)
+    dots = star(
+        [[[0.12922, 0.15257]], [[0.17531, 0.09999]], [[0.19542, 0.03545]]],
+        depth=even,
+        searched=(0.06, 1.0),
+    )
+    alone = find_objects(dots, wide)
+    everything = alone.find(0, 1, 2)
+    assert alone.probability[everything, 0] > 0.99
+    for rate in (0.2, 0.02):
+        found = find_objects(dots, wide, [speckles(rate)])
+        assert found.probability[everything, 1] > 0.99
+
+
+@pytest.mark.medium(reason="two searches with five and six dots")
+def test_two_planets_in_one_dot_are_marked():
+    """Give two planets one dot between them at the second visit.
+
+    They are half a lambda/D apart there, and the dot is in their middle, seven of its
+    errors from either. In the other star all six dots are apart.
+
+    Fails if nothing says that two objects stand close at that visit, or if any two
+    planets are said to.
+    """
+    sky = sky_of(star([[], [], []]))
+    path = planets().sample(jax.random.key(3), sky, 40_000)
+    place = np.asarray(path.place).reshape(-1, 2, 3, 2)
+    bright = np.asarray(path.contrast).reshape(-1, 2, 3)
+    apart = np.linalg.norm(place[:, 0] - place[:, 1], axis=-1) / LOD
+    snr = np.asarray(jax.vmap(DEPTH.snr)(place, bright))
+    seen = np.all(snr > 8, axis=(1, 2)) & np.all(apart[:, [0, 2]] > 2, axis=1)
+    near = np.flatnonzero(seen & (np.abs(apart[:, 1] - 0.5) < 0.05))[0]
+    far = np.flatnonzero(seen & (apart[:, 1] > 3))[0]
+
+    def dots(n, merged):
+        x, f = np.moveaxis(place[n], 1, 0), np.moveaxis(bright[n], 1, 0)
+        x, f = list(x), list(f)
+        if merged:
+            x[1], f[1] = (f[1] @ x[1] / f[1].sum())[None], f[1].sum()[None]
+        return star(x, 1e-3, contrasts=f)
+
+    found = find_objects(dots(near, True), planets())
+    assert found.blended[1] > 0.5
+    assert "two sources may be one dot here" in str(found)
+    found = find_objects(dots(far, False), planets())
+    assert np.all(found.blended < 0.02)
+    assert found.probability[found.find(0, 2, 4), 0] > 0.9
+
+
+def test_a_source_behind_the_star_moves_with_the_sky():
+    """Follow a distant source while the star moves by 60 mas a visit.
+
+    Fails if the motion of the star is added and not taken away, or if a planet is
+    preferred to a source on the stated track.
+    """
+    track = np.array([[0.0, 0.0], [-0.06, 0.02], [-0.12, 0.04]])
+    places = [np.array([[0.15, 0.05]]) + x for x in track]
+    behind = Background(0.3, LogUniform(1e-11, 1e-9), track)
+    found = find_objects(star(places), planets(), [behind])
+    everything = found.find(0, 1, 2)
+    assert found.probability[everything, 1] > 0.95
+    # Its evidence: one place in the field, three normal errors of 3 mas.
+    log_e = (
+        -math.log(math.pi * REACH**2) - math.log(3) - 2 * math.log(2 * math.pi * 9e-6)
+    )
+    shown = np.array([float(DEPTH.snr(p[0], 1.0)) for p in places])
+    faint = np.exp(np.linspace(math.log(1e-11), math.log(1e-9), 2000))
+    chance = np.prod(jax.scipy.stats.norm.cdf(faint[:, None] * shown - 5), axis=1)
+    log_e += math.log(chance.mean())
+    np.testing.assert_allclose(found.log_evidence[everything, 1], log_e, atol=0.15)
+
+
+def test_a_star_without_dots_counts_an_error_that_visits_share():
+    """Integrate three empty visits over their common error and over all planets.
+
+    Four planets are expected around the star, and half of the variance of a brightness
+    is the same at every visit. The mean over plain draws is made here for each value of
+    the common error.
+
+    Fails if the misses are multiplied as if the visits knew nothing of each other, or
+    if the results for a survey do not add up to the answer.
+    """
+    even = Depth.from_curve(R, np.full(R.size, 2e-11), PLACES, common=0.5)
+    kind, dots = planets(4.0), star([[], [], []], depth=even)
+    found = find_objects(dots, kind)
+    path = kind.sample(jax.random.key(5), sky_of(dots), 40_000)
+    snr = np.asarray(path.contrast[..., 0]) / 2e-11
+    common = np.linspace(-6, 6, 241)
+    weight = np.exp(-0.5 * common**2)
+    log_z = []
+    for x in common:
+        above = (snr + math.sqrt(0.5) * x - 5) / math.sqrt(0.5)
+        missed = np.prod(jax.scipy.stats.norm.cdf(-above), axis=1)
+        log_z.append(-4 * np.mean(1 - missed) - 0.6)
+    exact = np.log(weight @ np.exp(log_z) / weight.sum())
+    np.testing.assert_allclose(found.log_prob, exact, atol=0.05)
+    alone = np.prod(jax.scipy.stats.norm.cdf(5 - snr), axis=1)
+    assert abs(-4 * np.mean(1 - alone) - 0.6 - exact) > 0.1
+    each = [
+        one.evidence(rate=4.0, min_draws=20, max_khat=1.0).log_prob
+        for one in found.posteriors
+    ]
+    together = logsumexp(jnp.stack(each) + found.log_node)
+    np.testing.assert_allclose(together, found.log_prob, rtol=1e-10)
+    with pytest.raises(ValueError, match="error in common"):
+        _ = found.posterior
