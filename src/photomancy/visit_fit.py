@@ -1795,7 +1795,6 @@ def _climb(fit: Fit, x: Array, settings: dict) -> Fitted:
     return compiled(_ended, problem, state)
 
 
-@eqx.filter_jit
 def _ended(problem: _Widths, state: ClimbState) -> Fitted:
     """Return what a climb found, with the full curvature there."""
     linear = _linear(problem.fit, state.place, expand(problem, state))
