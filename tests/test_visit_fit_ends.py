@@ -313,7 +313,7 @@ class LinkedNoise(eqx.Module):
     def __call__(self, detector, charge_e, plan):
         """Return the noise of the detector with these added."""
         own = detector.noise(charge_e, plan)
-        after = own.after + (self.flat * charge_e) ** 2
+        after = own.after + (self.flat * detector.recorded(charge_e)) ** 2
         offsets = ReadOffsets(self.row_e[None], self.column_e[None], jnp.zeros(1))
         return GridNoise(own.before[None], after[None], own.kernel, offsets)
 
@@ -322,20 +322,25 @@ class LinkedNoise(eqx.Module):
 def test_draws_are_weighed_with_noise_that_pixels_share(monkeypatch):
     """Fails if a draw is weighed without what couples pixels, or what lines share.
 
-    Two rolls of 9 by 9 pixels. Each pixel gives 2.6 percent of its charge to its
+    Two rolls of 9 by 9 pixels, a window of a larger array, so that charge from a
+    margin around it is read too. Each pixel gives 2.6 percent of its charge to its
     neighbors, and the rows and columns share offsets larger than the noise of a dark
     pixel. The reference is the normal density with the whole covariance of a frame,
     written out as a matrix, about the camera at the values drawn. Its noise is that of
-    the light there. What the law leaves out of its solve is below 1e-6 here.
+    the light there. What the law leaves out of its solve is below 1e-6 here. At the
+    truth no misfit stands out.
     """
     kernel = np.array([[0.0, 0.006, 0.0], [0.007, 0.974, 0.007], [0.0, 0.006, 0.0]])
-    coupling = InterpixelCapacitance.from_kernel(kernel)
-    observatory = eqx.tree_at(
-        lambda o: o.detectors["array"].hardware.ipc,
-        telescope(modes=()),
-        coupling,
-        is_leaf=lambda x: x is None,
+    hardware = Hardware(
+        pixel_scale_arcsec=0.05,
+        shape=(13, 13),
+        qe=0.8,
+        dark_current_e_per_pixel_s=0.01,
+        read_noise_e_rms=2.0,
+        ipc=InterpixelCapacitance.from_kernel(kernel),
     )
+    window = IntegratingDetector(hardware, origin_yx=(2, 2), shape=(9, 9), offset_e=3.0)
+    observatory = replace(telescope(modes=()), detectors={"array": window})
     row_e, column_e, flat = 8.0, 5.0, 0.01
     noise = LinkedNoise(*map(jnp.asarray, (row_e, column_e, flat)))
     exposures = tuple(replace(one, noise=noise) for one in TWO_ROLLS)
@@ -355,8 +360,8 @@ def test_draws_are_weighed_with_noise_that_pixels_share(monkeypatch):
         )
     drawn = end.draws(4)
 
-    ones = np.eye(81).reshape(81, 9, 9)
-    couple = np.stack([convolve2d(one, kernel, "same").ravel() for one in ones], 1)
+    ones = np.eye(121).reshape(121, 11, 11)
+    couple = np.stack([convolve2d(one, kernel, "valid").ravel() for one in ones], 1)
     rows, columns = np.kron(np.eye(9), np.ones((9, 1))), np.tile(np.eye(9), (9, 1))
     shared = row_e**2 * rows @ rows.T + column_e**2 * columns @ columns.T
     dark, read_e2 = 10.0, 2.0**2  # electrons in 1000 s, and the variance of a read
@@ -368,9 +373,9 @@ def test_draws_are_weighed_with_noise_that_pixels_share(monkeypatch):
         ):
             found = collect(ready)
             light = found.charge.weigh("component", jnp.ones(len(found.missing_e)))
-            before = np.asarray(light.data).ravel()
-            after = read_e2 + (flat * before) ** 2
-            covariance = couple @ np.diag(before + dark) @ couple.T + shared
+            charge = np.asarray(light.data)
+            after = read_e2 + (flat * charge[1:-1, 1:-1].ravel()) ** 2
+            covariance = couple @ np.diag(charge.ravel() + dark) @ couple.T + shared
             law = multivariate_normal(
                 np.ravel(read(ready, light).data), covariance + np.diag(after)
             )
@@ -380,6 +385,8 @@ def test_draws_are_weighed_with_noise_that_pixels_share(monkeypatch):
     expected = [by_hand(linear.at.x + step) for step in steps]
     np.testing.assert_allclose(drawn.log_weight, expected, rtol=0, atol=1e-6)
     assert np.ptp(expected) > 1.0
+    numbers = {name: float(value) for name, value in end.misfits().items()}
+    assert max(map(abs, numbers.values())) < 5, numbers
 
 
 @pytest.mark.slow(reason="24 fits of one program, on frames of the camera")
