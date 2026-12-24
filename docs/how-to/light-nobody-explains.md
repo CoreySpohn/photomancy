@@ -266,7 +266,7 @@ maps_blind = map_of("target")
 judge(maps_blind)
 ```
 
-Almost every empty place holds a "planet", at tens to hundreds of times the quoted error. The
+Every empty place holds a "planet", at tens to hundreds of times the quoted error. The
 error counts photons, and photons are not what limits these frames.
 
 ## Learn from the other star
