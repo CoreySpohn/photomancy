@@ -113,6 +113,8 @@ reweighting fails its gate.
   misses a mode entirely is the one failure it cannot detect.
 - Multimodal posteriors carried as weighted draws, so period aliases and mirror
   ambiguities stay in the cloud rather than being collapsed onto one answer.
+- All orbits that a few images allow, with or without a detection in each of them, in
+  groups with their probabilities (`photomancy.all_orbits`).
 - Sequential updating: `Posterior.append_term` and `Posterior.replace_term` reweight a
   posterior by new data without refitting, under a gate on the effective sample size and
   the k-hat of the new weights, and `update` refits only where that gate refuses.

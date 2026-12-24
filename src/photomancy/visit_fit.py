@@ -2797,7 +2797,9 @@ def maximize(
             is tilted the other way, ``cos_i`` of the other sign. Images of few dates
             often allow both. ``Fitted.second`` says how probable the lesser one is,
             and the result is the better one. It costs a second fit for each free orbit
-            whose law has a ``cos_i``, and is skipped inside a compiled function.
+            whose law has a ``cos_i``, and is skipped inside a compiled function. It
+            finds no other kind of second orbit. With two or three images ask
+            :func:`photomancy.all_orbits.all_orbits` instead.
 
     One program serves every fit of the same shapes. **Cameras that expose at the same
     time** are an exception: the law then has to know the times as numbers, so the fit
