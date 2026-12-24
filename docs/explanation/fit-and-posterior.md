@@ -377,10 +377,11 @@ how the draws are made and in whether an evidence comes with them.
 | Backend | How it draws | Evidence |
 |---|---|---|
 | `Importance(proposal)` | independent draws from one proposal, weighted to the fit | importance mean, refused under the contract above |
-| `AdaptiveImportance(proposal)` | rounds of Gaussian mixtures refitted to the weighted cloud, tempered when the proposal is the prior | importance mean of the last round, refused under the contract above |  XXhat limit |
+| `AdaptiveImportance(proposal)` | rounds of Gaussian mixtures refitted to the weighted cloud, tempered when the proposal is the prior | importance mean of the last round, refused under the contract above |
 | `Laplace()` | a Gaussian at each mode, weighted to the fit | importance mean, refused under the contract above |
 | `Pathfinder()` | Pathfinder Gaussians along the optimizer path, weighted to the fit | importance mean, refused under the contract above |
 | `NUTS()`, `MCLMC()` | Markov chains with equal weights | none (NaN) |
+| `NUTS(start=end)` | the same, from the end of a climb and with its errors for a scale, see [Sample a visit](../how-to/sample-a-visit) | none (NaN) |
 | `NestedSampling()` | jaxns nested sampling of the unit cube | nested-sampling estimate, NaN when cut by the sample cap |
 | `Grid(axes)` | a quadrature rule on a product grid | the quadrature sum, with no standard error |
 
@@ -428,8 +429,16 @@ found = compare_chains({"a_AU": orbits.a_AU, "e": orbits.e}, n_chains=4)
 print(found.reason, found.r_hat)
 ```
 
-If chains do not agree, take more draws if `r_hat` is close to its limit. If it is far
-above, some chains are stuck, and more draws of the same kind do not help. Start them at
+If chains do not agree, take more draws if `r_hat` is close to its limit. A result of `NUTS`
+knows where its chains stand, so they can go on without a new warm-up. The result has the
+old draws and the new ones:
+
+```python notest
+more = run(posterior.fit, NUTS(start=posterior, n_draws=1000), key)
+```
+
+If `r_hat` is far above, some chains are stuck, and more draws of the same kind do not help.
+Start them at
 the draws of `NestedSampling`, or use a method that does not walk. For an orbit with few
 epochs that is `photomancy.orbit.any_epoch`, see
 [Orbital parameterizations](orbital-parameterizations).

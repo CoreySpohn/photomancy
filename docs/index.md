@@ -124,6 +124,7 @@ explanation/glossary
 :hidden:
 
 how-to/fit-a-scene
+how-to/sample-a-visit
 how-to/fit_ready_orbits
 how-to/likelihood-ratio-map
 how-to/calibrate-detection

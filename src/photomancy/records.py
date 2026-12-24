@@ -7,8 +7,9 @@ predicts for it, and its noise. Some rows share a constant that no orbit predict
 as the zero of an instrument or its north. Such a constant has a normal prior of a
 stated width and is integrated out, so it is no free value of the fit.
 
-Rows alone, without a camera, also go to any sampler of ``photomancy.infer``:
-:class:`RowsTerm` is their likelihood in ``photomancy.infer.Fit``.
+All of them also go to any sampler of ``photomancy.infer``. :class:`Images` is an entry
+of ``photomancy.infer.Fit`` as it stands, on a model that holds the sky and the
+observers by name (:class:`World`), and :class:`RowsTerm` is the likelihood of rows.
 """
 
 import math
@@ -21,18 +22,23 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from coronagraphoto.exposure import Exposure, Frame
-from coronagraphoto.visit import StarImage, State
+from coronagraphoto.exposure import Exposure, Frame, prepare_all
+from coronagraphoto.visit import StarImage, State, law, settled
 from hwoutils.constants import arcsec2rad, d2s, mas2arcsec, pc2m, yr2d, yr2s
 from hwoutils.leaves import as_float_leaf, is_concrete
-from hwoutils.model_paths import resolve
+from hwoutils.model_paths import assign, resolve
 from hwoutils.precision import require_float64
 from jax import Array
 from jax.scipy.linalg import solve_triangular
 from orbix.system import System, sky_design
 from skyscapes.scene import Scene
 
-from photomancy.infer.fit import AbstractLinearGaussianTerm, LinearGaussian
+from photomancy.drift import DriftBlock
+from photomancy.infer.fit import (
+    AbstractLinearGaussianTerm,
+    AbstractTerm,
+    LinearGaussian,
+)
 
 __all__ = [
     "Astrometer",
@@ -41,12 +47,46 @@ __all__ = [
     "RowsTerm",
     "Velocimeter",
     "Velocities",
+    "World",
     "sky_positions",
 ]
 
 
-class Images(eqx.Module):
+class World(eqx.Module):
+    """What there is, and who looked: the model of a fit of frames.
+
+    A path of a free value starts with one of the two, ``sky[a].star.flux_scale`` or
+    ``observers[hwo].telescope.pointing_error_mas``.
+
+    Attributes:
+        sky: The scene of each target, by name.
+        observers: Who measured, by name, such as the observatory of the images.
+    """
+
+    sky: dict[str, Scene] = eqx.field(converter=dict)
+    observers: dict[str, object] = eqx.field(converter=dict)
+
+
+class Images(AbstractTerm):
     """Frames of the exposures of one observatory.
+
+    A climb (``photomancy.visit_fit``) takes them among its data. They are an entry of
+    ``photomancy.infer.Fit``, too, on a model with the fields of :class:`World`. The
+    entry is then the likelihood of all its frames together, which is the law of the
+    visit (:func:`coronagraphoto.visit.law`) at the model.
+
+    **The noise is formed at a stated light**, ``noise_charge``, and not at that of the
+    values that a sampler tries. With the noise of the light tried, more light makes a
+    misfit look smaller, and a fit whose sky lacks something adds light to excuse it: by
+    ``(chi square - 1) / 2`` electrons in each pixel. The images of a finished climb
+    have theirs stated (``Fitted.images``), and :meth:`lit_by` takes that of a model.
+    The evidences of two fits compare only if their images state one light.
+
+    **A drift of the telescope** is integrated by the law, which takes light as a line
+    in it, about the prediction and not about what the frames show. That holds for a
+    drift that is small against the wavefront of the optics. ``Fit.expose`` makes it an
+    entry of the fit instead, and then no line is drawn. One entry has to hold all
+    exposures that see a drift, or two would integrate one unknown.
 
     Attributes:
         observer: Name of the observatory among the observers.
@@ -57,6 +97,11 @@ class Images(eqx.Module):
             and shares nothing.
         image: Star image that exposures share, or several of them, or None.
         time_bins: As for ``coronagraphoto.observation.collect``.
+        noise_charge: Charge of each exposure at which its noise is formed, as
+            ``FrameLaw.charge`` has it, or None for entries of a climb, which forms it
+            where it stands.
+        reads: Empty: the entry reads the model directly.
+        forward_fields: Empty tuple because no stored field is differentiated.
     """
 
     observer: str = eqx.field(static=True)
@@ -65,6 +110,11 @@ class Images(eqx.Module):
     state: State | None = None
     image: StarImage | tuple[StarImage, ...] | None = None
     time_bins: int = eqx.field(static=True, default=1)
+    noise_charge: Array | tuple[Array, ...] | None = eqx.field(
+        default=None, converter=lambda x: jax.tree.map(as_float_leaf, x)
+    )
+    reads: ClassVar[tuple[str, ...]] = ()
+    forward_fields: ClassVar[tuple[str, ...]] = ()
 
     def __check_init__(self):
         """Refuse frames that do not fit the exposures."""
@@ -73,6 +123,169 @@ class Images(eqx.Module):
         names = [exposure.identity for exposure in self.exposures]
         if sorted(names) != sorted(frame.exposure for frame in self.frames):
             raise ValueError(f"images need one frame of each of {names}")
+
+    @property
+    def _telescope(self) -> str:
+        """Path of the telescope in a model."""
+        return f"observers[{self.observer}].telescope"
+
+    @property
+    def parents(self) -> tuple[str, ...]:
+        """Identities of the exposures."""
+        return tuple(exposure.identity for exposure in self.exposures)
+
+    def _observatory(self, model):
+        """Return the observatory of the frames, or refuse a model without it."""
+        observers = getattr(model, "observers", {})
+        if self.observer not in observers:
+            raise ValueError(
+                f"no observer is called {self.observer!r} in this model. Images take "
+                "a World with the sky and the observers by name"
+            )
+        return observers[self.observer]
+
+    def _law(self, model, noise_charge):
+        return law(
+            model.sky,
+            self._observatory(model),
+            self.exposures,
+            self.state,
+            image=self.image,
+            noise_charge=noise_charge,
+            time_bins=self.time_bins,
+        )
+
+    def lit_by(self, model) -> "Images":
+        """Return these images with their noise formed at the light of a model.
+
+        Args:
+            model: A model near the best one, with the fields of :class:`World`.
+        """
+        return replace(self, noise_charge=self._law(model, None).charge)
+
+    def __call__(self, model) -> Array:
+        """Return the log density of the frames at a model.
+
+        Args:
+            model: The model, with the fields of :class:`World`.
+
+        Returns:
+            Scalar, normalized, and minus infinity where the camera cannot say what a
+            recorded pixel holds.
+        """
+        self._require_light()
+        joint = self._law(model, self.noise_charge)
+        frames = {frame.exposure: frame for frame in self.frames}
+        data, status = (
+            joint.arrange([getattr(frames[name], field) for name in joint.exposures])
+            for field in ("data", "status")
+        )
+        return joint.pixels.given(data, status).log_prob
+
+    def draw(self, key, model) -> "Images":
+        """Return these images with frames drawn from the law of the visit.
+
+        What the law integrates is drawn too: the drift, the shared values and the star
+        image. The light of the noise stays the stated one.
+
+        Args:
+            key: PRNG key.
+            model: The model, with the fields of :class:`World`.
+        """
+        self._require_light()
+        frames, _ = self._law(model, self.noise_charge).sample(key)
+        return replace(self, frames=frames)
+
+    def _require_light(self) -> None:
+        if self.noise_charge is None:
+            raise ValueError(
+                f"the images of {self.observer!r} do not say at which light their "
+                "noise is formed. Take those of a finished climb, end.images, or "
+                "images.lit_by(model) with a model near the best one"
+            )
+
+    def check(self, model) -> None:
+        """Refuse images that do not say at which light their noise is formed.
+
+        Args:
+            model: Not read.
+        """
+        self._require_light()
+
+    def check_block(self, block, model) -> None:
+        """Refuse a drift that was made free for other exposures than these.
+
+        Args:
+            block: A block of the fit.
+            model: The model, with concrete values.
+        """
+        if not isinstance(block, DriftBlock) or block.telescope != self._telescope:
+            return
+        ready = prepare_all(model.sky, self._observatory(model), self.exposures)
+        lost = [
+            exposure.identity
+            for exposure, one in zip(self.exposures, ready, strict=True)
+            if not block.sees(one.start_s, one.stop_s)
+        ]
+        if lost:
+            raise ValueError(
+                f"the drift at {block.telescope!r} was made free for other exposures, "
+                f"and says nothing of {lost}"
+            )
+
+    def integrates(self, model) -> dict[str, object]:
+        """Return the drift of the telescope, if it has one, and the shared values.
+
+        Args:
+            model: The model, with the fields of :class:`World`.
+        """
+        observatory = self._observatory(model)
+        drift = observatory.telescope.drift
+        out = {}
+        if drift is not None and drift.names:
+            out[f"{self._telescope}.drift"] = None
+        for one in () if self.state is None else self.state.shared:
+            value = one.where(model.sky, observatory)
+            out[f"{one.name} of observers[{self.observer}]"] = value
+        return out
+
+    def expose(self, unknown: str, model) -> tuple["Images", object, DriftBlock]:
+        """Return what a fit needs to have the drift of the telescope free.
+
+        The telescope gets a history in place of its drift. What a slew did to the drift
+        is in the prior of the block.
+
+        Args:
+            unknown: The path of the drift.
+            model: The model, with the fields of :class:`World`.
+
+        Raises:
+            ValueError: If ``unknown`` is a shared value, or the state of the images
+                has learned from frames.
+        """
+        if unknown != f"{self._telescope}.drift":
+            raise ValueError(
+                f"{unknown!r} is a shared value: take it out of the state of the "
+                "images, and name its path in free with its law"
+            )
+        state, sky = self.state, model.sky
+        observatory = self._observatory(model)
+        if state is not None and bool(state.learned):
+            raise ValueError(
+                "the state of these images has learned from other frames, and what it "
+                "knows of the drift and of the shared values goes together. Give the "
+                "fit all exposures in one entry"
+            )
+        block = DriftBlock.during(self._telescope, sky, observatory, self.exposures)
+        model = assign(model, f"{self._telescope}.drift", None)
+        history = block.forward({"x": jnp.zeros(block.unit_size)}, model)
+        model = assign(model, block.owns, history[block.owns])
+        if state is not None:
+            new = settled(model.sky, self._observatory(model), state.shared)
+            # The centers of the shared values are those that were stated.
+            state = replace(new, belief=state.belief.select(new.belief.names))
+        exposures = [replace(one, slew_kick_nm=None) for one in self.exposures]
+        return replace(self, exposures=exposures, state=state), model, block
 
 
 def _one_images(data: Iterable) -> Images | None:
@@ -125,6 +338,11 @@ class Astrometer(eqx.Module):
 
 def _optional(x):
     return None if x is None else as_float_leaf(x)
+
+
+def _wide(sd) -> bool:
+    """Say whether a constant with this width is integrated out."""
+    return sd is not None and not (is_concrete(sd) and np.all(np.asarray(sd) == 0))
 
 
 class Velocities(eqx.Module):
@@ -422,6 +640,26 @@ class RowsTerm(AbstractLinearGaussianTerm):
                 raise TypeError(
                     f"observer {one.observer!r} must be a {kinds[type(one)].__name__}"
                 )
+
+    def integrates(self, model) -> dict[str, object]:
+        """Return what several terms could share: a trend, and the north of a camera.
+
+        The zero of an instrument belongs to one entry of velocities. A slope and a bend
+        belong to the star, and north and scale to the camera, whoever holds the rows.
+
+        Args:
+            model: Not read.
+        """
+        widths = {}
+        for one in self.data:
+            if isinstance(one, Velocities):
+                widths[f"slope:{self.system_path}"] = one.slope_sd_m_per_s_per_yr
+                widths[f"bend:{self.system_path}"] = one.bend_sd_m_per_s_per_yr2
+            else:
+                camera = self.observers[one.observer]
+                widths[f"north:{one.observer}"] = camera.north_sd_deg
+                widths[f"scale:{one.observer}"] = camera.scale_sd
+        return dict.fromkeys(name for name, sd in widths.items() if _wide(sd))
 
     @property
     def parents(self) -> tuple[str, ...]:
