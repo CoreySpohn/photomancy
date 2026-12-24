@@ -1482,21 +1482,25 @@ class Draws(eqx.Module):
         Args:
             other: Draws of another fit to the same frames.
 
+        Returns:
+            The gain. Inside a compiled function it is NaN where the light differs.
+
         Raises:
-            RuntimeError: If the two have their noise at different light.
+            ValueError: If the two have their noise at different light.
         """
         mine, theirs = (jax.tree.leaves(x.noise_charge) for x in (self, other))
-        same = [a.shape for a in mine] == [a.shape for a in theirs]
-        if same:
-            same = jnp.all(
-                jnp.array([jnp.all(a == b) for a, b in zip(mine, theirs, strict=True)])
+        alike = [a.shape for a in mine] == [a.shape for a in theirs]
+        pairs = zip(mine, theirs, strict=True) if alike else ()
+        same = jnp.asarray(alike)
+        for a, b in pairs:
+            same = same & jnp.all(a == b)
+        if is_concrete(same) and not bool(same):
+            raise ValueError(
+                "the noise of these two was formed at different light, so their "
+                "evidences do not compare. Give draws of both the noise_charge of one "
+                "of the fits"
             )
-        return eqx.error_if(
-            self.evidence - other.evidence,
-            jnp.logical_not(same),
-            "the noise of these two was formed at different light, so their evidences "
-            "do not compare. Give draws of both the noise_charge of one of the fits",
-        )
+        return jnp.where(same, self.evidence - other.evidence, jnp.nan)
 
 
 # A second orbit with less of the probability than this is not worth a word.
