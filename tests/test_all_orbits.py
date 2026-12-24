@@ -6,6 +6,7 @@ camera has a test of its own at the end.
 """
 
 from dataclasses import replace
+from functools import partial
 
 import equinox as eqx
 import jax
@@ -16,6 +17,7 @@ import numpy as np
 import pytest
 from coronagraphoto.exposure import Exposure, Frame
 from coronagraphoto.frames import simulate
+from coronagraphoto.visit import law
 from hwoutils.constants import Rearth2AU
 from hwoutils.epoch import Epoch
 from optixstuff import FramePlan, Pointing
@@ -31,7 +33,7 @@ from photomancy.all_orbits import all_orbits
 from photomancy.infer._anneal import anneal
 from photomancy.points import PointEvidence, _lattice, _points
 from photomancy.records import Astrometer, Images, Positions
-from photomancy.visit_fit import Fit, Free, FreeOrbit
+from photomancy.visit_fit import Fit, Free, FreeOrbit, Point
 from photomancy.viz import plot_orbit_groups
 
 matplotlib.use("Agg")
@@ -445,6 +447,45 @@ def test_planets_with_different_priors_keep_their_names():
     light = Free("light", lambda sky, _: sky["star"].planets[0].flux_scale, LIGHT)
     free = [FreeOrbit("b", "star", 0, LAW), FreeOrbit("c", "star", 1, other), light]
     assert search._exchanges(_fit(planets=2, free=free)) == ()
+
+
+@pytest.mark.medium(reason="maps and laws of four frames")
+def test_all_orbits_are_weighed_at_the_noise_of_one_light():
+    """Fails if a draw is scored with the noise of its own light, or of one source.
+
+    Real frames hold light that no model has, here a checkerboard. An orbit with more
+    light would then gain by its larger noise. The numbers expected are sums over the
+    pixels. Two sources lie opposite to each other, and the one planet can be either.
+    They are mirror images, so neither may win because the noise knows only the other.
+    """
+    fit = replace(_fit(), observers={"hwo": telescope(modes=(), order=66)})
+    images, circle = fit.images, search._circles(fit)
+    y = jnp.full(7, 0.5).at[4].set(0.25).at[6].set(0.7)
+    x = [search._as_x(circle, one) for one in (y, y.at[4].set(0.75))]
+    x = jnp.stack((*x, x[0].at[6].set(1.2)))  # one source, the other, too much light
+    records = [np.asarray(fit._camera(Point(one, jnp.zeros(0)))[0]) for one in x]
+    dark = search._without(fit.sky, fit._orbits)
+    dark_law = partial(law, dark, fit.observatory, images.exposures, images.state)
+    nothing = np.asarray(dark_law().pixels.center)
+    board = np.where(np.add.outer(np.arange(9), np.arange(9)) % 2, 1.0, -1.0)
+    data = records[0] + records[1] - nothing + 70 * board
+    frames = [
+        replace(frame, data=jnp.asarray(one))
+        for frame, one in zip(images.frames, data, strict=True)
+    ]
+    fit = eqx.tree_at(lambda fit: fit.data[0].frames, fit, frames)
+
+    light = search._light(fit, x[:2], None, False)
+    without, about = search._explained(fit, dark, None, False, light)
+    told = search._camera(fit, x, None, False, light) - without.log_prob
+    noise = np.asarray(dark_law(noise_charge=light).pixels.noise.variance)
+    chi = [np.sum((data - one) ** 2 / noise) for one in (*records, nothing)]
+    assert 1 < np.sum((70 * board) ** 2 / noise) / noise.size < 3
+    np.testing.assert_allclose(told, 0.5 * (chi[-1] - np.array(chi[:-1])), rtol=1e-9)
+    np.testing.assert_allclose(told[0], told[1], rtol=1e-9)
+    held, _ = search._visits(fit, None, 1.0, (), about, False, light)
+    # tol: physical, a map lets no planet move between the frames of a visit
+    np.testing.assert_allclose(search._reads(fit, held, x), told, rtol=2e-3)
 
 
 @pytest.mark.slow(reason="maps, a search and 24 laws of a camera")

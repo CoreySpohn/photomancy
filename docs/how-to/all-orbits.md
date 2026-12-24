@@ -255,11 +255,19 @@ The scatter says how much the camera and the maps disagree from one orbit of a g
 the next, in log likelihood. If it is above 1, use `found.camera.draws`, which the camera
 has weighed one by one, and ask for more of them with `camera=`.
 
+**The noise.** Photons have noise, so a brighter planet makes a noisier model. Real frames
+always hold some light that no model has, and a brighter planet would then win by its noise
+alone. So all orbits are compared at one noise, that of the light which the frames show.
+`found.draws.noise_charge` holds this light.
+
 **What the search cannot notice.** A group is found if some draw of some population falls
 into it while the images are still turned on weakly. A group that only some populations
 found is reported in the remarks, and then a larger `size` helps. A group that none of
 them ever touched leaves no trace. That is a group that fills a very small part of the
-prior, such as a period that many velocities fix to a part in a thousand.
+prior, such as a period that many velocities fix to a part in a thousand. In a test with
+seven free values and the usual `size`, we put a narrow group beside a wide one of the same
+probability. The search weighed it well where it filled a part of 6e-7 of the prior. At 4e-8
+it was found with an error of 0.2 on its probability, and at 3e-10 it was missed.
 
 **Where groups end is a choice.** Two families that are joined by a narrow bridge of rare
 orbits count as one group or two, depending on `valley`. The probability of any statement
