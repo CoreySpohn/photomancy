@@ -436,7 +436,8 @@ def test_frames_velocities_and_positions_are_one_fit(star):
 
 
 @SHORT_CHAINS
-@pytest.mark.slow(reason="a climb, a map and four chains on frames, 250 s")
+@pytest.mark.slow(reason="four chains on frames, from a start that is too wide")
+@pytest.mark.time_budget(450)  # measured 372 s; the chains need most of it to adapt
 def test_a_map_of_another_visit_joins_the_frames(star):
     """Fails if a map does not reach the density, or frames count in both.
 
