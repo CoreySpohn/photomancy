@@ -38,6 +38,7 @@ from photomancy import (
     log_ratio_of_visits,
     point_evidence,
 )
+from photomancy.infer import Fit
 from photomancy.points import _images
 
 BAND = Band(3300.0, 3310.0)
@@ -577,7 +578,10 @@ def test_visits_that_share_an_unknown_are_not_added(drifting):
 
 @pytest.mark.medium(reason="maps of two visits and their gradient")
 def test_an_orbit_reads_each_visit_at_its_own_place(steady):
-    """Fails if the term of an orbit fit reads a visit where the planet is not then."""
+    """Fails if the term of an orbit fit reads a visit where the planet is not then.
+
+    Fails also if a fit takes the maps of one visit in two terms.
+    """
     exposures = (_visit("v1", 0.0, 70), _visit("v2", 80 * 86400.0, 134))
     orbit = dict(a_AU=2.2, star_mass=1.0)
     skies = {"a": _sky(0.0, **orbit), "reference": _skies(0.0)["reference"]}
@@ -623,6 +627,10 @@ def test_an_orbit_reads_each_visit_at_its_own_place(steady):
         )
     )(jnp.atleast_1d(0.3))
     assert np.isfinite(slope).all() and np.abs(slope).max() > 0
+    fit = Fit(model, {}, (PointEvidenceTerm(visits[:1]),))
+    fit.append_term(PointEvidenceTerm(visits[1:]))
+    with pytest.raises(ValueError, match="'v1' would count twice"):
+        fit.append_term(term)
 
 
 @pytest.mark.medium(reason="draws of a found planet")

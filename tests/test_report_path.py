@@ -213,6 +213,18 @@ def test_unproposed_free_entries_are_refused_by_name():
         bare.append_term(sheet_sum(report_term(leaf=None)))
 
 
+def test_a_fit_takes_no_report_twice():
+    """Fails if one report row counts twice in a fit, also inside a sum of sheets.
+
+    Padding is no datum, and a later report is another one.
+    """
+    bare = Fit(scene(), {}, (report_term(),))
+    bare.append_term(report_term(rows(epochs=REP_EPOCHS + 1.0)))
+    for again in (report_term(), sheet_sum(report_term())):
+        with pytest.raises(ValueError, match=r"planet 0 in mode 0 at 0\.0 d.* twice"):
+            bare.append_term(again)
+
+
 @pytest.mark.slow(
     reason="compiles screened report completion over live and dead orbit shapes, 11 "
     "s projected on CI"

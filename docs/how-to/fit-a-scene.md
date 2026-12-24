@@ -13,8 +13,9 @@ kernelspec:
 
 A coronagraph hides most of a star's light, and a planet beside the star shows as a faint
 spot on top of what is left. This page takes two such frames and asks how bright the planet
-is and where it stands. The answer is found by fitting: the camera is asked what it would
-record for a trial planet, and the trial is moved until the record looks like the frames.
+is. The answer is found by fitting: the camera is asked what it would record for a trial
+planet, and the trial is moved until the record looks like the frames. Then it asks whether
+the frames hold one more planet.
 
 ## Two frames of a star and a planet
 
@@ -71,7 +72,7 @@ draws what the camera records.
 ```{code-cell} ipython3
 band = Band(3300.0, 3500.0)
 optics = ToyCoronagraph(
-    band, 6.5, 1.4, stop=0.6, order=28, wavefront_nm=[0.0, 20.0, 30.0]
+    band, 6.5, 1.4, stop=0.6, order=60, wavefront_nm=[0.0, 20.0, 30.0]
 )
 detector = IntegratingDetector(
     Hardware(
@@ -118,22 +119,27 @@ planet, once positive and once negative, in the noise.
 
 ## Say what is not known
 
-A `Free` names one array of the sky or the observatory and gives it a prior: a normal law
+A `Free` names one array of the sky or of an observer and gives it a prior: a normal law
 about the value that the model holds, with the width that you state. Everything else is
-taken as known. Here the brightness of the planet and the size of its orbit are free.
+taken as known. Here the brightness of the planet and the static wavefront error are free,
+because the starlight that the error leaks lies over the planet.
 
 ```{code-cell} ipython3
+from photomancy.records import Images
 from photomancy.visit_fit import Fit, Free, maximize
 
 free = [
     Free("flux", lambda sky, _: sky["target"].planets[0].flux_scale, 1.0),
-    Free("distance", lambda sky, _: sky["target"].dynamics.orbits.a_AU, 0.3),
+    Free("static", lambda _, seen: seen["scope"].instruments["cam"].optics.wavefront_nm, 5.0),
 ]
-fit = Fit(sky, observatory, exposures, frames, free)
+observers = {"scope": observatory}
+data = [Images("scope", exposures, frames)]
+fit = Fit(sky, observers, data, free)
 ```
 
-`flux` multiplies the planet's contrast, so its true value is 1. `distance` is in AU, and
-its true value is 2.2.
+`flux` multiplies the planet's contrast, so its true value is 1. `static` has three values
+in nm, and the true ones are 0, 20 and 30. The orbit of a planet is freed as a whole, with
+a law of orbits for its prior, by a `FreeOrbit`.
 
 ## Find the best values
 
@@ -151,14 +157,13 @@ for name, mean, sd in zip(belief.names, belief.mean, width, strict=True):
 
 A search of this kind climbs from where it starts. Started far from the planet, it can end
 on a lesser peak, so give it a start near the answer when you have one:
-`maximize(fit, {"distance[0]": 2.3})`. A map of the frames finds such starts
-(see [likelihood-ratio map](likelihood-ratio-map)).
+`maximize(fit, {"flux[0]": 1.3})`.
 
 ## Ask whether to believe it
 
-A fit that has converged can still be wrong, for example when the frames hold a second
-planet that the model does not. `misfits` asks in several ways how much worse the frames fit
-than they should. Each number is in standard deviations.
+A fit that has converged can still be wrong, for example when it stopped on a lesser peak
+or a pixel is bad. `misfits` asks in several ways how much worse the frames fit than they
+should. Each number is in standard deviations.
 
 ```{code-cell} ipython3
 for name, value in best.misfits().items():
@@ -167,15 +172,67 @@ print("fits:", bool(best.fits))
 print("held by the prior:", best.held_by_prior())
 ```
 
-`fits` is true when the fit converged and no number is above 5. `held_by_prior` lists the
+`fits` is true when the fit converged and no number is above 5. It does not say that
+nothing is missing, which is the question of the next section. `held_by_prior` lists the
 combinations of values that the frames say less about than the prior did: their quoted
 widths come from you, not from the data.
 
+## Ask for one more planet
+
+A planet that the sky lacks can hide from `misfits`. The free values take up a part of its
+light, and the rest is spread over a sum of all pixels. So ask for it at each place:
+`best.law()` is the law of the frames at the end of the fit, with the free values still
+uncertain, and a [likelihood-ratio map](likelihood-ratio-map) of it says how much better one
+more planet would explain the frames.
+
+```{code-cell} ipython3
+from coronagraphoto.exposure import prepare_all
+from photomancy import Responses, point_evidence
+from skyscapes.light import sources
+
+fitted, seen = best.model()
+ready = prepare_all(fitted, seen["scope"], exposures)
+first_one = ready[0]
+light = sources(
+    first_one.scene, first_one.passband, first_one.start_s, first_one.stop_s
+)
+reach = 0.25  # arcsec
+maps = point_evidence(
+    best.law(),
+    Responses.tabulate(first_one, light.flux[1], reach),
+    {exposure.identity: one for exposure, one in zip(exposures, ready, strict=True)},
+    frames,
+    reach_arcsec=reach,
+)
+axis = np.linspace(-reach, reach, 41)
+b, A, status = maps.at(np.stack(np.meshgrid(axis, axis), axis=-1))
+known = np.asarray(status) == 0
+significance = np.asarray(b[known][:, 0] / jnp.sqrt(A[known][:, 0, 0]))
+print(f"largest significance of one more planet: {significance.max():.1f}")
+```
+
+The significance is a number of standard deviations, and none here reaches 5. Where one
+does, put a planet there into the sky and fit again. Then compare the two fits by how much
+better the second explains the same frames. `draws` gives the log probability of the frames
+with all free values integrated out, the `evidence`:
+
+```python
+gain = with_planet.draws().evidence - without_planet.draws().evidence
+```
+
+By noise alone a gain `g` comes up with a chance of `exp(-g)` at most, so 15 is about as
+rare as five standard deviations.
+
+**Do not judge a planet by its flux over the error of its flux.** Near the mask a brighter
+planet closer to the star gives nearly the same light. Where the place comes from the same
+frames, the flux can then be known to a factor of two only, for a planet that is there
+beyond doubt.
+
 ## Draw when a normal law is not enough
 
-The normal law is exact for a value that enters the record in proportion. A position does
-not, and for a faint planet the law can be lopsided. `draws` takes values about the end and
-weights each by what the camera says of it.
+The normal law is exact for a value that enters the record in proportion. A wavefront error
+does not, since light is its square, and neither does a position. `draws` takes values about
+the end and weights each by what the camera says of it.
 
 ```{code-cell} ipython3
 drawn = best.draws(400)

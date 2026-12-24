@@ -1741,6 +1741,36 @@ def test_named_term_reads_overlap_an_indexed_free_leaf():
             make()
 
 
+class _NamedDataTerm(_ReadsRadius):
+    reads = ()
+    names: tuple[str, ...] = eqx.field(static=True)
+
+    @property
+    def parents(self):
+        return self.names
+
+
+def test_no_way_to_build_a_fit_counts_a_datum_twice():
+    """Fails if a fit is built with one datum in two terms, or twice in one.
+
+    A term that takes the place of another may hold the same data.
+    """
+    model, free = named_model(), {"els[0].x": Normal(0.0, 1.0)}
+    one, two = _NamedDataTerm(("r1", "r2")), _NamedDataTerm(("r3",))
+    both = Fit(model, free, (one, two))
+    again = _NamedDataTerm(("r4", "r2"))
+    for make in (
+        lambda: Fit(model, free, (one, again)),
+        lambda: both.append_term(again),
+        lambda: both.replace_term(1, again),
+    ):
+        with pytest.raises(ValueError, match="'r2' would count twice"):
+            make()
+    with pytest.raises(ValueError, match="'r5' would count twice"):
+        Fit(model, free, (_NamedDataTerm(("r5", "r5")),))
+    assert both.replace_term(0, again).terms == (again, two)
+
+
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_block_forward_respects_instance_write_paths():
     """Only descendants of the first element may change, with no alias duplicates."""

@@ -160,7 +160,8 @@ would be able to say.
 
 **The error of a flux of a planet that was found is larger.** Its place comes from the
 same frames, and the error is that of flux and place together, about twice `A^-1/2`
-near a mask. `measure` draws both, so quote the spread of its fluxes:
+near a mask. `measure` draws both, so quote the spread of its fluxes. It is no measure of
+whether the planet is there: that is `b / sqrt(A)`, or the log ratio.
 
 ```python continuation
 offsets, fluxes = visit.measure(jax.random.key(1), place, 0.04, draws=2000)

@@ -7,6 +7,7 @@ import pytest
 from orbix.system import Body, SkyFrame, System
 from scipy.stats import multivariate_normal
 
+from photomancy.infer import Fit
 from photomancy.records import (
     Astrometer,
     Positions,
@@ -68,3 +69,31 @@ def test_rows_refuse_two_stars_and_a_wrong_observer():
         RowsTerm((one, two), {"rv": Velocimeter()})
     with pytest.raises(TypeError, match="must be a Velocimeter"):
         RowsTerm((one,), {"rv": Astrometer()})
+
+
+def test_a_fit_takes_no_row_twice():
+    """Fails if one row, or the frames of one position, count twice in a fit.
+
+    A second season of one instrument is new data.
+    """
+    observers = {"rv": Velocimeter(), "camera": Astrometer()}
+
+    def velocities(*time_d):
+        values = np.zeros(len(time_d))
+        entry = Velocities("a", "rv", time_d, values, 1.0, perspective_removed=True)
+        return RowsTerm((entry,), observers)
+
+    def positions(planet, time_d, *parents):
+        where = np.zeros((1, 2)), np.eye(2)
+        entry = Positions("a", "camera", [time_d], planet, *where, parents)
+        return RowsTerm((entry,), observers)
+
+    fit = Fit(_system(), {}, (velocities(0.0, 9.0), positions(0, 0.0, "r1")))
+    fit.append_term(velocities(1.0)).append_term(positions(0, 1.0, "r2"))
+    for again, what in (
+        (velocities(3.0, 9.0), "velocity of a at 9.0 d"),
+        (positions(0, 0.0), "position of planet 0 of a at 0.0 d"),
+        (positions(0, 1.0, "r1"), "'r1'"),
+    ):
+        with pytest.raises(ValueError, match=f"{what}.* would count twice"):
+            fit.append_term(again)

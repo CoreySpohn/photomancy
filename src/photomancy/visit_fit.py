@@ -104,6 +104,7 @@ from photomancy.records import (
     Velocities,
     _integrated,
     _one_images,
+    _row_names,
     _row_observers,
     _row_terms,
 )
@@ -131,6 +132,7 @@ _STALE = 8  # tol: algorithm, products of a solve after which the slopes are ret
 _TRIES = 12  # dampings that one step may try
 _BATCH = 32  # images that are pushed or solved for at a time
 _MISFIT = 5.0  # tol: statistical, standard deviations
+_FAINT_E = 1.0  # tol: physical, electrons, least light that forms the noise of a pixel
 _EXACT = 1024  # tol: algorithm, solves for the own scatter of each residual
 _EDGE = 1e-4  # tol: algorithm, a start is this share of its law from the law's ends
 _ASKED_EDGE = 1e-12  # tol: algorithm, the same for a start that a caller states
@@ -668,6 +670,10 @@ class Fit(eqx.Module):
                 continue
             if entry.target not in self.sky:
                 raise ValueError(f"{entry.target!r} is no scene")
+            for name in _row_names(entry):
+                if name in seen:
+                    raise ValueError(f"given twice: {name}")
+                seen.add(name)
             scene = self.sky[entry.target]
             if isinstance(entry, Velocities):
                 frame = scene.dynamics.frame
@@ -687,12 +693,6 @@ class Fit(eqx.Module):
                     f"are in the fit already: {sorted(set(entry.parents))}"
                 )
             parents |= set(entry.parents)
-            if is_concrete(entry.time_d):
-                where = entry.observer, entry.target, entry.planet
-                for date in np.asarray(entry.time_d).tolist():
-                    if (*where, date) in seen:
-                        raise ValueError(f"a position of {where} is given twice")
-                    seen.add((*where, date))
 
     def _check_orbit(self, one: FreeOrbit) -> None:
         """Refuse an orbit that is not there, or given twice, or cannot be moved."""
@@ -1003,7 +1003,9 @@ class Fit(eqx.Module):
             zero = jnp.zeros_like(at.x)
             held = replace(held, tilt=zero)
             value = self._row_log_prob(at.x) - 0.5 * at.x @ at.x
-            return Linear(self, at, None, None, zero, held.shift, None, held, value, ())
+            return Linear(
+                self, at, None, None, zero, held.shift, None, None, held, value, ()
+            )
 
         def log_volume(at):
             joint = self._law(at, held)
@@ -1028,39 +1030,54 @@ class Fit(eqx.Module):
         pixels = _changed(pixels, status=words)
         scored = scored.rescore(pixels, *self._data(joint.groups))
         scatter = jax.tree.map(jnp.subtract, joint.charge, charge)
-        fresh = replace(
-            held, charge=scatter, image=_images(joint.pixels), tilt=tilt, shift=shift
-        )
+        fresh = replace(held, image=_images(joint.pixels), tilt=tilt, shift=shift)
         value, groups = scored.log_prob, joint.groups
         linear = Linear(
-            self, at, pixels, scored, tilt, shift, record, fresh, value, groups
+            self, at, pixels, scored, tilt, shift, record, scatter, fresh, value, groups
         )
         here = scored.rescore(linear._restate(), *linear.data)
         return replace(linear, value=linear._value(here, at.x, at.drift_nm))
 
     def _seen(self, at, groups, pixels, scored, charge) -> Array | tuple[Array, ...]:
-        """Return the charge with that of the star image that the frames show."""
+        """Return the charge with that of the star image that the other frames show.
+
+        An exposure does not judge its own noise. Where its light came out high by
+        chance, or the image did, its weight would fall, and light that covers many
+        pixels would be read too faint: by several quoted errors in a faint disk. With
+        one exposure the image is left out, and its variance holds what it does.
+        """
         if all(law.image is None for law in _laws(pixels)):
             return charge
         backs = _each(pixels, _solve(scored, _misfit(self, groups, pixels)))
         prepared = prepare_all(*self._model(at.x), self.exposures)
+        words = _each(pixels, self._data(groups)[1])
         seen = [jnp.zeros_like(image) for image in charge]
-        for each_law, places, back in zip(_laws(pixels), groups, backs, strict=True):
+        each = zip(_laws(pixels), groups, backs, words, strict=True)
+        for each_law, places, back, word in each:
             if each_law.image is None:
                 continue
-            light, pulls, total = [], [], 0.0
+            used = ~is_unknown(word | each_law.status)
+            weight = jnp.where(used, 1.0 / each_law.noise.variance, 0.0)
+            light, shown, known = [], [], []
             for k, i in enumerate(places):
-                one = prepared[i]
-                gain, pull = _gain(one, charge[i])
+                gain, pull = _gain(prepared[i], charge[i])
                 light.append(each_law.image[k] / gain)
-                pulls.append(pull)
-                total = total + light[-1] * pull(back[k])[0]
-            for i, image in zip(places, light, strict=True):
-                seen[i] = image * total
-        # The frames may show less light than the model, and even less than none. The
-        # noise is not formed at less than the model itself gives.
-        seen = jax.tree.map(lambda image: jnp.maximum(image, 0.0), _stacked(seen))
-        return jax.tree.map(jnp.add, charge, seen)
+                shown.append(light[-1] * pull(back[k])[0])
+                known.append(light[-1] ** 2 * gain * pull(weight[k])[0])
+            # The image in its prior widths, from all frames and then without each.
+            mean, information = sum(shown), 1.0 + sum(known)
+            for i, image, own, knows in zip(places, light, shown, known, strict=True):
+                seen[i] = image * (mean - own / (information - knows))
+
+        # An image takes light away as often as it adds some, and the noise follows
+        # both. The frames may even show less than none, where the noise would vanish.
+        both = jax.tree.map(jnp.add, charge, _stacked(seen))
+        return jax.tree.map(jnp.maximum, both, _least(charge))
+
+
+def _least(charge) -> Array | tuple[Array, ...]:
+    """Return the least charge that forms the noise where the model has this one."""
+    return jax.tree.map(lambda image: jnp.minimum(image, _FAINT_E), charge)
 
 
 def _gain(one, charge: Array) -> tuple:
@@ -1122,8 +1139,10 @@ class Linear(eqx.Module):
             frames leave to the drift.
         shift: That shift of the prior mean of the unknowns of ``pixels``.
         record: Record of the camera at the point.
-        fresh: What the next law takes from this one: the charge that the scatter of the
-            drift adds, and the star image.
+        scatter: Charge that the scatter of the drift adds to that of the camera at
+            the point.
+        fresh: What this law was made with, and for the next one its star image, tilt
+            and shift. Its charge is that at which the noise of ``pixels`` is formed.
         value: Log probability of the point, as :meth:`trial` gives it for others.
         groups: The places of the exposures of each group of pixels.
     """
@@ -1135,6 +1154,7 @@ class Linear(eqx.Module):
     tilt: Array
     shift: Array
     record: Array | tuple[Array, ...]
+    scatter: Array | tuple[Array, ...] | None
     fresh: Held
     value: Array
     groups: tuple[tuple[int, ...], ...] = eqx.field(static=True)
@@ -1273,7 +1293,7 @@ class Linear(eqx.Module):
         words = jax.tree.map(jnp.bitwise_or, pixels.status, status)
         pixels = _changed(pixels, status=words)
         scored = self.scored.rescore(pixels, *self.data)
-        charge = jax.tree.map(jnp.add, charge, self.fresh.charge)
+        charge = jax.tree.map(jnp.add, charge, self.scatter)
         charge = self.fit._seen(at, self.groups, pixels, scored, charge)
         spread = scored.belief.root[self._windows]
         held = replace(self.fresh, charge=charge, spread_nm=spread)
@@ -1431,7 +1451,14 @@ class Draws(eqx.Module):
 
     @property
     def evidence(self) -> Array:
-        """Log probability of the frames."""
+        """Log probability of the frames, with the free values integrated out.
+
+        That of a fit with one more planet, less that of the fit without it to the same
+        frames, says how much better the planet explains them. **This is how a planet
+        is found**, and not by its flux over the error of its flux. Near a mask a
+        brighter planet closer in gives the same light, so the flux is poorly known
+        where the planet is certain.
+        """
         count = self.log_weight.size
         return jax.scipy.special.logsumexp(self.log_weight) - jnp.log(count)
 
@@ -1520,10 +1547,11 @@ class Fitted(eqx.Module):
 
         A number above 5 says that the fit sits on a wrong maximum, or that the frames
         hold something that neither the model nor the law knows, or less noise than it
-        says: see :attr:`fits`. A number below -5 says that the frames scatter less
-        than the law allows: see :attr:`errors_too_large`. They do not see a second
-        maximum that fits as well, such as a static error of the other sign, which the
-        frames cannot tell apart.
+        says: see :attr:`fits`. **None above 5 does not say that nothing is missing.**
+        A planet that the sky lacks can pass unseen, and a map of :meth:`law` shows it.
+        A second maximum that fits as well can pass too, such as a static error of the
+        other sign, which the frames cannot tell apart. A number below -5 says that the
+        frames scatter less than the law allows: see :attr:`errors_too_large`.
         """
         values, asked = {}, {}
         if self.linear.fit.images is not None:
@@ -1543,7 +1571,8 @@ class Fitted(eqx.Module):
         """Whether the fit has converged and no number of :meth:`misfits` is above 5.
 
         Above it the frames hold something that the model does not have, and the values
-        can be anywhere.
+        can be anywhere. It does not say that nothing is missing: a map of :meth:`law`
+        looks for one more planet.
         """
         numbers = jnp.stack(list(self.misfits().values()))
         return self.converged & jnp.all(numbers < _MISFIT)
@@ -1574,17 +1603,17 @@ class Fitted(eqx.Module):
         frames are expanded about the end, and a map integrates it out. A value with
         another prior, and an orbit, are held at the end.
 
-        **Check such a map before it is trusted.** It was right on frames without noise.
-        On frames with noise and a drift it can scatter several times wider than its
-        errors with nothing missing, because this law does not describe the data as
-        well as the fit's own does.
+        Over 68 draws of noise and drift on a camera of 9 by 9 pixels, such a map
+        scattered by 0.98 +- 0.03 of its quoted errors where no planet was, and read a
+        planet of S/N 5 right.
 
         **A second fit is needed for a planet above a significance of 10.** The fit did
-        not know the planet. The noise of this law lacks its photons, so the quoted
-        error is too small. And the free values have taken part of its light, so its
-        flux reads low, by less than 0.3 errors up to 10. In one trial at 82 the errors
-        were 1.7 times too small, and the pull was one quoted error. Put such a planet
-        into the sky and fit again.
+        not know the planet, and the noise of this law lacks its photons but for what
+        the star image takes up. So the quoted error is too small, in one trial by up to
+        1.2 times at 5, 1.6 at 20 and 2.7 at 80. The free values also take part of its
+        light: in that trial its flux moved by less than 0.4 quoted errors up to 80, and
+        in 68 draws at 5 by 0.07 on average. Put such a planet into the sky and fit
+        again.
 
         Raises:
             ValueError: If the fit has no images.
@@ -2005,7 +2034,7 @@ def _draw(linear: Linear, key: Array, count: int) -> Draws:
         return out
 
     still = _still(linear, charge)
-    held_charge = jax.tree.map(jnp.add, charge, linear.fresh.charge)
+    held_charge = jax.tree.map(jnp.add, charge, linear.scatter)
     base = variance_before(charge)
     of_spread = jax.tree.map(
         jnp.subtract, variance_before(held_charge), variance_before(still.charge)
@@ -2050,14 +2079,14 @@ def _draw(linear: Linear, key: Array, count: int) -> Draws:
         side = jnp.where(both & across, -1.0, 1.0)
         rest = (side * unknowns - there).at[at].set(0.0)
         total, refused = 0.0, False
-        new = variance_before(charge)
+        new, least = variance_before(charge), variance_before(_least(charge))
         for g, each in enumerate(_laws(pixels)):
             reads = np.asarray(each.reads, dtype=int)
             mean = centers[g] + light[g] - record[g]
             mean += jnp.einsum("eyxk,ek->eyx", each.response, rest[reads])
-            # The noise of the draw's own charge, and never less than the camera's.
+            # The noise of the draw's own charge, with what the star image changes.
             before = each.noise.before - of_spread[g] + new[g] - base[g]
-            noise = replace(each.noise, before=jnp.maximum(before, new[g]))
+            noise = replace(each.noise, before=jnp.maximum(before, least[g]))
             root = pixel_root(noise, each.image, used[g])
             white = root.whiten(jnp.where(used[g], data[g] - mean, 0.0)[..., None])
             total += root.constant - 0.5 * jnp.sum(white**2)

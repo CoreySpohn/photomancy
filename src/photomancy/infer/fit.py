@@ -111,6 +111,9 @@ class AbstractTerm(eqx.Module):
     ``marginalizes``. Two terms that each sum over one latent would be a product of two
     sums, not the sum of the product, so ``Fit`` refuses them.
 
+    A term whose data have names states them in :attr:`parents`, and ``Fit`` refuses
+    two terms that hold one datum. Terms are multiplied, so it would count twice.
+
     A term whose likelihood rests on a modeling assumption the data cannot check
     (no drift of the starlight between two exposures, say) names it in
     :attr:`assumptions`, and ``Fit.assumptions`` collects them.
@@ -280,6 +283,15 @@ class AbstractTerm(eqx.Module):
             The sentence appended to the refusal.
         """
         return _DEFAULT_READ_REASON
+
+    @property
+    def parents(self) -> tuple[str, ...]:
+        """Names of the data the term holds; empty here, and then nothing is checked.
+
+        A name stands for one datum, and a term gives it once: the identity of an
+        exposure, say, or who measured what and when.
+        """
+        return ()
 
     @property
     def assumptions(self) -> tuple[str, ...]:
@@ -1067,8 +1079,9 @@ class Fit(eqx.Module):
             ValueError: For an unknown path, a leaf law that does not fit its leaf, an
                 entry that breaks a declared tie (``check_ties``), two writers of one
                 path, a block cycle, a free path or block write that meets a term's
-                ``reads``, or two terms that marginalize the same latent
-                (``AbstractTerm.marginalizes``), named in the message.
+                ``reads``, two terms that marginalize the same latent
+                (``AbstractTerm.marginalizes``), or a datum that is held twice
+                (``AbstractTerm.parents``), named in the message.
         """
         _check_path_aliases(self._canonical, "two writers:")
         canonical = self.canonical_keys
@@ -1103,7 +1116,7 @@ class Fit(eqx.Module):
         )
         check_writers(blocks, leaf_paths, model=self.model)
         block_order(blocks, model=self.model)
-        summed = {}
+        summed, holders = {}, {}
         for i, term in enumerate(self.terms):
             if not isinstance(term, AbstractTerm):
                 raise TypeError(
@@ -1116,6 +1129,13 @@ class Fit(eqx.Module):
                         f"{latent!r}; hold the terms that see it in one sum"
                     )
                 summed[latent] = i
+            for name in term.parents:
+                if name in holders:
+                    raise ValueError(
+                        f"{name!r} would count twice: it is in terms[{holders[name]}] "
+                        f"and again in terms[{i}]. Hold it in one term"
+                    )
+                holders[name] = i
             _check_stored_views(term, i)
             for read in term.resolved_reads(self.model):
                 target = self._require_path(read, f"{type(term).__name__}.reads")

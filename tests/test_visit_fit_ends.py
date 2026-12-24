@@ -343,6 +343,34 @@ def test_a_star_error_stated_too_large_is_no_misfit():
     assert jnp.all(jnp.abs(away) < 3)
 
 
+def test_an_exposure_does_not_judge_its_own_noise():
+    """Fails if the noise of an exposure is formed at light that only it shows.
+
+    Without a drift each pixel is a law of its own, so the star image that the other
+    exposures show is a sum by hand. Formed with an exposure's own light, the noise
+    grows where the frame came out high, and a faint disk is read too faint.
+    """
+    observatory = telescope(modes=())
+    image = StarImage([exposure.identity for exposure in EXPOSURES], 1e-8)
+    star = Free("star", lambda sky, _: sky["a"].star.flux_scale, 0.02)
+    end = maximize(make_fit([star], observatory=observatory, image=image))
+    assert bool(end.converged), end.reason
+
+    pixels = end.linear.pixels
+    variance, mean = map(np.asarray, (pixels.noise.variance, pixels.center))
+    width = np.asarray(pixels.image)
+    left = np.stack([frame.data for frame in end.linear.fit.frames]) - mean
+    dark, read = 10.0, 2.0**2  # electrons in 1000 s, and the variance of a read
+    light = mean - 3.0 - dark  # a record of electrons, with an offset of three
+    for i in range(len(EXPOSURES)):
+        others = np.arange(len(EXPOSURES)) != i
+        w = width[others] / variance[others]
+        known = 1.0 + np.sum(w * width[others], axis=0)
+        shown = width[i] * np.sum(w * left[others], axis=0) / known
+        seen = np.maximum(light[i] + shown, np.minimum(light[i], 1.0))
+        np.testing.assert_allclose(variance[i], seen + dark + read, rtol=1e-3)
+
+
 def test_a_question_that_cannot_be_asked_is_left_out():
     """Fails if a missing number is NaN, is asked of another place, or fails a fit."""
     fit = make_fit([*PLANET, STATIC], exposures=TWO_ROLLS[:1])
