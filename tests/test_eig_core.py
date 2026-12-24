@@ -957,6 +957,13 @@ def test_covariance_bound_rejects_non_positive_definite_input():
             weights, means, jnp.stack([good, bad])
         )
         assert jnp.isnan(val)
+    # A Cholesky factor of ones on the diagonal and minus ones below it: every
+    # pivot is one and the condition number is above 1e16.
+    root = jnp.eye(28) - jnp.tril(jnp.ones((28, 28)), -1)
+    covs = jnp.stack([root @ root.T, 2.0 * root @ root.T])
+    assert jnp.isnan(
+        eig_alias_breaking_from_covariances(weights, jnp.zeros((2, 28)), covs)
+    )
 
 
 def test_covariance_bound_rejects_mismatched_shapes():

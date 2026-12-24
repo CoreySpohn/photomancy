@@ -24,6 +24,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import as_float_leaf
+from hwoutils.linalg import eigvalsh
 from hwoutils.precision import require_float64
 from jax.scipy.linalg import solve_triangular
 from jax.scipy.special import logsumexp, xlogy
@@ -126,17 +127,19 @@ def _logdet_positive_definite(cov):
     """Log determinant through a Cholesky factor, plus a positive-definite flag.
 
     Returns ``(logdet, ok)``. ``ok`` is false when the factor has a nonpositive or
-    nonfinite diagonal, or when the squared ratio of its smallest to largest
-    diagonal entry is within a factor of 100 of the working precision: ``cov`` is
-    then not positive definite to the accuracy its dtype can carry, and its
-    smallest eigenvalues (which set the log determinant) are rounding noise. The
+    nonfinite diagonal, or when the ratio of the smallest to the largest eigenvalue
+    is within a factor of 100 of the working precision: ``cov`` is then not
+    positive definite to the accuracy its dtype can carry, and its smallest
+    eigenvalues (which set the log determinant) are rounding noise. The diagonal of
+    the factor does not show this, it can be all ones for a singular matrix. The
     returned ``logdet`` is then a placeholder the caller must discard.
     """
     diag = jnp.diagonal(jnp.linalg.cholesky(cov))
     ok = jnp.all(jnp.isfinite(diag) & (diag > 0.0))
     safe = jnp.where(ok, diag, 1.0)
+    eigenvalues = eigvalsh(jax.lax.stop_gradient(cov))
     eps = jnp.finfo(safe.dtype).eps
-    ok = ok & ((jnp.min(safe) / jnp.max(safe)) ** 2 > 100.0 * eps)
+    ok = ok & (eigenvalues[0] > 100.0 * eps * eigenvalues[-1])
     return 2.0 * jnp.sum(jnp.log(safe)), ok
 
 
