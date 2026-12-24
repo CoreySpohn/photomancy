@@ -102,7 +102,8 @@ def test_an_orbit_is_asked_what_frames_are_asked(ends):
 
     Rows of 30 velocities, whose zero is integrated out, and of five positions. What is
     left of each row, the chi square of each observer with its degrees of freedom, and
-    the distance at which the normal law is wrong by 0.5 of log density.
+    the distance at which the normal law is wrong by 0.5 of log density. And what each
+    observer says of the orbit against what the other one and the prior say.
     """
     peak, hand = ends
     np.testing.assert_allclose(peak.curvature, hand.curvature, rtol=1e-3, atol=1e-2)
@@ -115,13 +116,28 @@ def test_an_orbit_is_asked_what_frames_are_asked(ends):
     # The velocities and the positions share nothing, so each has a block of its own.
     numbers = misfits(peak)
     known = np.linalg.inv(hand.curvature)
-    for name, at in (("harps", slice(0, 30)), ("hwo", slice(30, 40))):
+    # Velocities say nothing of the node, and of mass and inclination one product.
+    for name, at, count in (("harps", slice(0, 30), 5), ("hwo", slice(30, 40), 7)):
         scale = hand.sd[at, None] * hand.inverse[at, at]
         chi = np.sum((scale @ hand.miss[at]) ** 2)
         slopes = scale @ hand.slopes[at]
         dof = np.trace(scale * hand.sd[at]) - np.trace(slopes @ known @ slopes.T)
         expected = norm.isf(chi2.sf(chi, dof))
         np.testing.assert_allclose(numbers[name], expected, atol=0.02)
+
+        # What the rows add to the estimate that all else gives, with the prior in it.
+        gain = hand.slopes[at].T @ hand.inverse[at, at]
+        says = gain @ hand.slopes[at]
+        rest = np.linalg.inv(hand.curvature - says)
+        off = gain @ (hand.miss[at] + hand.slopes[at] @ rest @ gain @ hand.miss[at])
+        spread = says + says @ rest @ says
+        size = np.sqrt(np.diag(spread))
+        size = np.where(size > 1e-6, size, 1.0)
+        values, vectors = np.linalg.eigh(spread / np.outer(size, size))
+        along = (vectors.T @ (off / size))[-count:]
+        expected = norm.isf(chi2.sf(np.sum(along**2 / values[-count:]), count))
+        found = numbers[f"{name}: against the rest"]
+        np.testing.assert_allclose(found, expected, atol=0.1)
     assert not remarks(peak)
 
     # The size of the orbit, moved as the normal law has it.
@@ -163,8 +179,11 @@ def test_what_only_the_prior_knows_is_named(ends):
 
     draws = run(peak.fit, Laplace(n_draws=4000, init=peak), jax.random.key(0))
     assert held_by_prior(draws) == []
-    for name, value in misfits(peak).items():
-        assert abs(misfits(draws)[name] - value) < 0.15, name
+    asked = misfits(draws)
+    alone = {k: v for k, v in misfits(peak).items() if "against" not in k}
+    assert set(asked) == set(alone)
+    for name, value in alone.items():
+        assert abs(asked[name] - value) < 0.15, name
     np.testing.assert_allclose(residuals(draws)["hwo"], residuals(peak)["hwo"], atol=1)
     with pytest.raises(TypeError, match="only the end of a climb"):
         reach(draws)
@@ -187,5 +206,6 @@ def test_a_wrong_row_is_found(ends):
     assert misfits(end)["harps"] > 5 > abs(misfits(end)["hwo"])
     left = np.abs(residuals(end)["harps"])
     assert np.argmax(left) == 7 and left[7] > 5
-    [said] = remarks(end)
-    assert said.startswith("'harps' is ") and "anywhere" in said
+    said = remarks(end)
+    assert said[0].startswith("'harps' is ") and "anywhere" in said[0]
+    assert any(one.startswith("'harps: worst row' is ") for one in said)
