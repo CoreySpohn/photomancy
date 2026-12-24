@@ -168,7 +168,8 @@ def test_chains_start_from_a_peak_and_go_on_from_where_they_stand():
 
     The widths differ by 1e7, and chains that adapt from the prior would not find them
     in 60 steps. What goes on keeps the old draws of each chain in front of its new
-    ones. With a step of almost nothing the new ones stand where the old ones ended.
+    ones, and in compiled code draws of two fits weigh NaN. With a step of almost
+    nothing the new ones stand where the old ones ended.
     """
     middle = jnp.array([1.0, -50.0])
     root = jnp.array([[1e-4, 0.0], [600.0, 800.0]])
@@ -202,6 +203,13 @@ def test_chains_start_from_a_peak_and_go_on_from_where_they_stand():
     other = Fit(fit.model, fit.free, (_Narrow(middle + 1.0, root),))
     with pytest.raises(ValueError, match="walked on another fit"):
         run(other, NUTS(start=drawn), jax.random.key(0))
+
+    @eqx.filter_jit
+    def go_on(fit, start):
+        return run(fit, NUTS(start=start, n_draws=1), jax.random.key(0)).log_weights
+
+    assert np.all(np.isnan(go_on(other, drawn)))
+    assert np.all(np.isfinite(go_on(fit, drawn)))
     with pytest.raises(ValueError, match="without the state"):
         run(fit, NUTS(start=drawn.resample(jax.random.key(0))), jax.random.key(0))
     with pytest.raises(ValueError, match="one of the two"):
