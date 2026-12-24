@@ -140,7 +140,8 @@ def start_points(fit, init, key, n):
             leaf shapes, repeated ``n`` times); an entry dict whose every leaf has one
             extra leading axis of length ``n`` (one explicit start each, in order);
             or a :class:`Posterior` (``n`` draws by its weights, an error if it was
-            refused).
+            refused). The draws of one on another model, such as orbits that are stated
+            at another epoch, are read through the models of the two fits.
         key: PRNG key (unused for a single draw).
         n: Number of starts.
 
@@ -162,6 +163,10 @@ def start_points(fit, init, key, n):
     else:
         x = init
     leading = fit.check_draws(x)
+    if isinstance(init, Posterior):
+        same = eqx.tree_equal(init.fit.model, fit.model)
+        if not is_concrete(same) or not bool(same):
+            x = jax.vmap(lambda one: fit.entries_at(init.fit.model_at(one)))(x)
     if not leading and not isinstance(init, Posterior):
         x = jax.tree.map(lambda a: jnp.broadcast_to(a, (n, *jnp.shape(a))), x)
     elif leading != (n,):

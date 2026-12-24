@@ -35,8 +35,11 @@ from skyscapes.population import (
 )
 from skyscapes.scene import FlatStar
 
+from photomancy.infer import Fit, Posterior
+from photomancy.infer.backends._flat import start_points
 from photomancy.infer.blocks import AbstractBlock
 from photomancy.orbit import OrbitBlock, SkyPositionBlock, ThieleInnesBlock
+from photomancy.orbit.blocks import at_epoch
 
 TIMES = jnp.array([-40.0, 0.0, 25.0, 90.0])
 MASS_PATHS = ("dynamics.star.mass_Msun", "dynamics.planets.mass_Msun")
@@ -301,6 +304,48 @@ def test_forward_is_a_per_draw_function_that_batches_with_vmap(model):
         jax.random.split(KEY, 3)
     )
     assert all(v.shape == (3, 2) for v in draws.values())
+
+
+@pytest.mark.parametrize("kind", ["chart", "thiele-innes", "sky"])
+def test_an_orbit_of_another_epoch_is_read_at_that_of_the_fit(model, kind):
+    """Fails if a fit reads angles of one epoch as if they were those of another.
+
+    The same orbits, stated up to 500 days later. The planets stand at the same places
+    at every date, in the model of what a fit reads and in a start that it takes from
+    draws of the other model. Two systems that count from two dates are refused.
+    """
+    east, north = priorities.Normal(0.0, 1.0), priorities.Normal(0.0, 1.0)
+    block = {
+        "chart": _block(EccentricityVectorChart(), (0, 1), WIDE_LAW),
+        "thiele-innes": _ti_block(WIDE_LAW),
+        "sky": SkyPositionBlock(east, north, 60.0, (0,), "dynamics"),
+    }[kind]
+    path = block.owns
+    orbits = model.dynamics.orbits
+    later = at_epoch(orbits, jnp.array([500.0, 4.0, -80.0]))
+    np.testing.assert_allclose(_positions(later), _positions(orbits), atol=1e-12)
+    assert jnp.max(jnp.abs(later.quat - orbits.quat)) > 0.1
+    other = assign(model, path, later)
+    fit, theirs = Fit(model, {path: block}), Fit(other, {path: block})
+
+    def sky(orbits):
+        return _positions(orbits)[0, :, :2]
+
+    found = fit.model_at(fit.entries_at(other)).dynamics.orbits
+    np.testing.assert_allclose(found.epoch_d[1:], orbits.epoch_d[1:])
+    np.testing.assert_allclose(sky(found), sky(orbits), atol=1e-9)
+
+    x = jax.tree.map(lambda a: a[None], theirs.entries_at(other))
+    one, none = jnp.zeros(1), jnp.asarray(jnp.nan)
+    cloud = Posterior(x, one, one, none, none, theirs, None, "monte_carlo")
+    start = start_points(fit, cloud, jax.random.key(0), 1)
+    begun = fit.model_at(fit.from_flat(start[0])[0]).dynamics.orbits
+    np.testing.assert_allclose(sky(begun), sky(orbits), atol=1e-9)
+
+    frame = SkyFrame(jnp.asarray(10.0), epoch=Epoch(2461000.5))
+    moved = eqx.tree_at(lambda m: m.dynamics.frame, model, frame)
+    with pytest.raises(ValueError, match="counts time from"):
+        fit.entries_at(moved)
 
 
 def test_thiele_innes_forward_of_inverse_reproduces_orbit_and_star_mass(model):

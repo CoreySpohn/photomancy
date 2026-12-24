@@ -97,6 +97,7 @@ from skyscapes.population import AbstractOrbitLaw, IsotropicInclination
 from skyscapes.scene import Scene
 
 from photomancy.infer._cg import _cg
+from photomancy.orbit.blocks import at_epoch
 from photomancy.posterior import Posterior, Validity
 from photomancy.records import (
     Astrometer,
@@ -318,11 +319,7 @@ class FreeOrbit(eqx.Module):
         orbit = jax.tree.map(lambda x: x[j], sky[self.target].dynamics.orbits)
         if self.epoch_d is None:
             return orbit
-        return FrameOrbit.from_cartesian(
-            *orbit.at_each(self.epoch_d),
-            mu_AU3_per_d2=orbit.mu_AU3_per_d2,
-            epoch_d=self.epoch_d,
-        )
+        return at_epoch(orbit, self.epoch_d)
 
     def start(self, sky: Mapping[str, Scene]) -> tuple[Array, Array]:
         """Return the unit coordinates and ``x`` of the orbit that stands in the sky.
