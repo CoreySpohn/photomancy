@@ -13,6 +13,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.constants import GM_SUN_AU3_PER_D2
 from hwoutils.model_paths import resolve  # noqa: F401
 from orbix.system import System
 from orbix.system.core import Body, SkyFrame
@@ -426,6 +427,12 @@ def test_a_short_arc_with_a_law_of_the_axis_matches_a_brute_force():
         )
         np.testing.assert_allclose(found, expected, atol=0.14)
     np.testing.assert_allclose(post.log_evidence, 6.41, atol=0.2)
+    slowest, fastest = 0.995 / 10.0**3, 1.005 / 0.5**3
+    np.testing.assert_allclose(
+        log_rate_bounds(block, fit.model),
+        0.5 * np.log(GM_SUN_AU3_PER_D2 * np.array([slowest, fastest])),
+        rtol=1e-12,
+    )
     endless = ThieleInnesBlock(law, Normal(1.0, 0.05), rows=(0,), system="")
     with pytest.raises(Exception, match="finite bounds above zero"):
         log_rate_bounds(endless, fit.model)
