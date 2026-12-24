@@ -111,6 +111,10 @@ class AbstractTerm(eqx.Module):
     ``marginalizes``. Two terms that each sum over one latent would be a product of two
     sums, not the sum of the product, so ``Fit`` refuses them.
 
+    What a term integrates out may be a value of the model, or something that one model
+    has and another has not. Such a term says so in :meth:`integrates`, and ``Fit``
+    refuses an unknown that one term integrates and that is free, too.
+
     A term whose data have names states them in :attr:`parents`, and ``Fit`` refuses
     two terms that hold one datum. Terms are multiplied, so it would count twice.
 
@@ -235,6 +239,35 @@ class AbstractTerm(eqx.Module):
     def _fit_residual(self, model):
         """Evaluate the term's residual at Fit precision."""
         return self.residual(model)
+
+    def integrates(self, model) -> dict[str, object]:
+        """Return what the term integrates out at ``model``, by name.
+
+        Args:
+            model: The model of the fit.
+
+        Returns:
+            For each unknown the node of ``model`` that holds it, or None for one that
+            is no value of the model. By default those of :attr:`marginalizes`.
+        """
+        return dict.fromkeys(self.marginalizes)
+
+    def expose(self, unknown: str, model) -> tuple[Self, object, AbstractBlock]:
+        """Return what a fit needs to have an unknown free that the term integrates.
+
+        ``Fit.expose`` calls it. The default refuses.
+
+        Args:
+            unknown: A name of :meth:`integrates`.
+            model: The model of the fit.
+
+        Returns:
+            The term that takes the unknown from the model, that model, and the block
+            that writes the unknown into it.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot do without integrating {unknown!r}"
+        )
 
     @property
     def footprint_paths(self) -> tuple[str, ...]:
@@ -1085,8 +1118,8 @@ class Fit(eqx.Module):
             ValueError: For an unknown path, a leaf law that does not fit its leaf, an
                 entry that breaks a declared tie (``check_ties``), two writers of one
                 path, a block cycle, a free path or block write that meets a term's
-                ``reads``, two terms that marginalize the same latent
-                (``AbstractTerm.marginalizes``), or a datum that is held twice
+                ``reads``, an unknown that two terms integrate, or that is free too
+                (``AbstractTerm.integrates``), or a datum that is held twice
                 (``AbstractTerm.parents``), named in the message.
         """
         _check_path_aliases(self._canonical, "two writers:")
@@ -1122,19 +1155,12 @@ class Fit(eqx.Module):
         )
         check_writers(blocks, leaf_paths, model=self.model)
         block_order(blocks, model=self.model)
-        summed, holders = {}, {}
+        holders = {}
         for i, term in enumerate(self.terms):
             if not isinstance(term, AbstractTerm):
                 raise TypeError(
                     f"terms[{i}] is a {type(term).__name__}; expected an AbstractTerm"
                 )
-            for latent in term.marginalizes:
-                if latent in summed:
-                    raise ValueError(
-                        f"terms[{summed[latent]}] and terms[{i}] both marginalize "
-                        f"{latent!r}; hold the terms that see it in one sum"
-                    )
-                summed[latent] = i
             for name in term.parents:
                 if name in holders:
                     raise ValueError(
@@ -1152,10 +1178,42 @@ class Fit(eqx.Module):
                             f"entry {read!r}: "
                             f"{term.describe_read(read, self.model)}"
                         )
+        self._check_integrated(written)
         self._check_terms(
             [(path, canonical[path]) for path in leaf_paths],
             {key: self.free[key] for key in blocks},
         )
+
+    def _check_integrated(self, written) -> None:
+        """Refuse an unknown that is integrated twice, or free and integrated.
+
+        Two names are one unknown if they are the same, or if they pick one array of the
+        model.
+
+        Args:
+            written: The key of each free entry with a path that it writes.
+        """
+        free = {
+            id(leaf): key
+            for key, path in written
+            for leaf in jax.tree.leaves(resolve(self.model, path))
+        }
+        free |= {name: key for key, one in self.blocks.items() for name in one.frees}
+        summed = {}
+        for i, term in enumerate(self.terms):
+            for unknown, node in term.integrates(self.model).items():
+                for place in (unknown, *map(id, jax.tree.leaves(node))):
+                    if summed.setdefault(place, i) != i:
+                        raise ValueError(
+                            f"terms[{summed[place]}] and terms[{i}] both marginalize "
+                            f"{unknown!r}; hold the terms that see it in one sum"
+                        )
+                    if place in free:
+                        raise ValueError(
+                            f"{unknown!r} is free as {free[place]!r}, and terms[{i}] "
+                            f"({type(term).__name__}) integrates it out: its prior "
+                            "would count twice. Keep one of the two"
+                        )
 
     def _check_terms(self, leaf_paths, blocks=None):
         """Run each term's :meth:`AbstractTerm.check` on the concrete model.
@@ -2138,6 +2196,30 @@ class Fit(eqx.Module):
         free = {k: v for k, v in self.free.items() if k not in by_key}
         walls = tuple((k, w) for k, w in self._walls if k in free)
         return Fit(self.model, free, self.terms, walls, held=(*self.held, *by_key))
+
+    def expose(self, unknown: str) -> "Fit":
+        """Return a fit in which something that a term integrates out is free.
+
+        The unknown becomes one more entry of ``free``, with the law that the term
+        integrated it with, and a sampler draws it::
+
+            fit.expose("observers[hwo].telescope.drift")
+
+        Args:
+            unknown: Its name, as the term has it (:meth:`AbstractTerm.integrates`).
+
+        Raises:
+            ValueError: If no term integrates it.
+        """
+        known = {}
+        for i, term in enumerate(self.terms):
+            known |= dict.fromkeys(term.integrates(self.model), i)
+        if unknown not in known:
+            raise ValueError(f"no term integrates {unknown!r}, only {sorted(known)}")
+        i = known[unknown]
+        term, model, block = self.terms[i].expose(unknown, self.model)
+        terms = (*self.terms[:i], term, *self.terms[i + 1 :])
+        return Fit(model, {**self.free, block.owns: block}, terms, held=self.held)
 
     def append_term(self, term: AbstractTerm) -> "Fit":
         """Return a fit with one more term; the free set is unchanged.

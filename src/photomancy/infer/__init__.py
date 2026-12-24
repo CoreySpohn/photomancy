@@ -31,6 +31,7 @@ from photomancy.infer.backends import (
 )
 from photomancy.infer.blocks import (
     AbstractBlock,
+    LinearBlock,
     Tie,
     block_order,
     check_ties,
@@ -105,6 +106,7 @@ __all__ = [
     "Laplace",
     "LaplaceInfo",
     "LeafProposal",
+    "LinearBlock",
     "LinearGaussian",
     "LinearizedEIG",
     "MCLMCInfo",
