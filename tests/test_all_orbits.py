@@ -1,0 +1,398 @@
+"""All orbits that a few images allow, against sums over the prior.
+
+Most tests give the search maps that are written down and not made by a camera: a
+planet of known light at a known place, behind a mask, in noise of a stated size. The
+camera has a test of its own at the end.
+"""
+
+from dataclasses import replace
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from coronagraphoto.exposure import Exposure, Frame
+from coronagraphoto.frames import simulate
+from hwoutils.constants import Rearth2AU
+from hwoutils.epoch import Epoch
+from optixstuff import FramePlan, Pointing
+from priorities import LogUniform, Uniform
+from scipy.stats import kstest
+from skyscapes.physical_model import LambertianPhysicalModel
+from skyscapes.population import OrbitLaw
+from skyscapes.scene import FlatStar, Planet, Scene
+from test_visit_fit import telescope
+
+from photomancy import all_orbits as search
+from photomancy.all_orbits import all_orbits
+from photomancy.infer._anneal import anneal
+from photomancy.points import PointEvidence, _lattice, _points
+from photomancy.records import Images
+from photomancy.visit_fit import Fit, Free, FreeOrbit
+
+pytestmark = pytest.mark.float64_only(reason="orbits, and light of 1e-10")
+LAW = OrbitLaw(Uniform(0.0, 0.5), a_AU=LogUniform(1.0, 4.0))
+LIGHT = LogUniform(0.2, 5.0)
+LOD, REACH, DATES_D = 0.105, 0.45, (0.0, 150.0)
+CONTRAST = 0.3 * (0.018 / 2.0) ** 2  # of the planet at 2 AU, full
+
+
+def _scene(planets=1):
+    """A star at 10 pc with planets of 4.2 Earth radii and light scale 1."""
+    n = planets
+    model = LambertianPhysicalModel(Ag=jnp.full(n, 0.3))
+    return Scene.from_classical(
+        FlatStar(3e5, 0.001),
+        Planet(jnp.full(n, 0.018 / Rearth2AU), model),
+        star_mass_Msun=1.0,
+        planet_mass_Msun=jnp.zeros(n),
+        dist_pc=10.0,
+        a_AU=jnp.array([1.8, 2.6][:n]),
+        e=jnp.full(n, 0.1),
+        i_rad=jnp.full(n, 1.0),
+        W_rad=jnp.full(n, 0.7),
+        w_rad=jnp.full(n, 0.3),
+        M0_rad=jnp.array([0.4, 2.4][:n]),
+        dust_free=True,
+        order=tuple(range(n)),
+    )
+
+
+def _fit(planets=1, free=None, sky=None):
+    """A fit of two visits, with frames of nothing."""
+    exposures = [
+        Exposure(
+            f"v{k}-{roll}",
+            target="star",
+            instrument="band",
+            start_s=date * 86400 + 1100.0 * i,
+            pointing=Pointing(float(roll)),
+            plan=FramePlan(1000.0, 1),
+        )
+        for k, date in enumerate(DATES_D)
+        for i, roll in enumerate((70, 110))
+    ]
+    frames = [Frame(e.identity, jnp.zeros((9, 9)), 0) for e in exposures]
+    if free is None:
+        free = [
+            FreeOrbit(name, "star", i, LAW) for i, name in enumerate("bc"[:planets])
+        ]
+        light = Free("light", lambda sky, _: sky["star"].planets[0].flux_scale, LIGHT)
+        free.append(light)
+    sky = {"star": _scene(planets)} if sky is None else sky
+    return Fit(sky, {"hwo": telescope()}, [Images("hwo", exposures, frames)], free)
+
+
+def _written(date_d, *planets, noise=1.0, mask_lod=0.0, reach=REACH):
+    """Maps of a visit that shows planets at places (east, north, significance).
+
+    A planet of contrast ``CONTRAST`` has a significance of 10 / ``noise`` outside of a
+    round mask, whose transmission rises over ``mask_lod``.
+    """
+    lattice = _lattice(2 / LOD, reach)
+    points = _points(lattice)
+    seen = np.ones(len(points))
+    if mask_lod:
+        seen = 1 - np.exp(-np.sum(points**2, 1) / (2 * (mask_lod * LOD) ** 2))
+    root = 10 / noise / CONTRAST
+    b = np.zeros(len(points))
+    for east, north, significance in planets:
+        away = np.sum((points - [east, north]) ** 2, axis=1)
+        b += significance * root * seen * np.exp(-away / (2 * (0.4 * LOD) ** 2))
+    shape = lattice.grid.shape
+    A = (root * seen).reshape(shape) ** 2
+    start = date_d * 86400.0
+    maps = PointEvidence(
+        lattice,
+        jnp.asarray(b.reshape(1, *shape)),
+        jnp.asarray(A[None, None]),
+        jnp.zeros((1, *shape)),
+        ("contrast",),
+        jnp.array([[start, start]]),
+        Epoch(),
+        (f"visit at {date_d}",),
+        (),
+        float(reach),
+    )
+    # What two planets share of their information, with images of this width.
+    step = LOD / 10
+    overlap = np.exp(-((np.arange(60) * step) ** 2) / (2 * (0.4 * LOD) ** 2))
+    return maps, jnp.asarray(overlap), jnp.asarray(step)
+
+
+def _visit(planets, date_d, *seen, **rules):
+    """The same as the search reads it."""
+    maps, overlap, step = _written(date_d, *seen, **rules)
+    return search._Visit(
+        (search._Map.of(maps),) * planets,
+        (maps,) * planets,
+        jnp.asarray(date_d),
+        jnp.array([3400.0]),
+        jnp.ones(1),
+        overlap,
+        step,
+    )
+
+
+def _searched(fit, visits, size=1024, populations=8):
+    """Return the draws of a search as ``x``, with their populations and weights."""
+    lights = tuple(search._own_light(fit, one) for one in fit._orbits)
+    names = search._exchanges(fit)
+    found = search._search(
+        fit, visits, jax.random.key(0), populations, size, lights, names
+    )
+    circle = search._circles(fit)
+    x = jax.vmap(lambda y: search._as_x(circle, y))(
+        found.values.reshape(-1, circle.size)
+    )
+    return x, np.asarray(found.log_weight).ravel(), found
+
+
+def _of_prior(fit, visits, count, seed=1):
+    """Return draws of the prior with their weights: the sum over the prior.
+
+    Returns:
+        Equal draws of the posterior as ``x``, the log evidence and its relative error.
+    """
+    circle = search._circles(fit)
+
+    @eqx.filter_jit
+    def part(key):
+        x = jax.random.normal(key, (2**14, circle.size))
+        ell = jax.vmap(lambda x: jnp.sum(search._log_ratios(fit, visits, x)))(x)
+        return x, ell
+
+    kept, top = [], -np.inf
+    for key in jax.random.split(jax.random.key(seed), count):
+        x, ell = map(np.asarray, part(key))
+        top = max(top, ell.max())
+        some = ell > top - 15
+        kept.append((x[some], ell[some]))
+    x, ell = map(np.concatenate, zip(*kept, strict=True))
+    w, size = np.exp(ell - top), count * 2**14
+    error = np.sqrt(np.sum(w**2)) / np.sum(w)
+    equal = np.random.default_rng(0).choice(len(w), 10000, p=w / w.sum())
+    return jnp.asarray(x[equal]), np.log(w.sum() / size) + top, error
+
+
+def test_steps_keep_the_planet_where_they_say():
+    """Fails if a reflection or the step around a place moves what it should keep."""
+    fit = _fit()
+    visits = tuple(_visit(1, date) for date in DATES_D)
+    circle = search._circles(fit)
+    y = jax.random.uniform(jax.random.key(0), (7,)) * 0.8 + 0.1
+    sky, planet, around = search._steps(fit, visits, (6,), ())
+
+    def seen(y):
+        x = search._as_x(circle, jnp.where(circle, y % 1, y))
+        places, light = search._places_and_light(fit, visits, x)
+        away = fit._filled(x)[0]["star"].ephemeris(search._dates(visits)).position_AU
+        return np.asarray(places[0]), np.asarray(light[0]), np.asarray(away[1, :, 2])
+
+    places, light, away = seen(y)
+    mirrored = seen(sky(jax.random.key(0), y)[0])
+    np.testing.assert_allclose(mirrored[0], places, atol=1e-12)
+    np.testing.assert_allclose(mirrored[2], -away, atol=1e-12)
+    kept, solved = set(), 0
+    for seed in range(8):
+        turned = seen(planet(jax.random.key(seed), y)[0])
+        np.testing.assert_allclose(turned[1], light, rtol=1e-10)
+        stays = np.linalg.norm(turned[0] - places, axis=1) < 1e-12
+        assert stays.sum() == 1
+        kept.add(int(np.argmax(stays)))
+        there = around(jax.random.key(seed), y)[0]
+        if not np.isfinite(there).all():
+            continue  # no size of the prior puts the planet there
+        solved += 1
+        moved = seen(there)
+        stays = np.linalg.norm(moved[0] - places, axis=1) < 1e-10
+        assert stays.sum() == 1
+        np.testing.assert_allclose(moved[1][stays], light[stays], rtol=1e-8)
+    assert kept == {0, 1} and solved > 3
+
+
+@pytest.mark.medium(reason="steps of 16 thousand draws")
+@pytest.mark.parametrize(
+    "size", [{"a_AU": LogUniform(1.0, 4.0)}, {"period_d": Uniform(400.0, 3000.0)}]
+)
+def test_steps_leave_the_prior_as_it_is(size):
+    """Fails if the volume of a value that a step solves for is left out.
+
+    Without data every step has to give draws of the prior back.
+    """
+    law = OrbitLaw(Uniform(0.0, 0.5), **size)
+    fit = _fit()
+    fit = replace(fit, free=(FreeOrbit("b", "star", 0, law), fit.free[1]))
+    visits = tuple(_visit(1, date) for date in DATES_D)
+    circle = search._circles(fit)
+    steps = search._steps(fit, visits, (6,), ())
+
+    @jax.jit
+    def moved(key):
+        keys = jax.random.split(key, 3)
+        normal = jax.random.normal(keys[0], (2**14, 7))
+        y = jnp.where(circle, jax.random.uniform(keys[1], (2**14, 7)), normal)
+        (step,) = steps[2:]
+
+        def once(y, key):
+            keys = jax.random.split(key)
+            there, gain = jax.vmap(step)(jax.random.split(keys[0], len(y)), y)
+            take = jnp.log(jax.random.uniform(keys[1], (len(y),))) < gain
+            there = jnp.where(circle, there % 1, there)
+            take &= jnp.isfinite(there).all(axis=1)
+            return jnp.where(take[:, None], there, y), None
+
+        y, _ = jax.lax.scan(once, y, jax.random.split(keys[2], 6))
+        return y
+
+    y = np.asarray(moved(jax.random.key(0)))
+    for k in range(7):
+        law = "uniform" if circle[k] else "norm"
+        assert kstest(y[:, k], law).pvalue > 1e-3, k
+    # A step across the cut of an angle must be as likely as its way back.
+    near = np.abs(y[:, circle] - np.round(y[:, circle])) < 0.02
+    np.testing.assert_allclose(near.mean(axis=0), 0.04, atol=5 * 0.0016)
+
+
+@pytest.mark.medium(reason="a search and a sum over 8 million draws of the prior")
+@pytest.mark.parametrize("missed", [False, True])
+def test_groups_have_the_share_of_a_sum_over_the_prior(missed):
+    """Fails if a group is lost, weighed wrongly, or a miss is taken as not looked.
+
+    One visit shows a planet at 5 sigma. The other shows it on the other side of the
+    star, or shows none, with a mask of 1.2 lambda/D.
+    """
+    fit = _fit()
+    first = _visit(1, DATES_D[0], (0.12, 0.10, 5.0), noise=2.0, mask_lod=1.2)
+    other = () if missed else ((-0.13, 0.08, 5.0),)
+    second = _visit(1, DATES_D[1], *other, noise=2.0, mask_lod=1.2)
+    visits = first, second
+    x, log_w, found = _searched(fit, visits)
+    dates = jnp.linspace(*DATES_D, 16)
+    own = np.repeat(np.arange(8), 1024)
+    group = search._groups(fit, x, log_w, own, dates, 0.25, jax.random.key(0))
+    shares, errors = search._parts(log_w, group, own, 8)
+
+    prior, log_z, z_error = _of_prior(fit, visits, 512)
+    worth = min(1 / z_error**2, len(prior))
+    assert worth > 150
+    ratios = np.exp(np.asarray(found.log_evidence) - log_z)
+    assert abs(ratios.mean() - 1) < 4 * np.hypot(ratios.std(ddof=1) / 8**0.5, z_error)
+    paths = [
+        np.asarray(search._paths(fit, one, dates)).reshape(len(one), -1)
+        for one in (prior, x)
+    ]
+    near = np.concatenate(
+        [
+            np.argmin(search._squares(part, paths[1]), axis=1)
+            for part in np.array_split(paths[0], max(1, len(prior) // 512))
+        ]
+    )
+    known = np.bincount(group[near], minlength=len(shares)) / len(near)
+    scatter = np.hypot(errors, np.sqrt(known * (1 - known) / worth))
+    np.testing.assert_array_less(np.abs(shares - known), 4 * scatter + 0.01)
+
+    places, light, _, _ = map(np.asarray, search._sightings(fit, visits, x))
+    fates, _ = search._fates(visits, places, light)
+    weight = np.exp(log_w - log_w.max())
+    shown = np.array([weight @ (fates[:, 0, 1] == f) / weight.sum() for f in range(4)])
+    if missed:
+        assert shown[0] < 0.1  # the frames would show it
+        blind = eqx.tree_at(lambda v: v.maps[0].reach_arcsec, second, 0.0)
+        _, _, blind = _searched(fit, (first, blind), 256, 4)
+        # A visit that never took place leaves many more orbits.
+        assert float(blind.log_evidence.mean() - found.log_evidence.mean()) > 0.3
+    else:
+        assert shown[0] > 0.95
+
+
+@pytest.mark.medium(reason="a search over two planets")
+def test_two_planets_that_can_change_places_are_both_ways_there():
+    """Fails if one way to join the sources of two images is lost, or not told.
+
+    Each visit shows two sources of one light. Which of the first is which of the
+    second cannot be seen, and one source cannot be both planets.
+    """
+    fit = _fit(planets=2)
+    names = search._exchanges(fit)
+    assert names == ((6, 7, 8, 9, 10, 11, 0, 1, 2, 3, 4, 5, 13, 12),)
+    sources = (0.15, 0.08, 6.0), (-0.15, -0.08, 6.0)
+    later = (0.05, 0.16, 6.0), (-0.05, -0.16, 6.0)
+    visits = _visit(2, DATES_D[0], *sources), _visit(2, DATES_D[1], *later)
+    x, log_w, _ = _searched(fit, visits)
+    places = np.asarray(search._sightings(fit, visits, x)[0])
+    weight = np.exp(log_w - log_w.max())
+    weight /= weight.sum()
+    # The source that each planet is at each visit: 0, 1, or 9 for none.
+    taken = np.full(places.shape[:3], 9)
+    for v, both in enumerate((sources, later)):
+        for s, (east, north, _) in enumerate(both):
+            near = np.hypot(*(places[:, :, v] - [east, north]).T).T < 0.04
+            taken[:, :, v] = np.where(near, s, taken[:, :, v])
+    ways = {}
+    for way, share in zip(map(tuple, taken.reshape(len(x), -1)), weight, strict=True):
+        ways[way] = ways.get(way, 0.0) + share
+    # b at the first visit and then, c at the first and then.
+    straight = ways.get((0, 0, 1, 1), 0) + ways.get((1, 1, 0, 0), 0)
+    crossed = ways.get((0, 1, 1, 0), 0) + ways.get((1, 0, 0, 1), 0)
+    assert straight + crossed > 0.9
+    assert min(straight, crossed) > 0.02
+    twice = sum(share for way, share in ways.items() if way[0] == way[2] != 9)
+    assert twice < 0.05
+
+
+def test_values_that_no_map_knows_are_refused():
+    """Fails if the light of the star, or orbits of two stars, are searched."""
+    star = Free("star", lambda sky, _: sky["star"].star.flux_scale, 0.1)
+    orbit = FreeOrbit("b", "star", 0, LAW)
+    with pytest.raises(ValueError, match="Shared"):
+        all_orbits(_fit(free=[orbit, star]), jax.random.key(0))
+    with pytest.raises(ValueError, match="no orbit is free"):
+        all_orbits(_fit(free=[star]), jax.random.key(0))
+    sky = {"star": _scene(), "other": _scene()}
+    both = [orbit, FreeOrbit("c", "other", 0, LAW)]
+    with pytest.raises(ValueError, match="several stars"):
+        all_orbits(_fit(free=both, sky=sky), jax.random.key(0))
+
+
+def test_planets_with_different_priors_keep_their_names():
+    """Fails if two planets are exchanged that the priors tell apart."""
+    other = replace(LAW, a_AU=LogUniform(1.0, 3.0))
+    light = Free("light", lambda sky, _: sky["star"].planets[0].flux_scale, LIGHT)
+    free = [FreeOrbit("b", "star", 0, LAW), FreeOrbit("c", "star", 1, other), light]
+    assert search._exchanges(_fit(planets=2, free=free)) == ()
+
+
+@pytest.mark.slow(reason="maps, a search and 24 laws of a camera")
+def test_a_search_from_frames_to_groups():
+    """Fails if the camera and the maps disagree, or a result does not add up."""
+    fit = _fit()
+    truth = jnp.zeros(len(fit.names))
+    frames = simulate(*fit._model(truth), fit.exposures, jax.random.key(0), windows=4)
+    fit = eqx.tree_at(lambda fit: fit.data[0].frames, fit, frames)
+    found = all_orbits(fit, jax.random.key(0), size=512, camera=24, populations=4)
+    shares = np.array([float(group.share) for group in found.groups])
+    np.testing.assert_allclose(shares.sum(), 1, rtol=1e-12)
+    assert np.all(np.diff(shares) <= 0)
+    weights = np.asarray(found.draws.weights)
+    again = np.bincount(np.asarray(found.group), weights)
+    np.testing.assert_allclose(again, shares, rtol=1e-9)
+    mine = np.asarray(found.camera.draws.weights)
+    from_camera = np.bincount(np.asarray(found.camera.group), mine)
+    np.testing.assert_allclose(from_camera, shares, rtol=1e-9)
+    assert float(found.camera.scatter) < 0.5
+    np.testing.assert_allclose(
+        found.camera.draws.evidence, found.draws.evidence, atol=1e-9
+    )
+    assert "group(s) of orbits" in str(found)
+    turns, places = found.tracks(0, 5)
+    assert turns.shape == (5, 1, 181, 2) and places.shape == (5, 1, 2, 2)
+
+
+def test_the_search_needs_no_drift_of_its_populations():
+    """Fails if populations share their draws."""
+    found = anneal(
+        jax.random.key(0), lambda y: -0.5 * y[0] ** 2, (False,), populations=3, size=64
+    )
+    assert len(np.unique(np.asarray(found.values)[:, 0, 0])) == 3

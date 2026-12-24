@@ -20,6 +20,7 @@ circle of length 1.
 """
 
 from collections.abc import Callable, Sequence
+from functools import partial
 
 import equinox as eqx
 import jax
@@ -158,33 +159,44 @@ def anneal(
         gain = jnp.where(kind <= 1, log_prior(there) - log_prior(y), 0.0)
         return there, gain, kind
 
-    def settle(key, y, ell, there, gain, beta):
-        """Go there, or stay, and return which."""
-        there = wrapped(there)
-        new = scores(there)
-        step = beta * (new - ell) + gain
-        step = jnp.where(jnp.isneginf(new) | jnp.isnan(step), -jnp.inf, step)
-        take = jnp.log(jax.random.uniform(key, ell.shape)) < step
-        return jnp.where(take[:, None], there, y), jnp.where(take, new, ell), take
+    def stepped(step, key, y, others, scale):
+        there, gain = jax.vmap(step)(jax.random.split(key, half), y)
+        return there, gain, jnp.full(half, -1)
+
+    kinds = [propose, *(partial(stepped, step) for step in steps)]
 
     def sweep(key, y, ell, beta, scale):
-        """Move every draw, by the differences of others and by each of the steps."""
-        taken, far = 0.0, (0.0, 0.0)
-        for h in (0, 1):
+        """Move every draw by the differences of others, and by each of the steps.
+
+        Every turn moves one half of the draws in one way. Only the proposal differs
+        between turns, so a compiled program holds the likelihood once.
+        """
+
+        def turn(carry, k):
+            key, y, ell, taken, far, tried = carry
             key, first, second = jax.random.split(key, 3)
-            there, gain, kind = propose(first, y[h], y[1 - h], scale)
-            moved, scored, take = settle(second, y[h], ell[h], there, gain, beta)
-            y, ell = y.at[h].set(moved), ell.at[h].set(scored)
-            taken = taken + take.mean() / 2
-            far = far[0] + jnp.sum(take & (kind == 1)), far[1] + jnp.sum(kind == 1)
-        rate = far[0] / jnp.maximum(far[1], 1)
+            h = k % 2
+            there, gain, kind = jax.lax.switch(
+                k // 2, kinds, first, y[h], y[1 - h], scale
+            )
+            there = wrapped(there)
+            new = scores(there)
+            step = beta * (new - ell[h]) + gain
+            step = jnp.where(jnp.isneginf(new) | jnp.isnan(step), -jnp.inf, step)
+            take = jnp.log(jax.random.uniform(second, (half,))) < step
+            y = y.at[h].set(jnp.where(take[:, None], there, y[h]))
+            ell = ell.at[h].set(jnp.where(take, new, ell[h]))
+            taken = taken + jnp.mean(take & (kind >= 0)) / 2
+            far = far + jnp.mean(take & (kind == 1))
+            return (key, y, ell, taken, far, tried + jnp.mean(kind == 1)), None
+
+        zero = jnp.zeros(())
+        turns = jnp.arange(2 * len(kinds))
+        carry, _ = jax.lax.scan(turn, (key, y, ell, zero, zero, zero), turns)
+        key, y, ell, taken, far, tried = carry
+        rate = far / jnp.maximum(tried, 1 / size)
         scale = jnp.clip(scale * jnp.exp(rate - _TAKEN), 1e-6, 1.0)
-        flat, height = y.reshape(-1, n), ell.reshape(-1)
-        for step in steps:
-            key, first, second = jax.random.split(key, 3)
-            there, gain = jax.vmap(step)(jax.random.split(first, size), flat)
-            flat, height, _ = settle(second, flat, height, there, gain, beta)
-        return key, flat.reshape(y.shape), height.reshape(ell.shape), scale, taken
+        return key, y, ell, scale, taken
 
     def move(key, y, ell, beta, scale, enough):
         def more(carry):
@@ -195,7 +207,7 @@ def anneal(
             key, y, ell, scale, taken = sweep(key, y, ell, beta, scale)
             return key, y, ell, scale, total + taken, count + 1
 
-        start = (key, y, ell, scale, 0.0, 0)
+        start = (key, y, ell, scale, jnp.zeros(()), 0)
         key, y, ell, scale, *_ = jax.lax.while_loop(more, once, start)
         return key, y, ell, scale
 

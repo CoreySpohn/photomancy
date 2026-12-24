@@ -41,6 +41,7 @@ from coronagraphoto.exposure import prepare_all
 from coronagraphoto.observation import place_responses
 from coronagraphoto.visit import StarImage, law
 from hwoutils.constants import d2s, mas2arcsec
+from hwoutils.leaves import as_array_leaf, as_float_leaf
 from hwoutils.precision import require_float64
 from hwoutils.status import is_unknown, status_names
 from jax import Array
@@ -53,6 +54,7 @@ from skyscapes.light import sources
 
 from photomancy.infer._anneal import Annealed, anneal
 from photomancy.points import _FLOOR, PointEvidence, Responses, _key, point_evidence
+from photomancy.records import Positions
 from photomancy.visit_fit import Draws, Fit, FreeOrbit
 
 __all__ = ["OrbitGroup", "Orbits", "all_orbits"]
@@ -62,6 +64,7 @@ _SEEN = 3.0  # tol: statistical, expected significance from which a planet would
 _COMPARED = 16  # dates on which the paths of orbits are compared
 _FEW = 3000  # draws among which hills are looked for
 _NEIGHBORS = 20  # nearest draws from which a density is told
+_ONE_COLOR = 1e-6  # tol: physical, difference of two spectra that are one
 _ROUGH = 0.2  # tol: statistical, error of an evidence that is told
 _GAP_D = 1.0  # tol: physical, days without an exposure that end a visit
 
@@ -80,10 +83,10 @@ class _Map(eqx.Module):
         reach_arcsec: Distance from the star up to which places are answered.
     """
 
-    values: Array
-    low_arcsec: Array
-    step_arcsec: Array
-    reach_arcsec: Array
+    values: Array = eqx.field(converter=as_float_leaf)
+    low_arcsec: Array = eqx.field(converter=as_float_leaf)
+    step_arcsec: Array = eqx.field(converter=as_float_leaf)
+    reach_arcsec: Array = eqx.field(converter=as_float_leaf)
 
     @classmethod
     def of(cls, maps: PointEvidence) -> "_Map":
@@ -102,9 +105,9 @@ class _Map(eqx.Module):
         values = along.T @ values @ along
         return cls(
             values,
-            jnp.asarray(at[0]),
-            jnp.asarray(step / _FINER),
-            jnp.asarray(maps.reach_arcsec),
+            at[0],
+            step / _FINER,
+            maps.reach_arcsec,
         )
 
     def read(self, place) -> Array:
@@ -159,11 +162,11 @@ class _Visit(eqx.Module):
 
     maps: tuple[_Map, ...]
     exact: tuple[PointEvidence, ...]
-    time_d: Array
-    nodes_nm: Array
-    weights: Array
-    overlap: Array
-    step_arcsec: Array
+    time_d: Array = eqx.field(converter=as_float_leaf)
+    nodes_nm: Array = eqx.field(converter=as_float_leaf)
+    weights: Array = eqx.field(converter=as_float_leaf)
+    overlap: Array = eqx.field(converter=as_float_leaf)
+    step_arcsec: Array = eqx.field(converter=as_float_leaf)
 
     def log_ratio(self, places, fluxes, exact=False) -> Array:
         """Return the log likelihood of the planets over that of none.
@@ -359,7 +362,9 @@ def _visits(fit: Fit, reach_arcsec, gap_d, tables, about) -> tuple:
 
             def fits(table, spectrum=spectrum):
                 same = table.spectrum.shape == spectrum.shape
-                return same and bool(jnp.allclose(table.spectrum, spectrum, rtol=1e-6))
+                return same and bool(
+                    jnp.allclose(table.spectrum, spectrum, rtol=_ONE_COLOR, atol=0.0)
+                )
 
             for each in seen.values():
                 key = _key(each)
@@ -404,9 +409,13 @@ def _circles(fit: Fit) -> np.ndarray:
 
 
 def _as_x(circle, y) -> Array:
-    """Return the ``x`` of a fit, whose angles have a normal prior too."""
+    """Return the ``x`` of a fit, whose angles have a normal prior too.
+
+    An angle beyond the cut of its circle is taken around it, and not held at the cut.
+    """
     tiny = jnp.finfo(y.dtype).tiny
-    return jnp.where(circle, ndtri(jnp.clip(y, tiny, 1 - 1e-16)), y)
+    around = jnp.clip(jnp.mod(y, 1.0), tiny, 1 - jnp.finfo(y.dtype).epsneg)
+    return jnp.where(circle, ndtri(around), y)
 
 
 def _dates(visits) -> Array:
@@ -436,6 +445,8 @@ def _log_ratios(fit: Fit, visits, x, exact=False) -> Array:
 
     One for each visit, over that without the planets, and last that of the rows.
     """
+    if not visits:
+        return fit._row_log_prob(x)[None]
     places, light = _places_and_light(fit, visits, x)
     out = [
         visit.log_ratio(places[:, v], light[:, v], exact)
@@ -542,7 +553,12 @@ def _steps(
         lights: Place of the light of each free planet among the values, or None.
         exchanges: As :func:`_exchanges` gives them.
     """
-    steps, circle, time_d = [], _circles(fit), _dates(visits)
+    steps, circle = [], _circles(fit)
+    if visits:
+        time_d = _dates(visits)
+    else:
+        measured = [one.time_d for one in fit.rows if isinstance(one, Positions)]
+        time_d = jnp.concatenate([jnp.zeros(0), *measured])
 
     def through_the_sky(node, longitude, key, y):
         return y.at[jnp.array([node, longitude])].add(0.5), jnp.zeros(())
@@ -653,8 +669,10 @@ def _steps(
                 for n in ("node_rad", "cos_i", "longitude_rad")
             )
             steps.append(partial(through_the_sky, node, longitude))
+            if not time_d.size:
+                continue
             steps.append(partial(through_the_planet, one, span, node, tilt))
-            light = lights[planet]
+            light = lights[planet] if visits else None
             steps.append(partial(around_the_place, one, span, planet, light))
     steps += [
         lambda key, y, order=order: (y[np.array(order)], jnp.zeros(()))
@@ -694,6 +712,27 @@ def _paths(fit: Fit, x, dates_d) -> Array:
         return states(chosen, dates_d)
 
     return jax.lax.map(one, x, batch_size=4096)
+
+
+@eqx.filter_jit
+def _turns(fit: Fit, x, time_d) -> tuple[Array, Array]:
+    """Return one turn of each free planet on the sky, and its places at some dates."""
+
+    def one(x):
+        scene = fit._filled(x)[0][fit._orbits[0].target]
+        chain = jnp.array([one.chain(fit.sky) for one in fit._orbits])
+        chosen = jax.tree.map(lambda leaf: leaf[chain], scene.dynamics.orbits)
+
+        def track(orbit):
+            dates_d = time_d[0] + jnp.linspace(0, orbit.period_d, 181)
+            return tuple(
+                jax.vmap(lambda t: orbit.at_each(t)[0][:2])(dates) / scene.dist_pc
+                for dates in (dates_d, time_d)
+            )
+
+        return jax.vmap(track)(chosen)
+
+    return jax.vmap(one)(x)
 
 
 def _squares(a, b) -> np.ndarray:
@@ -797,9 +836,9 @@ class CameraCheck(eqx.Module):
     """
 
     draws: Draws
-    group: Array
-    difference: Array
-    shares_of_maps: Array
+    group: Array = eqx.field(converter=as_array_leaf)
+    difference: Array = eqx.field(converter=as_float_leaf)
+    shares_of_maps: Array = eqx.field(converter=as_float_leaf)
 
     @property
     def scatter(self) -> Array:
@@ -854,19 +893,19 @@ class OrbitGroup(eqx.Module):
 
     names: tuple[str, ...] = eqx.field(static=True)
     planets: tuple[str, ...] = eqx.field(static=True)
-    share: Array
-    share_error: Array
+    share: Array = eqx.field(converter=as_float_leaf)
+    share_error: Array = eqx.field(converter=as_float_leaf)
     found_by: int = eqx.field(static=True)
-    low: Array
-    median: Array
-    high: Array
-    best: Array
-    place_arcsec: Array
-    place_sd_arcsec: Array
-    significance: Array
-    fate: Array
-    near_side: Array
-    turns: Array
+    low: Array = eqx.field(converter=as_float_leaf)
+    median: Array = eqx.field(converter=as_float_leaf)
+    high: Array = eqx.field(converter=as_float_leaf)
+    best: Array = eqx.field(converter=as_float_leaf)
+    place_arcsec: Array = eqx.field(converter=as_float_leaf)
+    place_sd_arcsec: Array = eqx.field(converter=as_float_leaf)
+    significance: Array = eqx.field(converter=as_float_leaf)
+    fate: Array = eqx.field(converter=as_float_leaf)
+    near_side: Array = eqx.field(converter=as_float_leaf)
+    turns: Array = eqx.field(converter=as_float_leaf)
 
     def __str__(self) -> str:
         """Describe the group in a few lines."""
@@ -877,7 +916,7 @@ class OrbitGroup(eqx.Module):
             )
         ]
         lines = [", ".join(values)]
-        for k, planet in enumerate(self.planets):
+        for k, planet in enumerate(self.planets if self.fate.shape[1] else ()):
             sense = "north to east" if self.turns[k] > 0 else "north to west"
             lines.append(
                 f"{planet} goes around from {sense}, {abs(float(self.turns[k])):.2f} "
@@ -915,6 +954,8 @@ class Orbits(eqx.Module):
         draws: Draws of all groups with their weights. ``draws.evidence`` is the log
             probability of the frames with the planets, integrated over all orbits, over
             that without them, times the density of the velocities and positions.
+            ``draws.effective`` only knows the weights, and not that some draws come
+            from one ancestor. The error of a share is in its group.
         group: Group of each draw, a place in ``groups``.
         camera: What the camera made of some of the draws, or None if it was not asked.
         evidence_error: Standard error of ``draws.evidence``, from the populations.
@@ -926,14 +967,36 @@ class Orbits(eqx.Module):
 
     groups: tuple[OrbitGroup, ...]
     draws: Draws
-    group: Array
+    group: Array = eqx.field(converter=as_array_leaf)
     camera: CameraCheck | None
-    evidence_error: Array
-    population: Array
+    evidence_error: Array = eqx.field(converter=as_float_leaf)
+    population: Array = eqx.field(converter=as_array_leaf)
     maps: tuple[tuple[PointEvidence, ...], ...]
     fit: Fit
     tables: tuple[Responses, ...]
+    _x: Array = eqx.field(converter=as_float_leaf)
     _remarks: tuple[str, ...] = eqx.field(static=True)
+
+    def tracks(self, group: int, count: int = 40) -> tuple[Array, Array]:
+        """Return where the planets of some orbits of a group go, for a picture.
+
+        Args:
+            group: The group, a place in :attr:`groups`.
+            count: Number of orbits, drawn by their weights.
+
+        Returns:
+            One turn of each planet around the star, (east, north) in arcsec, shape
+            ``(count, K, 181, 2)``, and its places at the visits, ``(count, K, V, 2)``.
+        """
+        weight = np.asarray(self.draws.weights) * (np.asarray(self.group) == group)
+        edges = np.cumsum(weight) / weight.sum()
+        at = np.searchsorted(edges, (np.arange(count) + 0.5) / count)
+        return _turns(self.fit, self._x[np.minimum(at, len(edges) - 1)], self._dates)
+
+    @property
+    def _dates(self) -> Array:
+        """Middle of each visit, in days."""
+        return jnp.stack([maps[0].windows_s.mean() for maps in self.maps]) / d2s
 
     def remarks(self) -> tuple[str, ...]:
         """Say in words what to know before these numbers are used."""
@@ -1057,36 +1120,54 @@ def _named(fit, x, pivot, exchanges, dates_d) -> Array:
     return x
 
 
-def _groups(fit, x, log_w, dates_d, valley, key) -> np.ndarray:
+def _equal(weights, count: int, rng) -> np.ndarray:
+    """Return places of draws that are taken by their weights, each at most once."""
+    edges = np.cumsum(weights)
+    at = np.searchsorted(edges / edges[-1], (rng.random() + np.arange(count)) / count)
+    return np.unique(np.minimum(at, len(weights) - 1))
+
+
+def _nearest(points, known) -> np.ndarray:
+    """Return the place of the nearest known point of each point."""
+    parts = np.array_split(points, max(1, len(points) // 2048))
+    return np.concatenate([np.argmin(_squares(part, known), axis=1) for part in parts])
+
+
+def _groups(fit, x, log_w, own, dates_d, valley, key) -> np.ndarray:
     """Return the group of each draw, the most probable group first.
 
     Two orbits are near if their planets are near in space at all dates of the data, in
     units of their distance from the star. Hills are found among some equal draws, and
     any other draw goes with the nearest of these.
+
+    A thin bridge between two hills is seen by one sample and missed by another. So two
+    hills are two groups only if each half of the populations, by itself, has them
+    apart too.
     """
     paths = np.asarray(_paths(fit, x, dates_d))
-    size = np.linalg.norm(paths, axis=-1, keepdims=True)
-    features = paths / np.median(size)
-    features = features.reshape(len(x), -1) / math.sqrt(features[0].size / 3)
+    size = np.linalg.norm(paths, axis=-1)
+    points = paths.reshape(len(x), -1) / np.median(size) / math.sqrt(size[0].size)
     weights = np.exp(log_w - log_w.max())
-    weights /= weights.sum()
     rng = np.random.default_rng(np.asarray(jax.random.key_data(key)).ravel())
-    edges = np.cumsum(weights)
-    at = np.searchsorted(edges / edges[-1], (rng.random() + np.arange(_FEW)) / _FEW)
-    few = np.unique(np.minimum(at, len(x) - 1))
-    tops = _hills(features[few], _NEIGHBORS, valley)
-    names, label = np.unique(tops, return_inverse=True)
-    group = np.concatenate(
-        [
-            label[np.argmin(_squares(part, features[few]), axis=1)]
-            for part in np.array_split(features, max(1, len(x) // 2048))
-        ]
-    )
-    shares = np.bincount(group, weights, minlength=len(names))
-    order = np.argsort(-shares)
-    place = np.empty(len(names), int)
-    place[order] = np.arange(len(names))
-    return place[group]
+
+    def hills(mine):
+        """Return the hill of every draw, told from the draws of some populations."""
+        few = _equal(np.where(mine, weights, 0.0), _FEW, rng)
+        tops = _hills(points[few], _NEIGHBORS, valley)
+        names, label = np.unique(tops, return_inverse=True)
+        return label[_nearest(points, points[few])], len(names)
+
+    group, count = hills(np.ones(len(x), dtype=bool))
+    half = own < (own.max() + 1) // 2
+    for mine in (half, ~half):
+        label, others = hills(mine)
+        table = np.zeros((count, others))
+        np.add.at(table, (group, label), weights)
+        # Groups that share the hill of most of their draws in this half are one.
+        _, group = np.unique(np.argmax(table, axis=1)[group], return_inverse=True)
+        count = group.max() + 1
+    order = np.argsort(-np.bincount(group, weights, minlength=count))
+    return np.argsort(order)[group]
 
 
 def _parts(log_w, group, own, populations) -> tuple[np.ndarray, np.ndarray]:
@@ -1104,7 +1185,7 @@ def _parts(log_w, group, own, populations) -> tuple[np.ndarray, np.ndarray]:
     return shares, errors / whole.sum()
 
 
-def _weighed(fit, x, log_w, log_ratio, group, parts, count, about, zero, key) -> tuple:
+def _weighed(fit, x, log_w, log_ratio, group, parts, count, about, key) -> tuple:
     """Weigh some draws of each group with the camera, and correct the shares.
 
     Returns:
@@ -1371,6 +1452,7 @@ def all_orbits(
     Args:
         fit: What :func:`~photomancy.visit_fit.maximize` takes: the sky, the observers,
             the data, and the free orbits with the light and the mass of their planets.
+            Data without images are searched too.
             The planets as they stand in the sky are not used as a guess. Images need
             not show a planet. All exposures belong in it, those without a detection
             too: an exposure that is left out counts as not taken.
@@ -1397,12 +1479,16 @@ def all_orbits(
             free that no map knows, such as the light of the star.
     """
     require_float64("a search for all orbits")
+    if populations < 2 or size < 2 * _NEIGHBORS or size % 2:
+        raise ValueError(
+            f"a search takes two populations or more, and an even size of at least "
+            f"{2 * _NEIGHBORS}, not {populations} and {size}"
+        )
     _check(fit)
     keys = jax.random.split(key, 3)
-    visits, about, zero = (), None, 0.0
+    visits, about = (), None
     if fit.images is not None:
-        dark = _without(fit.sky, fit._orbits)
-        zero, about = _about(fit, dark)
+        _, about = _about(fit, _without(fit.sky, fit._orbits))
         visits, tables = _visits(fit, reach_arcsec, gap_d, tables, about)
     lights = tuple(_own_light(fit, one) for one in fit._orbits)
     exchanges = _exchanges(fit)
@@ -1422,12 +1508,22 @@ def all_orbits(
     height = np.where(np.isfinite(log_w), np.asarray(height), -np.inf)
     dates_d = _span(fit, visits)
     x = _named(fit, x, x[np.argmax(height)], exchanges, dates_d)
-    group = _groups(fit, x, log_w, dates_d, valley, keys[1])
+    group = _groups(fit, x, log_w, own, dates_d, valley, keys[1])
     parts = _parts(log_w, group, own, populations)
     shares, errors, checked = parts[0], parts[1], None
     if camera and visits:
         checked, shares, errors, log_w = _weighed(
-            fit, x, log_w, log_ratio, group, parts, camera, about, zero, keys[2]
+            fit, x, log_w, log_ratio, group, parts, camera, about, keys[2]
+        )
+        # The camera may have changed which group is the most probable.
+        order = np.argsort(-shares)
+        shares, errors = shares[order], errors[order]
+        place = np.argsort(order)
+        group = place[group]
+        checked = replace(
+            checked,
+            group=jnp.asarray(place[np.asarray(checked.group)]),
+            shares_of_maps=checked.shares_of_maps[order],
         )
     values = np.asarray(fit.values(x))
     values = np.where(circle, np.mod(values, 2 * np.pi), values)
@@ -1449,6 +1545,7 @@ def all_orbits(
         tuple(visit.exact for visit in visits),
         fit,
         tuple(tables),
+        x,
         (),
     )
     return replace(result, _remarks=_remarked(result, visits, size))
