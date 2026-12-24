@@ -672,10 +672,12 @@ def placed(fit: Fit, model_at, point: Array, root: Array) -> tuple[Array, Array]
             f"{still} did not move in this fit, so it does not know their widths. "
             "Free them here too, or hold them there"
         )
-    if svd(root / width[:, None])[1][-1] < _TIED:
+    fewer = root.shape[1] < root.shape[0]
+    if fewer or svd(root / width[:, None])[1][-1] < _TIED:
         raise ValueError(
             "some values of the other fit went together here, as size and period "
-            "do where a mass is held, so their widths are not known one by one"
+            "do where a mass is held, or the four numbers of one rotation in a "
+            "FrameChart, so their widths are not known one by one"
         )
     return middle, root
 

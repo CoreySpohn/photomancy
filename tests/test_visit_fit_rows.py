@@ -8,7 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from coronagraphoto.exposure import Frame
-from orbix.system.charts import EccentricityVectorChart
+from orbix.system.charts import EccentricityVectorChart, FrameChart
 from priorities import LogUniform, Normal, Uniform
 from scipy.stats import norm
 from skyscapes.population import OrbitLaw
@@ -320,6 +320,10 @@ def test_a_climb_says_where_it_ended_in_another_fit():
     heavy = {**free, f"{path}.star.mass_Msun": Normal(1.0, 0.05)}
     with pytest.raises(ValueError, match=r"star.mass_Msun'\] did not move"):
         end.place_in(GeneralFit(other.model, heavy, (rows,)))
+    # Four numbers write one rotation there, of which the climb moved three.
+    turned = OrbitBlock(FrameChart(), ORBIT.law, (0,), path)
+    with pytest.raises(ValueError, match="went together"):
+        end.place_in(GeneralFit(other.model, {**free, block.owns: turned}, (rows,)))
     short = maximize(end.linear.fit, end.belief.mean * 1.001, max_steps=1)
     with pytest.raises(ValueError, match="nothing to start from: too many steps"):
         short.place_in(other)
