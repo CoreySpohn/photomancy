@@ -5,6 +5,7 @@ Run with: pytest tests/test_pca.py -v
 
 import jax
 import jax.numpy as jnp
+import pytest
 
 from photomancy.postproc.core.pca import get_pca_basis, pca_subtract
 
@@ -23,17 +24,22 @@ class TestGetPCABasis:
         assert basis.shape == (n_modes, ny * nx)
         assert mean_ref.shape == (ny, nx)
 
-    def test_basis_orthonormal(self):
-        """PCA basis vectors should be orthonormal."""
+    @pytest.mark.parametrize("scale", [1e6, 1.0, 1e-9, 1e-12])
+    def test_basis_orthonormal(self, scale):
+        """Modes have length one for counts and for contrasts, and a false one zero.
+
+        Fails if the least eigenvalue is a number in the units of the images: below
+        1e-8 the modes then lose their length, and the starlight stays.
+        """
         n_frames, ny, nx = 20, 32, 32
-        n_modes = 5
-        ref_cube = jax.random.normal(jax.random.PRNGKey(1), (n_frames, ny, nx))
+        ref_cube = scale * jax.random.normal(jax.random.PRNGKey(1), (n_frames, ny, nx))
 
-        basis, _ = get_pca_basis(ref_cube, n_modes)
+        basis, _ = get_pca_basis(ref_cube, n_frames)
 
-        # Check orthonormality: basis @ basis.T should be ~identity
+        # Less the mean, 20 frames have 19 modes.
         gram = basis @ basis.T
-        assert jnp.allclose(gram, jnp.eye(n_modes), atol=1e-4)
+        expected = jnp.eye(n_frames).at[-1, -1].set(0.0)
+        assert jnp.allclose(gram, expected, atol=1e-4)
 
     def test_mean_subtraction(self):
         """Mean reference should be the mean of the cube."""
