@@ -56,6 +56,7 @@ from coronagraphoto.exposure import Exposure, Frame, for_each, prepare_all
 from coronagraphoto.observation import collect, read
 from coronagraphoto.observatory import Observatory
 from coronagraphoto.visit import (
+    MISFIT_LIMIT,
     FrameLaw,
     Shared,
     StarImage,
@@ -132,7 +133,6 @@ _DRAWN = 100  # tol: statistical, independent draws that a result is made from, 
 _STALE = 8  # tol: algorithm, products of a solve after which the slopes are retaken
 _TRIES = 12  # dampings that one step may try
 _BATCH = 32  # images that are pushed or solved for at a time
-_MISFIT = 5.0  # tol: statistical, standard deviations
 _FAINT_E = 1.0  # tol: physical, electrons, least light that forms the noise of a pixel
 _EXACT = 1024  # tol: algorithm, solves for the own scatter of each residual
 _EDGE = 1e-4  # tol: algorithm, a start is this share of its law from the law's ends
@@ -1607,7 +1607,7 @@ class Fitted(eqx.Module):
         looks for one more planet.
         """
         numbers = jnp.stack(list(self.misfits().values()))
-        return self.converged & jnp.all(numbers < _MISFIT)
+        return self.converged & jnp.all(numbers < MISFIT_LIMIT)
 
     def remarks(self) -> tuple[str, ...]:
         """Say in words what stands out in :meth:`misfits`, and what it does not say.
@@ -1627,13 +1627,13 @@ class Fitted(eqx.Module):
         """
         out = []
         for name, value in self.misfits().items():
-            if value > _MISFIT:
+            if value > MISFIT_LIMIT:
                 out.append(
                     f"{name!r} is {value:.1f}: these data hold something that neither "
                     "the model nor the law has, or less noise than they are said to. "
                     "The free values can be anywhere"
                 )
-            if value < -_MISFIT:
+            if value < -MISFIT_LIMIT:
                 out.append(
                     f"{name!r} is {value:.1f}: these data scatter less than the law "
                     "allows, as they do where a star image covers a few patterns. This "
