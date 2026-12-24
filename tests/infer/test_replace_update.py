@@ -377,6 +377,13 @@ def test_a_nan_gate_limit_is_refused_on_the_host(cloud):
         jitted(row), cloud.replace_term(1, row, **GATE).log_weights, rtol=1e-12
     )
 
+    @eqx.filter_jit
+    def refused(limit):
+        return cloud.replace_term(1, row, min_n_eff=0, max_khat=limit).info.refused
+
+    limits = jnp.array([jnp.inf, nan, -jnp.inf])  # only the first turns the test off
+    assert [bool(refused(one)) for one in limits] == [False, True, True]
+
 
 @pytest.mark.slow(
     reason="compiles four posterior operations in unchunked and remainder-chunked "

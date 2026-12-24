@@ -170,7 +170,7 @@ def _reweight_slice(log_weights, log_ratio, min_n_eff, max_khat):
     least = jnp.sum((after - 1 / n_draws) ** 2)
     n_eff = kish_ess(new)
     khat = pareto_khat(new)
-    khat_fails = jnp.isfinite(max_khat) & ~(khat <= max_khat)
+    khat_fails = (max_khat != jnp.inf) & ~(khat <= max_khat)
     refuse = bad | no_support | ~(n_eff >= min_n_eff) | khat_fails
     nan = _as_wide(jnp.nan)
     return (
