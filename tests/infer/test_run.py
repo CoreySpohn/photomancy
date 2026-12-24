@@ -1439,7 +1439,7 @@ class _AlwaysNan(_Gauss):
 
 
 def test_laplace_with_no_surviving_mode_returns_a_nan_slice():
-    """A fit whose only mode fails the guard gives NaN weights and evidence.
+    """A fit whose only mode fails the guard gives NaN draws, weights and evidence.
 
     The term is NaN everywhere, so no mode has a finite position and none is kept.
     Fails if: the guard returns a clean-looking posterior.
@@ -1451,6 +1451,7 @@ def test_laplace_with_no_surviving_mode_returns_a_nan_slice():
     assert int(post.info.n_modes_kept) == 0
     assert np.all(np.isnan(np.asarray(post.log_weights)))
     assert np.isnan(float(post.log_evidence))
+    assert np.all(np.isnan(post.samples[KEY])) and np.all(np.isnan(post.log_target))
 
 
 def _golden_fit():

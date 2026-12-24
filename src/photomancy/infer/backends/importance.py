@@ -147,7 +147,7 @@ def modes_importance(fit, key, means, covs, log_pi, kept, n_draws, batch_size):
 
     Modes that are not kept leave the mixture (zero weight; their means and covariances
     are replaced by harmless placeholders so a NaN cannot reach the density). With no
-    mode kept the slice is NaN: weights, evidence and standard error. Returns
+    mode kept the slice is NaN: draws, weights, evidence and standard error. Returns
     :class:`BackendDraws` whose ``info`` is the importance diagnostics.
 
     Args:
@@ -175,13 +175,13 @@ def modes_importance(fit, key, means, covs, log_pi, kept, n_draws, batch_size):
     draws = Importance(mixture, n_draws)._run(fit, key, batch_size=batch_size)
     nan = jnp.asarray(jnp.nan)
     return BackendDraws(
-        samples=draws.samples,
+        samples=jax.tree.map(lambda x: jnp.where(any_kept, x, nan), draws.samples),
         log_weights=jnp.where(any_kept, draws.log_weights, nan),
         log_evidence=jnp.where(any_kept, draws.log_evidence, nan),
         log_evidence_se=jnp.where(any_kept, draws.log_evidence_se, nan),
         info=draws.info,
         kind=draws.kind,
-        log_target=draws.log_target,
+        log_target=jnp.where(any_kept, draws.log_target, nan),
     )
 
 
