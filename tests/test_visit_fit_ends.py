@@ -38,6 +38,7 @@ from test_visit_fit import (
 )
 
 from photomancy import visit_fit
+from photomancy.frames import FrameExpansion
 from photomancy.records import Images
 from photomancy.visit_fit import Fit, Free, Point, maximize
 
@@ -71,21 +72,22 @@ def test_the_end_is_the_maximum_of_the_law(fitted):
     """
     assert fitted.reason == "converged" and abs(fitted.misfits()["sum"]) < 4
     linear, fit, width = fitted.linear, fitted.linear.fit, widths(fitted)
-    charge = linear.pixels.noise.before
+    near = linear.frames
+    charge = near.pixels.noise.before
 
     @eqx.filter_jit
     def score(x):
-        at, held = Point(x, linear.at.drift_nm), linear.fresh
+        at, held = Point(x, linear.at.drift_nm), near.state
         held = replace(held, charge=charge, spread_nm=spread)
         for _ in range(3):
             joint = fit._law(at, held)
             noise = replace(joint.pixels.noise, before=charge)
-            pixels = replace(joint.pixels, image=linear.pixels.image, noise=noise)
+            pixels = replace(joint.pixels, image=near.pixels.image, noise=noise)
             scored = pixels.given(*fit.records)
-            at = replace(at, drift_nm=scored.belief.mean[linear._windows])
+            at = replace(at, drift_nm=scored.belief.mean[near.at_end])
         return scored.log_prob - x @ x / 2
 
-    spread = linear.scored.belief.root[linear._windows]
+    spread = near.scored.belief.root[near.at_end]
     covariance = jnp.linalg.inv(fitted._curvature)
     slopes = []
     for i in (0, 6, 7):
@@ -230,16 +232,17 @@ def test_two_cameras_that_share_a_drift_fit_one_planet():
     fitted = maximize(fit, start, nodes=1)
     assert fitted.reason == "converged" and abs(fitted.misfits()["sum"]) < 4
     linear, width = fitted.linear, widths(fitted)
-    assert [stack.shape for stack in linear.record] == [(1, 9, 9), (1, 7, 7)]
+    near = linear.frames
+    assert [stack.shape for stack in near.record] == [(1, 9, 9), (1, 7, 7)]
     np.testing.assert_allclose(linear.at.x[:3] / width[:3], 0, atol=4)
     found = linear.at.drift_nm.reshape(2, -1)
     np.testing.assert_allclose(found[::2], found[1::2], rtol=1e-8)
-    charge = [law.noise.before for law in linear.pixels.groups]
-    spread = linear.scored.belief.root[linear._windows]
-    images = [law.image for law in linear.pixels.groups]
+    charge = [law.noise.before for law in near.pixels.groups]
+    spread = near.scored.belief.root[near.at_end]
+    images = [law.image for law in near.pixels.groups]
 
     def score(x):
-        at, held = Point(x, linear.at.drift_nm), linear.fresh
+        at, held = Point(x, linear.at.drift_nm), near.state
         held = replace(held, spread_nm=spread)
         for _ in range(3):
             joint = fit._law(at, held)
@@ -250,9 +253,9 @@ def test_two_cameras_that_share_a_drift_fit_one_planet():
                 )
             ]
             scored = replace(joint.pixels, groups=tuple(laws)).given(
-                *fit._data(joint.groups)
+                *near.frames.data(joint.groups)
             )
-            at = replace(at, drift_nm=scored.belief.mean[linear._windows])
+            at = replace(at, drift_nm=scored.belief.mean[near.at_end])
         return scored.log_prob - x @ x / 2
 
     jax.clear_caches()
@@ -540,7 +543,7 @@ def test_an_exposure_does_not_judge_its_own_noise():
     end = maximize(make_fit([star], observatory=observatory, image=image))
     assert bool(end.converged), end.reason
 
-    pixels = end.linear.pixels
+    pixels = end.linear.frames.pixels
     variance, mean = map(np.asarray, (pixels.noise.variance, pixels.center))
     width = np.asarray(pixels.image.size)
     left = np.stack([frame.data for frame in end.linear.fit.frames]) - mean
@@ -692,14 +695,13 @@ def test_a_drift_on_a_saddle_steps_off(settle_s):
 @pytest.mark.slow(reason="a fit compiled with a saddle that no step leaves")
 def test_a_fit_that_stays_on_a_saddle_says_so(monkeypatch):
     """Fails if a point passes as converged where the curvature is said to be upward."""
-    real = visit_fit._saddle
+    real = FrameExpansion.saddle
 
-    def stay(linear):
-        saddle = real(linear)
-        none = jnp.zeros_like(saddle.step_nm)
-        return replace(saddle, step_nm=none, flat=jnp.ones_like(saddle.flat))
+    def stay(near):
+        real(near)
+        return jnp.ones((), bool), near.state
 
-    monkeypatch.setattr(visit_fit, "_saddle", stay)
+    monkeypatch.setattr(FrameExpansion, "saddle", stay)
     jax.clear_caches()
     stuck = maximize(flat_fit(30.0))
     jax.clear_caches()

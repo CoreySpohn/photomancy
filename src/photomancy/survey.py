@@ -7,7 +7,6 @@ import jax.numpy as jnp
 import numpy as np
 
 from photomancy.posterior import (
-    FILLED,
     Draws,
     Posterior,
     Reach,
@@ -23,10 +22,11 @@ def _pad(x, shape, value=0):
     return jnp.pad(x, widths, constant_values=value)
 
 
-def _fill(draws, shape):
+def _fill(draws, shape, batched):
     """Fill draws up to a larger shape with copies of real ones that weigh nothing.
 
-    A population has a density at a copy, so that derivatives stay finite.
+    A population has a density at a copy, so that derivatives stay finite. With
+    ``batched`` the draws say which batch they are of, also where each is its own.
     """
     old = draws.log_weight.shape
     index = np.ix_(
@@ -34,10 +34,13 @@ def _fill(draws, shape):
     )
     value = {name: x[index] for name, x in draws.value.items()}
     weight = _pad(draws.log_weight, shape, -jnp.inf)
-    status = draws.status
+    status, batch = draws.status, draws.batch
     if status.ndim:
         status = _pad(status, shape[:-1])
-    return Draws(value, weight, draws.log_reference[index], status)
+    if batched:
+        own = np.broadcast_to(np.arange(old[-1]), old) if batch is None else batch
+        batch = own[index]
+    return Draws(value, weight, draws.log_reference[index], status, batch)
 
 
 def _no_object(star):
@@ -50,7 +53,7 @@ def _no_object(star):
 def stack(stars: Sequence[Posterior]) -> Posterior:
     """Stack stars, to map ``evidence`` over them with ``eqx.filter_vmap``.
 
-    All are filled up to the largest number of objects, draws, assignments and
+    All are filled up to the largest number of objects, draws, other origins and
     reports, so stack stars of similar size. The shared quantities become the union of
     theirs. No data can be added to a stack: a calibration that the stars share is a
     result of its own, whose evidence is multiplied in once, outside the map::
@@ -84,7 +87,11 @@ def stack(stars: Sequence[Posterior]) -> Posterior:
 
     rows = [star.rows.log_weight for star in stars if star.rows is not None]
     rows = largest(rows) if rows else None
-    groupings = largest([star.groupings for star in stars])
+    others = largest([star.others for star in stars])
+    batched = any(star.rows and star.rows.batch is not None for star in stars)
+    apart = any(star.reach and star.reach.draws.batch is not None for star in stars)
+    if len({star.reach.from_images for star in stars if star.reach}) > 1:
+        raise ValueError("either all stars count the numbers in their images, or none")
     factors = [star.factor for star in stars if star.factor is not None]
     factor_names = tuple(sorted({name for one in factors for name in one.names}))
     n_rows = max((one.rhs.shape[-1] for one in factors), default=0)
@@ -103,11 +110,13 @@ def stack(stars: Sequence[Posterior]) -> Posterior:
         reach = star.reach
         if reach is not None:
             shape = largest([star.reach.seen for star in stars])
-            reach = Reach(_fill(reach.draws, shape), _pad(reach.seen, shape))
+            seen = _pad(reach.seen, shape)
+            reach = Reach(_fill(reach.draws, shape, apart), seen, reach.from_images)
         filled = factor = None
+        n_objects = 0 if rows is None else rows[0]
         if rows is not None:
             own = _no_object(star) if star.rows is None else star.rows
-            filled = _fill(own, rows)
+            filled = _fill(own, rows, batched)
         if factors:
             factor = _widen_factors(
                 star.factor, own.log_weight.shape, factor_names, n_rows
@@ -119,8 +128,11 @@ def stack(stars: Sequence[Posterior]) -> Posterior:
             factor=factor,
             validity=fill_validity(star) if stated else None,
             reach=reach,
-            groupings=_pad(star.groupings, groupings, FILLED),
-            log_grouping=_pad(star.log_grouping, groupings[:1], -jnp.inf),
+            made=_pad(star.made, (n_objects, others[1])),
+            above=_pad(star.above, (n_objects,)),
+            others=_pad(star.others, others),
+            log_others=_pad(star.log_others, others[:1], -jnp.inf),
+            log_silent=star.log_silent,
         )
 
     return jax.tree.map(lambda *leaves: jnp.stack(leaves), *map(fill, stars))

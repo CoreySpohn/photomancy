@@ -28,7 +28,7 @@ from skyscapes.population import AbstractOrbitLaw
 from skyscapes.scene import FlatStar, Planet, Scene
 
 from photomancy.records import Images
-from photomancy.visit_fit import Fit, Free, FreeOrbit, Point, _form, _radius_pix
+from photomancy.visit_fit import Fit, Free, FreeOrbit, Point, _radius_pix, maximize
 
 pytestmark = pytest.mark.float64_only(reason="log densities of millions of electrons")
 BAND = Band(3300.0, 3500.0)
@@ -237,7 +237,8 @@ def test_the_slope_and_its_transpose_are_those_of_the_camera():
         linear = fit._linearize(at, held)
         v = jax.random.normal(second, (size,))
         images = jax.random.normal(first, linear.record.shape)
-        there = jnp.vdot(images, linear.push(v)), linear.pull(images) @ v
+        near = linear.frames
+        there = jnp.vdot(images, near.push(v)), near.pull(images) @ v
 
         def score(point):
             return linear.trial(point)[0]
@@ -253,10 +254,10 @@ def test_the_slope_and_its_transpose_are_those_of_the_camera():
         differences = unflatten(jax.lax.map(difference, jnp.eye(flat.size)))
 
         def follow(v):
-            law = linear._restate()
+            law = near.restate()
             data, status = fit.records
-            scored = law.given(data - linear.push(v), status)
-            return linear._drift(scored).mean
+            scored = law.given(data - near.push(v), status)
+            return near.drift(scored).mean
 
         follows = jax.jacfwd(follow)(jnp.zeros(size))
         reduced = slope.x + follows.T @ slope.drift_nm
@@ -284,14 +285,15 @@ def test_a_trial_changes_the_light_and_nothing_else(linear):
     trial = eqx.filter_jit(lambda linear, at: linear.trial(at)[0])
     gain = trial(linear, second) - trial(linear, first)
 
-    pixels, record = linear.pixels, np.asarray(linear.record)
+    near = linear.frames
+    pixels, record = near.pixels, np.asarray(near.record)
     size, exposures = record[0].size, len(record)
     data = np.asarray(fit.records[0])
     assert not jnp.any(pixels.status)
     added = (
         pixels.mean
         + pixels._respond(
-            pixels.belief.mean.at[linear._windows].set(first.drift_nm)[:, None]
+            pixels.belief.mean.at[near.at_end].set(first.drift_nm)[:, None]
         )[..., 0]
         - record
     )
@@ -305,8 +307,8 @@ def test_a_trial_changes_the_light_and_nothing_else(linear):
     covariance = covariance.reshape(record.size, record.size)
     prior = Gaussian(
         fit.windows,
-        pixels.belief.mean[linear._windows] + linear.shift[linear._windows],
-        pixels.belief.root[linear._windows],
+        pixels.belief.mean[near.at_end] + near.state.shift[near.at_end],
+        pixels.belief.root[near.at_end],
     )
 
     def by_hand(point, own_noise):
@@ -317,7 +319,7 @@ def test_a_trial_changes_the_light_and_nothing_else(linear):
         noise = np.diag(np.asarray(noise + pixels.noise.after).ravel())
         miss = np.asarray(data - light - added).ravel()
         score = multivariate_normal.logpdf(miss, cov=covariance + noise)
-        away = point.x - linear.tilt
+        away = point.x - near.state.tilt
         return score + prior.log_prob(point.drift_nm) - away @ away / 2
 
     held = by_hand(second, False) - by_hand(first, False)
@@ -345,47 +347,44 @@ def test_the_tilt_and_the_damping_follow_a_correlation():
 
     @eqx.filter_jit
     def laws(fit, x):
-        linear = fit._linearize(*fit._start(x))
-        return linear, linear._restate().belief, linear._restate(damping=3.0).belief
+        near = fit._linearize(*fit._start(x)).frames
+        return near, near.restate().belief, near.restate(damping=3.0).belief
 
-    linear, tilted, damped = laws(fit, jnp.ones(1))
-    belief, at = linear.pixels.belief, linear._windows
+    near, tilted, damped = laws(fit, jnp.ones(1))
+    belief, at = near.pixels.belief, near.at_end
     covariance = belief.root @ belief.root.T
     across, within = covariance[:, at], covariance[at, at]
-    shift = linear.shift
+    shift = near.state.shift
     np.testing.assert_allclose(shift, across @ jnp.linalg.solve(within, shift[at]))
     assert jnp.max(jnp.abs(shift[:2] / jnp.sqrt(jnp.diag(covariance))[:2])) > 1e-4
     np.testing.assert_allclose(tilted.mean, belief.mean + shift)
     gain = 3.0 / 4.0 * jnp.linalg.solve(within, across.T).T
-    mean = tilted.mean + gain @ (linear.at.drift_nm - tilted.mean[at])
+    mean = tilted.mean + gain @ (near.state.drift_nm - tilted.mean[at])
     np.testing.assert_allclose(damped.mean, mean, rtol=1e-8)
     narrower = covariance - gain @ across.T
     np.testing.assert_allclose(damped.root @ damped.root.T, narrower, atol=1e-10)
 
 
-@pytest.mark.slow(reason="one program with three solves")
-def test_the_three_solves_give_one_answer(linear):
-    """Fails if the preconditioner changes the answer, or does not help.
+@pytest.mark.slow(reason="three programs of a climb, 200 s")
+def test_the_three_solves_give_one_answer():
+    """Fails if the matrix that preconditions a step changes the answer, or is no help.
 
-    One step from a distant point, preconditioned on both nodes, on one of them, and not
-    at all.
+    One climb from a distant point, with that matrix formed on both nodes, on one of
+    them, and not at all.
     """
-
-    @eqx.filter_jit
-    def solve(linear):
-        formed = [_form(linear.slopes(n), linear.scored) for n in (None, 1)]
-        coarse = *formed, None
-        steps = [linear.step(some, damping=0.1, tol=1e-6) for some in coarse]
-        return steps, linear.curvature()
-
-    ((formed, gain, _, few), *others), curvature = solve(linear)
-    width = jnp.sqrt(jnp.diag(jnp.linalg.inv(curvature)))
-    assert jnp.max(jnp.abs(formed.x - linear.at.x) / width) > 5
-    for there, other_gain, *_ in others:
-        np.testing.assert_allclose(other_gain, gain, rtol=1e-8)
-        np.testing.assert_allclose((there.x - formed.x) / width, 0, atol=1e-3)
-    products = [few, *(count for *_, count in others)]
-    assert 0 < products[0] <= products[1] < products[2] / 2
+    fit = planet_fit()
+    start = fit.values(fit.x0 + START)
+    ends = [maximize(fit, start, nodes=nodes) for nodes in (None, 1, 0)]
+    formed, *others = ends
+    width = jnp.sqrt(jnp.diag(jnp.linalg.inv(formed._curvature)))
+    assert jnp.max(jnp.abs(formed.linear.at.x - fit.x0 - START) / width) > 5
+    for end in others:
+        assert end.converged
+        away = (end.linear.at.x - formed.linear.at.x) / width
+        np.testing.assert_allclose(away, 0, atol=0.05)
+    # Later steps start near the answer, where few products do without a matrix too.
+    all_nodes, one, none = (float(end._trace["products"][0]) for end in ends)
+    assert 0 < all_nodes <= one < none
 
 
 @pytest.mark.medium(reason="one trial of a law that is compiled already")

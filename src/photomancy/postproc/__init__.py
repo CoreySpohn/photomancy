@@ -9,9 +9,6 @@ DetectionEstimator.mawet and DetectionEstimator.matched_filter build
 JIT-ready estimators for aperture photometry and Gaussian matched filtering.
 Call an estimator at candidate positions or use its map method for a 2D
 statistic image. Both return DetectionStats.
-
-The experimental calibration tools (candidate finding, null counting,
-injection throughput) live in photomancy.postproc.calibration.
 """
 
 # The result type of an estimator

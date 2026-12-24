@@ -8,12 +8,15 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from hwoutils.conversions import angular_diameter_arcsec
+from orbix.system.charts import EccentricityVectorChart
 from priorities import LogNormal, LogUniform, Uniform
 from skyscapes.physical_model import LambertianPhysicalModel
 from skyscapes.population import OrbitLaw
 from skyscapes.scene import FlatStar, Planet, Scene, SpotLaw
 
 from photomancy.infer import Fit as GeneralFit
+from photomancy.infer import maximize as climb
+from photomancy.orbit import OrbitBlock
 from photomancy.records import (
     Astrometer,
     Brightness,
@@ -22,6 +25,7 @@ from photomancy.records import (
     RowsTerm,
     Velocimeter,
     Velocities,
+    World,
 )
 from photomancy.visit_fit import Fit, Free, FreeOrbit, maximize
 
@@ -218,7 +222,11 @@ def test_the_information_of_a_free_law_is_that_of_its_covariance():
         for name, width in widths.items()
     ]
     fit = Fit({"a": sky}, OBSERVERS, rows(usual), free)
-    np.testing.assert_allclose(fit._row_information(still), bends.mean(0), rtol=1e-6)
+    problem = fit._problem()
+    [term] = problem.terms
+    # What a step uses, and what the widths at the end are made of.
+    near = term.expand(problem, still, None, 1.0)
+    np.testing.assert_allclose(near.matrix, bends.mean(0), rtol=1e-6)
 
 
 def test_the_error_of_a_mass_holds_for_drawn_spots():
@@ -270,7 +278,10 @@ def test_the_error_of_a_mass_holds_for_drawn_spots():
 
 @pytest.mark.medium(reason="two climbs with an orbit and the law of the spots free")
 def test_a_fit_finds_the_mass_and_the_rotation_of_a_spotted_star():
-    """Fails if the numbers of the law cannot be free, or do not reach the fit."""
+    """Fails if the numbers of the law cannot be free, or do not reach the fit.
+
+    The general climb, on laws at paths, has to end at the same values and errors.
+    """
     dates = np.sort(np.concatenate([runs(np.random.default_rng(s)) for s in range(2)]))
     sky = scene(SPOTS, mass=1.5e-4)
     drawn = RowsTerm(
@@ -303,6 +314,27 @@ def test_a_fit_finds_the_mass_and_the_rotation_of_a_spotted_star():
         assert abs(belief.mean[i] - value) < 3 * width, (name, belief.mean[i], width)
         assert width < 0.4 * value
     assert {"harps", "ground", "ccd"} <= set(end.misfits())
+
+    path = "sky[a].dynamics"
+    laws = {
+        "mass[0]": (f"{path}.planets.mass_Msun", free[1].prior),
+        "rotation": ("sky[a].star.spots.rotation_d", free[2].prior),
+        "strength": ("sky[a].star.spots.strength", free[3].prior),
+    }
+    block = OrbitBlock(EccentricityVectorChart(), free[0].law, (0,), path)
+    rows = RowsTerm([*drawn.data, positions])
+    general = GeneralFit(
+        World({"a": sky}, OBSERVERS),
+        {block.owns: block, **dict(laws.values())},
+        (rows,),
+    )
+    peak = climb(general)
+    assert peak.reason == "converged"
+    for name, (where, _) in laws.items():
+        i = names.index(name)
+        width = jnp.linalg.norm(belief.root[i])
+        assert jnp.abs(jnp.squeeze(peak.mean[where]) - belief.mean[i]) < 0.05 * width
+        np.testing.assert_allclose(jnp.squeeze(peak.sd[where]), width, rtol=0.01)
 
 
 def test_a_term_draws_light_and_velocity_of_one_star():
