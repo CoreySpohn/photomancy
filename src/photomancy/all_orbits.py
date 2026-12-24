@@ -60,6 +60,7 @@ from photomancy.visit_fit import Draws, Fit, FreeOrbit
 __all__ = ["OrbitGroup", "Orbits", "all_orbits"]
 
 _FINER = 4  # points of a map that the search reads, for each that it was made on
+_SIDE = 3  # points on each side of a place that such a read takes
 _SEEN = 3.0  # tol: statistical, expected significance from which a planet would show
 _COMPARED = 16  # dates on which the paths of orbits are compared
 _FEW = 3000  # draws among which hills are looked for
@@ -93,7 +94,7 @@ class _Map(eqx.Module):
         """Read maps of one flux on closer points."""
         old, count = maps.lattice, maps.lattice.grid.shape[1]
         step = float(np.hypot(*np.asarray(old.grid.basis))[0])
-        side = math.ceil(maps.reach_arcsec * _FINER / step) + 2
+        side = math.ceil(maps.reach_arcsec * _FINER / step) + _SIDE
         at = np.arange(-side, side + 1) * step / _FINER
         # The weights along one axis are those of a strip as wide as a read.
         strip = PixelGrid.regular((2 * old.half + 1, count), step, "arcsec")
@@ -114,32 +115,33 @@ class _Map(eqx.Module):
         """Return ``b``, ``A`` and ``own`` at one place (east, north), or zeros."""
         near = jnp.hypot(*place) <= self.reach_arcsec
         at = (jnp.where(near, place, 0.0) - self.low_arcsec) / self.step_arcsec
-        first = jnp.floor(at).astype(int) - 1
-        t = at - first
-        # The cubic through the four points around the place, along each axis.
-        weights = jnp.stack(
-            (
-                -(t - 1) * (t - 2) * (t - 3) / 6,
-                t * (t - 2) * (t - 3) / 2,
-                -t * (t - 1) * (t - 3) / 2,
-                t * (t - 1) * (t - 2) / 6,
-            )
-        )
-        columns, rows = first[0] + jnp.arange(4), first[1] + jnp.arange(4)
+        first = jnp.floor(at).astype(int) - _SIDE + 1
+        # The polynomial through the points around the place, along each axis.
+        points = np.arange(2 * _SIDE)
+        away = (at - first)[:, None] - points
+        weights = []
+        for k in points:
+            others = points[points != k]
+            weights.append(jnp.prod(away[:, others], axis=1) / np.prod(k - others))
+        weights = jnp.stack(weights)
+        columns, rows = first[0] + points, first[1] + points
         some = self.values[:, rows[:, None], columns[None, :]]
         values = jnp.einsum("vyx,y,x->v", some, weights[:, 1], weights[:, 0])
-        known = near & (values[1] > _FLOOR * jnp.max(self.values[1]))
-        return jnp.where(known, values, 0.0)
+        return jnp.where(near, values.at[1].max(0.0), 0.0)
 
 
-def _log_ratio(b, A, own, flux) -> Array:
+def _log_ratio(b, A, own, flux, floor) -> Array:
     """Return the log likelihood of a planet of this flux over that of none.
 
     It is ``f b - f**2 A / 2`` for a planet whose own photons do not count. They add
     ``f own`` to the variance of ``b``. Where all its light falls on pixels of one noise
     this is exact, and otherwise it is near enough for draws that the camera weighs.
+
+    There is no smallest ``A`` below which nothing counts. A planet behind the mask that
+    would have a significance of 3000 beside it loses 45 in log likelihood where ``A``
+    is 1e-5 of its largest value. Only its own photons need an ``A`` that is known well.
     """
-    some = A > 0
+    some = A > floor
     safe = jnp.where(some, A, 1.0)
     more = jnp.where(some, jnp.maximum(flux * own, 0.0) / safe, 0.0)
     ratio = flux * b - 0.5 * flux**2 * A + 0.5 * more * b**2 / safe
@@ -180,7 +182,10 @@ class _Visit(eqx.Module):
             reads = [_exactly(m, p) for m, p in zip(self.exact, places, strict=True)]
         else:
             reads = [m.read(p) for m, p in zip(self.maps, places, strict=True)]
-        total = sum(_log_ratio(*r, f) for r, f in zip(reads, fluxes, strict=True))
+        total = sum(
+            _log_ratio(*read, flux, _FLOOR * jnp.max(one.values[1]))
+            for read, flux, one in zip(reads, fluxes, self.maps, strict=True)
+        )
         # Two planets at one place are one light, and must not be counted twice.
         for i in range(len(reads)):
             for j in range(i):
@@ -193,10 +198,15 @@ class _Visit(eqx.Module):
 
 
 def _exactly(maps: PointEvidence, place) -> Array:
-    """Return ``b``, ``A`` and ``own`` of maps of one flux at one place."""
-    b, A, status = maps.at(place[None])
-    own = maps.lattice.read(maps.own, place[None])[0][0, 0]
-    return jnp.stack((b[0, 0], A[0, 0, 0], jnp.where(status[0] == 0, own, 0.0)))
+    """Return ``b``, ``A`` and ``own`` of maps of one flux at one place, or zeros.
+
+    ``PointEvidence.at`` calls a place unknown where ``A`` is below a floor. Here it
+    counts for what it is: see :func:`_log_ratio`.
+    """
+    values = jnp.stack((maps.b[0], maps.A[0, 0], maps.own[0]))
+    near = jnp.hypot(*place) <= maps.reach_arcsec
+    read = maps.lattice.read(values, jnp.where(near, place, 0.0)[None])[0][:, 0]
+    return jnp.where(near, read.at[1].max(0.0), 0.0)
 
 
 def _without(sky: Mapping, orbits: Iterable[FreeOrbit]) -> dict:
@@ -788,9 +798,10 @@ def _hills(points, neighbors: int, valley: float) -> np.ndarray:
 
 @eqx.filter_jit
 def _camera(fit: Fit, x, about) -> Array:
-    """Return the log density of all frames at some draws, from the law of the camera.
+    """Return the log density of all data at some draws, from the law of the camera.
 
-    The noise is that of the light of each draw. All are expanded about one drift.
+    The noise is that of the light of each draw. All are expanded about one drift. The
+    velocities and positions, which no camera knows, are added.
     """
     images = fit.images
 
@@ -803,7 +814,8 @@ def _camera(fit: Fit, x, about) -> Array:
             about=about,
             time_bins=images.time_bins,
         )
-        return joint.given(images.frames)[0].log_prob
+        score = joint.given(images.frames)[0].log_prob
+        return score + fit._row_log_prob(x)
 
     return jax.lax.map(one, x)
 
@@ -1041,51 +1053,6 @@ def _check(fit: Fit) -> None:
             )
 
 
-def _quantiles(values, weights, circle) -> np.ndarray:
-    """Return the 16, 50 and 84 percent points of each column, (3, n).
-
-    An angle is cut open opposite to its mean direction.
-    """
-    out = []
-    for column, around in zip(values.T, circle, strict=True):
-        middle = 0.0
-        if around:
-            middle = np.angle(np.sum(weights * np.exp(1j * column)))
-            column = np.angle(np.exp(1j * (column - middle)))
-        order = np.argsort(column)
-        share = np.cumsum(weights[order]) - 0.5 * weights[order]
-        out.append(np.interp([0.16, 0.5, 0.84], share, column[order]) + middle)
-    return np.stack(out, axis=1)
-
-
-def _fates(visits, places, light) -> tuple[np.ndarray, np.ndarray]:
-    """Say what each visit does with the planets of each draw.
-
-    Args:
-        visits: The visits.
-        places: Shape (draws, K, V, 2).
-        light: Contrasts, shape (draws, K, V).
-
-    Returns:
-        The place in ``FATES``, and what the frames show at the place in units of the
-        noise, both of shape (draws, K, V).
-    """
-    fates, shown = np.empty(light.shape, int), np.empty(light.shape)
-    for v, visit in enumerate(visits):
-        for k, maps in enumerate(visit.maps):
-            read = jax.jit(jax.vmap(maps.read))(jnp.asarray(places[:, k, v]))
-            b, A, own = np.asarray(read).T
-            flux, some = light[:, k, v], A > 0
-            noise = 1 + np.where(some, flux * own / np.where(some, A, 1.0), 0.0)
-            expected = flux * np.sqrt(A / np.maximum(noise, 1.0))
-            best = flux * math.sqrt(float(jnp.max(maps.values[1])))
-            fate = np.where(expected >= _SEEN, 0, np.where(best >= _SEEN, 1, 2))
-            beyond = np.hypot(*places[:, k, v].T) > float(maps.reach_arcsec)
-            fates[:, k, v] = np.where(beyond, 3, fate)
-            shown[:, k, v] = np.where(some, b / np.sqrt(np.where(some, A, 1.0)), np.nan)
-    return fates, shown
-
-
 @eqx.filter_jit
 def _reads(fit: Fit, visits, x) -> Array:
     """Return the log likelihood of each draw, from the maps themselves."""
@@ -1199,16 +1166,25 @@ def _weighed(fit, x, log_w, log_ratio, group, parts, count, about, key) -> tuple
     best = at[np.argmax(np.asarray(log_ratio)[at])]
     _, about = _about(fit, fit._model(x[best])[0], about)
     zero, _ = _about(fit, _without(fit.sky, fit._orbits), about)
-    scores = _camera(fit, x[at], about) - zero
-    # The rows are in the ratio of the maps, and no camera knows them.
-    rows = jax.lax.map(fit._row_log_prob, x[at])
-    difference = np.asarray(scores + rows - log_ratio[at])
+    # Any number of draws up to the next 32 runs in one program.
+    full = np.concatenate((at, np.repeat(at[:1], -len(at) % 32)))
+    difference = np.asarray(_camera(fit, x[full], about) - zero - log_ratio[full])
+    difference = difference[: len(at)]
     known = np.isfinite(difference)
     difference = np.where(known, difference, 0.0)
     split = np.split(difference, np.cumsum([len(one) for one in picked])[:-1])
-    factor = np.array([np.mean(np.exp(one)) for one in split])
-    spread = [np.std(np.exp(one), ddof=1) / math.sqrt(len(one)) for one in split]
-    relative = np.hypot(np.array(spread) / factor, errors / shares)
+    # Far from the noise of the maps the difference is hundreds, the same for all.
+    common = difference.max()
+    ratios = [np.exp(one - common) for one in split]
+    factor = np.array([np.mean(one) for one in ratios])
+    # One draw says nothing of its own error, which is then taken as large as it is.
+    spread = [
+        np.std(one, ddof=1) / math.sqrt(len(one)) if len(one) > 1 else one[0]
+        for one in ratios
+    ]
+    ruled_out = factor == 0
+    relative = np.array(spread) / np.where(ruled_out, 1.0, factor)
+    relative = np.hypot(relative, errors / shares)
     new = shares * factor / np.sum(shares * factor)
     # Of a share p the group itself moves (1 - p), and any other group its own share.
     others = np.sum((new * relative) ** 2) - (new * relative) ** 2
@@ -1229,7 +1205,9 @@ def _weighed(fit, x, log_w, log_ratio, group, parts, count, about, key) -> tuple
         jnp.asarray(np.where(known, difference, np.nan)),
         jnp.asarray(shares),
     )
-    return check, new, after, log_w + np.log(factor)[group]
+    with np.errstate(divide="ignore"):
+        log_factor = common + np.log(factor)
+    return check, new, after, log_w + log_factor[group]
 
 
 def _quantiles(values, weights, circle) -> np.ndarray:
@@ -1249,6 +1227,11 @@ def _quantiles(values, weights, circle) -> np.ndarray:
     return np.stack(out, axis=1)
 
 
+@eqx.filter_jit
+def _read_many(maps: _Map, places) -> Array:
+    return jax.vmap(maps.read)(places)
+
+
 def _fates(visits, places, light) -> tuple[np.ndarray, np.ndarray]:
     """Say what each visit does with the planets of each draw.
 
@@ -1264,9 +1247,8 @@ def _fates(visits, places, light) -> tuple[np.ndarray, np.ndarray]:
     fates, shown = np.empty(light.shape, int), np.empty(light.shape)
     for v, visit in enumerate(visits):
         for k, maps in enumerate(visit.maps):
-            read = jax.jit(jax.vmap(maps.read))(jnp.asarray(places[:, k, v]))
-            b, A, own = np.asarray(read).T
-            flux, some = light[:, k, v], A > 0
+            b, A, own = np.asarray(_read_many(maps, places[:, k, v])).T
+            flux, some = light[:, k, v], A > _FLOOR * float(jnp.max(maps.values[1]))
             noise = 1 + np.where(some, flux * own / np.where(some, A, 1.0), 0.0)
             expected = flux * np.sqrt(A / np.maximum(noise, 1.0))
             best = flux * math.sqrt(float(jnp.max(maps.values[1])))
@@ -1278,9 +1260,24 @@ def _fates(visits, places, light) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _described(
-    fit, visits, x, values, height, log_w, group, own, k, shares, errors
+    fit, sights, values, height, log_w, group, own, k, shares, errors
 ) -> OrbitGroup:
-    """Return the numbers of one group. ``height`` is the log density of each draw."""
+    """Return the numbers of one group.
+
+    Args:
+        fit: The fit.
+        sights: What the visits make of every draw: its places, its fates, what the
+            frames show there, its distance beyond the star and its turns. None without
+            visits.
+        values: The free values of every draw.
+        height: Log density of every draw.
+        log_w: Log weight of every draw.
+        group: Group of every draw.
+        own: Population of every draw.
+        k: The group.
+        shares: Shares of all groups.
+        errors: Their errors.
+    """
     mine = np.flatnonzero(group == k)
     log_mine = log_w[mine]
     weights = np.exp(log_mine - log_mine.max())
@@ -1291,9 +1288,8 @@ def _described(
     place = spread = np.zeros((planets, 0, 2))
     significance = near = np.zeros((planets, 0))
     fate, turns = np.zeros((planets, 0, 4)), np.zeros(planets)
-    if visits:
-        places, light, away, turned = map(np.asarray, _sightings(fit, visits, x[mine]))
-        fates, shown = _fates(visits, places, light)
+    if sights is not None:
+        places, fates, shown, away, turned = (one[mine] for one in sights)
         place = np.einsum("d,dkva->kva", weights, places)
         off = places - place
         both = np.einsum("d,dkva,dkvb->kvab", weights, off, off)
@@ -1304,7 +1300,7 @@ def _described(
         near = np.einsum("d,dkv->kv", weights, away < 0)
         significance = np.array(
             [
-                [_median(shown[:, i, v], weights) for v in range(len(visits))]
+                [_median(shown[:, i, v], weights) for v in range(shown.shape[2])]
                 for i in range(planets)
             ]
         )
@@ -1527,8 +1523,12 @@ def all_orbits(
         )
     values = np.asarray(fit.values(x))
     values = np.where(circle, np.mod(values, 2 * np.pi), values)
+    sights = None
+    if visits:
+        places, light, away, turned = map(np.asarray, _sightings(fit, visits, x))
+        sights = places, *_fates(visits, places, light), away, turned
     groups = tuple(
-        _described(fit, visits, x, values, height, log_w, group, own, k, shares, errors)
+        _described(fit, sights, values, height, log_w, group, own, k, shares, errors)
         for k in range(len(shares))
     )
     each = np.array(

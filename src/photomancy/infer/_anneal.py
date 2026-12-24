@@ -53,12 +53,15 @@ class Annealed(eqx.Module):
             draw of the prior is possible.
         powers: Number of powers that each population went through, shape (P,). A
             population that needed more than 200 has the log evidence NaN.
+        sweeps: Number of sweeps of all its powers, shape (P,). A sweep scores every
+            draw once for its difference and once for each step.
     """
 
     values: Array
     log_likelihood: Array
     log_evidence: Array
     powers: Array
+    sweeps: Array
 
     @property
     def log_weight(self) -> Array:
@@ -207,12 +210,12 @@ def anneal(
             key, y, ell, scale, taken = sweep(key, y, ell, beta, scale)
             return key, y, ell, scale, total + taken, count + 1
 
-        start = (key, y, ell, scale, jnp.zeros(()), 0)
-        key, y, ell, scale, *_ = jax.lax.while_loop(more, once, start)
-        return key, y, ell, scale
+        start = (key, y, ell, scale, jnp.zeros(()), jnp.zeros((), jnp.int32))
+        key, y, ell, scale, _, count = jax.lax.while_loop(more, once, start)
+        return key, y, ell, scale, count
 
     def power(carry):
-        key, y, ell, beta, log_evidence, scale, count = carry
+        key, y, ell, beta, log_evidence, scale, sweeps, count = carry
         key, first, second = jax.random.split(key, 3)
         flat, all_y = ell.reshape(-1), y.reshape(-1, n)
         # The draws are those of the present power, so the base takes it out.
@@ -226,22 +229,23 @@ def anneal(
         picked = jax.random.permutation(second, picked)
         y, ell = all_y[picked].reshape(y.shape), flat[picked].reshape(ell.shape)
         enough = jnp.where(raised >= 1.0, 2 * _MOVES, _MOVES)
-        key, y, ell, scale = move(key, y, ell, raised, scale, enough)
-        return key, y, ell, raised, log_evidence, scale, count + 1
+        key, y, ell, scale, more = move(key, y, ell, raised, scale, enough)
+        return key, y, ell, raised, log_evidence, scale, sweeps + more, count + 1
 
     def one(key):
         key, first = jax.random.split(key)
         y = fresh(first, (2, half))
         ell = scores(y.reshape(-1, n)).reshape(2, half)
         zero = jnp.zeros(())
-        carry = key, y, ell, zero, zero, jnp.full((), 0.5), jnp.zeros((), jnp.int32)
-        _, y, ell, beta, log_evidence, _, count = jax.lax.while_loop(
+        none = jnp.zeros((), jnp.int32)
+        carry = key, y, ell, zero, zero, jnp.full((), 0.5), none, none
+        _, y, ell, beta, log_evidence, _, sweeps, count = jax.lax.while_loop(
             lambda c: (c[3] < 1.0) & (c[-1] < _POWERS) & jnp.isfinite(c[4]),
             power,
             carry,
         )
         unfinished = (beta < 1.0) & jnp.isfinite(log_evidence)
         log_evidence = jnp.where(unfinished, jnp.nan, log_evidence)
-        return Annealed(y.reshape(-1, n), ell.reshape(-1), log_evidence, count)
+        return Annealed(y.reshape(-1, n), ell.reshape(-1), log_evidence, count, sweeps)
 
     return jax.vmap(one)(jax.random.split(key, populations))
