@@ -8,9 +8,10 @@ import numpy as np
 import pytest
 from coronagraphoto.exposure import prepare_all
 from coronagraphoto.frames import simulate
-from coronagraphoto.observation import collect, read
+from coronagraphoto.observation import collect
 from hwoutils.files import difference, load
 from hwoutils.model_paths import resolve
+from hwoutils.status import is_unknown
 from orbix.system import FrameOrbit
 from orbix.system.charts import EccentricityVectorChart
 from priorities import LogUniform, Normal, Uniform
@@ -149,10 +150,10 @@ OFFSET = "observers[one].detectors[array].offset_e"
 def test_light_in_proportion_has_the_normal_law_of_two_telescopes(tmp_path):
     """Fails if noise follows the light tried, or an entry is lost from a sum.
 
-    Three values of which the light is a straight line, so the posterior is a normal law
-    and NumPy solves it: the camera at the free values, and the noise of the light where
-    the fit ends. The frames hold a checkerboard that the model lacks, with a chi square
-    of 3 a pixel. With noise of the light tried, the star would be several errors off.
+    A planet, a star and an offset of one camera, solved in NumPy from two images: that
+    of the star and that of the planet. The noise is that of the light where the fit
+    ends. The frames hold a checkerboard that the model lacks, with a chi square of 3 a
+    pixel. With noise of the light tried, the star would be several errors off.
 
     The matrix that preconditions a step holds each entry, so one product solves it.
     """
@@ -171,48 +172,50 @@ def test_light_in_proportion_has_the_normal_law_of_two_telescopes(tmp_path):
     centers = {path: resolve(world, path) for path in widths}
     fit = Fit(world, {p: Normal(centers[p], widths[p]) for p in widths}, entries)
     file = tmp_path / "two.fit"
-    peak = maximize(fit, {STAR: 1.4, FLUX: jnp.zeros(1)}, file=file)
+    peak = maximize(fit, {STAR: 1.4, FLUX: jnp.zeros(1)}, file=file, tol=1e-7)
     assert peak.reason == "converged"
     products = peak.state.trace["products"][: int(peak.state.steps)]
     assert products[0] == 1 and np.max(products) <= 3
 
-    def records(values):
-        """Return what both cameras record on average."""
-        x = {
-            p: jnp.reshape(v, centers[p].shape)
-            for p, v in zip(widths, values, strict=True)
-        }
-        model, out = fit.model_at(x), []
+    def light(flux):
+        """Return the light of the star in both cameras, with a planet of this flux."""
+        model, out = fit.model_at({**centers, FLUX: jnp.array([flux])}), []
         for entry in entries:
             one = model.observers[entry.observer]
             [ready] = prepare_all(model.sky, one, entry.exposures)
-            out.append(np.ravel(read(ready, collect(ready).total()).data))
+            out.append(np.ravel(collect(ready).total().data))
         return np.concatenate(out)
 
-    middle = np.array([float(jnp.squeeze(centers[p])) for p in widths])
-    base = records(middle)
-    columns = np.stack([records(middle + unit) - base for unit in np.eye(3)], axis=1)
+    alone = light(0.0)
+    planet = light(1.0) - alone
     data = np.concatenate([np.ravel(entry.frames[0].data) for entry in entries])
-    prior, found = np.diag(1 / np.array(list(widths.values())) ** 2), np.zeros(3)
+    # The camera marks some pixels at the rim as unknown, and they say nothing.
+    status = [np.ravel(entry.frames[0].status) for entry in entries]
+    known = ~np.asarray(is_unknown(np.concatenate(status)))
+    prior, middle = np.array([1.0, 1 / 30.0, 1.0]) ** 2, np.array([1.0, 3.0, 1.0])
+    offset = np.repeat([1.0, 0.0], data.size // 2)
     dark, read_e2 = 10.0, 2.0**2  # electrons in 1000 s, and the variance of a read
-    for _ in range(20):
-        # The offset is no light: it is in the record and brings no noise.
-        offset = np.repeat([3.0 + found[1], 3.0], data.size // 2)
-        noise = base + columns @ found - offset + read_e2
-        inverse = columns.T @ (columns / noise[:, None]) + prior
-        found = np.linalg.solve(inverse, columns.T @ ((data - base) / noise))
+    values = middle
+    for _ in range(100):
+        # An offset is no light: it is in the record and brings no noise.
+        flux, level, star = values
+        seen = star * (alone + flux * planet) + dark
+        weight = known / (seen + read_e2)
+        record = seen + level * offset + 3.0 * (1 - offset)
+        columns = np.stack((star * planet, offset, alone + flux * planet), axis=1)
+        inverse = columns.T @ (columns * weight[:, None]) + np.diag(prior)
+        slope = columns.T @ ((data - record) * weight) - prior * (values - middle)
+        values = values + np.linalg.solve(inverse, slope)
     sd = np.sqrt(np.diag(np.linalg.inv(inverse)))
-    for i, path in enumerate(widths):
-        away = float(jnp.squeeze(peak.mean[path])) - middle[i] - found[i]
-        assert abs(away) < 0.03 * sd[i], path
-        np.testing.assert_allclose(jnp.squeeze(peak.sd[path]), sd[i], rtol=1e-3)
-    miss = data - base - columns @ found
-    assert np.mean(miss**2 / noise) > 2.5
+    for path, by_hand, error in zip(widths, values, sd, strict=True):
+        away = float(jnp.squeeze(peak.mean[path])) - by_hand
+        assert abs(away) < 1e-3 * error, path
+        np.testing.assert_allclose(jnp.squeeze(peak.sd[path]), error, rtol=1e-4)
+    assert np.sum((data - record) ** 2 * weight) > 2.5 * known.sum()
 
     # What others take from the end is stated in its fit, and a file holds it all.
-    light = [entry.noise_charge for entry in peak.fit.terms]
-    np.testing.assert_allclose(np.ravel(light[1]), noise[81:] - read_e2 - dark,
-                               rtol=1e-3)  # fmt: skip
+    stated = np.concatenate([np.ravel(one.noise_charge) for one in peak.fit.terms])
+    np.testing.assert_allclose(stated, seen - dark, rtol=1e-3)
     with pytest.raises(ValueError, match="at which light"):
         fit.log_likelihood(peak.mean)
     assert np.isfinite(float(peak.fit.log_likelihood(peak.mean)))
