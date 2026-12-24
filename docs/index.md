@@ -128,6 +128,7 @@ how-to/sample-a-visit
 how-to/fit_ready_orbits
 how-to/likelihood-ratio-map
 how-to/did-we-miss-it
+how-to/light-nobody-explains
 how-to/all-orbits
 ```
 
