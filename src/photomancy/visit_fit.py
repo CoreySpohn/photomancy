@@ -1699,10 +1699,16 @@ class Fitted(eqx.Module):
 
         Returns:
             One sentence for each number that stands out, as in :attr:`fits`, one for
-            frames that scatter too little, and one for a noise that grew. Or none.
+            frames that scatter too little or of which no pixel counts, and one for a
+            noise that grew. Or none.
         """
-        out = []
-        for name, value in self.misfits().items():
+        out, misfits = [], self.misfits()
+        if self.linear.fit.images is not None and "sum" not in misfits:
+            out.append(
+                "no pixel of the frames counts in this fit: see their status. What it "
+                "says comes from the prior and the other data"
+            )
+        for name, value in misfits.items():
             if value > self._limit(name):
                 out.append(
                     f"{name!r} is {value:.1f}: these data hold something that neither "
@@ -2596,6 +2602,10 @@ def _number(u, columns, maps, mask, even, counts, whole=None) -> tuple[Array, Ar
     return jnp.where(asked, value, 0.0), asked
 
 
+# tol: algorithm, information of the frames over that of the prior that says something.
+_SAYS = 1e-6
+
+
 def _row_asked(linear: Linear, curvature: Array) -> tuple[dict, dict]:
     """Return what the rows say in :meth:`Fitted.misfits`, and which can be asked.
 
@@ -2629,7 +2639,7 @@ def _row_asked(linear: Linear, curvature: Array) -> tuple[dict, dict]:
     ahead = form @ jnp.linalg.inv(curvature - form)
     name = "images: against the rest"
     values[name] = _disagreement(pull + ahead @ pull, form + ahead @ form)
-    return values, {**asked, name: jnp.asarray(True)}
+    return values, {**asked, name: jnp.max(jnp.diagonal(form)) > _SAYS}
 
 
 _compiled_row_asked = eqx.filter_jit(_row_asked)
