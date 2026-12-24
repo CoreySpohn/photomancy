@@ -43,13 +43,14 @@ OTHER = SpotLaw(
     20.0,
     darkness=0.6,
     convection_m_per_s=2000.0,
+    faculae=0.7,
     inclination_deg=50.0,
     latitude_deg=(-20.0, 40.0),
 )
 OBSERVERS = {
     "es": Velocimeter(0.3),
     "harps": Velocimeter(),
-    "tess": Photometer(2e-5, darkness=0.5),
+    "tess": Photometer(2e-5, darkness=0.5, faculae=0.4),
     "ground": Photometer(),
     "ccd": Astrometer(north_sd_deg=0.2, scale_sd=1e-3),
 }
@@ -82,13 +83,14 @@ def runs(rng, count=3, nights=10):
     return np.concatenate([start + np.arange(float(nights)) for start in starts])
 
 
-def waves(law, radius_m, darkness, days):
+def waves(law, radius_m, band, days):
     """Return what a spot of size one does to light and velocity, by a sum over a turn.
 
     Args:
         law: A law of spots.
         radius_m: Radius of the star.
-        darkness: That of the band of the light.
+        band: Darkness of the spots and light of the bright regions in the band of the
+            light.
         days: Two dates, each of any shape, whose covariance is asked.
 
     Returns:
@@ -107,12 +109,13 @@ def waves(law, radius_m, darkness, days):
         cosine = mean + swing * np.cos(turn)
         light = np.maximum(cosine, 0)
         moving = -swing * np.sin(turn) * rate / 86400 * radius_m
-        moving = moving * float(law.darkness)
-        speed = light * moving + float(law.convection_m_per_s) * light**2
+        lost = light * (float(law.darkness) - float(law.faculae) * (1 - cosine))
+        speed = lost * moving + float(law.convection_m_per_s) * light**2
+        light = light * (band[0] - band[1] * (1 - cosine))
         for k in range(6):
             # Of light and velocity, the part that goes as exp(i k turn).
             wave = np.exp(-1j * k * turn)
-            a, b = np.mean(darkness * light * wave), np.mean(speed * wave)
+            a, b = np.mean(light * wave), np.mean(speed * wave)
             size = 1.0 if k == 0 else 2.0
             phase = size * np.exp(1j * k * rate * lag) * keep / law.latitude_deg.size
             out[0] = out[0] + np.real(phase * a * np.conj(a))
@@ -125,8 +128,8 @@ def test_the_rows_of_two_spotted_stars_are_one_normal_law():
     """Fails if a star's spots reach another one, or light and line do not share them.
 
     Also on a wrong sign of the velocity, a missing convection, dates in another unit,
-    or the darkness of another band. The covariance is written out by hand, with the
-    waves from a sum over a turn, and holds to 1e-7 in the log density.
+    or what spots and bright regions do in another band. The covariance is written out
+    by hand, with the waves from a sum over a turn. The log density holds to 1e-6.
     """
     rng = np.random.default_rng(0)
     sky = {"a": scene(SPOTS), "b": scene(OTHER, diameter=0.7)}
@@ -153,12 +156,12 @@ def test_the_rows_of_two_spotted_stars_are_one_normal_law():
         if i != j:
             cov[np.ix_(at[j], at[i])] += block.T
 
-    for name, light, line, darkness in (("a", 4, 0, 1.0), ("b", 1, 2, 0.5)):
+    for name, light, line, band in (("a", 4, 0, (1.0, 0.0)), ("b", 1, 2, (0.5, 0.4))):
         law = sky[name].star.spots, RADIUS_M * (1.0 if name == "a" else 0.7)
         t, v = data[light].time_d, data[line].time_d
-        put(light, light, waves(*law, darkness, (t[:, None], t))[0])
-        put(light, line, -waves(*law, darkness, (t[:, None], v))[1])
-        put(line, line, waves(*law, darkness, (v[:, None], v))[2])
+        put(light, light, waves(*law, band, (t[:, None], t))[0])
+        put(light, line, -waves(*law, band, (t[:, None], v))[1])
+        put(line, line, waves(*law, band, (v[:, None], v))[2])
         put(
             light,
             light,
@@ -313,7 +316,7 @@ def test_a_fit_finds_the_mass_and_the_rotation_of_a_spotted_star():
         width = jnp.linalg.norm(belief.root[i])
         assert abs(belief.mean[i] - value) < 3 * width, (name, belief.mean[i], width)
         assert width < 0.4 * value
-    assert {"harps", "ground", "ccd"} <= set(end.misfits())
+    assert {"harps", "ground", "ccd: against the rest"} <= set(end.misfits())
 
     path = "sky[a].dynamics"
     laws = {
@@ -356,6 +359,50 @@ def test_a_term_draws_light_and_velocity_of_one_star():
     drawn = jax.lax.map(star, jax.random.split(jax.random.key(0), 2000), batch_size=100)
     found = np.corrcoef(np.asarray(drawn).T)
     np.testing.assert_allclose(found[0, 1:], [0.0, -0.388], atol=0.08)
+
+
+def test_the_rows_say_what_the_spots_did():
+    """Fails if what the spots did is not the normal law given the rows.
+
+    Three velocities and four values of the brightness in another band, asked at two
+    other dates. The covariances are written out by hand, the noise and the wide zeros
+    of the instruments with them. The agreement is that of the sum over a turn, 1e-6.
+    """
+    sky = scene(OTHER)
+    dates_v, dates_b = np.array([0.0, 2.0, 7.0]), np.array([1.0, 3.0, 5.0, 6.0])
+    speed = sky.star_radial_velocity(jnp.asarray(dates_v))
+    data = (
+        Velocities("b", "harps", dates_v, speed + jnp.array([1.0, 3.0, -2.0]), 0.5,
+                   perspective_removed=True, zero_sd_m_per_s=20.0),
+        Brightness("b", "tess", dates_b, 1 + np.array([1, -4, 2, 3]) * 1e-4, 1e-4,
+                   level_sd=0.01),
+    )  # fmt: skip
+    ask = jnp.array([4.0, 11.0])
+    found = RowsTerm(data, OBSERVERS).spots(sky, ask)
+
+    def shared(which, one, two, band=(0.6, 0.7)):
+        return waves(OTHER, RADIUS_M, band, (one[:, None], two))[which]
+
+    tess, t = (0.5, 0.4), np.asarray(ask)
+    rows = np.zeros((7, 7))
+    rows[:3, :3] = shared(2, dates_v, dates_v) + 0.5**2 * np.eye(3) + 20.0**2
+    rows[3:, 3:] = shared(0, dates_b, dates_b, tess) + (1e-4**2 + 2e-5**2) * np.eye(4)
+    rows[3:, 3:] += 0.01**2
+    rows[3:, :3] = -shared(1, dates_b, dates_v, tess)
+    rows[:3, 3:] = rows[3:, :3].T
+    unit = np.array([1.0] * 3 + [1e-4] * 4)
+    miss = np.array([1.0, 3.0, -2.0, 1.0, -4.0, 2.0, 3.0])
+    inverse = np.linalg.inv(rows / np.outer(unit, unit))
+    across = np.concatenate((shared(2, t, dates_v), -shared(1, dates_b, t, tess).T), 1)
+    across = across / unit
+    mean, sd = found["velocity_m_per_s"]
+    np.testing.assert_allclose(mean, across @ inverse @ miss, rtol=1e-6)
+    left = np.diag(shared(2, t, t)) - np.diag(across @ inverse @ across.T)
+    np.testing.assert_allclose(sd, np.sqrt(left), rtol=1e-6)
+    # Between the dates the rows know more than the law does.
+    assert sd[0] < 0.8 * np.sqrt(shared(2, t, t)[0, 0])
+    with pytest.raises(ValueError, match="no row here sees"):
+        RowsTerm(data[:1], OBSERVERS).spots(scene(None), ask)
 
 
 def test_spots_that_cannot_be_told_are_refused():
