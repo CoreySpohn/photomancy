@@ -257,9 +257,9 @@ def test_a_depth_from_counts_is_that_of_the_camera(quiet):
 def test_noise_alone_makes_the_stated_number_of_dots(quiet):
     """Search the maps of frames without a planet, at a low threshold.
 
-    Fails if the number of peaks of noise is that of another area, matrix or threshold.
-    Frames of 300 visits hold about 130 peaks above 2.5, which is 9 percent, and the
-    formula for high thresholds is right to 10 percent there.
+    Fails if the number of peaks of noise is wrong by a factor of two, as with another
+    region or threshold. Frames of 300 visits hold about 40 peaks above 2.5, so that a
+    smaller error does not show.
     """
     setting, places = quiet
     dark, found, visits = _skies(0.0), 0, 300
