@@ -1615,10 +1615,10 @@ class Fitted(eqx.Module):
         itself. A real one is a few patterns, which leave most pixels below their error
         together, so frames scatter less than the law allows where all is stated right.
         That was so in most fits to two toys with an unknown static error and a star
-        image of its true size. The real errors of the planet's light were 1.1 times
-        the quoted ones in one of them, and 2.4 times in the other, where two rolls 15
-        degrees apart hardly moved the planet. With a third of the true size stated,
-        those 2.4 became 3.5.
+        image of its true size. In 18 fits to one of them the real errors of the
+        planet's light were 1.1 times the quoted ones. In 18 to the other they were 2.4
+        times, most of it from one fit that was off by 7.5 quoted errors. With a third
+        of the true size stated, those 2.4 became 3.5.
 
         Returns:
             One sentence for each number beyond 5 on either side, or none.
