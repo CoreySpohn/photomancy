@@ -157,7 +157,7 @@ def _start(problem: AbstractProblem, place: Array, width: Array) -> ClimbState:
     shapes = jax.eval_shape(lambda: _begin(problem, place))
     entries = jax.tree.map(lambda leaf: jnp.zeros(leaf.shape, leaf.dtype), shapes)
     zero, count = jnp.zeros(()), jnp.zeros((), jnp.int32)
-    no, never = jnp.zeros((), bool), jnp.full((), jnp.inf)
+    no, never = jnp.zeros((), bool), jnp.full((), jnp.inf, place.dtype)
     size = place.size
     return ClimbState(
         width=width,
@@ -175,7 +175,7 @@ def _start(problem: AbstractProblem, place: Array, width: Array) -> ClimbState:
         off=no,
         information=jnp.zeros((size, size)),
         age=never,
-        trace={name: jnp.full(_KEPT, jnp.nan) for name in _ROW},
+        trace={name: jnp.full(_KEPT, jnp.nan, place.dtype) for name in _ROW},
     )
 
 
