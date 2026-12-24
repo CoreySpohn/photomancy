@@ -70,7 +70,7 @@ hwostyle.use("light")
 
 ```{code-cell} ipython3
 star = Scene.from_classical(
-    FlatStar(1e6, 0.001),
+    FlatStar(2e5, 0.001),
     Planet(
         jnp.array([0.018 / Rearth2AU]),
         LambertianPhysicalModel(Ag=jnp.array([0.3])),
@@ -167,10 +167,16 @@ two groups have no such way between them. For each group you read:
 - **Its probability**, with an error. The probabilities add to one: they say which group
   holds the planet, *given* that the light in the images is a planet with these priors.
   The error comes from repeating the search. It ran in eight populations of draws that
-  know nothing of each other, and the error is what they disagree by.
+  know nothing of each other, and the error is what they disagree by. It falls with the
+  root of `size`, which is small here to keep the page quick.
 - **The free values**: the middle one, and in brackets the range that holds 68 percent of
-  the group. A range of the whole list, over all groups, would mix orbits that have
-  nothing in common.
+  the group. A range over all groups would mix orbits that have nothing in common. `e` is
+  the eccentricity and `a_AU` the size, half of the long axis. `cos_i` is the cosine of
+  the inclination: 1 or -1 for an orbit seen from above, 0 for one seen from its edge.
+  `node_rad` is the direction on the sky of the line in which the orbit crosses the plane
+  of the sky, from north through east. `longitude_rad` says where on the orbit the planet
+  is on day zero, and `peri_rad` where its nearest point to the star is. `light` is the
+  factor on the brightness.
 - **The sense and the number of turns** between the visits.
 - **What each visit does with the planet.** `shown` means that a planet on this orbit
   would stand out by more than 3 sigma there, and the number behind it is what the

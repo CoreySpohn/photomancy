@@ -45,10 +45,11 @@ def plot_orbit_groups(found, *, most=4, tracks=40, extent_arcsec=None, ncols=4):
         layout="constrained",
     )
     planets, visits = groups[0].planets, range(len(found.maps))
+    styles = ep.style.SourceStyles(list(planets))
     for g, (ax, group) in enumerate(zip(axes.flat, groups, strict=False)):
         turns, places = map(np.asarray, found.tracks(g, tracks))
-        for k in range(len(planets)):
-            color = ep.style.color(k)
+        for k, planet in enumerate(planets):
+            color = styles[planet]["color"]
             lines = [(turn[:, 0], turn[:, 1]) for turn in turns[:, k]]
             ep.scene.sky_fan(lines, ax=ax, colors=[color] * tracks)
             for v in visits:
