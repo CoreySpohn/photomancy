@@ -587,7 +587,7 @@ def _row_observers(entries: tuple) -> tuple[str, ...]:
 
 def _spot_law(system) -> SpotLaw | None:
     """Return the law of the spots of a star, or None for one without."""
-    spots = None if isinstance(system, System) else system.star.spots
+    spots = getattr(system.star, "spots", None)
     return spots if isinstance(spots, SpotLaw) else None
 
 
@@ -639,7 +639,7 @@ def _spot_covariance(
             dates.append(entry.time_d)
             mine.append(at)
         if mine:
-            rows, size = np.concatenate(mine), places[-1][-1] + 1
+            rows, size = np.concatenate(mine), sum(map(len, places))
             shared = law.covariance(jnp.concatenate(dates), jnp.concatenate(seen))
             total = jnp.zeros((size, size)) if total is None else total
             total = total.at[np.ix_(rows, rows)].set(shared)
