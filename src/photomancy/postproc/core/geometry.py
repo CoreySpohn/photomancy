@@ -58,8 +58,9 @@ def generate_aperture_coords(
         max_apertures: Maximum buffer size for static array shape.
         fwhm: Full width half maximum for VIP-style angle calculation. If None,
               uses uniform distribution.
-        exclusion_buffer: Gap between test and first reference aperture in
-            units of angular step (default 0.5). Prevents PSF wing leakage.
+        exclusion_buffer: Gap between the planet and the first and last
+            reference aperture in units of angular step (default 0.5). Prevents
+            PSF wing leakage.
 
     Returns:
         Tuple of (y_coords, x_coords, mask) where:
@@ -76,8 +77,8 @@ def generate_aperture_coords(
         half_angle = jnp.arcsin(jnp.minimum(fwhm / 2.0 / jnp.maximum(radius, 0.1), 1.0))
         d_theta = 2.0 * half_angle
     else:
-        # Fallback: uniform distribution
-        d_theta = 2 * jnp.pi / jnp.maximum(n_apertures + 1, 1)
+        # Uniform: a step between references, and the buffer on both sides more.
+        d_theta = 2 * jnp.pi / jnp.maximum(n_apertures + 1 + 2 * exclusion_buffer, 1)
 
     # Angles starting from one step past the planet (with optional buffer)
     # Use NEGATIVE rotation (clockwise) to match VIP's convention

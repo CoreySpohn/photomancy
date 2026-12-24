@@ -11,7 +11,10 @@ from photomancy.postproc.core.detection.filters import (
     gaussian_kernel_1d,
 )
 from photomancy.postproc.core.detection.samplers import AnnulusSampler, ApertureSampler
-from photomancy.postproc.core.geometry import n_reference_apertures
+from photomancy.postproc.core.geometry import (
+    generate_aperture_coords,
+    n_reference_apertures,
+)
 from photomancy.postproc.core.photometry import make_aperture_kernel
 
 
@@ -202,6 +205,17 @@ def test_annulus_uses_propagated_gaussian_validity():
     actual = estimator(image, position[None], jnp.asarray(valid), center)
     np.testing.assert_allclose(actual.statistic[0], statistic, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(actual.fpf[0], fpf, rtol=1e-12, atol=1e-12)
+
+
+def test_even_references_are_as_far_from_the_planet_on_both_sides():
+    """Four references with a buffer of half a step, spread over the whole circle.
+
+    Fails if one of them comes nearer to the planet than one step and the buffer.
+    """
+    y, x, mask = generate_aperture_coords((0.0, 0.0), 1.0, 0.0, 4)
+    angles = np.arctan2(y, x)[mask] % (2 * np.pi)
+    expected = 2 * np.pi * np.array([4.5, 3.5, 2.5, 1.5]) / 6
+    np.testing.assert_allclose(angles, expected, rtol=1e-14)
 
 
 def test_gaussian_references_use_detector_bounds():
