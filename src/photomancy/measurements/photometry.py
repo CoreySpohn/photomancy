@@ -406,7 +406,9 @@ def interpolate_contrast_curve(alpha_pred, sep_grid, dmag0_grid, limit_grid=None
     padded knots just past the last real separation as a strictly increasing tail
     and replace their limits with a finite sentinel. Interpolation preserves the
     real curve and maps separations outside it to the sentinel (zero flux ratio,
-    no penalty) with a finite gradient.
+    no penalty) with a finite gradient. A point of -inf before the last real one is
+    no padding: nothing is seen there, so the sentinel holds between it and the
+    points next to it.
 
     Args:
         alpha_pred: Predicted separation per epoch. Shape ``(N,)``.
@@ -423,7 +425,8 @@ def interpolate_contrast_curve(alpha_pred, sep_grid, dmag0_grid, limit_grid=None
     max_real = jnp.max(jnp.where(is_pad, -jnp.inf, sep_grid), axis=1, keepdims=True)
     max_real = jnp.where(jnp.isfinite(max_real), max_real, 0.0)
     pad_xp = max_real + (jnp.arange(sep_grid.shape[1]) + 1.0) * 1e-6
-    xp = jnp.where(is_pad, pad_xp, sep_grid)
+    is_tail = jnp.cumsum(~is_pad[:, ::-1], axis=1)[:, ::-1] == 0
+    xp = jnp.where(is_tail, pad_xp, sep_grid)
     fp = jnp.where(is_pad, _UNDETECTABLE_DMAG0, dmag0_grid)
 
     def _one(alpha_val, xp_row, fp_row):
@@ -438,7 +441,9 @@ def interpolate_contrast_curve(alpha_pred, sep_grid, dmag0_grid, limit_grid=None
     dmag0 = jax.vmap(_one)(alpha_pred, xp, fp)
     # The artificial tail keeps interpolation well defined. A query beyond
     # the last real knot is undetectable even within that tail.
-    dmag0 = jnp.where(alpha_pred > max_real[:, 0], _UNDETECTABLE_DMAG0, dmag0)
+    is_blind = jax.vmap(interp_linear)(alpha_pred, xp, is_pad.astype(fp.dtype)) > 0
+    is_blind = is_blind | (alpha_pred > max_real[:, 0])
+    dmag0 = jnp.where(is_blind, _UNDETECTABLE_DMAG0, dmag0)
     if limit_grid is None:
         return dmag0
     real_sep = jnp.where(is_pad, -jnp.inf, sep_grid)
