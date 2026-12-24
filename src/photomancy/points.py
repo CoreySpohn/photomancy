@@ -16,11 +16,8 @@ that is read from them needs the frames again::
 
 The law has to be one **without** the planet.
 
-**Whether they hold.** The law takes starlight as a line in the drift, and a drift that
-is not small spoils ``b`` and ``A`` without a trace in either. So a place carries
-``MISFIT_LEFT_OUT`` where the light that the line leaves out moves ``b / sqrt(A)`` by
-more than one, and every place does where the frames do not fit a law with one planet
-more. See :meth:`PointEvidence.at`.
+**Whether they hold** neither map shows. The status of :meth:`PointEvidence.at` does,
+place by place.
 
 **What the maps leave out.** They hold one planet that stands still. Its own photons
 are not in the noise, and neither is the scatter that a drift gives to its light, which
@@ -259,9 +256,9 @@ class PointEvidence(eqx.Module):
         **Where the errors do not hold** a place carries ``MISFIT_LEFT_OUT``, and keeps
         its numbers. Any of three things does it:
 
-        - The light that the law leaves out moves ``b / sqrt(A)`` there by more than
-          one. Make the law with ``squares=True``, or take the one that a fit ends with
-          (``Fitted.law``).
+        - The law takes starlight as a line in the drift, and what that leaves out moves
+          ``b / sqrt(A)`` there by more than one. Make the law with ``squares=True``, or
+          take the one that a fit ends with (``Fitted.law``).
         - ``misfit`` is above 5: the frames hold more than one planet and starlight on a
           line. Then no place is safe. One very bright planet does it too. Its own
           photons are in no error here, which was 2.5 times too small at a significance
@@ -278,12 +275,12 @@ class PointEvidence(eqx.Module):
         live vortex with three drifting modes, 200 places between 2 and 6 lambda/D and
         100 visits for each size of the drift gave:
 
-        ============================== ====== ===== ===== ===== ===== =====
-        drift in each mode, nm         0.003  0.01  0.02  0.03  0.05  0.15
-        real over quoted error         1.01   1.01  1.05  1.16  2.05  8.6
-        share of the places marked     0      0     0.01  0.07  0.35  1
-        the same ratio at the others   1.01   1.01  1.04  1.04  1.11  none
-        ============================== ====== ===== ===== ===== ===== =====
+        ===================== ===== ===== ===== ===== =====
+        drift in a mode, nm   0.01  0.02  0.03  0.05  0.15
+        real / quoted error   1.01  1.05  1.16  2.05  8.6
+        places marked         0     0.01  0.07  0.35  1
+        ratio at the others   1.01  1.04  1.04  1.11  none
+        ===================== ===== ===== ===== ===== =====
 
         Args:
             offset_arcsec: Places (east, north), shape (..., 2).
@@ -377,9 +374,8 @@ class PointEvidence(eqx.Module):
         prior in the detected light ``f sqrt(A)``, and there a normal flux with mean
         ``b / A`` and variance ``1 / A``, plus the planet's own photons as they are at
         the best place. So the spread of the fluxes is the error of flux and place
-        together. **Do not quote** ``A^-1/2`` at the best place for it. Ask :meth:`at`
-        for the status of the place that comes out: if the errors of the maps do not
-        hold there, neither does this spread.
+        together. **Do not quote** ``A^-1/2`` at the best place for it. Where :meth:`at`
+        marks the place, this spread does not hold either.
 
         Args:
             key: PRNG key.
