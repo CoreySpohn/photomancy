@@ -1078,14 +1078,14 @@ class Fitted(eqx.Module):
 
         Each number says how rare a chi square is, in standard deviations of a normal
         number, the skew of photon counts allowed for. ``sum`` is that of all frames.
-        ``differences`` is that of what differs between the exposures, after the part that grows with their time alone.
-        ``planet <target>.<i>`` is that of the pixels within 1.5 wavelengths over the
-        diameter of a planet with a free value. ``sum`` is asked under the whole law.
-        In the other two, what neighbors couple and lines share counts as noise of each
-        pixel by itself. Where lines share most of the noise, those two see little, and
-        can be beyond 5 on either side where all is right.
-        Each observer of velocities or positions adds the chi square of its rows under
-        its own name.
+        ``differences`` is that of what differs between the exposures, after the part
+        that grows with their time alone. ``planet <target>.<i>`` is that of the pixels
+        within 1.5 wavelengths over the diameter of a planet with a free value. ``sum``
+        is asked under the whole law. In the other two, what neighbors couple and lines
+        share counts as noise of each pixel by itself. Where lines share most of the
+        noise, those two see little, and can be beyond 5 on either side where all is
+        right. Each observer of velocities or positions adds the chi square of its rows
+        under its own name.
 
         **A fault can spoil a mass and stay unseen**, above all a companion that is not
         in the sky, with a period longer than the velocities span. If a mass matters,
