@@ -206,16 +206,18 @@ def test_one_bad_pixel_does_not_pass_in_silence(drawn):
     assert np.unravel_index(np.argmax(np.abs(left)), left.shape) == (2, 3)
 
 
-class RowOffsets(eqx.Module):
-    """The noise of the detector, and one offset for each row of a frame."""
+class SharedOffsets(eqx.Module):
+    """The noise of the detector, an offset for each row of a frame and one for all."""
 
     row_rms_e: jax.Array
+    level_rms_e: jax.Array
 
     def __call__(self, detector, charge_e, plan):
         """Return the noise of one frame."""
         noise = detector.noise(charge_e, plan)
         none = jnp.zeros(1)
-        offsets = ReadOffsets(self.row_rms_e[None], none, none)
+        level = self.level_rms_e[None]
+        offsets = ReadOffsets(self.row_rms_e[None], none, none, level=level)
         return GridNoise(noise.before[None], noise.after[None], noise.kernel, offsets)
 
 
@@ -247,7 +249,7 @@ def test_a_window_of_coupled_pixels_is_asked_too(image):
     assert window.charge_grid.shape == (11, 11)
     plain = make_fit(STARS, observatory=observatory)
     rms = jnp.sqrt(jnp.mean(plain._camera(plain._start(plain.x0)[0])[2]))
-    exposures = [replace(e, noise=RowOffsets(rms)) for e in EXPOSURES]
+    exposures = [replace(e, noise=SharedOffsets(rms, 0 * rms)) for e in EXPOSURES]
     if image is not None:
         image = StarImage([e.identity for e in EXPOSURES], image)
     end = maximize(
@@ -259,3 +261,22 @@ def test_a_window_of_coupled_pixels_is_asked_too(image):
     assert max(abs(float(v)) for v in asked.values()) < 5
     z = np.stack(list(end.residuals().values()))
     assert 0.7 < np.mean(z**2) < 1.3
+
+
+@pytest.mark.medium(reason="two fits of frames that share a level")
+def test_a_level_that_all_pixels_share_hides_no_bad_pixel():
+    """Fails if a level with 900 times the variance of a pixel hides a fault, or is one.
+
+    Counted with its whole variance, a pixel that is 20 of its own widths off is off by
+    less than one, and the fit says that all is well.
+    """
+    plain = make_fit(STARS)
+    rms = jnp.sqrt(jnp.mean(plain._camera(plain._start(plain.x0)[0])[2]))
+    exposures = [replace(e, noise=SharedOffsets(0 * rms, 30 * rms)) for e in EXPOSURES]
+    fit = make_fit(STARS, exposures=exposures)
+    good = maximize(fit)
+    assert good.converged and abs(float(good.misfits()["sum"])) < 5
+    first, *rest = fit.data[0].frames
+    spoiled = replace(first, data=first.data.at[2, 3].add(20 * rms))
+    end = maximize(eqx.tree_at(lambda f: f.data[0].frames, fit, (spoiled, *rest)))
+    assert float(end.misfits()["sum"]) > 5.0 and not bool(end.fits)

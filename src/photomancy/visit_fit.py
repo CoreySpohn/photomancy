@@ -1543,9 +1543,9 @@ class Fitted(eqx.Module):
         counts included. ``sum`` is that of all frames. ``differences`` is that of what
         differs between the exposures, after the part that grows with their time alone.
         ``planet <target>.<i>`` is that of the pixels within 1.5 wavelengths over the
-        diameter of a planet with a free value. Each pixel counts with its whole
-        variance. What pixels share by coupling or along a line is left out of the
-        scatter, so with much of it noise alone gives larger numbers.
+        diameter of a planet with a free value. In these two each pixel counts with
+        its whole variance, so where a level or an offset that pixels share is most of
+        it they see little. ``sum`` takes out what the pixels say of it together.
         Each observer of velocities or positions adds the chi square of its rows under
         its own name.
 
@@ -2265,7 +2265,7 @@ def _radius_pix(fit: Fit, exposure: Exposure) -> Array:
     return radius / detector.hardware.pixel_scale_arcsec
 
 
-def _number(u, columns, maps, mask, even, counts) -> tuple[Array, Array]:
+def _number(u, columns, maps, mask, even, counts, whole=None) -> tuple[Array, Array]:
     """Return a chi square less its mean over its scatter, and whether it can be asked.
 
     The whitened residual is ``Q (1 - G G') B e`` of raw noise ``e`` with unit
@@ -2280,6 +2280,8 @@ def _number(u, columns, maps, mask, even, counts) -> tuple[Array, Array]:
         mask: The pixels asked about.
         even: Whether something was taken out along ``even``, for each pixel.
         counts: Fourth moment of ``e`` less that of a normal one.
+        whole: Chi square under the whole law, with all that pixels share, and the
+            trace of ``G G'`` and of its square there, in place of those found here.
     """
     masked = [
         (c * m[..., None]).reshape(m.size, -1)
@@ -2287,6 +2289,7 @@ def _number(u, columns, maps, mask, even, counts) -> tuple[Array, Array]:
     ]
     masked = jnp.concatenate(masked)
     inner = masked.T @ masked
+    trace, square = jnp.trace(inner), jnp.sum(inner**2)
     size = sum(jnp.sum(m) for m in mask) - sum(
         jnp.sum(jnp.any(m, axis=0) & out) for m, out in zip(mask, even, strict=True)
     )
@@ -2299,11 +2302,13 @@ def _number(u, columns, maps, mask, even, counts) -> tuple[Array, Array]:
         diagonal += jnp.sum((h @ inner - 2 * hm) * h, axis=-1)
         excess = excess + jnp.sum(diagonal**2 * kappa)
         chi = chi + jnp.sum((x * m) ** 2)
-    spread = 2 * (size - 2 * jnp.trace(inner) + jnp.sum(inner**2)) + excess
+    if whole is not None:
+        chi, trace, square = whole
+    spread = 2 * (size - 2 * trace + square) + excess
     # Below this, less than a tenth of one pixel is left free of what was fitted. A
     # NaN is a fault, and stays.
     asked = ~(spread <= 0.02)
-    value = (chi - size + jnp.trace(inner)) / jnp.sqrt(jnp.where(asked, spread, 1.0))
+    value = (chi - size + trace) / jnp.sqrt(jnp.where(asked, spread, 1.0))
     return jnp.where(asked, value, 0.0), asked
 
 
@@ -2340,7 +2345,7 @@ def _asked(linear: Linear, curvature: Array) -> tuple[dict, dict]:
     size, rank = len(curvature), pixels.belief.root.shape[1]
 
     # A root of the noise and the star image of each pixel. What couples pixels is
-    # left out of these numbers, and each keeps the whole variance of its own.
+    # left out of all numbers but the sum, and each keeps the whole variance of its own.
     used, roots, whites = [], [], []
     for each, places, gap, slope in zip(
         _laws(pixels), groups, miss, slopes, strict=True
@@ -2376,12 +2381,15 @@ def _asked(linear: Linear, curvature: Array) -> tuple[dict, dict]:
         for a, w in zip(lower, whites, strict=True)
     ]
 
-    counts, maps = [], []
+    counts, alone, maps = [], [], []
     for each, places, ok, root in zip(_laws(pixels), groups, used, roots, strict=True):
         own = jnp.where(ok, each.noise.variance, 1.0)
         gains = jnp.stack([_gain(prepared[i], charge[i])[0] for i in places])
         before = jnp.where(ok, _on_record(each.noise.before, ok.shape[1:]), 0.0)
-        counts.append(gains[:, None, None] ** 2 * before / own**2)
+        fourth = gains[:, None, None] ** 2 * before
+        counts.append(fourth / own**2)
+        single = jnp.where(ok, replace(each.noise, offsets=None).variance, 1.0)
+        alone.append(fourth / single**2)
         unit = jnp.eye(len(places), dtype=own.dtype)[:, None, None]
         maps.append(root.whiten(unit * jnp.sqrt(own)[..., None]))
     none = [False] * len(used)
@@ -2389,7 +2397,17 @@ def _asked(linear: Linear, curvature: Array) -> tuple[dict, dict]:
     def number(mask):
         return _number(u, fitted, maps, mask, none, counts)
 
-    out = {"sum": number(used)}
+    # The sum is asked under the whole law. A level that all pixels share can have more
+    # variance than all else in a pixel, and then hides everything from the others.
+    left = _misfit(fit, groups, linear._restate())
+    pull = _solve(linear.scored, left)
+    chi = sum(
+        jnp.sum(a * b)
+        for a, b in zip(*(_each(pixels, x) for x in (left, pull)), strict=True)
+    )
+    taken = jnp.eye(size) - inverse @ inverse.T
+    whole = (chi, jnp.trace(taken), jnp.sum(taken**2))
+    out = {"sum": _number(u, fitted, maps, used, none, alone, whole)}
 
     # What differs between exposures: the part in proportion to their time is taken
     # out of each pixel.
