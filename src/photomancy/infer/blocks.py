@@ -169,6 +169,24 @@ class AbstractBlock(eqx.Module):
         """
         return self.inverse(model)
 
+    def restated(self, old, x: dict[str, ArrayLike], model) -> dict | None:
+        """Return where ``x`` of another block stands here, or None to read it back.
+
+        A swap of priors asks it when the two do not have the same map. None says that
+        :meth:`inverse` of the node that ``old`` writes gives it. A block whose
+        coordinates hold more than the node, such as the length of a quaternion,
+        answers here, or that part is lost and the change of volume with it.
+
+        Args:
+            old: A block of the same layout (:meth:`same_layout`).
+            x: Coordinates of ``old``.
+            model: The model whose paths the blocks read.
+
+        Returns:
+            Coordinates of this block, NaN where it does not reach, or None.
+        """
+        return None
+
     @abstractmethod
     def log_prob(self, x: dict[str, ArrayLike], model) -> Array:
         """Return the scalar log density of ``x`` against Lebesgue ``dx``.

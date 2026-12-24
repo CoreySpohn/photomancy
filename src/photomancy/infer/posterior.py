@@ -317,8 +317,8 @@ def _support_swap(old_fit, new_fit, moved):
     coordinates); ``log_ratio`` adds the log Jacobian of the old-to-new coordinate map,
     the weight factor of a draw whose cloud density lives in the old coordinates. Both
     are ``-inf`` where the new support does not hold the draw; such a draw keeps the
-    NaN coordinates of ``new_block.inverse`` so that it is visibly dead in every later
-    use.
+    NaN coordinates that the new block gives it, so that it is visibly dead in every
+    later use.
     """
 
     def one(x):
@@ -329,13 +329,19 @@ def _support_swap(old_fit, new_fit, moved):
         finite = jnp.asarray(True)
         for key in moved:
             old_block, new_block = old_fit.free[key], new_fit.free[key]
-            x_new[key] = _wide_coordinates(new_block.inverse(model))
             flat, unravel = ravel_pytree(x[key])
 
-            def to_new(v, old_block=old_block, new_block=new_block, unravel=unravel):
-                mapped = _write_block(model, old_block.forward(unravel(v), model))
-                return ravel_pytree(_wide_coordinates(new_block.inverse(mapped)))[0]
+            def at_new(v, old_block=old_block, new_block=new_block, unravel=unravel):
+                told = new_block.restated(old_block, unravel(v), model)
+                if told is None:
+                    mapped = _write_block(model, old_block.forward(unravel(v), model))
+                    told = new_block.inverse(mapped)
+                return _wide_coordinates(told)
 
+            def to_new(v, at_new=at_new):
+                return ravel_pytree(at_new(v))[0]
+
+            x_new[key] = at_new(flat)
             logdet = logdet + jnp.linalg.slogdet(jax.jacfwd(to_new)(flat))[1]
             finite = finite & jnp.all(jnp.isfinite(ravel_pytree(x_new[key])[0]))
         new = new_fit._log_prior_one(x_new)
