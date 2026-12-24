@@ -40,7 +40,7 @@ from photomancy import (
     point_evidence,
 )
 from photomancy.infer import Fit
-from photomancy.points import _images
+from photomancy.points import _images, shared_light
 
 BAND = Band(3300.0, 3310.0)
 LOD = 3300e-9 / 6.5 * 206264.806  # arcsec, at the blue edge
@@ -173,8 +173,9 @@ class Setting:
     def camera(self, places, rolls=((0, 1),)):
         """Return b and A at places, from images made at the places themselves.
 
-        ``rolls`` names the sets of rolls that are held together, and the answer has
-        one pair for each.
+        ``A`` has a row and a column for each place: what planets at both of them share,
+        and on the diagonal the information about one. ``rolls`` names the sets of rolls
+        that are held together, and the answer has one pair for each.
         """
         far = _skies(0.0, a_AU=60.0)
         residual = jnp.stack([f.data for f in self.frames]) - self.null.pixels.center
@@ -198,11 +199,9 @@ class Setting:
             h = h * share[:, None, None, None]
             weighted = self.scored.solve(h)
             answers.append(
-                np.array(
-                    (
-                        jnp.einsum("eyx,eyxp->p", residual, weighted),
-                        jnp.einsum("eyxp,eyxp->p", h, weighted),
-                    )
+                (
+                    np.asarray(jnp.einsum("eyx,eyxp->p", residual, weighted)),
+                    np.asarray(jnp.einsum("eyxp,eyxq->pq", h, weighted)),
                 )
             )
         return answers
@@ -333,11 +332,16 @@ def test_two_rolls_at_places_between_the_points(drifting, drifting_maps):
     One roll is also held alone against the camera. The sum of the rolls of 70 and 110
     degrees is near its own mirror image, so it hardly tells one sense of turning from
     the other.
+
+    It also fails if what two planets share is read at one place for the other. Every
+    third place is close to the one before. Two planets of S/N 50 feel an error of 4e-4
+    in units of ``sqrt(A A)`` as 1 in log likelihood.
     """
     rng = np.random.default_rng(0)
     radius = np.sqrt(rng.uniform(1.2**2, 2.5**2, 24))
     angle = rng.uniform(0, 2 * np.pi, 24)
     places = LOD * np.stack((radius * np.cos(angle), radius * np.sin(angle)), 1)
+    places[2::3] = 0.85 * places[1::3]
     alone = point_evidence(
         drifting.null,
         drifting.table,
@@ -346,7 +350,10 @@ def test_two_rolls_at_places_between_the_points(drifting, drifting_maps):
         reach_arcsec=REACH,
     )
     truths = drifting.camera(places, ((0, 1), (0,)))
-    for maps, (b0, A0) in zip((drifting_maps, alone), truths, strict=True):
+    for maps, rolls, (b0, pairs) in zip(
+        (drifting_maps, alone), (("one", "two"), ("one",)), truths, strict=True
+    ):
+        A0 = np.diag(pairs)
         b, A, status = maps.at(places)
         b, A = np.asarray(b)[:, 0], np.asarray(A)[:, 0, 0]
         peak = np.asarray(maps.A).max()
@@ -356,6 +363,18 @@ def test_two_rolls_at_places_between_the_points(drifting, drifting_maps):
         np.testing.assert_allclose(A[seen], A0[seen], rtol=0, atol=3e-7 * peak)
         z, z0 = b[seen] / np.sqrt(A[seen]), b0[seen] / np.sqrt(A0[seen])
         np.testing.assert_allclose(z, z0, rtol=0, atol=2e-4)
+        shared = shared_light(
+            drifting.null,
+            ((drifting.table, maps),) * 2,
+            {name: drifting.prepared[name] for name in rolls},
+            drifting.frames,
+        )
+        read = jax.vmap(jax.vmap(shared.read, (None, 0)), (0, None))
+        off = np.asarray(read(jnp.asarray(places), jnp.asarray(places))) - pairs
+        off = (off / np.sqrt(np.outer(A0, A0)))[np.ix_(seen, seen)]
+        # tol: statistical, 1 in log likelihood for two planets of S/N 50
+        np.testing.assert_allclose(off, 0.0, atol=4e-4)
+        assert shared.read(jnp.array([0.0, 1.2 * REACH]), jnp.asarray(places[0])) == 0
     assert drifting_maps.unknowns == ("drift", "star_image")
 
 

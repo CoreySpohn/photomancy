@@ -726,21 +726,21 @@ class SharedLight(eqx.Module):
         rows: Row of each point of the lattice, shape (Y, X), and the last one for a
             point that is not kept.
         columns: The same for the second planet.
-        low_arcsec: Place of the first point along each axis.
-        step_arcsec: Distance of the points.
-        reach_arcsec: Distance from the star up to which places are answered.
-        beta: Shape of the kernel of a read.
-        scale: Sum of its weights.
+        low_arcsec: Place of the first point along each axis. Static.
+        step_arcsec: Distance of the points. Static.
+        reach_arcsec: Distance from the star up to which places are answered. Static.
+        beta: Shape of the kernel of a read. Static.
+        scale: Sum of its weights. Static.
     """
 
     values: Array
     rows: Array
     columns: Array
-    low_arcsec: Array = eqx.field(converter=as_float_leaf)
-    step_arcsec: Array = eqx.field(converter=as_float_leaf)
-    reach_arcsec: Array = eqx.field(converter=as_float_leaf)
-    beta: Array = eqx.field(converter=as_float_leaf)
-    scale: Array = eqx.field(converter=as_float_leaf)
+    low_arcsec: float = eqx.field(static=True, converter=float)
+    step_arcsec: float = eqx.field(static=True, converter=float)
+    reach_arcsec: float = eqx.field(static=True, converter=float)
+    beta: float = eqx.field(static=True, converter=float)
+    scale: float = eqx.field(static=True, converter=float)
 
     def _near(self, rows, place) -> tuple[Array, Array]:
         """Return the rows of the points around a place, and their weights."""
