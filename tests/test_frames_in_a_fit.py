@@ -382,16 +382,9 @@ def a_map(scene, exposures):
     return MapOfAVisit(point_evidence(joint, table, prepared, frames, reach_arcsec=0.2))
 
 
-@SHORT_CHAINS
-@pytest.mark.slow(reason="a climb and two samplers on frames, rows and a map, 400 s")
-def test_frames_velocities_positions_and_a_map_are_one_fit():
-    """Fails if one kind of data does not reach the density of the others.
-
-    The climb states the orbit at the mean date of the rows and in another chart than
-    the general fit. A map of two later frames, near the place where the planet is
-    closest to the star, narrows the light and the size. The map of a frame of the
-    images is refused.
-    """
+@pytest.fixture(scope="module")
+def star():
+    """Two frames, velocities and places of one star: a climb, and the general fit."""
     sky, observatory = tilted_system(), telescope(order=24, nodes=1)
     frames = simulate(sky, observatory, TWO_ROLLS, jax.random.key(5), windows=4)
     data, rows = [Images("hwo", TWO_ROLLS, frames)], measured(sky["a"])
@@ -399,35 +392,65 @@ def test_frames_velocities_positions_and_a_map_are_one_fit():
     observers = {"hwo": observatory, **WHO}
     end = maximize(VisitFit(sky, observers, [*data, *rows], free), nodes=1)
     assert end.converged and end.fits
-
     chart = OrbitBlock(EccentricityVectorChart(), ELEMENTS, (0,), "sky[a].dynamics")
     entries = (end.images, RowsTerm(rows, WHO, "sky[a]"))
-    world = World(sky, observers)
-    fit = Fit(world, {**free_values(), ORBITS: chart}, entries).expose(DRIFT)
+    free = {**free_values(), ORBITS: chart}
+    return end, Fit(World(sky, observers), free, entries).expose(DRIFT)
+
+
+def light_and_size(end, fit):
+    """Sample a fit from a climb, and return the planet's light and the orbit's size."""
+    start = NUTS(start=end, n_warmup=60, n_draws=150)
+    drawn = run(fit, start, jax.random.key(1))
+    assert jnp.max(drawn.info.agreement.r_hat) < 1.05
+    scene = jax.vmap(fit.model_at)(drawn.samples).sky["a"]
+    return drawn.samples[FLUX][:, 0], scene.dynamics.orbits.a_AU[:, 0]
+
+
+@SHORT_CHAINS
+@pytest.mark.slow(reason="a climb, its draws and four chains on frames, 250 s")
+def test_frames_velocities_and_positions_are_one_fit(star):
+    """Fails if rows do not reach the density of the frames, or an orbit is misread.
+
+    The climb states the orbit at the mean date of the rows and in another chart than
+    the general fit. The light has a long tail to bright planets close to the mask,
+    which a normal law does not have, so it is compared with the weighted draws.
+    """
+    end, fit = star
     middle, root = end.place_in(fit)
     slope = jax.grad(lambda z: fit.real_log_prob(fit.unravel(z)))(middle)
     assert jnp.linalg.norm(root.T @ slope) < 0.5
+    flux, size = light_and_size(end, fit)
+    width = jnp.linalg.norm(end.belief.root, axis=1)
+    place = end.belief.names.index("planet.a_AU")
+    away = abs(size.mean() - end.belief.mean[place])
+    assert away < 0.35 * width[place]
+    np.testing.assert_allclose(size.std(), width[place], rtol=0.2)
+    weighted = end.draws(8000)
+    assert weighted.effective > 1000
+    order = jnp.argsort(weighted.values[:, 0])
+    share = jnp.cumsum(weighted.weights[order])
+    for part in (0.16, 0.5, 0.84):
+        expected = weighted.values[order[jnp.searchsorted(share, part)], 0]
+        assert abs(jnp.quantile(flux, part) - expected) < 0.4 * width[0], part
 
-    start_s = 680 * 86400.0
-    late = visit("late 1", start_s, 70), visit("late 2", start_s + 1100.0, 110)
+
+@SHORT_CHAINS
+@pytest.mark.slow(reason="a climb, a map and four chains on frames, 250 s")
+def test_a_map_of_another_visit_joins_the_frames(star):
+    """Fails if a map does not reach the density, or frames count in both.
+
+    Two later frames, near the date when the planet is closest to the star, narrow the
+    light and the size of the orbit. The truth is a light of 1 and a size of 2.2 AU.
+    """
+    end, fit = star
+    scene, start_s = tilted_system()["a"], 680 * 86400.0
     with pytest.raises(ValueError, match="'r1' would count twice"):
-        fit.append_term(a_map(sky["a"], TWO_ROLLS))
-    more = fit.append_term(a_map(sky["a"], late))
-
-    def sampled(fit):
-        start = NUTS(start=end, n_warmup=50, n_draws=120)
-        out = run(fit, start, jax.random.key(2))
-        assert jnp.max(out.info.agreement.r_hat) < 1.1
-        scene = jax.vmap(fit.model_at)(out.samples).sky["a"]
-        values = out.samples[FLUX], scene.dynamics.orbits.a_AU
-        return [(value.mean(), value.std()) for value in values]
-
-    ends, width = end.belief, jnp.linalg.norm(end.belief.root, axis=1)
-    place = ends.names.index("planet.a_AU")
-    (flux, size), (flux_more, size_more) = sampled(fit), sampled(more)
-    np.testing.assert_allclose(size[0], ends.mean[place], atol=0.5 * width[place])
-    np.testing.assert_allclose(size[1], width[place], rtol=0.25)
-    assert abs(flux[0] - ends.mean[0]) < 0.6 * width[0]
-    assert flux_more[1] < 0.6 * flux[1] and size_more[1] < 0.6 * size[1]
-    assert abs(flux_more[0] - 1) < 3.5 * flux_more[1]
-    assert abs(size_more[0] - 2.2) < 3.5 * size_more[1]
+        fit.append_term(a_map(scene, TWO_ROLLS))
+    late = visit("late 1", start_s, 70), visit("late 2", start_s + 1100.0, 110)
+    flux, size = light_and_size(end, fit.append_term(a_map(scene, late)))
+    width = jnp.linalg.norm(end.belief.root, axis=1)
+    assert flux.std() < 0.7 * width[0]
+    assert size.std() < 0.6 * width[end.belief.names.index("planet.a_AU")]
+    assert abs(flux.mean() - 1) < 3.5 * flux.std()
+    assert abs(size.mean() - 2.2) < 3.5 * size.std()
