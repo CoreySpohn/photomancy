@@ -7,7 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from test_climb import SYSTEM, orbit_fit
-from test_visit_fit_rows import NOISE_ARCSEC, NOISE_M_PER_S, drawn
+from test_visit_fit_rows import NOISE_ARCSEC, NOISE_M_PER_S, ORBIT, drawn
 
 from photomancy.infer import (
     Fit,
@@ -23,8 +23,6 @@ from photomancy.infer import (
 from photomancy.records import RowsTerm
 
 pytestmark = pytest.mark.float64_only(reason="orbits of years and errors of mas")
-
-NAMES = ("a_AU", "e", "cos_i", "W_rad", "w_rad", "M0_rad")
 
 
 class ByHand:
@@ -139,7 +137,7 @@ def test_what_only_the_prior_knows_is_named(ends):
     # Four numbers hold at most four directions of the six.
     assert 2 <= len(directions) < 6
     assert {name for one in directions for name in one} <= {
-        f"{SYSTEM}.orbits.{name}" for name in NAMES
+        f"{SYSTEM}.orbits.{name}" for name in ORBIT.law.unit_names
     }
     for one in directions:
         assert np.isclose(np.sum(np.square(list(one.values()))), 1, atol=0.05)

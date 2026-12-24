@@ -20,7 +20,6 @@ the most probable draw, with the covariance of the draws as what the fit knows.
 from collections import Counter
 from dataclasses import replace
 
-import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -84,7 +83,6 @@ def _place_of(end: Peak | Posterior) -> tuple:
     return problem, compiled(_settled, problem, begin(problem, place)), curvature
 
 
-@eqx.filter_jit
 def _settled(problem, state):
     """Return the state at a place that no climb led to, what is integrated found."""
     place, none = state.place, jnp.zeros(())
@@ -142,7 +140,6 @@ def _told(each: tuple) -> dict[str, Array]:
     return out
 
 
-@eqx.filter_jit
 def _misfits(problem, state, curvature) -> tuple:
     return tuple(near.misfits(curvature) for near in expand(problem, state))
 
@@ -172,7 +169,6 @@ def residuals(end: Peak | Posterior) -> dict[str, Array]:
     return out
 
 
-@eqx.filter_jit
 def _residuals(problem, state) -> tuple:
     return tuple(near.residuals() for near in expand(problem, state))
 
@@ -197,7 +193,6 @@ def held_by_prior(end: Peak | Posterior, share: float = 0.1) -> list[dict[str, f
     return _held(problem.names, curvature, prior, share)
 
 
-@eqx.filter_jit
 def _precision(problem, place) -> Array:
     return problem.precision(place)
 
@@ -240,7 +235,6 @@ def reach(end: Peak, function=None, *, out_to: float = 5.0):
     return ravel_pytree(like)[1](found)
 
 
-@eqx.filter_jit
 def _reaches(problem, state, curvature, function, out_to):
     """Return the reach of each value in one row, and the values."""
 
