@@ -116,6 +116,7 @@ from photomancy.records import (
     _row_names,
     _row_observers,
     _row_parts,
+    _spot_law,
 )
 
 __all__ = [
@@ -1207,8 +1208,8 @@ class Fitted(eqx.Module):
 
         Returns:
             One sentence for each number that stands out, as in :attr:`fits`, one for
-            frames that scatter too little or of which no pixel counts, and one for a
-            noise that grew. Or none.
+            frames that scatter too little or of which no pixel counts, one for a noise
+            that grew, and one for numbers of the spots that are free. Or none.
         """
         out, misfits = [], self.misfits()
         if not self._counts(misfits):
@@ -1230,7 +1231,25 @@ class Fitted(eqx.Module):
                     "does not say whether the errors of the free values are right, and "
                     "is no reason to state a smaller error"
                 )
-        return (*out, *self._grown())
+        return (*out, *self._grown(), *self._spots_free())
+
+    def _spots_free(self) -> tuple[str, ...]:
+        """Say what the errors of the normal law hold fixed, if the spots are free."""
+        fit, names = self.linear.fit, []
+        for target in dict.fromkeys(entry.target for entry in fit.rows):
+            law = jax.tree.leaves(_spot_law(fit.sky[target]))
+            for one in fit._leaves:
+                value = one.where(fit.sky, fit.observers)
+                if any(value is leaf for leaf in law):
+                    names.append(one.name)
+        if not names:
+            return ()
+        return (
+            f"{names} are numbers of the spots, and the errors of belief hold them at "
+            "their best values, so these are too small: quote percentiles of draws(), "
+            "or of a sampler that starts here, NUTS(start=end), where the draws are "
+            "worth fewer than some hundreds (effective)",
+        )
 
     def _grown(self) -> tuple[str, ...]:
         """Say which noise of rows is found to be most of their scatter."""
