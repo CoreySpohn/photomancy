@@ -18,6 +18,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from chargedup import IntegratingDetector as Hardware
+from chargedup.integration import IntegratingDetector
 from hwoutils.constants import GM_SUN_AU3_PER_D2, Mearth2kg, Msun2kg, Rearth2AU
 from hwoutils.leaves import as_float_leaf
 from hwoutils.model_paths import resolve
@@ -1182,23 +1184,19 @@ def test_nuts_maps_over_a_stack_of_wall_free_fits_and_refuses_a_walled_stack(
 def test_refuses_a_static_detector_field_as_static_structure():
     """Fails if the pixel scale is reported as a node to free through a block.
 
-    The pixel scale and shape are static: the detector grid, every resampling operator
-    onto it and every support mask are built from them on the host. The refusal says
-    so instead of pointing at a block that cannot exist. Truth: definitional.
+    The pixel scale and shape are static: the grid of the pixels and the operators onto
+    it are built from them on the host. The refusal says so instead of pointing at a
+    block that cannot exist. Truth: definitional.
     """
-    from optixstuff.detector import IdealDetector
-
-    class _Instrument(eqx.Module):
-        detector: IdealDetector
 
     class _Model(eqx.Module):
-        instrument: _Instrument
+        detector: IntegratingDetector
 
-    model = _Model(_Instrument(IdealDetector(pixel_scale_arcsec=0.01, shape=(8, 8))))
+    model = _Model(IntegratingDetector(Hardware(pixel_scale_arcsec=0.01, shape=(8, 8))))
     with pytest.raises(ValueError, match="static field that fixes structure"):
-        Fit(model, {"instrument.detector.pixel_scale_arcsec": Normal(0.01, 0.001)})
+        Fit(model, {"detector.hardware.pixel_scale_arcsec": Normal(0.01, 0.001)})
     with pytest.raises(ValueError, match="free the node through a block"):
-        Fit(model, {"instrument.detector": Normal(0.01, 0.001)})
+        Fit(model, {"detector": Normal(0.01, 0.001)})
 
 
 class _Leaves(eqx.Module):

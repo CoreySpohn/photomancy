@@ -25,7 +25,7 @@ SKY_FLOORS = {
 # First release of each other sibling that this release is built against.
 RELEASE_FLOORS = {
     "hwoutils": Version("4.0.0"),  # canonical Epoch
-    "optixstuff": Version("8.0.0"),  # Observatory, Exposure and SpectralSampling
+    "optixstuff": Version("8.0.0"),  # the contract of an optic
     "yippy": Version("5.0.0"),  # coronagraph pupil objects
     "physicaloptix": Version("5.0.0"),  # PathCoronagraph tests, test extra only
     "coronachrome": Version("3.0.0"),  # dispersed observe, test extra only
