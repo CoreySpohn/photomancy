@@ -348,8 +348,9 @@ def test_a_climb_is_told_of_starlight_that_no_model_explains():
 
     Four exposures of one roll with a dither of 10 mas. A twentieth of the starlight is
     not that of the model, in patches, and as much again moves with the pointing. The
-    flux and its error are those of a law that holds the flux as a shared value, at the
-    light where the climb ended. Without the entry the error is 1.7 times smaller.
+    flux and its error are those of a law that holds the flux as a shared value, about
+    the drift and at the light where the climb ended: the share is one of the light at
+    that drift. Without the entry the error is 1.7 times smaller.
     """
     observatory = telescope(pixels=11, order=24, nodes=1)
     places_mas = [[10.0, 0.0], [-10.0, 0.0], [0.0, 10.0], [0.0, -10.0]]
@@ -376,7 +377,9 @@ def test_a_climb_is_told_of_starlight_that_no_model_explains():
     flux = Shared("flux", lambda sky, _: sky["a"].planets[0].flux_scale, 1.0)
     state = settled(sky, observatory, [flux])
     (carried,) = peak.state.entries
-    options = dict(image=told, noise_charge=carried.charge)
+    windows = [f"{name}:astigmatism" for name in names]
+    about = Gaussian(windows, carried.drift_nm, carried.spread_nm)
+    options = dict(image=told, noise_charge=carried.charge, about=about)
     joint = law(sky, observatory, exposures, state, **options)
     belief = joint.given(frames)[0].belief
     width = jnp.linalg.norm(belief.root[0])
