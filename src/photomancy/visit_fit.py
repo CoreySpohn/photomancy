@@ -2300,6 +2300,9 @@ def _number(u, columns, maps, mask, even, counts, whole=None) -> tuple[Array, Ar
         hm = jnp.einsum("fyxe,fyxr->eyxr", b, own * m[..., None])
         diagonal = jnp.einsum("fyxe,fyx->eyx", b**2, m.astype(b.dtype))
         diagonal += jnp.sum((h @ inner - 2 * hm) * h, axis=-1)
+        # It is that of a projection. The columns can be longer than that, where the
+        # curvature knows of an offset that this root of single pixels does not.
+        diagonal = jnp.clip(diagonal, 0.0, 1.0)
         excess = excess + jnp.sum(diagonal**2 * kappa)
         chi = chi + jnp.sum((x * m) ** 2)
     if whole is not None:
