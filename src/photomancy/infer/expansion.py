@@ -331,8 +331,10 @@ class TermExpansion(AbstractExpansion):
     def misfits(self, curvature, step):
         """Return the chi square of the data, and the term against the rest.
 
-        The degrees of freedom of the chi square are the data, less the share of them
-        that the free values take. A term without a residual has no chi square.
+        The mean of the chi square is the number of data, less the share of them that
+        the free values take. What is left of a datum that they take in part is smaller
+        and still one normal number, so the variance is less than twice the mean. A term
+        without a residual has no chi square.
         """
         name = type(self.term).__name__
         out = {name + AGAINST: against_the_rest(self, curvature, step)}
@@ -341,10 +343,10 @@ class TermExpansion(AbstractExpansion):
             slope = jax.jacfwd(self._left)(self.place)
             slope = jnp.where(known[:, None], slope, 0.0)
             z = jnp.where(known, left, 0.0)
-            count = jnp.sum(known) - jnp.sum(
-                slope.T * jnp.linalg.solve(curvature, slope.T)
-            )
-            out[own] = in_sigmas(z @ z, count, 2 * count, count > 0.1)
+            taken = jnp.linalg.solve(curvature, slope.T @ slope)
+            count = jnp.sum(known) - jnp.trace(taken)
+            square = count - jnp.trace(taken) + jnp.sum(taken * taken.T)
+            out[own] = in_sigmas(z @ z, count, 2 * square, count > 0.1)
         return out
 
     def _left(self, place) -> Array:
