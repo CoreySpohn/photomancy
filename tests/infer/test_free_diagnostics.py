@@ -288,6 +288,15 @@ def test_weighted_quantile_matches_numpy_with_repetition(precision):
     np.testing.assert_array_equal(got, want)
 
 
+def test_weighted_quantile_of_whole_numbers_and_a_level_in_percent():
+    """Fails if a level is cut to a whole number, or 95 is taken for a level."""
+    log_w, counts = jnp.zeros(100), jnp.arange(100)
+    got = weighted_quantile(log_w, counts, jnp.array([0.055, 0.505, 0.955]))
+    np.testing.assert_array_equal(got, [5, 50, 95])
+    with pytest.raises(ValueError, match="q must be"):
+        weighted_quantile(log_w, counts, 95)
+
+
 def test_weighted_moments_match_numpy_and_offsets():
     """Weighted mean and covariance match NumPy at a large weight offset."""
     rng = np.random.default_rng(4)

@@ -20,7 +20,7 @@ import math
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.leaves import as_float_leaf
+from hwoutils.leaves import as_float_leaf, require_range
 from hwoutils.precision import float_dtype, require_float64
 from jax.scipy.special import logsumexp
 
@@ -333,7 +333,7 @@ def weighted_cov(log_weights, values):
 
 def _quantile(log_weights, values, *, q):
     weights, no_support, values = _prepare(log_weights, values)
-    q = jnp.asarray(q, dtype=values.dtype)
+    q = jnp.asarray(q, dtype=weights.dtype)
     event = values.shape[1:]
     flat = values.reshape(values.shape[0], -1)
 
@@ -367,7 +367,11 @@ def weighted_quantile(log_weights, values, q):
     Returns:
         Weighted quantiles, shape ``(*batch, *q.shape, *event)``; NaN for a slice
         without support.
+
+    Raises:
+        ValueError: If a level is not in ``[0, 1]``, such as a percentage.
     """
+    require_range("q", q, 0.0, 1.0)
     return _over_batch(_quantile, log_weights, values, q=q)
 
 
