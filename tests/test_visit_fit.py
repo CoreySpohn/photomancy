@@ -27,8 +27,9 @@ from skyscapes.physical_model import GridPhysicalModel
 from skyscapes.population import AbstractOrbitLaw
 from skyscapes.scene import FlatStar, Planet, Scene
 
+from photomancy.frames import radius_pix
 from photomancy.records import Images
-from photomancy.visit_fit import Fit, Free, FreeOrbit, Point, _radius_pix, maximize
+from photomancy.visit_fit import Fit, Free, FreeOrbit, Point, maximize
 
 pytestmark = pytest.mark.float64_only(reason="log densities of millions of electrons")
 BAND = Band(3300.0, 3500.0)
@@ -422,7 +423,7 @@ def test_the_reach_of_a_pixel_does_not_depend_on_the_size_of_the_mirror():
         sized = replace(made.telescope, area_m2=None, diameter_m=size)
         made = Observatory(sized, made.detectors, made.instruments)
         fit = SimpleNamespace(observatory=made)
-        radii.append(_radius_pix(fit, visit("one", 0.0, 0.0)))
+        radii.append(radius_pix(fit.observatory, visit("one", 0.0, 0.0)))
     np.testing.assert_allclose(radii[1], radii[0], rtol=1e-12)
 
 

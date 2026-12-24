@@ -30,27 +30,22 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from coronagraphoto.exposure import Exposure, Frame, prepare_all
+from coronagraphoto.exposure import Exposure, Frame
 from coronagraphoto.leftover import Leftover
 from coronagraphoto.observatory import Observatory
 from coronagraphoto.visit import (
-    MISFIT_LIMIT,
     FrameLaw,
     Shared,
     State,
-    law,
-    settled,
 )
 from hwoutils.constants import deg2rad, rad2deg
-from hwoutils.conversions import lambda_d_to_arcsec
 from hwoutils.leaves import as_float_leaf, is_concrete
 from hwoutils.linalg import eigh, pinv
 from hwoutils.numerics import roundoff
 from hwoutils.precision import float_dtype, require_float64
 from hwoutils.status import is_unknown
 from jax import Array
-from jax.flatten_util import ravel_pytree
-from jax.scipy.linalg import block_diag, solve_triangular
+from jax.scipy.linalg import solve_triangular
 from jax.scipy.special import gammaln, ndtr, ndtri
 from jax.typing import ArrayLike
 from orbix.system import FrameOrbit
@@ -59,15 +54,12 @@ from priorities import (
     AbstractDistribution,
     Factor,
     Gaussian,
-    GridNoise,
     GroupedLaw,
     LogNormal,
     Normal,
-    Patterns,
     Scored,
     TruncatedDistribution,
     Uniform,
-    pixel_root,
 )
 from skyscapes.population import AbstractOrbitLaw, IsotropicInclination
 from skyscapes.scene import Scene
@@ -78,9 +70,8 @@ from photomancy.frames import (
     FrameState,
     cameras_overlap,
     each_of,
-    gain_of,
+    law_with,
     laws_of,
-    solve,
 )
 from photomancy.infer.climb import (
     REASONS,
@@ -92,7 +83,8 @@ from photomancy.infer.climb import (
     placed,
     unsettled,
 )
-from photomancy.infer.expansion import AbstractProblem, TermExpansion
+from photomancy.infer.expansion import AGAINST, AbstractProblem, TermExpansion
+from photomancy.infer.questions import _held, answers, in_words, reach_along, told
 from photomancy.orbit.blocks import at_epoch
 from photomancy.posterior import Posterior, Validity
 from photomancy.records import (
@@ -107,13 +99,9 @@ from photomancy.records import (
     Velocities,
     World,
     _check_spots,
-    _disagreement,
-    _information,
     _integrated,
     _one_images,
-    _questions,
     _row_names,
-    _row_observers,
     _row_parts,
 )
 
@@ -130,7 +118,6 @@ __all__ = [
 
 _EVEN = 1e-3  # tol: algorithm, share of its light that a sign of the drift may change
 _DRAWN = 100  # tol: statistical, independent draws that a result is made from, least
-_EXACT = 1024  # tol: algorithm, solves for the own scatter of each residual
 _EDGE = 1e-4  # tol: algorithm, a start is this share of its law from the law's ends
 _ASKED_EDGE = 1e-12  # tol: algorithm, the same for a start that a caller states
 _ROW_LIMIT = 3.0  # tol: statistical, standard deviations by which rows stand out
@@ -351,35 +338,6 @@ class Point(eqx.Module):
 
     x: Array
     drift_nm: Array
-
-
-@eqx.filter_jit
-def _precision_diagonal(scored: Scored, variance) -> Array:
-    """Return the diagonal of the inverse covariance, times each pixel's own variance.
-
-    It is 1 for a pixel that shares nothing, less for one of which the shared unknowns
-    take a part, and more for one whose noise its neighbors or its row tell. Above
-    ``_EXACT`` pixels it is read from that many random signs, which leaves it uncertain
-    by a few hundredths.
-
-    Args:
-        scored: The data under their law.
-        variance: Noise of each pixel, in the shape of the data.
-    """
-    scale, unravel = ravel_pytree(jax.tree.map(jnp.sqrt, variance))
-
-    def apply(v):
-        return scale * ravel_pytree(solve(scored, unravel(scale * v)))[0]
-
-    size = scale.size
-    exact = size <= _EXACT
-    if exact:
-        probes = jnp.eye(size)
-    else:
-        probes = jax.random.rademacher(jax.random.key(0), (_EXACT, size), scale.dtype)
-    taken = probes * jax.lax.map(apply, probes, batch_size=64)
-    diagonal = jnp.sum(taken, axis=0) if exact else jnp.mean(taken, axis=0)
-    return unravel(jnp.maximum(diagonal, 0.05))
 
 
 class Fit(eqx.Module):
@@ -1118,22 +1076,16 @@ class Fitted(eqx.Module):
     def misfits(self) -> dict[str, Array]:
         """Return how much worse the frames fit than expected, asked in several ways.
 
-        Each number is a chi square less its mean, over its scatter, the skew of photon
-        counts included. ``sum`` is that of all frames. ``differences`` is that of what
-        differs between the exposures, after the part that grows with their time alone.
-        ``planet <target>.<i>`` is that of the pixels within 1.5 wavelengths over the
-        diameter of a planet with a free value. ``sum`` is asked under the whole law.
-        In the other two, what neighbors couple and lines share counts as noise of each
-        pixel by itself. Where lines share most of the noise, those two see little, and
-        can be beyond 5 on either side where all is right.
-
-        Each observer of velocities, brightness or positions adds three numbers in
-        standard deviations. ``<name>`` is the chi square of its rows by themselves.
-        ``<name>: worst row`` is the row that is farthest from what all other data
-        predict for it, for the number of its rows. ``<name>: against the rest`` is what
-        the observer says of the free values against what everything else says of them.
-        Frames beside rows get that number too, ``images: against the rest``. No row is
-        dropped or weighed down: see which one it is, and decide.
+        Each number says how rare a chi square is, in standard deviations of a normal
+        number, the skew of photon counts allowed for. ``sum`` is that of all frames.
+        ``differences`` is that of what differs between the exposures, after the part
+        that grows with their time alone. ``planet <target>.<i>`` is that of the pixels
+        within 1.5 wavelengths over the diameter of a planet with a free value. ``sum``
+        is asked under the whole law. In the other two, what neighbors couple and lines
+        share counts as noise of each pixel by itself. Where lines share most of the
+        noise, those two see little, and can be beyond 5 on either side where all is
+        right. Each observer of velocities or positions adds the chi square of its rows
+        under its own name.
 
         **A fault can spoil a mass and stay unseen**, above all a companion that is not
         in the sky, with a period longer than the velocities span. If a mass matters,
@@ -1157,23 +1109,21 @@ class Fitted(eqx.Module):
         frames scatter less than the law allows, and nothing about the errors of the
         free values. :meth:`remarks` puts what stands out into words.
         """
-        values, asked = {}, {}
-        frames, rows = _compiled_asked, _compiled_row_asked
-        if _overlap(self.linear.fit):
-            frames, rows = _asked, _row_asked
-        if self.linear.fit.images is not None:
-            values, asked = frames(self.linear, self._curvature)
-        if self.linear.fit.rows:
-            more, can = rows(self.linear, self._curvature)
-            values, asked = {**values, **more}, {**asked, **can}
-        if not is_concrete(asked):
-            return values
-        return {name: value for name, value in values.items() if bool(asked[name])}
+        return {name: value for name, (value, _) in self._numbers().items()}
 
-    def _limit(self, name: str) -> float:
-        """Return where a number of :meth:`misfits` stands out."""
-        rows = {*_row_observers(self.linear.fit.rows), "images"}
-        return _ROW_LIMIT if name.split(":")[0] in rows else MISFIT_LIMIT
+    def _numbers(self) -> dict[str, tuple[Array, float]]:
+        """Return the numbers of :meth:`misfits`, each with its limit."""
+        near = self.linear
+        ask = answers if _overlap(near.fit) else _compiled_answers
+        each = list(ask(near.parts, near.slope, self._curvature))
+        if near.fit.images is not None:
+            mine = near.fit.images.observer
+            short = {mine: "sum", mine + AGAINST: "images" + AGAINST}
+            each[0] = {
+                short.get(name, name.removeprefix(f"{mine} ")): value
+                for name, value in each[0].items()
+            }
+        return told(tuple(each), near.fit._problem().terms)
 
     @property
     def fits(self) -> Array:
@@ -1184,7 +1134,7 @@ class Fitted(eqx.Module):
         have, and the values can be anywhere. It does not say that nothing is missing: a
         map of :meth:`law` looks for one more planet.
         """
-        numbers = [value < self._limit(k) for k, value in self.misfits().items()]
+        numbers = [value < limit for value, limit in self._numbers().values()]
         return self.converged & jnp.all(jnp.stack(numbers))
 
     def remarks(self) -> tuple[str, ...]:
@@ -1195,58 +1145,22 @@ class Fitted(eqx.Module):
         each pixel by itself. A real one is a few patterns, which leave most pixels
         below their error together, so frames scatter less than the law allows where all
         is stated right. That was so in most fits to two toys with an unknown static
-        error and a star image of its true size. In 18 fits to one of them the real
-        errors of the planet's light were 1.1 times the quoted ones. In 18 to the other
-        they were 2.4 times, most of it from one fit that was off by 7.5 quoted errors.
-        With a third of the true size stated, those 2.4 became 3.5.
+        error and a star image of its true size, and the real errors were not below the
+        quoted ones. With a third of the true size stated they were larger on the same
+        frames.
 
         Returns:
             One sentence for each number that stands out, as in :attr:`fits`, one for
             frames that scatter too little or of which no pixel counts, and one for a
             noise that grew. Or none.
         """
-        out, misfits = [], self.misfits()
-        if self.linear.fit.images is not None and "sum" not in misfits:
-            out.append(
-                "no pixel of the frames counts in this fit: see their status. What it "
-                "says comes from the prior and the other data"
-            )
-        for name, value in misfits.items():
-            if value > self._limit(name):
-                out.append(
-                    f"{name!r} is {value:.1f}: these data hold something that neither "
-                    "the model nor the law has, or less noise than they are said to. "
-                    "The free values can be anywhere"
-                )
-            if value < -MISFIT_LIMIT:
-                out.append(
-                    f"{name!r} is {value:.1f}: these data scatter less than the law "
-                    "allows, as they do where a star image covers a few patterns. This "
-                    "does not say whether the errors of the free values are right, and "
-                    "is no reason to state a smaller error"
-                )
-        return (*out, *self._grown())
-
-    def _grown(self) -> tuple[str, ...]:
-        """Say which noise of rows is found to be most of their scatter."""
-        out, fit = [], self.linear.fit
-        found = fit._filled(self.linear.at.x)[1]
-        for name in dict.fromkeys(_row_observers(fit.rows)):
-            for extra, quoted in (("extra_m_per_s", "sd_m_per_s"), ("extra", "sd")):
-                if not hasattr(found[name], extra):
-                    continue
-                stated = getattr(fit.observers[name], extra)
-                grown = getattr(found[name], extra)
-                mine = [getattr(e, quoted) for e in fit.rows if e.observer == name]
-                usual = jnp.mean(jnp.concatenate([jnp.ravel(sd) for sd in mine]) ** 2)
-                if grown**2 > 2 * stated**2 + usual:
-                    out.append(
-                        f"the extra noise of {name!r} grew to {float(grown):.3g}, from "
-                        f"{float(stated):.3g} as stated, and is most of the scatter of "
-                        "its rows. A free noise takes up what the model lacks, and "
-                        "then no number of misfits shows it"
-                    )
-        return tuple(out)
+        fit, numbers, found = self.linear.fit, self._numbers(), World(*self.model())
+        named = numbers
+        if fit.images is not None and "sum" in numbers:
+            named = {**numbers, fit.images.observer: numbers["sum"]}
+        problem = fit._problem()
+        more = [term.remarks(problem, found, named) for term in problem.terms]
+        return in_words(numbers) + sum(more, ())
 
     def model(self) -> tuple[Mapping[str, Scene], Mapping]:
         """Return the sky and the observers with the free values at the end."""
@@ -1291,30 +1205,8 @@ class Fitted(eqx.Module):
             if not isinstance(one.prior, AbstractDistribution)
         )
         # The centers of the priors are the values that the fit was built with.
-        state = settled(fit.sky, fit.observatory, shared)
-        if fit.state is not None:
-            old = fit.state.belief
-            new = state.belief.select(
-                [n for n in state.belief.names if n not in old.names]
-            )
-            belief = Gaussian(
-                (*old.names, *new.names),
-                jnp.concatenate((old.mean, new.mean)),
-                block_diag(old.root, new.root),
-            )
-            state = replace(
-                fit.state, shared=(*fit.state.shared, *shared), belief=belief
-            )
-        held = linear.frames.state
-        return law(
-            *self._model,
-            fit.exposures,
-            state,
-            image=fit.image,
-            about=Gaussian(fit.windows, linear.at.drift_nm, held.spread_nm),
-            noise_charge=held.charge,
-            time_bins=fit.time_bins,
-        )
+        centers = fit.sky, fit.observatory
+        return law_with(fit.images, self._model, centers, linear.frames.state, shared)
 
     def residuals(self) -> dict[str, Array]:
         """Return what the fit leaves of each frame, in standard deviations.
@@ -1335,27 +1227,9 @@ class Fitted(eqx.Module):
         Raises:
             ValueError: If the fit has no images.
         """
-        linear, fit = self.linear, self.linear.fit
-        if fit.images is None:
+        if self.linear.frames is None:
             raise ValueError("a fit without images has no frames")
-        near = linear.frames
-        pixels, groups = near.restate(), near.groups
-        miss = near.frames.misfit(groups, pixels)
-        weighted = each_of(pixels, solve(near.scored, miss))
-        variance = tuple(each.noise.variance for each in laws_of(pixels))
-        variance = variance if isinstance(pixels, GroupedLaw) else variance[0]
-        share = each_of(pixels, _precision_diagonal(near.scored, variance))
-        status = each_of(pixels, near.data[1])
-        out = {}
-        for each, places, pull, part, words in zip(
-            laws_of(pixels), groups, weighted, share, status, strict=True
-        ):
-            known = ~is_unknown(words | each.status)
-            z = pull * jnp.sqrt(each.noise.variance / part)
-            z = jnp.where(known, z, jnp.nan)
-            for k, i in enumerate(places):
-                out[fit.exposures[i].identity] = z[k]
-        return {e.identity: out[e.identity] for e in fit.exposures}
+        return self.linear.frames.residuals()
 
     @property
     def images(self) -> Images | None:
@@ -1426,12 +1300,8 @@ class Fitted(eqx.Module):
         Returns:
             For each direction the components of a unit vector in prior widths.
         """
-        values, vectors = np.linalg.eigh(np.asarray(self._curvature))
-        names = self.linear.fit.names
-        return [
-            {n: float(c) for n, c in zip(names, vector, strict=True) if abs(c) >= share}
-            for vector in vectors.T[values < 2]
-        ]
+        curvature, names = self._curvature, self.linear.fit.names
+        return _held(names, curvature, jnp.eye(len(names)), share)
 
     def reach(self, names: Sequence[str] | None = None, out_to: float = 5.0) -> Array:
         """Return how far from the end the normal law of each value holds.
@@ -1452,36 +1322,10 @@ class Fitted(eqx.Module):
         """
         linear, fit = self.linear, self.linear.fit
         at = np.array([fit.names.index(name) for name in _wanted(fit, names)])
-        covariance = jnp.linalg.inv(self._curvature)[:, at]
-        along = covariance / jnp.sqrt(covariance[at, np.arange(len(at))])
-        lines = [part.line(jnp.zeros(())) for part in linear.parts]
-        here = (
-            sum(part.value for part in linear.parts) - 0.5 * linear.at.x @ linear.at.x
+        slopes, problem = jnp.eye(len(fit.names))[at], fit._problem()
+        return reach_along(
+            problem, linear.at.x, linear.parts, self._curvature, slopes, out_to
         )
-
-        def miss(step, share):
-            step = share * step
-            there, value = linear.at.x + step, -0.5 * jnp.sum((linear.at.x + step) ** 2)
-            for part, line in zip(linear.parts, lines, strict=True):
-                value += part.trial(there, line.follow(step)[0])[0]
-            normal = here - (share * out_to) ** 2 / 2
-            return jnp.abs(value - normal)
-
-        def one(step):
-            def nearer(carry):
-                share = carry[0] / 2
-                return share, miss(step, share)
-
-            share, off = jax.lax.while_loop(
-                lambda carry: ~jnp.isfinite(carry[1]) & (carry[0] > 1 / 64),
-                nearer,
-                (jnp.ones(()), miss(step, 1.0)),
-            )
-            off = jnp.where(jnp.isfinite(off), off, jnp.inf)
-            return share * jnp.minimum(1.0, jnp.cbrt(0.5 / off))
-
-        both = jnp.concatenate((along.T, -along.T)) * out_to
-        return out_to * jnp.min(jax.lax.map(one, both).reshape(2, -1), axis=0)
 
     def draws(
         self,
@@ -1869,296 +1713,13 @@ def _draw(linear: Linear, key: Array, count: int, noise_charge=None) -> Draws:
 _compiled_draw = eqx.filter_jit(_draw)
 
 
-def _radius_pix(fit: Fit, exposure: Exposure) -> Array:
-    """Return 1.5 wavelengths over the diameter of one exposure, in pixels."""
-    instrument = fit.observatory.instruments[exposure.instrument]
-    detector = fit.observatory.detectors[instrument.detector]
-    telescope = fit.observatory.telescope
-    area_m2 = instrument.collecting_area_m2(telescope)
-    if telescope.diameter_m is not None:
-        # Pixels are in the drawing of the optics, and so is this radius.
-        area_m2 = area_m2 * (instrument.optics.diameter_m / telescope.diameter_m) ** 2
-    diameter_m = 2 * jnp.sqrt(area_m2 / jnp.pi)
-    band = instrument.passband(detector)
-    counted = band.weights_nm * band.response
-    wavelength_nm = jnp.sum(counted * band.nodes_nm) / jnp.sum(counted)
-    radius = lambda_d_to_arcsec(1.5, wavelength_nm, diameter_m)
-    return radius / detector.hardware.pixel_scale_arcsec
-
-
-def _number(u, columns, maps, mask, even, counts, whole=None) -> tuple[Array, Array]:
-    """Return a chi square less its mean over its scatter, and whether it can be asked.
-
-    The whitened residual is ``Q (1 - G G') B e`` of raw noise ``e`` with unit
-    variance in each pixel of each exposure, plus what is normal in any case. ``Q``
-    takes out of each pixel what lies along ``even``. A photon count adds its fourth
-    moment times the square of ``M_ee``, the diagonal of the form in ``e``.
-
-    Args:
-        u: The residual, ``Q`` applied, for each group ``(E, ny, nx)``.
-        columns: ``Q G``: what was fitted, ``(E, ny, nx, r)``.
-        maps: ``Q B`` of each pixel, ``(E, ny, nx, E)``.
-        mask: The pixels asked about.
-        even: Whether something was taken out along ``even``, for each pixel.
-        counts: Fourth moment of ``e`` less that of a normal one.
-        whole: Chi square under the whole law, with all that pixels share, and the
-            trace of ``G G'`` and of its square there, in place of those found here.
-    """
-    masked = [
-        (c * m[..., None]).reshape(m.size, -1)
-        for c, m in zip(columns, mask, strict=True)
-    ]
-    masked = jnp.concatenate(masked)
-    inner = masked.T @ masked
-    trace, square = jnp.trace(inner), jnp.sum(inner**2)
-    size = sum(jnp.sum(m) for m in mask) - sum(
-        jnp.sum(jnp.any(m, axis=0) & out) for m, out in zip(mask, even, strict=True)
-    )
-    excess, chi = 0.0, 0.0
-    for x, m, own, b, kappa in zip(u, mask, columns, maps, counts, strict=True):
-        # The exposures of a pixel share the star image, so the diagonal sums them.
-        h = jnp.einsum("fyxe,fyxr->eyxr", b, own)
-        hm = jnp.einsum("fyxe,fyxr->eyxr", b, own * m[..., None])
-        diagonal = jnp.einsum("fyxe,fyx->eyx", b**2, m.astype(b.dtype))
-        diagonal += jnp.sum((h @ inner - 2 * hm) * h, axis=-1)
-        excess = excess + jnp.sum(diagonal**2 * kappa)
-        chi = chi + jnp.sum((x * m) ** 2)
-    if whole is not None:
-        chi, trace, square = whole
-    spread = 2 * (size - 2 * trace + square) + excess
-    # Below this, less than a tenth of one pixel is left free of what was fitted. A
-    # NaN is a fault, and stays.
-    asked = ~(spread <= 0.02)
-    value = (chi - size + trace) / jnp.sqrt(jnp.where(asked, spread, 1.0))
-    return jnp.where(asked, value, 0.0), asked
-
-
-# tol: algorithm, information of the frames over that of the prior that says something.
-_SAYS = 1e-6
-
-
-def _row_asked(linear: Linear, curvature: Array) -> tuple[dict, dict]:
-    """Return what the rows say in :meth:`Fitted.misfits`, and which can be asked.
-
-    Beside the numbers of each observer of rows, the frames are held against what the
-    rows and the prior say of the free values.
-    """
-    fit, x, known = linear.fit, linear.at.x, jnp.eye(linear.at.x.size)
-    # The information of the frames alone, and their slope.
-    form, pull = jnp.zeros_like(known), jnp.zeros_like(x)
-    if linear.frames is not None:
-        form = curvature - known - linear.rows.form(coarse=False)
-        pull = linear.frames.line(jnp.zeros(())).slope
-
-    def rows(x):
-        return fit._row_parts(x)[0]
-
-    slope = jax.grad(fit._row_log_prob)
-    # A climb ends a small part of a quoted error below the top. That is far where the
-    # rest knows a value a hundred times worse, so the rows are asked at the top.
-    bend = form + known - jax.hessian(fit._row_log_prob)(x)
-    step = jnp.linalg.solve(bend, pull + slope(x) - x)
-    top, pull = x + step, pull - form @ step
-    slopes = jax.jacfwd(lambda x: rows(x)[0])(top)
-    curvature = form + known + _information(rows, top)
-    # What is left of the slope is small, and goes to zero in the law that is asked.
-    rest = jnp.linalg.solve(curvature, pull + slope(top) - top)
-    miss, *others = rows(top)
-    asks = (miss + slopes @ rest, *others)
-    values, asked = _questions(asks, slopes, curvature, _row_observers(fit.rows))
-    if linear.frames is None:
-        if len(asked) == 3:
-            # One observer has nothing beside it but the prior.
-            asked = {name: ok & ("rest" not in name) for name, ok in asked.items()}
-        return values, asked
-    pull = pull - form @ rest
-    ahead = form @ jnp.linalg.inv(curvature - form)
-    name = "images: against the rest"
-    values[name] = _disagreement(pull + ahead @ pull, form + ahead @ form)
-    return values, {**asked, name: jnp.max(jnp.diagonal(form)) > _SAYS}
-
-
-_compiled_row_asked = eqx.filter_jit(_row_asked)
-
-
-def _recorded(charge: Array | None, record: Array) -> Array | None:
-    """Cut off the margin that charge has around the recorded pixels, if any."""
-    if charge is None:
-        return None
-    (y, x), (ny, nx) = charge.shape[-2:], record.shape[-2:]
-    top, left = (y - ny) // 2, (x - nx) // 2
-    return charge[..., top : top + ny, left : left + nx]
-
-
-def _frame_offsets(noise: GridNoise) -> tuple[GridNoise, Array]:
-    """Take out of a noise the offsets that all pixels of an integration share.
-
-    The level is one number for each integration, and so is the offset that alternates
-    from column to column. They are few, so a chi square can take them out as it does a
-    drift.
-
-    Returns:
-        The noise without them, and their images for unit normal values, of shape
-        ``(E, ny, nx, k)``.
-    """
-    offsets = noise.offsets
-    exposures, *frame = noise.after.shape
-    if offsets is None:
-        return noise, jnp.zeros((exposures, *frame, 0), noise.after.dtype)
-    count = offsets.count(tuple(frame))
-    places = np.arange(exposures * offsets.integrations * count).reshape(-1, count)
-    kept = places[:, sum(frame) :].ravel()  # behind the rows and the columns
-    units = jnp.zeros((places.size, len(kept)), noise.after.dtype)
-    units = units.at[kept, np.arange(len(kept))].set(1.0)
-    lines = replace(offsets, alternating=0 * offsets.alternating, level=None)
-    return replace(noise, offsets=lines), offsets.images(units, tuple(frame))
-
-
-def _asked(linear: Linear, curvature: Array) -> tuple[dict, dict]:
-    """Return the numbers of :meth:`Fitted.misfits`, and which of them can be asked."""
-    fit, near = linear.fit, linear.frames
-    pixels, groups = near.pixels, near.groups
-    slopes = each_of(pixels, near.slopes())
-    miss = each_of(pixels, near.frames.misfit(groups, pixels))
-    prepared = prepare_all(*fit._model(linear.at.x), fit.exposures)
-    charge = near.camera(linear.at.x, linear.at.drift_nm)[2]
-    size, rank = len(curvature), pixels.belief.root.shape[1]
-
-    # A root of the noise and the star image of each pixel. What couples pixels, and
-    # what lines share, counts here as noise of each pixel by itself. The sum below
-    # does without it. What a whole frame shares is a column, beside those of the drift.
-    split = [_frame_offsets(each.noise) for each in laws_of(pixels)]
-    ends = np.cumsum([0, *(images.shape[-1] for _, images in split)])
-    rank += int(ends[-1])
-    used, roots, whites = [], [], []
-    for g, (each, places, gap, slope) in enumerate(
-        zip(laws_of(pixels), groups, miss, slopes, strict=True)
-    ):
-        ok = ~is_unknown(each.status | near.frames.data((places,))[1])
-        noise, frames = split[g]
-        frames = jnp.pad(frames, ((0, 0),) * 3 + ((ends[g], ends[-1] - ends[g + 1]),))
-        variance = noise.variance
-        noise = GridNoise(jnp.zeros_like(variance), variance)
-        image = each.image
-        if image is not None:
-            size = _recorded(image.size, variance)
-            image = Patterns(size, image.loads, image.free)
-        root = pixel_root(noise, image, ok)
-        reads = np.asarray(each.reads, dtype=int)
-        shared = jnp.einsum("eyxk,ekm->eyxm", each.response, pixels.belief.root[reads])
-        slope = jnp.moveaxis(slope, 0, -1)
-        both = jnp.concatenate((gap[..., None], slope, shared, frames), axis=-1)
-        used.append(ok)
-        roots.append(root)
-        whites.append(root.whiten(both))
-
-    # ``L L'`` is what the drift takes of the whitened pixels, and ``b b'`` what the
-    # fit takes after it.
-    drift = [w[..., size + 1 :] for w in whites]
-    flat = jnp.concatenate([a.reshape(a.size // max(rank, 1), rank) for a in drift])
-    chol = jnp.linalg.cholesky(jnp.eye(rank) + flat.T @ flat)
-    turn = solve_triangular(chol, jnp.eye(rank), lower=True).T
-    lower = [a @ turn for a in drift]
-    pairs = list(zip(lower, whites, strict=True))
-    along = sum(jnp.einsum("eyxr,eyx->r", a, w[..., 0]) for a, w in pairs)
-    u = [w[..., 0] - a @ along for a, w in zip(lower, whites, strict=True)]
-    over = sum(jnp.einsum("eyxr,eyxn->rn", a, w[..., 1 : size + 1]) for a, w in pairs)
-    values = jnp.linalg.cholesky(curvature)
-    inverse = solve_triangular(values, jnp.eye(size), lower=True).T
-    fitted = [
-        jnp.concatenate((a, (w[..., 1 : size + 1] - a @ over) @ inverse), axis=-1)
-        for a, w in zip(lower, whites, strict=True)
-    ]
-
-    counts, maps = [], []
-    for each, (noise, _), places, ok, root in zip(
-        laws_of(pixels), split, groups, used, roots, strict=True
-    ):
-        own = jnp.where(ok, noise.variance, 1.0)
-        gains = jnp.stack([gain_of(prepared[i], charge[i])[0] for i in places])
-        before = jnp.where(ok, _recorded(each.noise.before, own), 0.0)
-        counts.append(gains[:, None, None] ** 2 * before / own**2)
-        unit = jnp.eye(len(places), dtype=own.dtype)[:, None, None]
-        maps.append(root.whiten(unit * jnp.sqrt(own)[..., None]))
-    none = [False] * len(used)
-
-    def number(mask):
-        return _number(u, fitted, maps, mask, none, counts)
-
-    # The sum is asked under the whole law, with all that pixels share.
-    left = near.frames.misfit(groups, near.restate())
-    pull = solve(near.scored, left)
-    chi = sum(
-        jnp.sum(a * b)
-        for a, b in zip(*(each_of(pixels, x) for x in (left, pull)), strict=True)
-    )
-    taken = jnp.eye(size) - inverse @ inverse.T
-    whole = (chi, jnp.trace(taken), jnp.sum(taken**2))
-    out = {"sum": _number(u, fitted, maps, used, none, counts, whole)}
-
-    # What differs between exposures: the part in proportion to their time is taken
-    # out of each pixel.
-    rest_u, rest_g, rest_maps, out_of = [], [], [], []
-    for places, ok, root, x, columns, b in zip(
-        groups, used, roots, u, fitted, maps, strict=True
-    ):
-        time = jnp.stack([prepared[i].stop_s - prepared[i].start_s for i in places])
-        time = jnp.broadcast_to(time[:, None, None], ok.shape)
-        even = root.whiten(time[..., None])[..., 0]
-        length = jnp.sqrt(jnp.sum(even**2, axis=0))
-        even = even / jnp.where(length > 0, length, 1.0)
-        rest_u.append(x - even * jnp.sum(even * x, axis=0))
-        over = jnp.sum(even[..., None] * columns, axis=0)
-        rest_g.append(columns - even[..., None] * over)
-        rest_maps.append(b - even[..., None] * jnp.sum(even[..., None] * b, axis=0))
-        out_of.append(length > 0)
-    out["differences"] = _number(rest_u, rest_g, rest_maps, used, out_of, counts)
-
-    leaves_of, spans = fit._values(), fit._places
-    for target, scene in fit.sky.items():
-        for i, planet in enumerate(scene.planets):
-            leaves, values_of = jax.tree.leaves(planet), iter(leaves_of)
-            own = []
-            for entry, span in zip(fit._entries, spans, strict=True):
-                if isinstance(entry, FreeOrbit):
-                    mine = (entry.target, entry.planet) == (target, i)
-                else:
-                    value = next(values_of)
-                    mine = any(value is leaf for leaf in leaves)
-                if mine:
-                    own += range(span.start, span.stop)
-            if not own:
-                continue
-            at = np.array(own)
-            masks = []
-            for places, ok, stack in zip(groups, used, slopes, strict=True):
-                seen = jnp.sum(jnp.abs(jnp.nan_to_num(stack[at])), axis=0)
-                ny, nx = ok.shape[1:]
-                y, x = jnp.mgrid[:ny, :nx]
-                mask = []
-                for k, e in enumerate(places):
-                    row, column = jnp.divmod(jnp.argmax(seen[k]), nx)
-                    near = (y - row) ** 2 + (x - column) ** 2
-                    near = near <= _radius_pix(fit, fit.exposures[e]) ** 2
-                    mask.append(near & (fit.exposures[e].target == target))
-                masks.append(ok & jnp.stack(mask))
-            value, asked = number(masks)
-            # Frames that know nothing of a planet do not say where it is.
-            told = jnp.max(jnp.diag(curvature)[at]) > 1.01
-            out[f"planet {target}.{i}"] = (
-                jnp.where(told, value, 0.0),
-                asked & told,
-            )
-    return tuple({k: v[j] for k, v in out.items()} for j in (0, 1))
-
-
-_compiled_asked = eqx.filter_jit(_asked)
-
-
 @eqx.filter_jit
 def _shown(near: FrameExpansion) -> tuple | None:
     """Return the window means, how they follow the values, and what is left of them."""
     return near.shown()
+
+
+_compiled_answers = eqx.filter_jit(answers)
 
 
 def _overlap(fit: Fit) -> bool:

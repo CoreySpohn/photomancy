@@ -85,6 +85,26 @@ class FitProblem(AbstractProblem):
         """The terms of the fit."""
         return self.fit.terms
 
+    @property
+    def names(self) -> tuple[str, ...]:
+        """Name of each value of a place: its path, and its element in a block."""
+        layout, names = self.fit.flat_layout(), []
+        for key in sorted(self.units):
+            size = self.units[key].center.size
+            if key not in self.fit.blocks:
+                scalar = jnp.ndim(resolve(self.fit.model, key)) == 0
+                each = [""] if scalar else [f"[{i}]" for i in range(size)]
+            elif self.units[key].kind == "quantile":
+                each = [f".{name}" for name in self.fit.blocks[key].unit_names]
+            else:
+                each = []
+                for (owner, name), count in zip(*layout, strict=True):
+                    if owner == key:
+                        several = [f".{name}[{i}]" for i in range(count)]
+                        each += several if count > 1 else [f".{name}"]
+            names += [key + one for one in each]
+        return tuple(names)
+
     def walk(self, place: Array) -> tuple[dict, object, Array]:
         """Return the entries of a place, their model, and the density of the priors."""
         keys, fit = sorted(self.units), self.fit
