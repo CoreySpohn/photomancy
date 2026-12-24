@@ -1132,8 +1132,10 @@ class Fitted(eqx.Module):
         ``<name>: worst row`` is the row that is farthest from what all other data
         predict for it, for the number of its rows. ``<name>: against the rest`` is what
         the observer says of the free values against what everything else says of them.
-        Frames beside rows get that number too, ``images: against the rest``. No row is
-        dropped or weighed down: see which one it is, and decide.
+        Frames beside rows get that number too, ``images: against the rest``. It is a
+        cautious one: in 200 fits of four frames beside velocities, brightness and
+        positions, without a fault, it was 1.2 too low on the average and never above
+        2.2. No row is dropped or weighed down: see which one it is, and decide.
 
         **A fault can spoil a mass and stay unseen**, above all a companion that is not
         in the sky, with a period longer than the velocities span. If a mass matters,
