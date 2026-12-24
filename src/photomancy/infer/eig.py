@@ -745,7 +745,7 @@ class EIGEstimate(eqx.Module):
             over the outer draws. It is the upward bias of the nested form and the
             size of the downward gap of the contrastive form; it is a leading-order
             term, so it understates the bias when it is not small (few inner draws, a
-            saturated bound near ``log n_eff``).
+            saturated bound near the entropy of the weights).
         n_eff: Kish size of the cloud's weights.
     """
 
@@ -783,8 +783,9 @@ def eig_contrastive(posterior, term, key, *, n_outer, batch_size=None):
     Estimator: ``mean_k [log p(y_k | x_k) - log sum_m w_m p(y_k | x_m)]`` over
     ``n_outer`` outer draws ``x_k ~ p`` with ``y_k ~ p(y | x_k)``, the inner sum over
     every stored draw with its weight, diagonal included (Poole et al. 2019, the
-    noise-contrastive bound). In expectation it is below the true gain and it cannot
-    exceed ``log n_eff``; ``bias_scale`` is the leading-order gap. Cost: ``n_outer * N``
+    noise-contrastive bound). In expectation it is below the true gain and below the
+    entropy of the weights, ``-sum_m w_m log w_m``: ``log N`` for equal weights, and at
+    least ``log n_eff``. ``bias_scale`` is the leading-order gap. Cost: ``n_outer * N``
     evaluations of the term. Takes one slice (map worlds with ``eqx.filter_vmap``).
 
     With ``batch_size`` the outer draws run one at a time and the stored draws are
