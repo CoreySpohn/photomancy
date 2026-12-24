@@ -142,6 +142,8 @@ class Free(eqx.Module):
     prior, the value is ``model + prior * x``, where the value that stands in the model
     is the center. With a law it is ``prior.icdf(Phi(x))``, with ``Phi`` the standard
     normal distribution function, and the value in the model is where the fit starts.
+    A ``priorities.Normal`` is a width with a center of its own, and all that is said of
+    a normal prior holds for it.
 
     A small value that needs no fit is a ``coronagraphoto.visit.Shared`` of the state
     instead, which the law integrates out. A leaf of an orbit is no free value: size,
@@ -157,6 +159,22 @@ class Free(eqx.Module):
     name: str = eqx.field(static=True)
     where: Callable[[Mapping[str, Scene], Mapping], Array] = eqx.field(static=True)
     prior: Array | AbstractDistribution = eqx.field(converter=_prior)
+
+
+def _center_width(one: Free, value: Array) -> tuple[Array, Array] | None:
+    """Return the center and the width of a normal prior, or None for another law.
+
+    Args:
+        one: The free value.
+        value: What stands in the model: the center, if the prior is a width.
+    """
+    if isinstance(one.prior, Normal):
+        pair = one.prior.loc, one.prior.scale
+    elif isinstance(one.prior, AbstractDistribution):
+        return None
+    else:
+        pair = value, one.prior
+    return tuple(jnp.broadcast_to(part, value.shape).ravel() for part in pair)
 
 
 class _IsotropicInclinationDeg(AbstractDistribution):
@@ -626,11 +644,12 @@ class Fit(eqx.Module):
                 parts.append(one.start(self.sky)[1])
                 continue
             value = next(values).ravel()
-            if isinstance(one.prior, AbstractDistribution):
+            normal = _center_width(one, value)
+            if normal is None:
                 cube = jnp.clip(one.prior.cdf(value), _EDGE, 1 - _EDGE)
                 parts.append(ndtri(cube))
             else:
-                parts.append(jnp.zeros_like(value))
+                parts.append((value - normal[0]) / normal[1])
         return jnp.concatenate(parts)
 
     def values(self, x: Array) -> Array:
@@ -644,15 +663,14 @@ class Fit(eqx.Module):
             if isinstance(one, FreeOrbit):
                 parts.append(one.law.elements(one.cube(self.sky, own)))
                 continue
-            value = next(leaves)
-            if isinstance(one.prior, AbstractDistribution):
+            normal = _center_width(one, next(leaves))
+            if normal is None:
                 # Above 8.2 the cube rounds to 1, where a law without an end is inf.
                 cube = ndtr(own)
                 cube = jnp.minimum(cube, 1 - jnp.finfo(cube.dtype).epsneg)
                 out = one.prior.icdf(cube)
             else:
-                width = jnp.broadcast_to(one.prior, value.shape).ravel()
-                out = value.ravel() + width * own
+                out = normal[0] + normal[1] * own
             parts.append(out)
         return jnp.concatenate(parts, axis=-1)
 
@@ -670,10 +688,8 @@ class Fit(eqx.Module):
                 parts.append(jnp.full(one.law.unit_size, jnp.nan, float_dtype()))
                 continue
             value = next(leaves)
-            sd = jnp.nan
-            if not isinstance(one.prior, AbstractDistribution):
-                sd = one.prior
-            parts.append(jnp.broadcast_to(sd, value.shape).ravel())
+            normal = _center_width(one, value)
+            parts.append(jnp.full(value.size, jnp.nan) if normal is None else normal[1])
         return jnp.concatenate(parts)
 
     @property
@@ -684,8 +700,8 @@ class Fit(eqx.Module):
             if isinstance(one, FreeOrbit):
                 out += [False] * one.law.unit_size
                 continue
-            size = next(leaves).size
-            out += [not isinstance(one.prior, AbstractDistribution)] * size
+            value = next(leaves)
+            out += [_center_width(one, value) is not None] * value.size
         return np.array(out)
 
     @property
@@ -1218,12 +1234,12 @@ class Fitted(eqx.Module):
             return one.where(sky, {**fit.observers, name: observatory})
 
         shared = tuple(
-            Shared(one.name, partial(pick, one), one.prior)
-            for one in fit._leaves
-            if not isinstance(one.prior, AbstractDistribution)
+            Shared(one.name, partial(pick, one), normal[1].reshape(value.shape))
+            for one, value in zip(fit._leaves, fit._values(), strict=True)
+            if (normal := _center_width(one, value)) is not None
         )
-        # The centers of the priors are the values that the fit was built with.
-        centers = fit.sky, fit.observatory
+        # The state takes the centers of the priors from the model that it is given.
+        centers = fit._model(jnp.where(fit._normal, 0.0, fit.x0))
         return law_with(fit.images, self._model, centers, linear.frames.state, shared)
 
     def residuals(self) -> dict[str, Array]:
@@ -1941,12 +1957,12 @@ def _in_widths(fit: Fit, start) -> tuple[Fit, Array]:
         value = next(values)
         if not any(given[at]):
             continue
-        if isinstance(one.prior, AbstractDistribution):
+        normal = _center_width(one, value)
+        if normal is None:
             cube = one.prior.cdf(new[at])
             own = ndtri(jnp.clip(cube, _ASKED_EDGE, 1 - _ASKED_EDGE))
         else:
-            width = jnp.broadcast_to(one.prior, value.shape).ravel()
-            own = (new[at] - value.ravel()) / width
+            own = (new[at] - normal[0]) / normal[1]
         x = x.at[at].set(jnp.where(np.array(given[at]), own, x[at]))
     if not orbits:
         return fit, x

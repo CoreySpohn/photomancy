@@ -132,4 +132,4 @@ def test_a_prior_that_is_a_law_starts_at_the_sky():
         fit.values(fit.x0), jnp.concatenate([v.ravel() for v in model])
     )
     np.testing.assert_allclose(fit.center, [1.5, 2.0])
-    assert jnp.all(jnp.isnan(fit.sd))
+    np.testing.assert_array_equal(fit.sd, [jnp.nan, 3.0])

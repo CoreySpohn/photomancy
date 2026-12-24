@@ -1,6 +1,7 @@
 """What a fit answers at its end: a map for one more planet, and what it leaves."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import equinox as eqx
 import jax
@@ -16,7 +17,7 @@ from coronagraphoto.observatory import Observatory
 from coronagraphoto.visit import law
 from hwoutils.status import PIXEL_UNKNOWN
 from orbix.system import FrameOrbit
-from priorities import GridNoise, ReadOffsets
+from priorities import GridNoise, Normal, ReadOffsets
 from skyscapes.light import sources
 from test_visit_fit import (
     EXPOSURES,
@@ -31,7 +32,7 @@ from test_visit_fit import (
 from photomancy.frames import _precision_diagonal, solve
 from photomancy.points import Responses, point_evidence
 from photomancy.records import Images
-from photomancy.visit_fit import Fit, Free, maximize
+from photomancy.visit_fit import Fit, Fitted, Free, maximize
 
 # The second planet stands south of the star, at the radius of the first.
 SECOND_AU, SECOND_RAD = 1.8, np.pi
@@ -247,6 +248,25 @@ def test_a_wide_star_image_does_not_make_a_residual_small(pixels):
     assert seen.sum() >= 25 and exact.max() < 1e-3
     ratio = np.sqrt(got[seen] / exact[seen])
     np.testing.assert_allclose(ratio, 1.0, atol=6 / np.sqrt(2 * 1024))
+
+
+@pytest.mark.medium(reason="one law of two frames, compiled")
+def test_the_law_of_an_end_integrates_out_every_normal_prior():
+    """A flux with a normal law that has a center of its own, away from the sky.
+
+    Fails if the flux is held, for one more source at the planet then gets too small an
+    error, or if its prior is put about the value that stands in the sky.
+    """
+    camera = telescope((), 5, order=24, nodes=1)
+    image = Leftover(["r1", "r2"], floor=1e-8, common=1)
+    free = [Free("flux", PLANET[0].where, Normal(1.5, 0.7))]
+    fit = make_fit(free, exposures=EXPOSURES[:2], observatory=camera, image=image)
+    linear = fit._linearize(*fit._start(fit.x0))
+    end = SimpleNamespace(linear=linear, _model=fit._model(fit.x0))
+    belief = Fitted.law(end).belief
+    assert belief.names == ("flux[0]",)
+    np.testing.assert_allclose(belief.mean, [1.5], rtol=1e-12)
+    np.testing.assert_allclose(belief.root, [[0.7]], rtol=1e-12)
 
 
 class SharedOffsets(eqx.Module):
