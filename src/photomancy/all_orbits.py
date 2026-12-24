@@ -68,6 +68,9 @@ _SEEN = 3.0  # tol: statistical, expected significance from which a planet would
 _COMPARED = 16  # dates on which the paths of orbits are compared
 _FEW = 3000  # draws among which hills are looked for
 _NEIGHBORS = 20  # nearest draws from which a density is told
+_NO_SAY = (
+    0.01  # tol: statistical, share of the evidence below which a half is not asked
+)
 _ONE_COLOR = 1e-6  # tol: physical, difference of two spectra that are one
 _ROUGH = 0.2  # tol: statistical, error of an evidence that is told
 _GAP_D = 1.0  # tol: physical, days without an exposure that end a visit
@@ -859,6 +862,7 @@ def _hills(points, neighbors: int, valley: float) -> np.ndarray:
     dimensions that the points fill from the distances to all of them.
     """
     squares = _squares(points, points)
+    neighbors = min(neighbors, len(points) - 1)
     near = np.argpartition(squares, neighbors, axis=1)[:, : neighbors + 1]
     distance = np.sqrt(np.take_along_axis(squares, near, axis=1))
     order = np.argsort(distance, axis=1)
@@ -1217,7 +1221,8 @@ def _groups(fit, x, log_w, own, dates_d, valley, key) -> np.ndarray:
 
     A thin bridge between two hills is seen by one sample and missed by another. So two
     hills are two groups only if each half of the populations, by itself, has them
-    apart too.
+    apart too. A half with next to none of the evidence found other orbits, and has no
+    say: :meth:`Orbits.remarks` then tells that the populations differ.
     """
     paths = np.asarray(_paths(fit, x, dates_d))
     size = np.linalg.norm(paths, axis=-1)
@@ -1235,6 +1240,8 @@ def _groups(fit, x, log_w, own, dates_d, valley, key) -> np.ndarray:
     group, count = hills(np.ones(len(x), dtype=bool))
     half = own < (own.max() + 1) // 2
     for mine in (half, ~half):
+        if weights[mine].sum() < _NO_SAY * weights.sum():
+            continue
         label, others = hills(mine)
         table = np.zeros((count, others))
         np.add.at(table, (group, label), weights)

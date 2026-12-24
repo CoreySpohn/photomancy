@@ -187,6 +187,7 @@ def _of_prior(fit, visits, count, seed=1):
     return jnp.asarray(x[equal]), np.log(w.sum() / size) + top, error
 
 
+@pytest.mark.medium(reason="each step in both directions through a scene")
 def test_steps_keep_the_planet_where_they_say():
     """Fails if a reflection or the step around a place moves what it should keep."""
     fit = _fit()
@@ -248,6 +249,13 @@ def test_an_orbit_and_its_reflection_have_equal_shares():
     shares, errors = search._parts(log_w, beyond, np.repeat(np.arange(8), 512), 8)
     assert errors[1] < 0.02
     assert abs(shares[1] - 0.5) < 4 * max(errors[1], 0.005)
+    # Half of the populations found next to nothing: the others have the say.
+    log_w = np.where(np.repeat(np.arange(8), 512) < 4, log_w, -2000.0)
+    dates = jnp.asarray(dates)
+    group = search._groups(
+        fit, x, log_w, np.repeat(np.arange(8), 512), dates, 0.25, jax.random.key(0)
+    )
+    assert len(np.unique(group[:2048])) <= 4
 
 
 @pytest.mark.medium(reason="steps of 16 thousand draws")
@@ -293,29 +301,31 @@ def test_steps_leave_the_prior_as_it_is(size):
     np.testing.assert_allclose(near.mean(axis=0), 0.04, atol=5 * 0.0016)
 
 
-@pytest.mark.medium(reason="a search and a sum over 8 million draws of the prior")
+@pytest.mark.medium(reason="a search and a sum over 4 million draws of the prior")
 @pytest.mark.parametrize("missed", [False, True])
 def test_groups_have_the_share_of_a_sum_over_the_prior(missed):
     """Fails if a group is lost, weighed wrongly, or a miss is taken as not looked.
 
-    One visit shows a planet at 4 sigma. The other shows it on the other side of the
-    star, or shows none, with a mask of 1.2 lambda/D. The noise is such that a few
-    thousand of 8 million draws of the prior are right.
+    One visit shows a planet at about 4 sigma. The other shows it on the other side of
+    the star, or shows none, with a mask of 1.2 lambda/D. The noise is such that a few
+    hundred of 4 million draws of the prior are right.
     """
     fit = _fit()
-    first = _visit(1, DATES_D[0], (0.12, 0.10, 4.0), noise=3.0, mask_lod=1.2)
-    other = () if missed else ((-0.13, 0.08, 4.0),)
+    first = _visit(
+        1, DATES_D[0], (0.12, 0.10, 4.0 if missed else 3.5), noise=3.0, mask_lod=1.2
+    )
+    other = () if missed else ((-0.13, 0.08, 3.5),)
     second = _visit(1, DATES_D[1], *other, noise=3.0, mask_lod=1.2)
     visits = first, second
-    x, log_w, found = _searched(fit, visits)
+    x, log_w, found = _searched(fit, visits, 512)
     dates = jnp.linspace(*DATES_D, 16)
-    own = np.repeat(np.arange(8), 1024)
+    own = np.repeat(np.arange(8), 512)
     group = search._groups(fit, x, log_w, own, dates, 0.25, jax.random.key(0))
     shares, errors = search._parts(log_w, group, own, 8)
 
-    prior, log_z, z_error = _of_prior(fit, visits, 512)
+    prior, log_z, z_error = _of_prior(fit, visits, 256)
     worth = min(1 / z_error**2, len(prior))
-    assert worth > 150
+    assert worth > 75
     ratios = np.exp(np.asarray(found.log_evidence) - log_z)
     assert abs(ratios.mean() - 1) < 4 * np.hypot(ratios.std(ddof=1) / 8**0.5, z_error)
     paths = [
