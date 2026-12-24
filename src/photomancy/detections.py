@@ -36,6 +36,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from coronagraphoto.aperture_counts import Background, Subtraction
+from coronagraphoto.exposure import PreparedExposure
 from hwoutils.leaves import as_float_leaf, require_range
 from hwoutils.status import is_unknown
 from jax import Array
@@ -73,7 +74,7 @@ class PlaceErrors(eqx.Module):
     lod_arcsec: Array = eqx.field(converter=as_float_leaf)
 
     @classmethod
-    def from_images(cls, table: Responses) -> Self:
+    def from_images(cls, table: Responses, ready: PreparedExposure) -> Self:
         """Read the matrix off the images of a planet at every place.
 
         For an image ``h`` of a point, the information about its flux ``f`` and place in
@@ -82,6 +83,9 @@ class PlaceErrors(eqx.Module):
 
         Args:
             table: The images, from :meth:`~photomancy.points.Responses.tabulate`.
+            ready: An exposure of the table's instrument and telescope, from
+                ``prepare``. The table has its angles as the optics are drawn, and the
+                size of the mirror says what they are on the sky.
 
         Returns:
             The matrix at the points of the table, less an edge that serves the reads.
@@ -106,7 +110,9 @@ class PlaceErrors(eqx.Module):
         found = jax.lax.map(one, places, batch_size=64)
         shape = tuple(n - 2 * half for n in lattice.grid.shape)
         step = np.hypot(*np.asarray(lattice.grid.basis))[0]
-        return cls(found.reshape(*shape, 2, 2), step, 1 / lattice.cutoff)
+        sky = 1 / ready.magnified(1.0)
+        matrix = sky**2 * found.reshape(*shape, 2, 2)
+        return cls(matrix, sky * step, sky / lattice.cutoff)
 
     @classmethod
     def even(cls, lod_arcsec: float, along: float, across: float, reach_arcsec) -> Self:

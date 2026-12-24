@@ -5,6 +5,7 @@ setting of ``test_points``.
 """
 
 import math
+from dataclasses import replace
 
 import equinox as eqx
 import jax
@@ -18,6 +19,8 @@ from coronagraphoto.aperture_counts import (
 )
 from coronagraphoto.exposure import prepare_all
 from coronagraphoto.frames import simulate
+from coronagraphoto.observation import place_responses
+from optixstuff import Pointing
 from optixstuff.aperture_table import IdealCircle
 from optixstuff.grids import Frame, PixelGrid
 from scipy.special import erf
@@ -166,7 +169,44 @@ def test_dots_that_break_their_own_rule_are_refused():
 def quiet():
     """Two rolls without drift, and the errors of places from the images."""
     setting = Setting(0.0, 0.0)
-    return setting, PlaceErrors.from_images(setting.table)
+    return setting, PlaceErrors.from_images(setting.table, setting.ready[0])
+
+
+@pytest.mark.medium(reason="a table and ten images")
+def test_the_error_of_a_place_is_that_of_the_images(quiet):
+    """Compare with images made one by one, beside each other, for a wider telescope.
+
+    A telescope twice as wide as its optics are drawn has all angles half as large. The
+    places are 1.9 lambda/D from the star, one of them where the mask is dark along a
+    line, so that its two errors differ by three. The visit is rolled by 30 degrees.
+
+    Fails if the matrix is turned or mirrored, if the flux is taken as known, or if the
+    angles are those of the drawing.
+    """
+    setting, places = quiet
+    ready, turn = setting.ready[0], Pointing(30.0)
+    wide = replace(ready.telescope, diameter_m=2 * ready.instrument.optics.diameter_m)
+    wide = PlaceErrors.from_images(setting.table, replace(ready, telescope=wide))
+    np.testing.assert_allclose(2 * wide.lod_arcsec, places.lod_arcsec, rtol=1e-12)
+    step, ratios = 0.01 * LOD, []
+    for angle in (30.0, 85.0):
+        out = np.array([np.sin(np.radians(angle)), np.cos(np.radians(angle))])
+        place = 1.9 * LOD * out
+        near = place + step * np.array([[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]])
+        x, y = turn.detector_offsets_arcsec(*near.T, -1)
+        images, _ = place_responses(ready, jnp.stack((x, y), -1), setting.spectrum)
+        h, east, west, north, south = np.asarray(images.data).reshape(5, -1)
+        slope = np.stack((east - west, north - south), axis=1) / (2 * step)
+        slope = slope - np.outer(h, h @ slope) / (h @ h)
+        exact = (h @ h) * np.linalg.inv(slope.T @ slope)
+        size = np.trace(exact)
+        np.testing.assert_allclose(places.at(place, 30.0), exact, atol=0.05 * size)
+        np.testing.assert_allclose(
+            wide.at(place / 2, 30.0), exact / 4, atol=0.0125 * size
+        )
+        ratios.append(np.linalg.eigvalsh(exact))
+    assert max(low / high for low, high in ratios) > 0.8
+    assert min(low / high for low, high in ratios) < 0.15
 
 
 @pytest.mark.medium(reason="a table of an ideal circle at 225 places")
