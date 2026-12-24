@@ -70,6 +70,12 @@ def test_chains_that_differ_are_found_and_an_angle_is_a_circle():
     assert int(compare_chains({"good": draws.ravel()}, 1).status) == OBJECT_UNRESOLVED
     with pytest.raises(ValueError, match="not 3 chains"):
         compare_chains({"good": draws.ravel()}, 3)
+    # Whole numbers of a period that is not whole are the same numbers.
+    whole = jnp.asarray(rng.integers(0, 15, size=2000))
+    counted, plain = (
+        compare_chains({"n": n}, 4, {"n": 7.5}) for n in (whole, whole.astype(float))
+    )
+    np.testing.assert_array_equal(counted.bulk_draws, plain.bulk_draws)
 
 
 class _Place(eqx.Module):
