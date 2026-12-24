@@ -27,6 +27,12 @@ __all__ = ["AbstractExpansion", "AbstractProblem", "Line", "TermExpansion"]
 
 _BATCH = 32  # directions that are pushed or solved for at a time
 
+AGAINST = ": against the rest"
+"""What stands behind the name of data that are held against all else."""
+
+_SAID = 1e-9  # tol: algorithm, share of the largest variance that says something
+_KNOWS = 1e-6  # tol: algorithm, information over that of the prior that says something
+
 
 class AbstractProblem(eqx.Module):
     """A density of one flat vector, the *place*: a prior and some entries of data.
@@ -161,12 +167,93 @@ class AbstractExpansion(eqx.Module):
         """
         return None
 
+    def misfits(self, curvature: Array, step: Array) -> dict[str, tuple[Array, Array]]:
+        """Return how much worse the data fit than expected, asked in several ways.
+
+        Args:
+            curvature: Curvature of minus the log density at the end of a climb.
+            step: The way from there to the top itself. It is a small part of a quoted
+                error, which is far for data that know a value much better.
+
+        Returns:
+            By name the number of :func:`in_sigmas`, and whether that can
+            be asked. Empty for an entry that knows no such number.
+        """
+        return {}
+
+    def residuals(self) -> dict[str, Array]:
+        """Return what is left of each datum over its scatter, by the name of a set."""
+        return {}
+
     def faults(self) -> object:
         """Return arrays from which the term says why it has no density here.
 
         ``AbstractTerm.refusal`` puts them into words.
         """
         return None
+
+
+def in_sigmas(chi, mean, variance, asked) -> tuple[Array, Array]:
+    """Return how rare a chi square is, said in standard deviations of a normal number.
+
+    The cube root of a chi square is close to a normal number (Wilson and Hilferty
+    1931). Its degrees of freedom are read from its mean and variance. So a 5 has about
+    the same small chance for 5 data as for 50,000, where a chi square less its mean
+    over its scatter is above 5 much more often when the data are few.
+
+    Args:
+        chi: The chi square.
+        mean: What it is expected to be.
+        variance: Its variance.
+        asked: Whether anything is left to ask about. Where not, the number is zero.
+
+    Returns:
+        The number, and ``asked``.
+    """
+    mean = jnp.where(asked, mean, 1.0)
+    part = jnp.where(asked, variance, 1.0) / (3 * mean) ** 2
+    value = (jnp.cbrt(chi / mean) - 1 + part) / jnp.sqrt(part)
+    return jnp.where(asked, value, 0.0), asked
+
+
+def disagreement(pull: Array, spread: Array) -> tuple[Array, Array]:
+    """Return how far some data are from what all others say, in standard deviations.
+
+    Args:
+        pull: What they say of the free values, less what the others predict that they
+            say, ``(n,)``.
+        spread: The covariance that this should have, ``(n, n)``. Where it is zero the
+            data say nothing.
+
+    Returns:
+        The number, and whether the data say anything.
+    """
+    scale = jnp.sqrt(jnp.maximum(jnp.diagonal(spread), 0.0))
+    scale = jnp.where(scale > 0, scale, 1.0)
+    values, vectors = eigh(spread / jnp.outer(scale, scale))
+    said = values > _SAID
+    along = vectors.T @ (pull / scale)
+    chi = jnp.sum(jnp.where(said, along**2 / jnp.where(said, values, 1.0), 0.0))
+    count = jnp.sum(said)
+    return in_sigmas(chi, 1.0 * count, 2.0 * count, count > 0)
+
+
+def against_the_rest(near, curvature: Array, step: Array) -> tuple[Array, Array]:
+    """Hold what an entry says of the free values against what all else says of them.
+
+    The prior is part of the rest. An entry that knows next to nothing is not asked.
+
+    Args:
+        near: The entry about the end of a climb.
+        curvature: Curvature of minus the whole log density there, ``(n, n)``.
+        step: The way from there to the top itself, ``(n,)``.
+    """
+    form = near.form(coarse=False)
+    pull = near.line(jnp.zeros(())).slope - form @ step
+    ahead = form @ jnp.linalg.inv(curvature - form)
+    value, can = disagreement(pull + ahead @ pull, form + ahead @ form)
+    can = can & (jnp.max(jnp.diagonal(form)) > _KNOWS)
+    return jnp.where(can, value, 0.0), can
 
 
 def columns(push, size: int) -> Array:
@@ -238,3 +325,32 @@ class TermExpansion(AbstractExpansion):
     def form(self, coarse):
         """Return the matrix of a step, or the exact curvature."""
         return self.matrix if coarse else self.exact
+
+    def misfits(self, curvature, step):
+        """Return the chi square of the data, and the term against the rest.
+
+        The degrees of freedom of the chi square are the data, less the share of them
+        that the free values take. A term without a residual has no chi square.
+        """
+        name = type(self.term).__name__
+        out = {name + AGAINST: against_the_rest(self, curvature, step)}
+        for own, left in self.residuals().items():
+            known = jnp.isfinite(left)
+            slope = jax.jacfwd(self._left)(self.place)
+            slope = jnp.where(known[:, None], slope, 0.0)
+            z = jnp.where(known, left, 0.0)
+            count = jnp.sum(known) - jnp.sum(
+                slope.T * jnp.linalg.solve(curvature, slope.T)
+            )
+            out[own] = in_sigmas(z @ z, count, 2 * count, count > 0.1)
+        return out
+
+    def _left(self, place) -> Array:
+        return jnp.ravel(self.term._fit_residual(self.problem.model_at(place)))
+
+    def residuals(self):
+        """Return what is left of each datum, if the term has a residual."""
+        try:
+            return {type(self.term).__name__: self._left(self.place)}
+        except NotImplementedError:
+            return {}
