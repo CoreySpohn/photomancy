@@ -183,6 +183,22 @@ def test_tied_fields_refuse_a_path_inside_and_a_lone_source(prefix):
     check_ties(model, {prefix: (prefix,)})
 
 
+class _TiedToParts(eqx.Module):
+    tied_fields: ClassVar = {"b": ("a",)}
+    a: tuple
+    b: jax.Array
+
+
+def test_a_derived_field_follows_the_part_of_its_source_that_moves():
+    """Fails if a block that reads ``a[1]`` covers for a free ``a[0]``."""
+    model = _TiedToParts((jnp.asarray(1.0), jnp.asarray(2.0)), jnp.asarray(3.0))
+    writes = {"a[0]": ("a[0]",), "blk": ("b",)}
+    for reads in ("a[0]", "a"):
+        check_ties(model, writes, reads={"blk": (reads,)})
+    with pytest.raises(ValueError, match=r"source of .*no entry that reads it"):
+        check_ties(model, writes, reads={"blk": ("a[1]",)})
+
+
 class _NamedTiedNode(_TiedNode):
     name: str = eqx.field(static=True)
 

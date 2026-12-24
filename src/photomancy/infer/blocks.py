@@ -451,7 +451,11 @@ def check_ties(
                             paths_overlap(w, target_path) and len(w) <= len(target_path)
                             for w in paths
                         )
-                        and any(paths_overlap(t, source_path) for t in touched[key])
+                        and any(
+                            paths_overlap(t, source_path)
+                            and paths_overlap(t, canonical)
+                            for t in touched[key]
+                        )
                         for key, paths in write_paths.items()
                     )
                     if not covered:
