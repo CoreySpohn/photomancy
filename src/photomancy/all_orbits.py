@@ -155,23 +155,40 @@ class _Map(eqx.Module):
 
 
 def _log_ratio(b, A, own, flux, largest) -> Array:
-    """Return the log likelihood of a planet of this flux over that of none.
+    """Return the log likelihood of planets of these fluxes over that of none.
 
-    It is ``f b - f**2 A / 2`` for a planet whose own photons do not count. They add
-    ``f own`` to the variance of ``b``. Where all its light falls on pixels of one noise
-    this is exact, and otherwise it is near enough for draws that the camera weighs.
+    It is ``f b - f A f / 2`` for planets whose own photons do not count. Those scatter
+    the light of each planet about its flux, by a variance of ``f own / A**2``, and here
+    the likelihood is summed over that scatter, one planet after the other. Two planets
+    at one place come out as one with the light of both. Where all light falls on pixels
+    of one noise this is exact, and otherwise it is near enough for draws that the
+    camera weighs.
 
     There is no smallest ``A`` below which nothing counts. A planet behind the mask that
     would have a significance of 3000 beside it loses 45 in log likelihood where ``A``
     is 1e-5 of its largest value. But a map is right to 1e-7 of that value only, so
     close to it ``b`` says nothing, or the error of a read would pass for light.
+
+    Args:
+        b: Evidence at the place of each planet, shape (K,).
+        A: Information there, and what each two planets share of it, shape (K, K).
+        own: What the photons of each planet add to the variance of ``b``, shape (K,).
+        flux: The fluxes, shape (K,).
+        largest: Largest information of the map of each planet, shape (K,).
     """
-    some = A > _FLOOR * largest
-    safe = jnp.where(some, A, 1.0)
-    more = jnp.where(some, jnp.maximum(flux * own, 0.0) / safe, 0.0)
-    b = jnp.where(A > _BLIND * largest, b, 0.0)
-    ratio = flux * b - 0.5 * flux**2 * A + 0.5 * more * b**2 / safe
-    return ratio / (1 + more) - 0.5 * jnp.log1p(more)
+    alone = jnp.diagonal(A)
+    some = alone > _FLOOR * largest
+    scatter = jnp.maximum(flux * own, 0.0) / jnp.where(some, alone, 1.0) ** 2
+    scatter = jnp.where(some, scatter, 0.0)
+    left = jnp.where(alone > _BLIND * largest, b, 0.0) - A @ flux
+    ratio = flux @ left + 0.5 * flux @ A @ flux
+    for k in range(flux.size):
+        more = scatter[k] * jnp.maximum(A[k, k], 0.0)
+        gain = scatter[k] / (1 + more)
+        ratio += 0.5 * gain * left[k] ** 2 - 0.5 * jnp.log1p(more)
+        left = left - gain * left[k] * A[k]
+        A = A - gain * jnp.outer(A[k], A[k])
+    return ratio
 
 
 class _Visit(eqx.Module):
@@ -206,20 +223,14 @@ class _Visit(eqx.Module):
             reads = [_exactly(m, p) for m, p in zip(self.exact, places, strict=True)]
         else:
             reads = [m.read(p) for m, p in zip(self.maps, places, strict=True)]
-        total = sum(
-            _log_ratio(*read, flux, jnp.max(one.values[1]))
-            for read, flux, one in zip(reads, fluxes, self.maps, strict=True)
-        )
-        # Light that two planets have in common must not be counted twice.
-        noise = [
-            1 + flux * own / jnp.maximum(A, 1e-300)
-            for flux, (_, A, own) in zip(fluxes, reads, strict=True)
-        ]
+        b, A, own = (jnp.stack(one) for one in zip(*reads, strict=True))
+        A = jnp.diag(A)
         pairs = ((i, j) for i in range(len(reads)) for j in range(i))
         for (i, j), shared in zip(pairs, self.shared, strict=True):
             both = shared.read(places[i], places[j])
-            total -= fluxes[i] * fluxes[j] * both / jnp.sqrt(noise[i] * noise[j])
-        return total
+            A = A.at[i, j].set(both).at[j, i].set(both)
+        largest = jnp.stack([jnp.max(one.values[1]) for one in self.maps])
+        return _log_ratio(b, A, own, jnp.asarray(fluxes), largest)
 
 
 def _exactly(maps: PointEvidence, place) -> Array:
