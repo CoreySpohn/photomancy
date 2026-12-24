@@ -2,10 +2,18 @@
 
 A fit takes the sky, the observers by name, a list of data and what is free. Each entry
 of the data names its observer. Images are frames of a camera, which the law of a visit
-reads. Velocities of a star and positions of a planet are rows: a number, what the sky
-predicts for it, and its noise. Some rows share a constant that no orbit predicts, such
-as the zero of an instrument or its north. Such a constant has a normal prior of a
-stated width and is integrated out, so it is no free value of the fit.
+reads. Velocities and brightness of a star and positions of a planet are rows: a number,
+what the sky predicts for it, and its noise. Some rows share a constant that no orbit
+predicts, such as the zero of an instrument or its north. Such a constant has a normal
+prior of a stated width and is integrated out, so it is no free value of the fit.
+
+**A star with spots** (``skyscapes.scene.SpotLaw``) changes its velocity and its light
+together. Its spots are one unknown of all rows of that star, integrated out too: they
+make its velocities and its brightness have something in common, near dates more than
+far ones. The numbers of the law, such as the period of the rotation, can be free. Then
+quote the widths of draws and not those about the top of the density, which hold the
+law at its best numbers: over 100 drawn stars the real errors of a mass were 1.3 to 1.5
+times these.
 
 All of them also go to any sampler of ``photomancy.infer``. :class:`Images` is an entry
 of ``photomancy.infer.Fit`` as it stands, on a model that holds the sky and the
@@ -26,12 +34,13 @@ from coronagraphoto.exposure import Exposure, Frame, prepare_all
 from coronagraphoto.visit import StarImage, State, law, settled
 from hwoutils.constants import arcsec2rad, d2s, mas2arcsec, pc2m, yr2d, yr2s
 from hwoutils.leaves import as_float_leaf, is_concrete
+from hwoutils.linalg import eigh
 from hwoutils.model_paths import assign, resolve
 from hwoutils.precision import require_float64
 from jax import Array
 from jax.scipy.linalg import solve_triangular
 from orbix.system import System, sky_design
-from skyscapes.scene import Scene
+from skyscapes.scene import Scene, SpotLaw
 
 from photomancy.drift import DriftBlock, history_during
 from photomancy.frames import (
@@ -50,7 +59,9 @@ from photomancy.infer.fit import (
 
 __all__ = [
     "Astrometer",
+    "Brightness",
     "Images",
+    "Photometer",
     "Positions",
     "RowsTerm",
     "Velocimeter",
@@ -375,7 +386,8 @@ class Velocimeter(eqx.Module):
 
     Attributes:
         extra_m_per_s: Noise beyond the quoted errors, added to each in quadrature. The
-            flicker of the star is in it, since only the sum is seen.
+            flicker of the star is in it, since only the sum is seen. Its spots are not,
+            if the star has a law of them.
     """
 
     extra_m_per_s: Array = eqx.field(converter=as_float_leaf, default=0.0)
@@ -400,6 +412,20 @@ def _optional(x):
     return None if x is None else as_float_leaf(x)
 
 
+class Photometer(eqx.Module):
+    """An instrument that measures how the brightness of a star changes.
+
+    Attributes:
+        extra: Noise beyond the quoted errors, as a share of the light, added to each in
+            quadrature. The flicker of the star is in it.
+        darkness: Share of its light that the surface loses under a spot in this band,
+            or None for that of the law of the spots. Spots are fainter in the red.
+    """
+
+    extra: Array = eqx.field(converter=as_float_leaf, default=0.0)
+    darkness: Array | None = eqx.field(converter=_optional, default=None)
+
+
 def _wide(sd) -> bool:
     """Say whether a constant with this width is integrated out."""
     return sd is not None and not (is_concrete(sd) and np.all(np.asarray(sd) == 0))
@@ -411,7 +437,8 @@ class Velocities(eqx.Module):
     The sky predicts the motion of the star about the barycenter of its system. The
     velocity of the system and the zero of the instrument are seen only as their sum:
     one constant for each entry of this kind, integrated out with the width
-    ``zero_sd_m_per_s``.
+    ``zero_sd_m_per_s``. Spots of the star move the velocity too, if it has a law of
+    them. Without one they pass for planets, or spoil the mass of one.
 
     A companion that is not in the sky, with a period longer than the data span, pushes
     the masses of the planets that are, and often leaves no sign in the misfit. A slope
@@ -459,14 +486,54 @@ class Velocities(eqx.Module):
             raise ValueError("velocities need one error, or one for each date")
 
 
+class Brightness(eqx.Module):
+    """How bright a star is at some dates, over what it usually is.
+
+    It says when spots come and go and how they turn, and so what they do to the
+    velocities of the star. Its star needs a law of them (``skyscapes.scene.SpotLaw``),
+    and what a planet adds is left out. The usual brightness of the star is one constant
+    for each entry of this kind, integrated out with the width ``level_sd``.
+
+    The law knows no light of the bright regions around spots. On a star like the Sun
+    they give back what the spots take, and a fit that trusts the brightness then quotes
+    an error up to 1.8 times too small.
+
+    The time of a fit grows as the cube of the number of its rows. Spots turn in days,
+    so average a dense series over a few hours.
+
+    Attributes:
+        target: The star's scene, by name.
+        observer: Name of the :class:`Photometer` among the observers.
+        time_d: Dates in days from the scene's epoch, ``(n,)``.
+        value: The brightness, near one, ``(n,)``.
+        sd: The quoted errors, ``(n,)`` or one for all.
+        level_sd: Width of the prior of the usual brightness, about one.
+    """
+
+    target: str = eqx.field(static=True)
+    observer: str = eqx.field(static=True)
+    time_d: Array = eqx.field(converter=as_float_leaf)
+    value: Array = eqx.field(converter=as_float_leaf)
+    sd: Array = eqx.field(converter=as_float_leaf)
+    level_sd: Array = eqx.field(converter=as_float_leaf, default=1.0, kw_only=True)
+
+    def __check_init__(self):
+        """Refuse rows that do not fit each other."""
+        shape = jnp.shape(self.time_d)
+        if len(shape) != 1 or jnp.shape(self.value) != shape:
+            raise ValueError("a series of brightness needs one for each of its dates")
+        if jnp.shape(self.sd) not in ((), shape):
+            raise ValueError("brightness needs one error, or one for each date")
+
+
 def _row_names(entry) -> tuple[str, ...]:
-    """Name each velocity or position by who measured what and when.
+    """Name each row by who measured what and when.
 
     Two rows of one name are one datum. Dates that are traced give no names.
     """
     if not is_concrete(entry.time_d):
         return ()
-    what = "velocity"
+    what = "brightness" if isinstance(entry, Brightness) else "velocity"
     if isinstance(entry, Positions):
         what = f"position of planet {entry.planet}"
     who = f"{entry.observer}: {what} of {entry.target}"
@@ -565,22 +632,90 @@ def _camera_columns(entry: Positions, observers: Mapping) -> Array:
     return entry._whiten(jnp.stack((turned, p * camera.scale_sd), axis=-1))
 
 
+_MEASURED_BY = {Velocities: Velocimeter, Positions: Astrometer, Brightness: Photometer}
+
+
+def _row_places(entries: tuple) -> list[np.ndarray]:
+    """Return the rows of each entry, in the order of :func:`_row_terms`."""
+    sizes = [e.time_d.size * (2 if isinstance(e, Positions) else 1) for e in entries]
+    return np.split(np.arange(sum(sizes)), np.cumsum(sizes)[:-1])
+
+
 def _row_observers(entries: tuple) -> tuple[str, ...]:
     """Name the observer of each row, in the order of :func:`_row_terms`."""
-    out = []
-    for entry in entries:
-        count = entry.time_d.size * (2 if isinstance(entry, Positions) else 1)
-        out += [entry.observer] * count
-    return tuple(out)
+    places = _row_places(entries)
+    names = [[e.observer] * len(at) for e, at in zip(entries, places, strict=True)]
+    return tuple(name for each in names for name in each)
+
+
+def _spot_law(system) -> SpotLaw | None:
+    """Return the law of the spots of a star, or None for one without."""
+    spots = getattr(system.star, "spots", None)
+    return spots if isinstance(spots, SpotLaw) else None
+
+
+def _check_spots(entry, system) -> None:
+    """Refuse a star whose spots cannot be told, or are asked for and missing."""
+    law = _spot_law(system)
+    if isinstance(entry, Brightness) and law is None:
+        raise ValueError(
+            f"the brightness of {entry.target!r} tells of its spots only, and its star "
+            "has no law of them: give it spots=SpotLaw(...)"
+        )
+    if isinstance(entry, Velocities) and law is not None:
+        radius_m = system.star_radius_m
+        if is_concrete(radius_m) and not np.all(np.asarray(radius_m) > 0):
+            raise ValueError(
+                f"the star of {entry.target!r} has spots and no diameter, so nothing "
+                "says how fast its surface turns"
+            )
+
+
+def _spot_covariance(
+    entries: tuple, sky: Mapping[str, Scene], observers: Mapping
+) -> Array | None:
+    """Return what the spots of the stars make the rows have in common, ``(m, m)``.
+
+    The spots of one star are one unknown for all of its velocities and its brightness.
+
+    Args:
+        entries: The rows of a fit.
+        sky: The scene of each target.
+        observers: The observers.
+
+    Returns:
+        The covariance, in the order of :func:`_row_terms`, or None without spots.
+    """
+    places = _row_places(entries)
+    total = None
+    for target in dict.fromkeys(entry.target for entry in entries):
+        law, system = _spot_law(sky[target]), sky[target]
+        dates, seen, mine = [], [], []
+        for entry, at in zip(entries, places, strict=True):
+            if law is None or entry.target != target or isinstance(entry, Positions):
+                continue
+            if isinstance(entry, Velocities):
+                seen.append(law.velocity_m_per_s(entry.time_d, system.star_radius_m))
+            else:
+                darkness = observers[entry.observer].darkness
+                seen.append(-law.light(entry.time_d, darkness))
+            dates.append(entry.time_d)
+            mine.append(at)
+        if mine:
+            rows, size = np.concatenate(mine), sum(map(len, places))
+            shared = law.covariance(jnp.concatenate(dates), jnp.concatenate(seen))
+            total = jnp.zeros((size, size)) if total is None else total
+            total = total.at[np.ix_(rows, rows)].set(shared)
+    return total
 
 
 def _row_terms(
     entries: tuple, sky: Mapping[str, Scene], observers: Mapping
 ) -> tuple[Array, Array, Array, Array]:
-    """Return the rows of velocities and positions.
+    """Return the rows of velocities, brightness and positions.
 
     Args:
-        entries: The ``Velocities`` and ``Positions`` of a fit.
+        entries: The ``Velocities``, ``Brightness`` and ``Positions`` of a fit.
         sky: The scene of each target.
         observers: The observers.
 
@@ -608,6 +743,11 @@ def _row_terms(
                 columns["slope", entry.target] = years * slope
             if bend is not None:
                 columns["bend", entry.target] = years**2 * bend
+        elif isinstance(entry, Brightness):
+            miss = entry.value - 1
+            extra = observers[entry.observer].extra
+            variance = jnp.broadcast_to(entry.sd**2 + extra**2, miss.shape)
+            columns = {("level", i): jnp.ones_like(miss) * entry.level_sd}
         else:
             miss, both = _position_rows(entry, sky, observers)
             variance = jnp.ones_like(miss)
@@ -633,60 +773,90 @@ def _row_terms(
     )
 
 
-def _integrated(miss: Array, variance: Array, basis: Array) -> tuple:
-    """Integrate the constants out of the rows.
+def _row_parts(entries: tuple, sky: Mapping, observers: Mapping) -> tuple:
+    """Return the rows of a fit as :func:`_integrated` takes them.
 
-    With ``c`` standard normal, ``miss = basis @ c + noise``.
+    Beside them, the log determinant that the units of the positions take out.
+    """
+    *rows, units = _row_terms(entries, sky, observers)
+    return (*rows, _spot_covariance(entries, sky, observers)), units
+
+
+def _whitener(variance: Array, spots: Array | None) -> tuple:
+    """Return a function that puts rows in units of their noise, and its log volume.
+
+    Args:
+        variance: Variance of the noise of each row, ``(m,)``.
+        spots: What the spots of the stars add to the covariance, ``(m, m)``, or None.
+    """
+    if spots is None:
+        scale = 1 / jnp.sqrt(variance)
+        return lambda rows: scale[:, None] * rows, 0.5 * jnp.sum(jnp.log(variance))
+    root = jnp.linalg.cholesky(jnp.diag(variance) + spots)
+    half = jnp.sum(jnp.log(jnp.diagonal(root)))
+    return lambda rows: solve_triangular(root, rows, lower=True), half
+
+
+def _integrated(
+    miss: Array, variance: Array, basis: Array, spots: Array | None = None
+) -> tuple:
+    """Integrate the constants and the spots out of the rows.
+
+    With ``c`` standard normal, ``miss = basis @ c + spots + noise``.
 
     Args:
         miss: ``(m,)``.
         variance: Variance of the noise of each row, ``(m,)``.
         basis: ``(m, k)``.
+        spots: As :func:`_spot_covariance` gives it.
 
     Returns:
         ``z`` ``(m + k,)`` with ``z @ z`` the quadratic form of the normal density, half
         the log determinant of its covariance, and ``Q1``, the part of the columns in
         the rows, ``(m, k)``.
     """
-    scale = 1 / jnp.sqrt(variance)
+    white, half = _whitener(variance, spots)
     size = basis.shape[1]
-    stacked = jnp.concatenate((scale[:, None] * basis, jnp.eye(size)))
+    stacked = jnp.concatenate((white(basis), jnp.eye(size)))
     q, r = jnp.linalg.qr(stacked)
-    b = jnp.concatenate((scale * miss, jnp.zeros(size)))
-    logdet = jnp.sum(jnp.log(jnp.abs(jnp.diagonal(r))))
-    logdet = logdet + 0.5 * jnp.sum(jnp.log(variance))
+    b = jnp.concatenate((white(miss[:, None])[:, 0], jnp.zeros(size)))
+    logdet = jnp.sum(jnp.log(jnp.abs(jnp.diagonal(r)))) + half
     return b - q @ (q.T @ b), logdet, q[: miss.size]
-
-
-_MEASURED_BY = {Velocities: Velocimeter, Positions: Astrometer}
 
 
 def _information(rows, x: Array) -> Array:
     """Return the information of rows about some values, ``(n, n)``.
 
-    It is that of Gauss and Newton, and that of Fisher for a free noise.
+    It is that of Gauss and Newton, and that of Fisher for what a value does to the
+    covariance: a free noise, or a number of the law of the spots.
 
     Args:
-        rows: Returns what is not predicted, its variance and the columns of the
-            constants at values ``(n,)``.
+        rows: Returns what is not predicted, its variance, the columns of the constants
+            and the covariance of the spots, at values ``(n,)``.
         x: The values.
     """
-    _, variance, basis = rows(x)
-    slopes = jax.jacfwd(lambda x: _integrated(rows(x)[0], variance, basis)[0])(x)
+    _, variance, basis, spots = rows(x)
+    slopes = jax.jacfwd(lambda x: _integrated(rows(x)[0], variance, basis, spots)[0])(x)
+    white, _ = _whitener(variance, spots)
+    root = white(jnp.eye(variance.size))
     q = _integrated(*rows(x))[2]
-    scale = 1 / jnp.sqrt(variance)
-    inverse = scale[:, None] * (jnp.eye(len(q)) - q @ q.T) * scale
-    bends = jax.jacfwd(lambda x: rows(x)[1])(x)
-    return slopes.T @ slopes + 0.5 * bends.T @ (inverse**2 @ bends)
+    inverse = root.T @ (root - q @ (q.T @ root))
+
+    def covariance(x):
+        _, variance, _, spots = rows(x)
+        return jnp.diag(variance) + (0.0 if spots is None else spots)
+
+    bends = jnp.einsum("ab,bci->aci", inverse, jax.jacfwd(covariance)(x))
+    return slopes.T @ slopes + 0.5 * jnp.einsum("abi,baj->ij", bends, bends)
 
 
 class RowsTerm(AbstractLinearGaussianTerm):
-    """The likelihood of velocities and positions for ``photomancy.infer.Fit``.
+    """The likelihood of velocities, brightness and positions for a general fit.
 
-    The zero of each instrument, a slope and a bend, and the north and scale of an
-    astrometer are integrated out. On a :class:`World` the rows alone are enough: each
-    entry names its star and its observer there, and the noise of an observer can be
-    free. So the rows of all stars of a fit go into one term::
+    The zero of each instrument, a slope and a bend, the spots of a star, and the north
+    and scale of an astrometer are integrated out. On a :class:`World` the rows alone
+    are enough: each entry names its star and its observer there, and the noise of an
+    observer can be free. So the rows of all stars of a fit go into one term::
 
         Fit(World(sky, observers), free, (images, RowsTerm([positions, velocities])))
 
@@ -702,9 +872,10 @@ class RowsTerm(AbstractLinearGaussianTerm):
     of their own, ``SheetSum((RowsTerm([velocities], observers),), "orbits")``.
 
     Attributes:
-        data: ``Velocities`` and ``Positions``, of one star if ``observers`` are given.
-        observers: The ``Velocimeter`` or ``Astrometer`` of each entry, by name, or None
-            for those of the model.
+        data: ``Velocities``, ``Brightness`` and ``Positions``, of one star if
+            ``observers`` are given.
+        observers: The ``Velocimeter``, ``Photometer`` or ``Astrometer`` of each entry,
+            by name, or None for those of the model.
         system_path: Model path of the star's scene, or of a bare orbix ``System``, if
             ``observers`` are given. The empty path is the model itself. The ``target``
             of the entries is this system.
@@ -719,7 +890,9 @@ class RowsTerm(AbstractLinearGaussianTerm):
     def __check_init__(self):
         """Refuse rows of no star or of several, and rows that nobody measured."""
         if not self.data or any(type(one) not in _MEASURED_BY for one in self.data):
-            raise TypeError("data takes one or more Velocities and Positions")
+            raise TypeError(
+                "data takes one or more Velocities, Brightness and Positions"
+            )
         if self.observers is None:
             return
         if len({one.target for one in self.data}) > 1:
@@ -731,23 +904,6 @@ class RowsTerm(AbstractLinearGaussianTerm):
             kind = _MEASURED_BY[type(one)]
             if not isinstance(observers.get(one.observer), kind):
                 raise TypeError(f"observer {one.observer!r} must be a {kind.__name__}")
-
-    def check(self, model) -> None:
-        """Refuse a model without the stars or the observers of the rows.
-
-        Args:
-            model: The model, a :class:`World` for a term without observers.
-        """
-        if self.observers is not None:
-            return
-        sky = getattr(model, "sky", {})
-        lost = sorted({one.target for one in self.data} - set(sky))
-        if lost:
-            raise ValueError(
-                f"{lost} are no scenes of this model. On a model that is no World, say "
-                "who measured the rows, and the path of the star"
-            )
-        self._check_observers(model.observers)
 
     def _seen(self, model) -> tuple[Mapping, Mapping, dict[str, str]]:
         """Return the stars and the observers of the rows, and the path of each star."""
@@ -761,23 +917,44 @@ class RowsTerm(AbstractLinearGaussianTerm):
             dict.fromkeys(targets, self.system_path),
         )
 
-    def integrates(self, model) -> dict[str, object]:
-        """Return what several terms could share: a trend, and the north of a camera.
+    def check(self, model) -> None:
+        """Refuse a model without the stars, the observers or the spots of the rows.
 
-        The zero of an instrument belongs to one entry of velocities. A slope and a bend
-        belong to the star, and north and scale to the camera, whoever holds the rows.
+        Args:
+            model: The model of the fit, a :class:`World` for a term without observers.
+        """
+        if self.observers is None:
+            known = getattr(model, "sky", {})
+            lost = sorted({one.target for one in self.data} - set(known))
+            if lost:
+                raise ValueError(
+                    f"{lost} are no scenes of this model. On a model that is no World, "
+                    "say who measured the rows, and the path of the star"
+                )
+            self._check_observers(model.observers)
+        for one in self.data:
+            _check_spots(one, self._seen(model)[0][one.target])
+
+    def integrates(self, model) -> dict[str, object]:
+        """Return what several terms could share: spots, a trend, the north of a camera.
+
+        The zero of an instrument belongs to one entry of velocities. Spots, a slope and
+        a bend belong to the star, and north and scale to the camera, whoever holds the
+        rows.
 
         Args:
             model: The model of the fit.
         """
-        _, observers, paths = self._seen(model)
+        sky, observers, paths = self._seen(model)
         widths = {}
         for one in self.data:
+            star, law = paths[one.target], _spot_law(sky[one.target])
+            if law is not None and not isinstance(one, Positions):
+                widths[f"spots:{star}"] = law.strength
             if isinstance(one, Velocities):
-                star = paths[one.target]
                 widths[f"slope:{star}"] = one.slope_sd_m_per_s_per_yr
                 widths[f"bend:{star}"] = one.bend_sd_m_per_s_per_yr2
-            else:
+            elif isinstance(one, Positions):
                 camera = observers[one.observer]
                 widths[f"north:{one.observer}"] = camera.north_sd_deg
                 widths[f"scale:{one.observer}"] = camera.scale_sd
@@ -790,15 +967,12 @@ class RowsTerm(AbstractLinearGaussianTerm):
         rows = [name for one in self.data for name in _row_names(one)]
         return (*dict.fromkeys(read), *rows)
 
-    def _terms(self, model) -> tuple[Array, Array, Array, Array]:
-        """Return the rows at a model, as :func:`_row_terms` gives them."""
-        return _row_terms(self.data, *self._seen(model)[:2])
-
     def expand(self, problem, place, state, share) -> TermExpansion:
         """Return the rows about a place of a climb, with their information."""
 
         def rows(place):
-            return self._terms(problem.model_at(place))[:3]
+            seen = self._seen(problem.model_at(place))
+            return _row_parts(self.data, *seen[:2])[0]
 
         return TermExpansion.of(self, problem, place, _information(rows, place))
 
@@ -815,9 +989,9 @@ class RowsTerm(AbstractLinearGaussianTerm):
             PrecisionError: If float64 is unavailable.
         """
         require_float64("RowsTerm log likelihood")
-        miss, variance, basis, units = self._terms(model)
-        z, logdet, _ = _integrated(miss, variance, basis)
-        constant = 0.5 * miss.size * math.log(2 * math.pi)
+        rows, units = _row_parts(self.data, *self._seen(model)[:2])
+        z, logdet, _ = _integrated(*rows)
+        constant = 0.5 * rows[0].size * math.log(2 * math.pi)
         return -0.5 * z @ z - logdet - units - constant
 
     @property
@@ -844,7 +1018,7 @@ class RowsTerm(AbstractLinearGaussianTerm):
             ValueError: If the term holds velocities or positions of another planet, or
                 the system has several planets, whose reflex moves the star.
         """
-        if any(isinstance(one, Velocities) for one in self.data):
+        if not all(isinstance(one, Positions) for one in self.data):
             raise ValueError(
                 "velocities are not linear in the sky constants of an orbit, and tell "
                 "it from its reflection: put them in a RowsTerm of their own, inside a "
@@ -894,24 +1068,31 @@ class RowsTerm(AbstractLinearGaussianTerm):
     def draw(self, key, model) -> "RowsTerm":
         """Return a copy with rows drawn about what ``model`` predicts of them.
 
-        Each row has its own noise. The constants that are integrated out are zero.
+        Each row has its own noise, and the spots of the star are drawn for all of them
+        together. The constants that are integrated out are zero.
 
         Args:
             key: PRNG key.
             model: The model holding the system at ``system_path``.
 
         Returns:
-            The term with new velocities and offsets at the same dates.
+            The term with new values at the same dates.
         """
         sky, observers, _ = self._seen(model)
+        (miss, variance, _, spots), _ = _row_parts(self.data, sky, observers)
+        shared = jnp.zeros_like(miss)
+        if spots is not None:
+            values, vectors = eigh(spots)
+            numbers = jax.random.normal(jax.random.fold_in(key, 0), miss.shape)
+            shared = vectors @ (jnp.sqrt(jnp.maximum(values, 0.0)) * numbers)
         keys = jax.random.split(key, len(self.data))
         data = []
-        for one, key in zip(self.data, keys, strict=True):
-            if isinstance(one, Velocities):
-                miss, variance = _velocity_rows(one, sky, observers)
-                noise = jax.random.normal(key, miss.shape) * jnp.sqrt(variance)
-                values = one.velocity_m_per_s - miss + noise
-                data.append(replace(one, velocity_m_per_s=values))
+        for one, key, at in zip(self.data, keys, _row_places(self.data), strict=True):
+            if not isinstance(one, Positions):
+                noise = jax.random.normal(key, at.shape) * jnp.sqrt(variance[at])
+                name = "value" if isinstance(one, Brightness) else "velocity_m_per_s"
+                values = getattr(one, name) - miss[at] + shared[at] + noise
+                data.append(replace(one, **{name: values}))
             else:
                 places = sky_positions(sky[one.target], one.time_d)[:, one.planet].T
                 noise = jax.random.normal(key, places.shape)

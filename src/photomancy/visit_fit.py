@@ -1,10 +1,11 @@
 """Fit free values of the sky and the observers to the data of one system.
 
-The data are frames of one visit or several, velocities of the star and positions of a
-planet (:mod:`photomancy.records`). The law of a visit gives the probability of all its
-frames together, with the drift of the wavefront, small calibration errors and unmodeled
-starlight integrated out. A :class:`Fit` says which values are free, :func:`maximize`
-moves them to the largest probability, and :class:`Fitted` says how well each is known::
+The data are frames of one visit or several, velocities and brightness of the star and
+positions of a planet (:mod:`photomancy.records`). The law of a visit gives the
+probability of all its frames together, with the drift of the wavefront, small
+calibration errors and unmodeled starlight integrated out. A :class:`Fit` says which
+values are free, :func:`maximize` moves them to the largest probability, and
+:class:`Fitted` says how well each is known::
 
     observers = {"hwo": observatory}
     data = [Images("hwo", exposures, frames)]
@@ -94,18 +95,22 @@ from photomancy.infer.expansion import AbstractProblem, TermExpansion
 from photomancy.orbit.blocks import at_epoch
 from photomancy.posterior import Posterior, Validity
 from photomancy.records import (
+    _MEASURED_BY,
     Astrometer,
+    Brightness,
     Images,
+    Photometer,
     Positions,
     RowsTerm,
     Velocimeter,
     Velocities,
     World,
+    _check_spots,
     _integrated,
     _one_images,
     _row_names,
     _row_observers,
-    _row_terms,
+    _row_parts,
 )
 
 __all__ = [
@@ -379,14 +384,17 @@ class Fit(eqx.Module):
         sky: The scene of each target, by name.
         observers: Who measured, by name: the observatory of the images.
         data: What they measured: at most one :class:`~photomancy.records.Images`, and
-            any number of :class:`~photomancy.records.Velocities` and
+            any number of :class:`~photomancy.records.Velocities`,
+            :class:`~photomancy.records.Brightness` and
             :class:`~photomancy.records.Positions`.
         free: What the fit moves.
     """
 
     sky: Mapping[str, Scene]
-    observers: Mapping[str, Observatory | Velocimeter | Astrometer]
-    data: tuple[Images | Velocities | Positions, ...] = eqx.field(converter=tuple)
+    observers: Mapping[str, Observatory | Velocimeter | Photometer | Astrometer]
+    data: tuple[Images | Velocities | Brightness | Positions, ...] = eqx.field(
+        converter=tuple
+    )
     free: tuple[Free | FreeOrbit, ...] = eqx.field(converter=tuple)
 
     @property
@@ -430,9 +438,9 @@ class Fit(eqx.Module):
         return self.images.time_bins
 
     @property
-    def rows(self) -> tuple[Velocities | Positions, ...]:
-        """The velocities and positions among the data."""
-        return tuple(e for e in self.data if isinstance(e, (Velocities, Positions)))
+    def rows(self) -> tuple[Velocities | Brightness | Positions, ...]:
+        """The velocities, brightness and positions among the data."""
+        return tuple(e for e in self.data if type(e) in _MEASURED_BY)
 
     @property
     def _parents(self) -> tuple[str, ...]:
@@ -454,39 +462,42 @@ class Fit(eqx.Module):
         out = []
         for one in self.free:
             if isinstance(one, FreeOrbit) and one.epoch_d is None:
-                dates = [e.time_d for e in self.rows if e.target == one.target]
+                dates = [
+                    e.time_d
+                    for e in self.rows
+                    if e.target == one.target and not isinstance(e, Brightness)
+                ]
                 if dates:
                     epoch = jnp.mean(jnp.concatenate(dates))
                     one = replace(one, epoch_d=epoch)
             out.append(one)
         return tuple(out)
 
-    def _row_white(self, x: Array, held: Array | None = None) -> tuple:
-        """Return the rows at ``x`` with their constants integrated out.
+    def _row_parts(self, x: Array) -> tuple:
+        """Return the rows at ``x``, as ``records._row_parts`` gives them."""
+        return _row_parts(self.rows, *self._filled(x))
+
+    def _row_white(self, x: Array) -> tuple:
+        """Return the rows at ``x`` with their constants and the spots integrated out.
 
         Args:
             x: Free values as in ``Point``.
-            held: Variance to take in place of that at ``x``, or None.
 
         Returns:
             As :func:`~photomancy.records._integrated` gives them, the static log
             determinant of the positions added.
         """
-        miss, variance, basis, logdet = _row_terms(self.rows, *self._filled(x))
-        variance = variance if held is None else held
-        z, half, q = _integrated(miss, variance, basis)
-        return z, half + logdet, q
+        rows, units = self._row_parts(x)
+        z, half, q = _integrated(*rows)
+        return z, half + units, q
 
     def _row_log_prob(self, x: Array) -> Array:
-        """Return the log density of the velocities and positions at ``x``."""
+        """Return the log density of the velocities, brightness and positions."""
         if not self.rows:
             return jnp.zeros((), float_dtype())
         z, half, q = self._row_white(x)
         count = len(q) * jnp.log(2 * jnp.pi)
         return -0.5 * (z @ z + count) - half
-
-    def _row_variance(self, x: Array) -> Array:
-        return _row_terms(self.rows, *self._filled(x))[1]
 
     def __check_init__(self):
         """Refuse values that a fit cannot move, and data that do not fit."""
@@ -525,11 +536,7 @@ class Fit(eqx.Module):
 
     def _check_data(self) -> None:
         """Refuse data without its observer or target, and data given twice."""
-        kinds = {
-            Images: Observatory,
-            Velocities: Velocimeter,
-            Positions: Astrometer,
-        }
+        kinds = {Images: Observatory, **_MEASURED_BY}
         exposures = {exposure.identity for exposure in self.exposures}
         seen, parents = set(), set()
         for entry in self.data:
@@ -550,6 +557,9 @@ class Fit(eqx.Module):
                     raise ValueError(f"given twice: {name}")
                 seen.add(name)
             scene = self.sky[entry.target]
+            _check_spots(entry, scene)
+            if isinstance(entry, Brightness):
+                continue
             if isinstance(entry, Velocities):
                 frame = scene.dynamics.frame
                 moves = frame.pm_east_mas_per_yr is not None
@@ -1877,22 +1887,30 @@ def _number(u, columns, maps, mask, even, counts, whole=None) -> tuple[Array, Ar
 def _row_asked(fit: Fit, x: Array, curvature: Array) -> tuple[dict, dict]:
     """Return the chi square of the rows of each observer, and whether it can be asked.
 
-    The degrees of freedom of an observer are its rows, less the share of them that the
+    Each observer is asked by itself, with what the spots do to its rows as part of
+    their noise. Its degrees of freedom are its rows, less the share of them that the
     integrated constants and the free values take.
     """
-    variance = fit._row_variance(x)
-    z, _, q = fit._row_white(x)
-    slopes = jax.jacfwd(lambda x: fit._row_white(x, variance)[0])(x)[: len(q)]
-    taken = jnp.sum(q**2, axis=1)
-    taken = taken + jnp.sum(slopes.T * jnp.linalg.solve(curvature, slopes.T), axis=0)
+    (miss, variance, basis, spots), _ = fit._row_parts(x)
+    slopes = jax.jacfwd(lambda x: fit._row_parts(x)[0][0])(x)
     observers = np.array(_row_observers(fit.rows))
     values, asked = {}, {}
     for name in dict.fromkeys(observers.tolist()):
         mine = np.flatnonzero(observers == name)
-        dof = mine.size - jnp.sum(taken[mine])
+        shared = None if spots is None else spots[np.ix_(mine, mine)]
+
+        def white(rows, mine=mine, shared=shared):
+            return _integrated(rows, variance[mine], basis[mine], shared)
+
+        z, _, q = white(miss[mine])
+        turned = jax.vmap(lambda rows: white(rows)[0], 1, 1)(slopes[mine])[: mine.size]
+        taken = jnp.sum(q**2) + jnp.sum(
+            turned.T * jnp.linalg.solve(curvature, turned.T)
+        )
+        dof = mine.size - taken
         asked[name] = dof > 0.1
         dof = jnp.where(asked[name], dof, 1.0)
-        chi = jnp.sum(z[: len(q)][mine] ** 2)
+        chi = jnp.sum(z[: mine.size] ** 2)
         values[name] = jnp.where(asked[name], (chi - dof) / jnp.sqrt(2 * dof), 0.0)
     return values, asked
 
