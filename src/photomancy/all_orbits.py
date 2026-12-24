@@ -21,7 +21,8 @@ between the images or two. :func:`~photomancy.visit_fit.maximize` climbs to one 
    the positions on slowly, in several populations that know nothing of each other. How
    much these differ is the error of a share.
 3. Now it is known which light the frames show. The maps are made again with the noise
-   of that light, one for all orbits, and all draws are weighed with them.
+   of that light, one for all orbits, and searched again, until no group is found that
+   has more light.
 4. The camera weighs some of the draws of each group anew, with the law of all frames
    together. It knows what the maps leave out: that the planet moves in a visit, what a
    drift does to its light, and unknowns that visits share.
@@ -71,6 +72,8 @@ _NEIGHBORS = 20  # nearest draws from which a density is told
 _NO_SAY = (
     0.01  # tol: statistical, share of the evidence below which a half is not asked
 )
+_TURNS = 4  # searches until the noise is that of the light which they find
+_BRIGHTER = 0.1  # tol: physical, part by which this light may still grow in a pixel
 _ONE_COLOR = 1e-6  # tol: physical, difference of two spectra that are one
 _ROUGH = 0.2  # tol: statistical, error of an evidence that is told
 _GAP_D = 1.0  # tol: physical, days without an exposure that end a visit
@@ -352,10 +355,9 @@ def _light(fit: Fit, x, about, squares: bool) -> tuple[Array, ...]:
         return law(*fit._model(x), images.exposures, images.state, **rules).charge
 
     charges = jax.lax.map(one, x)
-    return tuple(
-        jnp.max(charges[i] if isinstance(charges, tuple) else charges[:, i], axis=0)
-        for i in range(len(images.exposures))
-    )
+    if not isinstance(charges, tuple):
+        charges = tuple(jnp.moveaxis(charges, 1, 0))
+    return tuple(jnp.max(each, axis=0) for each in charges)
 
 
 def _spectrum(scene, planet, ready) -> tuple[Array, Array, Array]:
@@ -1172,6 +1174,27 @@ def _reads(fit: Fit, visits, x) -> Array:
     )
 
 
+def _read_again(fit: Fit, visits, found: Annealed) -> tuple:
+    """Return the draws of a search with their weights by the maps themselves.
+
+    The search read the maps on closer points.
+
+    Returns:
+        The draws as ``x``, their log weights, log likelihoods and log densities.
+    """
+    if not bool(jnp.isfinite(found.log_evidence).any()):
+        raise ValueError("no orbit of the priors explains the data")
+    circle = _circles(fit)
+    y = found.values.reshape(-1, circle.size)
+    x = jax.vmap(lambda y: _as_x(circle, y))(y)
+    log_ratio = _reads(fit, visits, x)
+    log_w = found.log_weight.ravel() + log_ratio - found.log_likelihood.ravel()
+    log_w = np.asarray(jnp.where(jnp.isnan(log_w), -jnp.inf, log_w))
+    height = log_ratio - 0.5 * jnp.sum(jnp.where(circle, 0.0, x) ** 2, axis=1)
+    height = np.where(np.isfinite(log_w), np.asarray(height), -np.inf)
+    return x, log_w, log_ratio, height
+
+
 def _span(fit: Fit, visits) -> Array:
     """Return dates from the first datum to the last, on which paths are compared."""
     dates = [np.asarray(_dates(visits))] if visits else []
@@ -1483,7 +1506,7 @@ def _marked(result: Orbits, visits) -> np.ndarray:
     return out
 
 
-def _remarked(result: Orbits, visits, size: int) -> tuple[str, ...]:
+def _remarked(result: Orbits, visits, size: int, settled: bool) -> tuple[str, ...]:
     """Say what a reader has to know before the numbers of a result are used."""
     out, populations = [], int(result.population[-1]) + 1
     for g, group in enumerate(result.groups):
@@ -1497,6 +1520,11 @@ def _remarked(result: Orbits, visits, size: int) -> tuple[str, ...]:
         out.append(
             f"the populations differ by {float(result.evidence_error):.0%} of the "
             "evidence in the mean, so shares are rough: take a larger size"
+        )
+    if not settled:
+        out.append(
+            f"after {_TURNS} searches there still were groups with more light than the "
+            "noise was formed with, so shares are rough"
         )
     for v, visit in enumerate(visits):
         apart = 1 / visit.exact[0].lattice.cutoff  # half a lambda/D
@@ -1653,41 +1681,41 @@ def all_orbits(
         visits, tables = _visits(fit, reach_arcsec, gap_d, tables, about, squares)
     lights = tuple(_own_light(fit, one) for one in fit._orbits)
     exchanges = _exchanges(fit)
-    found = _search(fit, visits, keys[0], populations, size, lights, exchanges)
-    if not bool(jnp.isfinite(found.log_evidence).any()):
-        raise ValueError("no orbit of the priors explains the data")
-    circle = _circles(fit)
-    y = found.values.reshape(-1, circle.size)
-    x = jax.vmap(lambda y: _as_x(circle, y))(y)
-    # The search read the maps on closer points. Its draws are weighed with the maps.
-    log_ratio = _reads(fit, visits, x)
-    log_w = found.log_weight.ravel() + log_ratio - found.log_likelihood.ravel()
-    log_w = np.asarray(jnp.where(jnp.isnan(log_w), -jnp.inf, log_w))
+    circle, dates_d = _circles(fit), _span(fit, visits)
     own = np.repeat(np.arange(populations), size)
-
-    height = log_ratio - 0.5 * jnp.sum(jnp.where(circle, 0.0, x) ** 2, axis=1)
-    height = np.where(np.isfinite(log_w), np.asarray(height), -np.inf)
-    dates_d = _span(fit, visits)
-    x = _named(fit, x, x[np.argmax(height)], exchanges, dates_d)
-    group = _groups(fit, x, log_w, own, dates_d, valley, keys[1])
-    parts = _parts(log_w, group, own, populations)
-    checked, light = None, ()
-    if visits:
-        # The light that the frames show is known now, and its noise weighs all draws.
-        by_group = np.where(group == np.arange(len(parts[0]))[:, None], height, -np.inf)
-        tops = np.argmax(by_group, axis=1)
+    maps, light, checked, settled = visits, (), None, True
+    for turn in range(_TURNS):
+        found = _search(
+            fit,
+            maps,
+            jax.random.fold_in(keys[0], turn),
+            populations,
+            size,
+            lights,
+            exchanges,
+        )
+        x, log_w, log_ratio, height = _read_again(fit, maps, found)
+        x = _named(fit, x, x[np.argmax(height)], exchanges, dates_d)
+        group = _groups(fit, x, log_w, own, dates_d, valley, keys[1])
+        if not visits:
+            break
+        mine = group == np.arange(group.max() + 1)[:, None]
+        tops = np.argmax(np.where(mine, height, -np.inf), axis=1)
         best = tops[np.argmax(height[tops])]
         scored, about = _explained(fit, fit._model(x[best])[0], about, squares)
         # Any number of groups up to the next 8 runs in one program.
         full = np.concatenate((tops, np.repeat(tops[:1], -len(tops) % 8)))
-        light = _light(fit, x[full], about, squares)
-        held, _ = _visits(fit, reach_arcsec, gap_d, tables, about, squares, light)
-        before, log_ratio = log_ratio, _reads(fit, held, x)
-        log_w = np.where(
-            np.isfinite(log_w), log_w + np.asarray(log_ratio - before), log_w
+        seen = _light(fit, x[full], about, squares)
+        # The search has to have the noise of the light that it finds.
+        settled = turn > 0 and all(
+            bool(jnp.all(new <= (1 + _BRIGHTER) * old))
+            for new, old in zip(seen, light, strict=True)
         )
-        height = height + np.asarray(log_ratio - before)
-        parts = _parts(log_w, group, own, populations)
+        if settled or turn == _TURNS - 1:
+            break
+        light = tuple(map(jnp.maximum, seen, light)) if light else seen
+        maps, _ = _visits(fit, reach_arcsec, gap_d, tables, about, squares, light)
+    parts = _parts(log_w, group, own, populations)
     shares, errors = parts
     if camera and visits:
         checked, shares, errors, log_w = _weighed(
@@ -1745,4 +1773,4 @@ def all_orbits(
         x,
         (),
     )
-    return replace(result, _remarks=_remarked(result, visits, size))
+    return replace(result, _remarks=_remarked(result, visits, size, settled))
