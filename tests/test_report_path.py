@@ -210,7 +210,8 @@ def test_unproposed_free_entries_are_refused_by_name():
     with pytest.raises(ValueError, match=r"planets\[0\]\.Rp_Rearth"):
         ScaleRotateProposal().sample(jax.random.key(0), build_fit(), 4)
     with pytest.raises(ValueError, match=r"dynamics\.orbits\[0\]\.sheet"):
-        bare.append_term(sheet_sum(report_term(leaf=None)))
+        later = rows(epochs=REP_EPOCHS + 1.0)
+        bare.append_term(sheet_sum(report_term(later, leaf=None)))
 
 
 def test_a_fit_takes_no_report_twice():

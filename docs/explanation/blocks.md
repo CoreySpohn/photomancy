@@ -131,3 +131,42 @@ except ValueError as error:
 
 The orbit blocks (`photomancy.orbit.OrbitBlock` and `ThieleInnesBlock`) and every
 fit are built on this contract.
+
+## One value in two places
+
+Two leaves of a model can be one quantity. The defocus of a telescope acts in front of a
+coronagraph's mask, and a mirror behind the mask may take it out again. Freed as two leaves
+they would drift apart. A `LinearBlock` has a few normal numbers for coordinates and writes
+each leaf through a matrix of its own, here 5 nm of defocus in front and the same with the
+other sign behind:
+
+```python continuation
+from photomancy.infer import Fit, LinearBlock
+
+
+class Optics(eqx.Module):
+    front_nm: jax.Array
+    behind_nm: jax.Array
+
+
+optics = Optics(jnp.array([20.0]), jnp.array([0.0]))
+width_nm = jnp.array([[5.0]])
+defocus = LinearBlock.about(optics, {"front_nm": width_nm, "behind_nm": -width_nm})
+fit = Fit(optics, {defocus.owns: defocus})
+there = fit.model_at({defocus.owns: {"x": jnp.array([2.0])}})
+print(there.front_nm, there.behind_nm)
+```
+
+`about` takes the center of the prior from the model once and keeps it in the block. If the
+block read it from the model each time, a fit that is built again at the end of another
+one would have its prior there too, and the data would count twice.
+
+## Free or integrated
+
+An unknown has one prior, so it counts once: either a block or a law makes it free, or a term
+integrates it out by itself. A term says what it integrates (`AbstractTerm.integrates`), and a
+block which unknowns it has free (`AbstractBlock.frees`). `Fit` refuses an unknown that is
+in both, and one that two terms integrate, each by itself. The drift of a telescope is such an
+unknown. The images of a visit integrate it as long as the telescope has it, and
+`fit.expose("observers[hwo].telescope.drift")` makes it an entry instead. That entry is a
+`DriftBlock`, whose prior is the law of the drift ([Sample a visit](../how-to/sample-a-visit)).

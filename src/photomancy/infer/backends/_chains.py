@@ -37,7 +37,8 @@ def map_chains(one_chain, fit, init, keys, chain_axis):
     Args:
         one_chain: Sampler taking a flat log density, one start and one random key.
         fit: Fit shared by the chains.
-        init: Flat starting positions of shape ``(n_chains, dim)``.
+        init: Flat starting positions of shape ``(n_chains, dim)``, or a tree of
+            arrays with the chains first, of which each chain takes its own.
         keys: One random key per chain, in the same order as ``init``.
         chain_axis: Explicit mesh axis to split across, or ``None`` for one batch.
     """
@@ -57,9 +58,9 @@ def map_chains(one_chain, fit, init, keys, chain_axis):
             f"Bind chain_axis={chain_axis!r} to an explicit axis with jax.set_mesh"
         )
     size = mesh.shape[chain_axis]
-    if init.shape[0] % size:
+    if keys.shape[0] % size:
         raise ValueError(
-            f"n_chains={init.shape[0]} must be divisible by the {size} devices "
+            f"n_chains={keys.shape[0]} must be divisible by the {size} devices "
             f"on mesh axis {chain_axis!r}"
         )
     layout = NamedSharding(mesh, P(chain_axis))
@@ -87,7 +88,7 @@ def _sharded_draws(fit, positions, chain_axis, batch_size):
         return _on_shards(score, fit, positions, chain_axis)
 
 
-def chain_draws(fit, positions, chain_axis, batch_size):
+def chain_draws(fit, positions, chain_axis, batch_size, values=None):
     """Convert chain-major positions and score stored draws on their own devices.
 
     Args:
@@ -95,11 +96,16 @@ def chain_draws(fit, positions, chain_axis, batch_size):
         positions: Flat positions of shape ``(n_chains, n_kept, dim)``.
         chain_axis: Explicit mesh axis or ``None`` for one batch.
         batch_size: Optional chunk size for density evaluation on each device.
+        values: The flat log density at each position, if the sampler kept it.
 
     Returns:
-        Stored samples and their log targets. For unsharded chains, the targets
-        are ``None`` so that ``run`` evaluates them.
+        Stored samples and their log targets. For unsharded chains without ``values``
+        the targets are ``None``, so that ``run`` evaluates them.
     """
-    if chain_axis is None:
+    if chain_axis is None and values is None:
         return _stored_samples(fit, positions), None
+    if chain_axis is None:
+        # The density of a draw costs an image where the data are frames.
+        samples, volume = fit.from_flat(positions.reshape(-1, positions.shape[-1]))
+        return samples, values.reshape(-1) - volume
     return _sharded_draws(fit, positions, chain_axis, batch_size)

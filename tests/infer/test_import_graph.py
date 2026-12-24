@@ -386,6 +386,7 @@ PUBLIC_NAMES = (
     "Laplace",
     "LaplaceInfo",
     "LeafProposal",
+    "LinearBlock",
     "LinearGaussian",
     "LinearizedEIG",
     "MCLMCInfo",

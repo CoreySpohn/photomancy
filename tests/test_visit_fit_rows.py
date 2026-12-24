@@ -7,18 +7,23 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from coronagraphoto.exposure import Frame
+from orbix.system.charts import EccentricityVectorChart
 from priorities import LogUniform, Normal, Uniform
 from skyscapes.population import OrbitLaw
 from skyscapes.scene import FlatStar, Planet, Scene
 from test_visit_fit import EXPOSURES, telescope, with_frames
 
+from photomancy.infer import Fit as GeneralFit
+from photomancy.orbit import OrbitBlock
 from photomancy.posterior import combined_parents
 from photomancy.records import (
     Astrometer,
     Images,
     Positions,
+    RowsTerm,
     Velocimeter,
     Velocities,
+    World,
 )
 from photomancy.visit_fit import Fit, Free, FreeOrbit, maximize
 
@@ -276,6 +281,44 @@ def test_a_fit_of_rows_is_what_a_long_sampler_finds():
     np.testing.assert_allclose(belief.mean[-1], mass.mean(), atol=0.4 * width)
     np.testing.assert_allclose(width_of(end), width, rtol=0.25)
     assert abs(belief.mean[-1] - PLANET) < 4 * width_of(end)
+
+
+@pytest.mark.medium(reason="one climb, and the curvature of another fit")
+def test_a_climb_says_where_it_ended_in_another_fit():
+    """Fails if a start is at another orbit, or its widths are in other units.
+
+    The general fit has the orbit in another chart and at another epoch, and a mass in
+    its logit. The place is the same sky, and the widths are those of the curvature of
+    the other density there. Within a posterior that is not normal the two differ by a
+    fifth. What did not move in the climb has no width to give.
+    """
+    data = drawn()
+    end = maximize(Fit(sky(), OBSERVERS, list(data), [ORBIT, MASS]))
+    path = "sky[a].dynamics"
+    block = OrbitBlock(EccentricityVectorChart(), ORBIT.law, (0,), path)
+    free = {
+        block.owns: block,
+        f"{path}.planets.mass_Msun": LogUniform(1e-6, 1e-2),
+    }
+    rows = RowsTerm(data, OBSERVERS, "sky[a]")
+    other = GeneralFit(World(sky(), OBSERVERS), free, (rows,))
+    middle, root = end.place_in(other)
+    there = other.model_at(other.from_flat(middle)[0]).sky["a"].dynamics.orbits
+    found = end.model()[0]["a"].dynamics.orbits
+    assert abs(found.epoch_d[0] - there.epoch_d[0]) > 100
+    for date in (0.0, 900.0):
+        np.testing.assert_allclose(there.at_each(date)[0], found.at_each(date)[0])
+
+    bend = jax.hessian(lambda z: other.real_log_prob(other.unravel(z)))(middle)
+    ratio = jnp.linalg.eigvalsh(-root.T @ bend @ root)
+    np.testing.assert_allclose(ratio, 1, atol=0.35)
+
+    heavy = {**free, f"{path}.star.mass_Msun": Normal(1.0, 0.05)}
+    with pytest.raises(ValueError, match=r"star.mass_Msun'\] did not move"):
+        end.place_in(GeneralFit(other.model, heavy, (rows,)))
+    short = maximize(end.linear.fit, end.belief.mean * 1.001, max_steps=1)
+    with pytest.raises(ValueError, match="nothing to start from: too many steps"):
+        short.place_in(other)
 
 
 @pytest.mark.medium(reason="climbs from the other tilt")
