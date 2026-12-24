@@ -219,9 +219,9 @@ class Responses(eqx.Module):
 
 
 def _safe_sqrt(x):
-    """Square root with a finite slope where there is nothing."""
-    some = x > 0
-    return jnp.where(some, jnp.sqrt(jnp.where(some, x, 1.0)), 0.0)
+    """Square root with a finite slope where there is nothing. NaN stays."""
+    none = x <= 0
+    return jnp.where(none, 0.0, jnp.sqrt(jnp.where(none, 1.0, x)))
 
 
 class PointEvidence(eqx.Module):

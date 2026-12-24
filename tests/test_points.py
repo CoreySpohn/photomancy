@@ -5,6 +5,8 @@ planet, a reference star, a drifting wavefront and a star image that nobody know
 """
 
 import dataclasses
+from functools import partial
+from types import SimpleNamespace
 
 import equinox as eqx
 import ineedvalidation as vv
@@ -41,7 +43,7 @@ from photomancy import (
     point_evidence,
 )
 from photomancy.infer import Fit
-from photomancy.points import _images, shared_light
+from photomancy.points import PointEvidence, _images, shared_light
 
 BAND = Band(3300.0, 3310.0)
 LOD = 3300e-9 / 6.5 * 206264.806  # arcsec, at the blue edge
@@ -552,6 +554,22 @@ def test_report_is_the_share_of_visits_above_the_threshold(drifting):
 
 
 @pytest.mark.slow(reason="2000 visits, each searched for its planet")
+@pytest.mark.parametrize("known", [1, 2])
+def test_a_flux_that_is_no_number_has_no_chance(known):
+    """Fails if a planet without a flux is told the chance of a false alarm.
+
+    One flux and two take different ways through the report.
+    """
+    maps = SimpleNamespace(
+        at=lambda _: (None, 9.0 * jnp.eye(known), None),
+        fluxes=("a", "b")[:known],
+        _numbers=jnp.asarray,
+    )
+    chance = partial(PointEvidence.report, maps, None, threshold=5.0)
+    assert jnp.isnan(chance(jnp.full(known, jnp.nan).at[1:].set(1.0)))
+    np.testing.assert_allclose(chance(jnp.zeros(known)), norm.sf(5.0), rtol=1e-12)
+
+
 def test_a_found_planet_has_the_error_that_it_is_given(drifting):
     """Fails if the draws of a found planet are wider or narrower than its flux is.
 
