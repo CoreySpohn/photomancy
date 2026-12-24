@@ -10,6 +10,7 @@ where the old chains are trapped by its walls, NUTS against MCLMC.
 
 import math
 import os
+from dataclasses import replace
 
 import equinox as eqx
 import jax
@@ -18,6 +19,7 @@ import numpy as np
 import pytest
 from hwoutils.leaves import as_float_leaf
 from hwoutils.precision import PrecisionError
+from hwoutils.status import OBJECT_UNRESOLVED
 from jax.flatten_util import ravel_pytree
 from priorities import Normal, Uniform
 from skyscapes.physical_model import LambertianPhysicalModel
@@ -50,6 +52,7 @@ from photomancy.infer import (
     Pathfinder,
     Posterior,
     PriorProposal,
+    check_chains,
     run,
 )
 from photomancy.infer.backends import mclmc, nuts
@@ -66,6 +69,8 @@ from photomancy.records import Astrometer, Positions, RowsTerm
 
 KEY = "planets[0].Rp_Rearth"
 HIGH = 4.0
+# Chains too short to pass their own comparison, in tests that ask something else.
+SHORT_CHAINS = pytest.mark.filterwarnings("ignore:the . chains do not agree")
 WIDTH = 0.3
 
 
@@ -600,8 +605,14 @@ def test_nuts_shards_independent_chains_in_order():
     assert len(draws.addressable_shards) == mesh.size
     if mesh.size > 1:
         assert draws.sharding.spec[0] == "chain"
+    # Nothing has compared the chains yet, and the result says so.
+    assert int(post.status) == OBJECT_UNRESOLVED and "several devices" in post.reason
+    arrays, static = eqx.partition(post, eqx.is_array)
+    arrays = jax.tree.map(jnp.asarray, jax.device_get(arrays))
+    checked = check_chains(eqx.combine(arrays, static))
+    assert int(checked.status) == int(reference.status) == 0
     for actual, expected in zip(
-        jax.tree.leaves(post), jax.tree.leaves(reference), strict=True
+        jax.tree.leaves(checked), jax.tree.leaves(reference), strict=True
     ):
         assert actual.shape == expected.shape and actual.dtype == expected.dtype
     np.testing.assert_array_equal(post.info.chain, reference.info.chain)
@@ -645,6 +656,7 @@ def _radius_albedo_fit():
 
 
 @pytest.mark.medium(reason="compile and repeat eager partitioned NUTS")
+@pytest.mark.filterwarnings("ignore:the chains lie on several devices")
 @pytest.mark.skipif(
     not hasattr(jax.sharding, "no_collectives"), reason="needs JAX no_collectives"
 )
@@ -664,6 +676,8 @@ def test_sharded_scoring_reuses_compilation(caplog):
 @pytest.mark.skipif(
     not hasattr(jax.sharding, "no_collectives"), reason="needs JAX no_collectives"
 )
+@SHORT_CHAINS
+@pytest.mark.filterwarnings("ignore:the chains lie on several devices")
 @pytest.mark.parametrize("sampler", [NUTS, MCLMC])
 def test_sharded_draws_preserve_diagnostic_order(monkeypatch, sampler):
     """Fails if conversion swaps chains, draws or their transition diagnostics.
@@ -695,8 +709,9 @@ def test_sharded_draws_preserve_diagnostic_order(monkeypatch, sampler):
         np.testing.assert_array_max_ulp(post.samples[name], expected, maxulp=4)
     np.testing.assert_array_max_ulp(post.log_target, reference.log_target, maxulp=4)
     assert post.info.thin == reference.info.thin
+    info = replace(reference.info, agreement=None)
     for actual, expected in zip(
-        jax.tree.leaves(post.info), jax.tree.leaves(reference.info), strict=True
+        jax.tree.leaves(post.info), jax.tree.leaves(info), strict=True
     ):
         np.testing.assert_array_equal(actual, expected)
 
@@ -1295,6 +1310,7 @@ def _unravel_leaf(fit):
 @pytest.mark.slow(
     reason="compiles multi-chain NUTS on a periodic orbit, 20 s projected on CI"
 )
+@SHORT_CHAINS
 def test_stored_angles_lie_in_one_cell(backend):
     """Sampled orbit angles are stored reduced to ``[0, 2 pi)`` for every sampler.
 
@@ -1436,6 +1452,7 @@ def test_adaptive_importance_on_the_golden_orbit_converges_or_refuses():
 
 
 @pytest.mark.slow
+@SHORT_CHAINS
 def test_nuts_and_mclmc_agree_on_the_golden_orbit():
     """Two independent gradient samplers give the same posterior feature means.
 
@@ -1468,6 +1485,7 @@ def test_nuts_and_mclmc_agree_on_the_golden_orbit():
 
 
 @pytest.mark.medium(reason="one orbit sampled with NUTS from drawn data, about 20 s")
+@SHORT_CHAINS
 def test_nuts_recovers_an_orbit_from_places_and_velocities():
     """An orbit from a few measured places and velocities, with no camera.
 

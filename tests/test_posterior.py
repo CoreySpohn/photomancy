@@ -467,6 +467,28 @@ def test_an_object_whose_draws_miss_the_population_is_refused(edge):
     assert found.effective_draws[0, 0] > 50 > found.effective_draws[1, 0]
 
 
+def test_marked_draws_are_refused_where_they_are_used():
+    """Fails if the draws of chains that do not agree come back as a likelihood.
+
+    Of three objects the second is marked. Only the assignments that name it use it. In
+    a stack the mark stays with its star. The reach has a mark of its own.
+    """
+    clean = star(STARS["pair"], "clean")
+    rows = clean.rows
+    words = jnp.array([0, OBJECT_UNRESOLVED, 0])
+    rows = Draws(rows.value, rows.log_weight, rows.log_reference, words)
+    marked = eqx.tree_at(lambda p: p.rows, star(STARS["pair"], "marked"), rows)
+    ask = {"shared": {"offset": OFFSET}, "rate": RATE, **GRID}
+    found = eqx.filter_vmap(lambda one: one.evidence(**ask))(stack([marked, clean]))
+    np.testing.assert_array_equal(found.status, [OBJECT_UNRESOLVED, 0])
+    np.testing.assert_array_equal(jnp.isnan(found.log_prob), [True, False])
+    unused = jnp.where(jnp.any(marked.groupings == 1, axis=1), -jnp.inf, 0.0)
+    alone = eqx.tree_at(lambda p: p.log_grouping, marked, unused)
+    assert int(alone.evidence(**ask).status) == 0
+    reach = eqx.tree_at(lambda p: p.reach.draws.status, clean, words[1])
+    assert int(reach.evidence(**ask).status) == OBJECT_UNRESOLVED
+
+
 def test_heavy_weights_are_refused_and_errors_are_honest():
     """Weigh even draws by a population whose weights have no variance, and a mild one.
 

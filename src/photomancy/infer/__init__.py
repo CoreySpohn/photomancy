@@ -2,9 +2,9 @@
 
 A ``Fit`` (``fit``) is a model PyTree with leaf laws and a sum of data terms
 (``terms``) scored with residual kernels (``likelihoods``). ``run(fit, backend, key)``
-(``backends``) turns it into a ``Posterior`` (``posterior``), from which come the
-evidence (``evidence``), weighted-particle statistics (``diagnostics``) and expected
-information gain (``eig``).
+(``backends``) turns it into a ``Posterior`` (``posterior``) and compares its chains
+(``chains``). From it come the evidence (``evidence``), weighted-particle statistics
+(``diagnostics``) and expected information gain (``eig``).
 
 Nothing here imports an astronomy library or any other part of photomancy; a
 test of the import graph holds the boundary.
@@ -36,6 +36,7 @@ from photomancy.infer.blocks import (
     check_ties,
     check_writers,
 )
+from photomancy.infer.chains import ChainAgreement, check_chains, compare_chains
 from photomancy.infer.diagnostics import (
     khat_threshold,
     kish_ess,
@@ -92,6 +93,7 @@ __all__ = [
     "AbstractProposingTerm",
     "AbstractTerm",
     "AdaptiveImportance",
+    "ChainAgreement",
     "DefensiveProposal",
     "EIGEstimate",
     "Fit",
@@ -118,9 +120,11 @@ __all__ = [
     "Tie",
     "UpdateInfo",
     "block_order",
+    "check_chains",
     "check_ties",
     "check_writers",
     "cluster_to_mixture",
+    "compare_chains",
     "eig_contrastive",
     "eig_linearized",
     "eig_nested",
