@@ -2,15 +2,16 @@
 
 A star has a Poisson number of independent objects with mean ``rate``. Each is
 described by ``u``, with the normalized density ``f(u)``. Other data share the
-quantities ``c``. An assignment says which reports come from one object and which are
-false. The likelihood of the star is then::
+quantities ``c``. A division says which reports have one origin: an object, or anything
+else that makes reports, such as noise. The likelihood of the star is then::
 
-    (1) Z(c) = exp(-F - rate * S)
-               * sum over assignments of (B * product over objects of rate * E(c))
+    (1) Z(c) = exp(-F - rate * S) * sum over divisions of the reports of
+               (product over objects of rate * E(c)) * (product over the rest of B)
     (2) E(c) = integral of f(u) * L(u, c), with L the density of the object's reports
                times its chance of being missed otherwise
     (3) S    = integral of f(u) * s(u), with s the chance of being shown at least once
-    (4) B    = density of the false reports, and F their expected number
+    (4) B    = expected density of the reports of one other origin, with its misses, and
+               F the expected number of other origins that make a report
     (5) E(c) = sum over draws of w * f(u) / r(u) * exp(factor(c)), w = L * r / (N * q),
                for N draws from q and a reference density r
     (6) A survey is the integral over c of p(c) * L_cal(c) * product over stars of Z(c)
@@ -20,6 +21,16 @@ false. The likelihood of the star is then::
 A result uses the parts that it needs. A sample of an orbit fit has ``rows``. A
 calibration has a ``factor``. A star whose objects are in doubt has a ``reach``, with
 or without rows.
+
+**No list of divisions is kept or needed**, only what each possible origin has made
+(:class:`~photomancy.infer.divisions.Divisions`).
+
+**A set of reports that hardly any object could have made** has an evidence that few
+draws, or none, resolve. Its producer hands on draws of something larger instead, which
+are easy: with errors ``t`` times as large in variance, the likelihood ``L**(1/t)``
+times its peak to the power ``1 - 1/t`` is nowhere below ``L``. Such an object is
+``above`` its evidence. It is left out, and ``evidence`` says by how much that can
+change the answer.
 
 Blends, objects that exclude each other, and a chance of being shown that depends on
 the shared quantities do not have this form.
@@ -49,13 +60,10 @@ from jax.lax import stop_gradient
 from priorities import Factor
 
 from photomancy.infer.diagnostics import kish_ess, pareto_khat
+from photomancy.infer.divisions import Divisions
 
-FALSE_REPORT = -1
-"""The entry of ``groupings`` for a report that no object made."""
-FILLED = -2
-"""The entry of ``groupings`` where there is no report, in a stack."""
-
-_SIGMAS = 5.0  # tol: statistical, standard errors of the population's mass
+_SIGMAS = 5.0  # tol: statistical, standard errors that an integral may be off
+_FEW = 1.0  # tol: statistical, effective draws of an integral that only bounds another
 
 
 def _map_draws(function, ndim, *trees):
@@ -90,20 +98,40 @@ def _raise_if(invalid, message):
         raise ValueError(message)
 
 
-def _resolution(log_terms, log_weight, min_draws, max_khat):
+def _resolution(log_terms, draws, min_draws, max_khat):
     """Say how well draws resolve the sums of their terms over the last axis.
 
     Returns the effective number of draws, the relative error of each sum, and whether
     it is too poor to be used.
     """
     log_terms = stop_gradient(log_terms)
-    effective = kish_ess(log_terms)
-    number = jnp.sum(~jnp.isneginf(log_weight), axis=-1)
-    error = jnp.sqrt(jnp.maximum(1 / effective - 1 / number, 0.0))
+    used = ~jnp.isneginf(draws.log_weight)
+    number = jnp.sum(used, axis=-1)
+    if draws.batch is None:
+        effective = kish_ess(log_terms)
+        error = jnp.sqrt(jnp.maximum(1 / effective - 1 / number, 0.0))
+    else:
+        spread = jnp.vectorize(_batch_error, signature="(n),(n),(n)->()")
+        error = spread(log_terms, draws.batch, used)
+        effective = 1 / (error**2 + 1 / jnp.maximum(number, 1))
     poor = effective < min_draws
     if not (is_concrete(max_khat) and np.isposinf(max_khat)):
         poor |= ~(pareto_khat(log_terms) <= max_khat)
     return effective, error, poor
+
+
+def _batch_error(log_terms, batch, used):
+    """Return the relative error of a sum from the scatter between batches of draws."""
+    size = log_terms.size
+    peak = jnp.max(log_terms)
+    terms = jnp.exp(log_terms - jnp.where(jnp.isfinite(peak), peak, 0.0))
+    sums = jnp.zeros(size).at[batch].add(terms)
+    count = jnp.sum(jnp.zeros(size).at[batch].max(jnp.where(used, 1.0, 0.0)))
+    share = sums / jnp.where(jnp.sum(sums) > 0, jnp.sum(sums), 1.0)
+    scatter = jnp.maximum(jnp.sum(share**2) - 1 / jnp.maximum(count, 1), 0.0)
+    known = (count > 1) & (jnp.sum(sums) > 0)
+    variance = scatter * count / jnp.where(known, count - 1, 1.0)
+    return jnp.where(known, jnp.sqrt(variance), jnp.inf)
 
 
 def _check_statement(validity, *, chances, factor):
@@ -204,12 +232,17 @@ class Draws(eqx.Module):
         status: What is wrong with the draws of each object, shape ``(...)``, zero for
             nothing. For those of a sampler give the ``status`` of its result: draws of
             chains that do not agree are then refused wherever they are used.
+        batch: Which batch each draw came with, integers below ``N``, shape
+            ``(..., N)``. Draws of one batch may depend on each other, as those of one
+            population of a sampler do, and batches do not. The error of a sum is then
+            that of the sums of the batches. ``None`` for independent draws.
     """
 
     value: dict[str, Array]
     log_weight: Array
     log_reference: Array
     status: Array
+    batch: Array | None
 
     def __init__(
         self,
@@ -217,6 +250,7 @@ class Draws(eqx.Module):
         log_weight: Array,
         log_reference: Array,
         status: Array = 0,
+        batch: Array | None = None,
     ):
         """Store the draws, and one status word for each object."""
         self.value = {name: as_array_leaf(x) for name, x in value.items()}
@@ -224,6 +258,10 @@ class Draws(eqx.Module):
         self.log_reference = as_float_leaf(log_reference)
         objects = jnp.shape(self.log_weight)[:-1]
         self.status = jnp.broadcast_to(as_status(status), objects)
+        self.batch = None
+        if batch is not None:
+            batch = jnp.asarray(batch, dtype=jnp.int32)
+            self.batch = jnp.broadcast_to(batch, jnp.shape(self.log_weight))
 
     def __check_init__(self):
         """Refuse shapes that disagree, and weights that are not a number."""
@@ -274,10 +312,14 @@ class Reach(eqx.Module):
         seen: The chance that the visits show an object like the draw at least once,
             shape ``(J,)``. Hidden and too faint are known chances, zero included. An
             object outside what the analysis covers has none, and must not be drawn.
+        from_images: Whether a visit without a report counts for what its image says
+            at the place of the object. ``seen`` is then one less the likelihood ratio
+            of the object, and below zero where the images speak for it. Static.
     """
 
     draws: Draws
     seen: Array = eqx.field(converter=as_float_leaf)
+    from_images: bool = eqx.field(static=True, default=False)
 
     def __check_init__(self):
         """Refuse a chance that is missing or outside zero to one."""
@@ -290,7 +332,11 @@ class Reach(eqx.Module):
 
     def invalid(self) -> Array:
         """Say whether a chance or a draw cannot be one."""
-        return self.draws.invalid() | jnp.any(jnp.isnan(_chance(self.seen)))
+        if self.from_images:
+            wrong = ~jnp.isfinite(self.seen) | (self.seen > 1)
+        else:
+            wrong = jnp.isnan(_chance(self.seen))
+        return self.draws.invalid() | jnp.any(wrong)
 
 
 class Validity(eqx.Module):
@@ -367,10 +413,12 @@ class Evidence(eqx.Module):
             times the chance of being shown. Infinity without a reach.
         population_mass: Integral of the population over the draws of the reach. It
             is one, within its error, if they cover the population.
-        object_error: Standard error of ``log_prob`` from the draws of the objects.
-            Between stars it adds in squares.
+        object_error: Standard error of ``log_prob`` from the draws of the objects,
+            with ``left_out`` in it. Between stars it adds in squares.
         reach_error: Standard error of ``log_prob`` from the draws of the reach. It
             adds up between stars that share those draws.
+        left_out: Most that ``log_prob`` would grow with the objects of which only an
+            upper bound is known. They are not in it.
     """
 
     log_prob: Array
@@ -380,6 +428,7 @@ class Evidence(eqx.Module):
     population_mass: Array = eqx.field(converter=as_float_leaf)
     object_error: Array = eqx.field(converter=as_float_leaf)
     reach_error: Array = eqx.field(converter=as_float_leaf)
+    left_out: Array = eqx.field(converter=as_float_leaf)
 
 
 class Posterior(eqx.Module):
@@ -391,12 +440,17 @@ class Posterior(eqx.Module):
             from what ``factor`` holds. ``None`` without objects.
         factor: What the data say about the shared quantities, or ``None``. With
             rows it belongs to a draw, and its arrays have leading axes ``(K, N)``.
-        groupings: Which object made each of ``D`` reports in each of ``G``
-            assignments, shape ``(G, D)``, or ``FALSE_REPORT``. An object exists in
-            the assignments that name it. Each assignment is listed once. Without a
-            reach all objects exist, and there is one assignment.
-        log_grouping: Log weight of each assignment, shape ``(G,)``: the density of
-            its false reports, less the expected number of false reports.
+        made: Which of ``D`` reports each object would have made, shape ``(K, D)``. Two
+            objects that share a report are never both there. Without a reach all
+            objects exist, and each has a report of its own.
+        above: Whether the draws of an object give more than its evidence, shape
+            ``(K,)``. It is then left out of every answer, and counts in its error.
+        others: Which reports each other origin would have made, shape ``(J, D)``: one
+            row with one report for noise, or several for what stays.
+        log_others: Log weight of each, shape ``(J,)``: the expected number of such
+            origins times the density of these reports and the chance of no others.
+        log_silent: Log of the chance that no other origin makes a report, which is less
+            the expected number that do.
         reach: What the visits could have shown, or ``None`` when all objects are
             known to exist. The data then say nothing about how many there are.
         validity: What the producer states about the shared quantities. ``None`` for
@@ -407,8 +461,11 @@ class Posterior(eqx.Module):
 
     rows: Draws | None
     factor: Factor | None
-    groupings: Array
-    log_grouping: Array
+    made: Array
+    above: Array
+    others: Array
+    log_others: Array
+    log_silent: Array
     reach: Reach | None
     validity: Validity | None
     parents: tuple = eqx.field(static=True)
@@ -421,8 +478,11 @@ class Posterior(eqx.Module):
         factor: Factor | None = None,
         validity: Validity | None = None,
         reach: Reach | None = None,
-        groupings: Array | None = None,
-        log_grouping: Array | None = None,
+        made: Array | None = None,
+        above: Array | None = None,
+        others: Array | None = None,
+        log_others: Array | None = None,
+        log_silent: Array = 0.0,
     ):
         """Check the parts against each other and store them."""
         parents = parents if isinstance(parents, str) else tuple(parents)
@@ -438,40 +498,45 @@ class Posterior(eqx.Module):
             raise ValueError("rows and reach must have the same coordinates")
         _check_statement(validity, chances=reach is not None, factor=factor)
         n_objects = shape[0] if shape else 0
-        if groupings is None:
+        if made is None:
             if rows is not None and reach is not None:
-                raise ValueError("objects in doubt need groupings")
-            groupings = jnp.arange(n_objects, dtype=jnp.int32)[None]
+                raise ValueError("objects in doubt need to say which reports they made")
+            n_reports = n_objects if others is None else np.shape(others)[-1]
+            made = jnp.eye(n_objects, n_reports, dtype=bool)
+        if (others is None) != (log_others is None):
+            raise ValueError("other origins need their reports and their weights")
+        if others is None:
+            others, log_others = jnp.zeros((0, np.shape(made)[-1])), jnp.zeros(0)
         elif reach is None and not stacked:
-            raise ValueError("groupings need a reach: without one all objects exist")
-        groupings = jnp.asarray(groupings)
-        if groupings.ndim != 2 or not jnp.issubdtype(groupings.dtype, jnp.integer):
-            raise ValueError("groupings must be integers, (assignment, report)")
-        if log_grouping is None:
-            log_grouping = jnp.zeros(len(groupings))
+            raise ValueError("other origins need a reach: without one objects exist")
         self.rows = rows
         self.factor = factor
-        self.groupings = groupings.astype(jnp.int32)
-        self.log_grouping = as_float_leaf(log_grouping)
+        self.made = jnp.asarray(made, dtype=bool)
+        above = jnp.zeros(n_objects) if above is None else above
+        self.above = jnp.asarray(above, dtype=bool)
+        self.others = jnp.asarray(others, dtype=bool)
+        self.log_others = as_float_leaf(log_others)
+        self.log_silent = as_float_leaf(log_silent)
         self.reach = reach
         self.validity = validity
         self.parents = parents if stacked else combined_parents(parents)
-        if self.log_grouping.shape != groupings.shape[:1]:
-            raise ValueError("log_grouping needs one entry for each assignment")
+        shapes = self.made.shape, self.above.shape, self.log_others.shape
+        n_reports = self.others.shape[-1]
+        if shapes != ((n_objects, n_reports), (n_objects,), self.others.shape[:1]):
+            raise ValueError(
+                f"{n_objects} objects and {len(self.others)} other origins of "
+                f"{n_reports} reports do not fit the shapes {shapes}"
+            )
         if not stacked:
-            _raise_if(jnp.any(groupings == FILLED), "only a stack has filled places")
-        _raise_if(
-            self._invalid(),
-            f"groupings must name objects below {n_objects} or a FALSE_REPORT, "
-            "with weights that are numbers",
-        )
+            each = jnp.concatenate((self.made, self.others))
+            _raise_if(~jnp.all(jnp.any(each, axis=0)), "a report without any origin")
+            _raise_if(~jnp.all(jnp.any(each, axis=1)), "an origin without any report")
+        _raise_if(self._invalid(), "the weights of other origins must be numbers")
 
     def _invalid(self):
         """Say whether a stored number cannot be what it stands for."""
-        n_objects = 0 if self.rows is None else self.rows.log_weight.shape[0]
-        named = (self.groupings >= FILLED) & (self.groupings < n_objects)
-        weights = jnp.isnan(self.log_grouping) | jnp.isposinf(self.log_grouping)
-        invalid = jnp.any(~named) | jnp.any(weights)
+        weights = jnp.isnan(self.log_others) | jnp.isposinf(self.log_others)
+        invalid = jnp.any(weights) | ~jnp.isfinite(self.log_silent)
         if self.rows is not None:
             invalid |= self.rows.invalid()
         if self.reach is not None:
@@ -486,12 +551,16 @@ class Posterior(eqx.Module):
         rate: Array | None = None,
         min_draws: float,
         max_khat: float,
+        max_left_out: float = 0.01,
     ) -> Evidence:
         """Score a population and values of the shared quantities, equation (1).
 
         The result is NaN, with a status, when a value is outside the stated range,
-        a number is invalid, the draws came marked, or they do not resolve an integral.
-        An integral that no draw contributes to is unresolved, and not zero.
+        a number is invalid, the draws came marked, or they do not resolve an integral
+        that could matter. An integral that no draw contributes to is unresolved, and
+        not zero. For the population it is still below the evidence under the reference
+        times the largest ratio of the two densities. Where that is too small to matter
+        the object is left out, and counts in the error.
 
         Args:
             log_density: Log density of an object, a function of one draw, normalized
@@ -508,11 +577,14 @@ class Posterior(eqx.Module):
                 nodes of a grid, which have no such index. It takes most of the
                 time, so a fit may leave it out until its last evaluation. It is an
                 estimate, and lets some heavy tails pass.
+            max_left_out: Most that ``log_prob`` may lack because of objects of which
+                only an upper bound is known.
 
         Returns:
             The log likelihood, with its status and what it rests on.
         """
-        return self._score(log_density, shared, rate, min_draws, max_khat)[0]
+        limits = min_draws, max_khat, max_left_out
+        return self._score(log_density, shared, rate, *limits)[0]
 
     def detection_weights(
         self,
@@ -523,47 +595,48 @@ class Posterior(eqx.Module):
         rate: Array | None = None,
         min_draws: float,
         max_khat: float,
+        max_left_out: float = 0.01,
     ) -> Array:
-        """Say what made one report, summed over the assignments.
+        """Say what made one report, summed over all divisions of the reports.
 
         The mean of ``g`` over the object behind the report is the sum of these
         weights times ``g(rows.value)``, divided by their sum.
 
         Args:
-            detection: Which report, a column of ``groupings``. Without a reach it is
-                the object itself.
+            detection: Which report, a column of ``made``. Without a reach it is the
+                object itself.
             log_density: As in ``evidence``.
             shared: As in ``evidence``.
             rate: As in ``evidence``.
             min_draws: As in ``evidence``.
             max_khat: As in ``evidence``.
+            max_left_out: As in ``evidence``.
 
         Returns:
             The probability of each draw, shape ``(K, N)``. The sum is the
             probability that the report is real. NaN when ``evidence`` is, and for a
             report that does not exist.
         """
-        n_reports = self.groupings.shape[1]
+        n_reports = self.made.shape[-1]
         if is_concrete(detection) and not 0 <= int(detection) < n_reports:
             raise IndexError(f"report {int(detection)} of {n_reports}")
         if self.rows is None:
             raise ValueError("there is no object to ask about")
-        found, share, terms = self._score(
-            log_density, shared, rate, min_draws, max_khat
-        )
-        maker = self.groupings[:, detection]
-        exists = (detection >= 0) & (detection < n_reports) & jnp.any(maker != FILLED)
-        made = maker[:, None] == jnp.arange(len(terms))
+        limits = min_draws, max_khat, max_left_out
+        found, share, terms = self._score(log_density, shared, rate, *limits)
+        inside = (detection >= 0) & (detection < n_reports)
+        each = jnp.concatenate((self.made, self.others))
+        exists = inside & jnp.any(each[:, detection])
         log_objects = _log_sum(terms)
         possible = jnp.where(jnp.isneginf(log_objects), 0.0, log_objects)
         draws = jnp.exp(terms - possible[:, None])
-        weights = (share @ made)[:, None] * draws
+        weights = (share * self.made[:, detection])[:, None] * draws
         status = jnp.where(exists, found.status, found.status | INVALID_INPUT)
         return _refuse(weights, status)
 
-    def _score(self, log_density, shared, rate, min_draws, max_khat):
-        """Return the evidence, the share of each assignment, and each draw's term."""
-        if self.log_grouping.ndim != 1:
+    def _score(self, log_density, shared, rate, min_draws, max_khat, max_left_out):
+        """Return the evidence, the probability of each object, and the draws' terms."""
+        if self.log_others.ndim != 1:
             raise ValueError("this holds several stars; use eqx.filter_vmap")
         if (self.reach is None) != (rate is None):
             raise ValueError("a rate is needed exactly when objects are in doubt")
@@ -577,38 +650,55 @@ class Posterior(eqx.Module):
 
         # Each object is a sum over its draws, equation (5).
         terms = jnp.zeros((0, 1))
+        effective, error = jnp.zeros(0), jnp.zeros(0)
         if self.rows is not None:
             terms = self.rows.log_terms(log_density) + log_factor
             terms = jnp.where(jnp.isneginf(self.rows.log_weight), -jnp.inf, terms)
+            effective, error, poor = _resolution(terms, self.rows, min_draws, max_khat)
+            used = jnp.any(self.made, axis=1)
+            poor = jnp.where(self.above, ~(effective > _FEW), poor)
+            status |= jnp.bitwise_or.reduce(jnp.where(used, self.rows.status, 0))
         log_objects = _log_sum(terms)
+        out = self.above
+        log_most = log_objects + jnp.where(out, jnp.log1p(_SIGMAS * error), 0.0)
+        if self.rows is not None:
+            if self.reach is not None and log_density is not None:
+                # Where a population lacks draws, its evidence is still below that of
+                # the reference times the largest ratio of the two.
+                own = self.rows.log_weight + log_factor
+                resolved, spread, _ = _resolution(own, self.rows, 1, np.inf)
+                bounded = used & poor & ~out & (resolved >= min_draws)
+                bound = _log_sum(own) + jnp.log1p(_SIGMAS * spread)
+                bound = bound + self._largest_ratio(log_density)
+                log_most = jnp.where(bounded, bound, log_most)
+                out, poor = out | bounded, poor & ~bounded
+            status |= jnp.where(jnp.any(used & poor), OBJECT_UNRESOLVED, 0)
 
-        # Each assignment is a product over its objects. The powers of the rate stay
-        # outside the logarithms, so that derivatives at a rate of zero are right.
-        named = jnp.any(self.groupings[:, :, None] == jnp.arange(len(terms)), axis=1)
-        possible = ~jnp.isneginf(self.log_grouping)
-        products = jnp.sum(jnp.where(named, log_objects, 0.0), axis=1)
-        products = jnp.where(possible, self.log_grouping + products, -jnp.inf)
-        power = jnp.prod(jnp.where(named, 1.0 if rate is None else rate, 1.0), axis=1)
-        peak = stop_gradient(jnp.max(products + jnp.log(power)))
-        peak = jnp.where(jnp.isfinite(peak), peak, 0.0)
-        shares = jnp.exp(products - peak) * power
-        log_prob = jnp.log(jnp.sum(shares)) + peak
+        # The power of the rate stays outside the logarithms, so that derivatives at a
+        # rate of zero are right.
+        sets = jnp.concatenate((self.made, self.others))
+        power = jnp.full(len(terms), 1.0 if rate is None else rate)
+        rest = jnp.ones(len(self.others))
+
+        def divide(log_objects, power):
+            weights = jnp.concatenate((log_objects, self.log_others))
+            return Divisions(weights, sets, jnp.concatenate((power, rest)))
+
+        known = divide(log_objects, jnp.where(out, 0.0, power))
+        left_out = jnp.zeros(())
+        if not is_concrete(out) or np.asarray(out).any():
+            most = divide(*stop_gradient((log_most, power)))
+            left_out = most.log_total - stop_gradient(known.log_total)
+            left_out = jnp.where(jnp.any(out), left_out, 0.0)
+            status |= jnp.where(left_out <= max_left_out, 0, OBJECT_UNRESOLVED)
+        log_prob = known.log_total + self.log_silent
         if self.rows is None:
             log_prob += log_factor
-        shares = shares / jnp.sum(shares)
+        shares = known.probability[: len(terms)]
+        errors = stop_gradient(shares) * jnp.where(shares > 0, error, 0.0)
+        object_error = jnp.sqrt(jnp.sum(errors**2) + left_out**2)
 
-        effective = jnp.zeros(len(terms))
-        object_error, seen_draws, mass, reach_error = 0.0, jnp.inf, 1.0, 0.0
-        if self.rows is not None:
-            effective, error, poor = _resolution(
-                terms, self.rows.log_weight, min_draws, max_khat
-            )
-            used = jnp.any(named & possible[:, None], axis=0)
-            status |= jnp.where(jnp.any(used & poor), OBJECT_UNRESOLVED, 0)
-            words = jnp.where(used, self.rows.status, 0)
-            status |= jnp.bitwise_or.reduce(words)
-            error = jnp.where(used, stop_gradient(shares @ named) * error, 0.0)
-            object_error = jnp.sqrt(jnp.sum(error**2))
+        seen_draws, mass, reach_error = jnp.inf, 1.0, 0.0
         if self.reach is not None:
             expected, seen_draws, mass, reach_error, poor = self._read_reach(
                 log_density, min_draws, max_khat
@@ -627,8 +717,16 @@ class Posterior(eqx.Module):
             mass,
             object_error,
             reach_error,
+            left_out,
         )
         return found, shares, terms
+
+    def _largest_ratio(self, log_density):
+        """Return the log of the largest ratio of a population to the reference."""
+        draws = self.reach.draws
+        ratio = stop_gradient(draws.log_terms(log_density)) - draws.log_weight
+        used = ~jnp.isneginf(draws.log_weight)
+        return jnp.max(jnp.where(used, ratio, -jnp.inf))
 
     def _read_factor(self, shared):
         """Evaluate the factor at shared values, and say whether they are allowed."""
@@ -658,11 +756,11 @@ class Posterior(eqx.Module):
         terms = draws.log_terms(log_density)
         expected = jnp.sum(jnp.exp(terms) * seen)
         mass = jnp.sum(jnp.exp(stop_gradient(terms)))
-        covering, error, _ = _resolution(terms, draws.log_weight, 1, np.inf)
+        covering, error, _ = _resolution(terms, draws, 1, np.inf)
         allowed = jnp.maximum(_SIGMAS * mass * error, 1 / jnp.sqrt(min_draws))
         uncovered = (covering < min_draws) | (jnp.abs(mass - 1) > allowed)
         seen_draws, error, poor = _resolution(
-            terms + jnp.log(seen), draws.log_weight, min_draws, max_khat
+            terms + jnp.log(jnp.abs(seen)), draws, min_draws, max_khat
         )
-        error = stop_gradient(expected) * error
+        error = jnp.sum(jnp.exp(stop_gradient(terms)) * jnp.abs(seen)) * error
         return expected, seen_draws, mass, error, uncovered | poor
