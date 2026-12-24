@@ -9,6 +9,8 @@ negative-log-density Hessian at the MAP, computed by Hessian-vector products
 variance instead of inverting to an enormous one.
 """
 
+from dataclasses import replace
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -308,8 +310,15 @@ class Laplace(AbstractBackend):
         default=None, converter=_init_leaves
     )
 
-    @eqx.filter_jit
     def _run(self, fit, key, *, batch_size=None):
+        """Read the end of a climb, which may refuse, before anything is compiled."""
+        if hasattr(self.init, "place_in"):
+            there, _ = fit.from_flat(self.init.place_in(fit)[0])
+            return replace(self, init=there)._found(fit, key, batch_size)
+        return self._found(fit, key, batch_size)
+
+    @eqx.filter_jit
+    def _found(self, fit, key, batch_size):
         """Find the modes, then draw and weight from the mixture of the kept ones."""
         k_start, k_draw = jax.random.split(key)
         density = flat_density(fit)

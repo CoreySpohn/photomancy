@@ -586,6 +586,11 @@ class FrameExpansion(AbstractExpansion):
 
         return Line(self.pull(back) + self.state.tilt, product, follow)
 
+    @property
+    def can_bend(self) -> bool:
+        """Always: light is quadratic in a wavefront."""
+        return True
+
     def bends(self, direction):
         """Return how the records answer to a direction in first and second order."""
 

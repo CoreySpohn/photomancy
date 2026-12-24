@@ -4,9 +4,14 @@
 is counted from its center in its widths, and any other law in its quantiles: a value
 is ``law.icdf(Phi(place))``, with ``Phi`` the standard normal distribution function. A
 block that finds its way back into the unit cube (``AbstractBlock.unit_of``), as those
-of orbits do, is written the same way. An angle goes around, and its seam is put
-opposite to where the climb starts. What has no quantiles, and any other block, is
+of orbits do, is written the same way. What has no quantiles, and any other block, is
 written in its own coordinates over the width that its prior has at the start.
+
+**An angle goes around.** Its prior is uniform, so it is counted in turns from the start
+and has no slope before the data. Counted as a normal number about the start instead, a
+climb would be drawn to where it began: the size of a poorly known orbit ended up to
+0.23 quoted errors elsewhere. That an angle is known to a turn is in the quoted errors
+alone (:meth:`FitProblem.precision`).
 
 **Why not the flat vector of the fit.** The top of a density depends on the coordinates,
 and in some it lies at infinity. The two coordinates of an eccentricity are those of a
@@ -17,6 +22,8 @@ every posterior has a top.
 The samplers walk on the flat vector (``Fit.to_flat``), and so does ``Laplace``. With
 ``flat`` a place is that vector over some widths, and the top is theirs.
 """
+
+import math
 
 import equinox as eqx
 import jax
@@ -35,6 +42,7 @@ from photomancy.infer.fit import Fit, _sum_leaf, _wide_coordinates, _write_block
 __all__ = ["FitProblem", "Unit", "at_model"]
 
 _EDGE = 1e-4  # tol: algorithm, a start is this share of its law from the law's ends
+_TURN = 1 / math.sqrt(2 * math.pi)  # turns in one unit: the slope of Phi at zero
 
 
 class Unit(eqx.Module):
@@ -43,8 +51,8 @@ class Unit(eqx.Module):
     Attributes:
         kind: ``"normal"`` for a normal law, ``"quantile"`` for the quantiles of a
             prior, and ``"own"`` for coordinates that have a density of their own.
-        center: Of an entry of the kinds ``"normal"`` and ``"own"``, the value at zero.
-            Of a quantile, what is added to it: the seam of an angle, and else zero.
+        center: The value at zero, for the kinds ``"normal"`` and ``"own"``, and the
+            quantile there for an angle. Zero and not read for any other quantile.
         width: Change of the value for one unit of the place. Not read for a quantile.
     """
 
@@ -103,6 +111,16 @@ class FitProblem(AbstractProblem):
         """Return the log density of a place before the data, but for a constant."""
         return self.walk(place)[2]
 
+    def precision(self, place):
+        """Return the curvature of the priors, with one for each angle."""
+        circles = [
+            np.array(self.fit.blocks[key].unit_circles)
+            if key in self.fit.blocks and self.units[key].kind == "quantile"
+            else np.zeros(self.units[key].center.size)
+            for key in sorted(self.units)
+        ]
+        return super().precision(place) + jnp.diag(np.concatenate(circles) * 1.0)
+
 
 def _standard(part: Array) -> Array:
     return -0.5 * part @ part
@@ -124,8 +142,10 @@ def _of_law(law, unit: Unit, part: Array, shape) -> tuple[Array, Array]:
 def _of_block(block, unit: Unit, part: Array, model) -> tuple[dict, Array]:
     """Return the coordinates of a block, and their log density."""
     if unit.kind == "quantile":
-        cube = unit.center + ndtr(part)
-        return _wide_coordinates(block.from_unit(cube, model)), _standard(part)
+        circle = np.array(block.unit_circles)
+        cube = jnp.where(circle, unit.center + _TURN * part, ndtr(part))
+        x = _wide_coordinates(block.from_unit(cube, model))
+        return x, _standard(jnp.where(circle, 0.0, part))
     unravel = ravel_pytree(_wide_coordinates(block.inverse(model)))[1]
     x = unravel(unit.center + unit.width * part)
     return x, block.log_prob(x, model)
@@ -180,8 +200,8 @@ def _block_at(block, model, base, flat: bool) -> tuple[Unit, Array]:
         return _own(start, lambda part: block.log_prob(unravel(part), base), 1.0)
     circle = np.array(block.unit_circles)
     part = ndtri(jnp.clip(cube, _EDGE, 1 - _EDGE))
-    center = jnp.where(circle, cube - 0.5, 0.0)
-    return Unit("quantile", center, center), jnp.where(circle, 0.0, part)
+    unit = Unit("quantile", jnp.where(circle, cube, 0.0), jnp.zeros_like(cube))
+    return unit, jnp.where(circle, 0.0, part)
 
 
 def at_model(fit: Fit, model, flat: bool = False) -> tuple[FitProblem, Array]:

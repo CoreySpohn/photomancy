@@ -50,6 +50,15 @@ class AbstractProblem(eqx.Module):
     def log_prior(self, place: Array) -> Array:
         """Return the log density of the place before the data."""
 
+    def precision(self, place: Array) -> Array:
+        """Return what is known of the place before the data, ``(n, n)``.
+
+        It is the curvature of the prior. A value whose prior is flat and yet bounded
+        may add what that says of its width.
+        """
+        curved = -jax.hessian(self.log_prior)(place)
+        return (curved + curved.T) / 2
+
 
 class Line(NamedTuple):
     """The straight line that an entry draws through its data at one place.
@@ -119,15 +128,22 @@ class AbstractExpansion(eqx.Module):
                 one gives a width.
         """
 
-    def bends(self, direction: Array) -> tuple[Array, Array, Array] | None:
+    @property
+    def can_bend(self) -> bool:
+        """Whether the prediction can be flat in a free value, as light at no error."""
+        return False
+
+    def bends(self, direction: Array) -> tuple[Array, Array, Array]:
         """Return how the data answer to a direction in first and in second order.
+
+        Asked of an entry that :attr:`can_bend`.
 
         Returns:
             The information along the first derivative of the prediction and along the
             second, and the part of the upward curvature of the log density that comes
-            from the second. None for an entry whose prediction is never flat.
+            from the second.
         """
-        return None
+        raise NotImplementedError(f"{type(self).__name__} is never flat")
 
     def saddle(self) -> tuple[Array, object] | None:
         """Return whether what is integrated rests on a saddle, and a state beside it.

@@ -15,6 +15,7 @@ from hwoutils.status import is_unknown
 from orbix.system import FrameOrbit
 from orbix.system.charts import EccentricityVectorChart
 from priorities import LogUniform, Normal, Uniform
+from skyscapes.population import OrbitLaw
 from test_visit_fit import TWO_ROLLS, system, telescope
 from test_visit_fit_rows import OBSERVERS, ORBIT, drawn, sky
 
@@ -49,18 +50,16 @@ def another_orbit():
     return FrameOrbit.from_classical(size, 0.3, 1.3, 1.0, 1.4, 0.2, mu_AU3_per_d2=mu)
 
 
-@pytest.mark.medium(reason="two climbs of rows, and the curvature by L-BFGS")
+@pytest.mark.medium(reason="a climb of rows, and the curvature by L-BFGS")
 @pytest.mark.parametrize("kind", ["chart", "constants"])
 def test_orbits_alone_end_at_the_top_of_their_density(kind):
     """Fails if a slope, a prior or the volume of a chart is missing, or has its sign.
 
     From far away. With ``flat`` the climb and ``Laplace`` mean one density, that of the
-    flat vector, and ``Laplace`` finds the same top and widths by L-BFGS. In the
-    quantiles of the priors the top is another one: that density has the slope of the
-    volume of the coordinates less, and the end is where the two cancel.
+    flat vector, and ``Laplace`` finds the same top and widths by L-BFGS.
     """
-    fit, start = orbit_fit(kind), {ORBITS: another_orbit()}
-    peak = maximize(fit, start, flat=True)
+    fit = orbit_fit(kind)
+    peak = maximize(fit, {ORBITS: another_orbit()}, flat=True)
     assert peak.reason == "converged" and int(peak.state.steps) > 4
     flat, root = peak.place_in(fit)
     density = jax.grad(lambda z: fit.real_log_prob(fit.unravel(z)))
@@ -73,10 +72,22 @@ def test_orbits_alone_end_at_the_top_of_their_density(kind):
     # A climb quotes the information of the rows, Laplace the second derivative.
     np.testing.assert_allclose(widths, 1, atol=0.03)
 
-    usual = maximize(fit, start)
+
+@pytest.mark.medium(reason="a climb of rows, and the volume of its coordinates")
+def test_the_usual_top_is_that_of_the_quantiles():
+    """Fails if a place is no quantile of its prior, or an angle is drawn to a start.
+
+    The density in the quantiles is that of the flat vector with the volume between the
+    two, and at the end the slopes of both cancel. That end is another one than that of
+    the flat vector, and here, where the data say most, close to it.
+    """
+    fit = orbit_fit()
+    density = jax.grad(lambda z: fit.real_log_prob(fit.unravel(z)))
+    usual = maximize(fit, {ORBITS: another_orbit()})
     assert usual.converged
-    there, _ = usual.place_in(fit)
-    assert jnp.linalg.norm(jnp.linalg.solve(root, there - flat)) < 0.5
+    there, root = usual.place_in(fit)
+    flat, _ = maximize(fit, flat=True).place_in(fit)
+    assert 0.01 < jnp.linalg.norm(jnp.linalg.solve(root, there - flat)) < 0.5
 
     def volume(place):
         to_flat = jax.jacfwd(lambda y: fit.to_flat(usual.problem.walk(y)[0]))
@@ -115,22 +126,33 @@ def test_a_climb_goes_on_from_its_file_to_the_last_bit(tmp_path):
         maximize(fit, {MASS: jnp.array([1e-4])}, file=file)
 
 
-@pytest.mark.medium(reason="two climbs of rows")
+@pytest.mark.medium(reason="three climbs of rows")
 def test_a_fit_that_is_built_again_where_one_ended_ends_there():
-    """Fails if a prior moves to the model of a fit, where its data would count twice.
+    """Fails if a prior moves to where a climb starts: its data would count twice.
 
-    With few positions the priors say half of what is known, so it would show.
+    Positions say 2.2 AU and the prior 2.6, and both weigh about the same. A prior that
+    moved would let a second climb go on to where the positions are. The angles have
+    uniform laws, and an end that is drawn to their start would move by 0.14 errors.
     """
     fit = orbit_fit()
-    rows = RowsTerm([drawn(dates_p=np.array([400.0, 900.0]))[1]])
-    fit = Fit(fit.model, {ORBITS: fit.free[ORBITS]}, (rows,))
-    first = maximize(fit)
-    again = maximize(Fit(first.model, fit.free, fit.terms))
-    assert first.converged and again.converged
-    (one, root), (two, other) = first.place_in(fit), again.place_in(fit)
-    assert jnp.linalg.norm(jnp.linalg.solve(root, two - one)) < 0.1
-    np.testing.assert_allclose(jnp.linalg.norm(jnp.linalg.solve(root, other), axis=0),
-                               1, atol=0.05)  # fmt: skip
+    law = OrbitLaw(Uniform(0.0, 0.4), a_AU=Normal(2.6, 0.2))
+    block = OrbitBlock(EccentricityVectorChart(), law, (0,), SYSTEM)
+    rough = replace(drawn()[1], covariance_arcsec2=0.03**2 * jnp.eye(2))
+    fit = Fit(fit.model, {ORBITS: block}, (RowsTerm([rough]),))
+
+    def size(peak):
+        assert peak.converged
+        return peak.of(lambda world: world.sky["a"].dynamics.orbits.a_AU[0])
+
+    first = maximize(fit, tol=1e-9)
+    middle, error = size(first)
+    assert error < abs(middle - 2.6) and error < abs(middle - 2.2)
+    built = maximize(Fit(first.model, fit.free, fit.terms), tol=1e-9)
+    elsewhere = maximize(fit, {ORBITS: another_orbit()}, tol=1e-9)
+    for again in (built, elsewhere):
+        there, width = size(again)
+        assert abs(there - middle) < 1e-3 * error
+        np.testing.assert_allclose(width, error, rtol=1e-3)
 
 
 def test_a_start_without_density_is_named():

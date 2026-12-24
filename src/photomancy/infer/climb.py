@@ -187,7 +187,7 @@ def _advance(
     )
     nears = expand(problem, replace(state, entries=entries))
     before, prior_slope = jax.value_and_grad(problem.log_prior)(place)
-    prior = downward(-jax.hessian(problem.log_prior)(place))
+    prior = downward(problem.precision(place))
     value = before + _sum((near.value for near in nears), 0.0)
 
     moves = _off(problem, nears, state, prior, prior_slope, tol)
@@ -341,10 +341,10 @@ def _off(problem, nears, state, prior, slope, tol) -> Array:
     """
     place, size = state.place, state.place.size
     none = jnp.zeros_like(place)
-    if all(near.bends(none) is None for near in nears):
+    if not any(near.can_bend for near in nears):
         return none
 
-    def one(i):
+    def one(i, full):
         unit = none.at[i].set(1.0)
 
         def scored(there):
@@ -353,7 +353,7 @@ def _off(problem, nears, state, prior, slope, tol) -> Array:
             return jnp.where(jnp.isfinite(value), value, -jnp.inf)
 
         def bent():
-            parts = [b for near in nears if (b := near.bends(unit)) is not None]
+            parts = [near.bends(unit) for near in nears if near.can_bend]
             first, second, upward = (sum(part) for part in zip(*parts, strict=True))
             downhill = upward - prior[i, i] - first
             curved = second > roundoff(1.0, n_ops=size)
@@ -376,9 +376,10 @@ def _off(problem, nears, state, prior, slope, tol) -> Array:
         return jax.lax.cond(full[i] ** 2 <= tol, bent, lambda: jnp.zeros(()))
 
     def look():
-        return jax.lax.map(one, jnp.arange(size))
+        # The slope costs a pull through the camera, so no later step takes it.
+        full = _sum((near.line(jnp.zeros(())).slope for near in nears), slope)
+        return jax.lax.map(lambda i: one(i, full), jnp.arange(size))
 
-    full = _sum((near.line(jnp.zeros(())).slope for near in nears), slope)
     return jax.lax.cond(state.phase == 0, look, lambda: none)
 
 
@@ -421,8 +422,7 @@ def _run(problem, state, until, tol, formed, max_products) -> ClimbState:
 def _curvature(problem, state) -> Array:
     """Return the curvature of minus the log density at the end, ``(n, n)``."""
     nears = expand(problem, state)
-    exact = -jax.hessian(problem.log_prior)(state.place)
-    out = _sum((near.form(False) for near in nears), (exact + exact.T) / 2)
+    out = _sum((near.form(False) for near in nears), problem.precision(state.place))
     return jnp.where(state.stop == 3, jnp.nan, out)
 
 
@@ -585,7 +585,7 @@ class Peak(eqx.Module):
         Raises:
             ValueError: If this climb has not converged, if its end lies outside the
                 priors of the other fit, or if the other has something free that did not
-                move here. Inside a compiled function nothing is refused.
+                move here.
         """
         if is_concrete(self.state.stop) and not bool(self.converged):
             raise ValueError(f"nothing to start from: {self.reason}")
@@ -640,8 +640,6 @@ def placed(fit: Fit, model_at, point: Array, root: Array) -> tuple[Array, Array]
 
     middle, push = jax.linearize(place, point)
     root = jax.vmap(push, 1, 1)(root)
-    if not is_concrete((middle, root)):
-        return middle, root
     if not bool(jnp.all(jnp.isfinite(middle))):
         raise ValueError("this end lies outside the priors of the other fit")
     if not bool(jnp.all(jnp.isfinite(root))):

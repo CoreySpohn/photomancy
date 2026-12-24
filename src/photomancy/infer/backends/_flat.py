@@ -139,8 +139,7 @@ def start_points(fit, init, key, n):
         init: ``None`` for prior draws; one constrained draw ``x`` (an entry dict with
             leaf shapes, repeated ``n`` times); an entry dict whose every leaf has one
             extra leading axis of length ``n`` (one explicit start each, in order);
-            the end of a climb (``place_in``), repeated ``n`` times; or a
-            :class:`Posterior` (``n`` draws by its weights, an error if it was
+            or a :class:`Posterior` (``n`` draws by its weights, an error if it was
             refused). The draws of one on another model, such as orbits that are stated
             at another epoch, are read through the models of the two fits.
         key: PRNG key (unused for a single draw).
@@ -151,9 +150,6 @@ def start_points(fit, init, key, n):
     """
     if init is None:
         return fit.to_flat(fit.sample_prior(key, (n,)))
-    if hasattr(init, "place_in"):
-        middle, _ = init.place_in(fit)
-        return jnp.broadcast_to(middle, (n, *middle.shape))
     if isinstance(init, Posterior):
         # The draw below takes the first index if no weight is a finite number.
         weights = eqx.error_if(
