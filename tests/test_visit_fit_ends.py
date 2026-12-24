@@ -327,8 +327,8 @@ def test_draws_are_weighed_with_noise_that_pixels_share(monkeypatch):
     neighbors, and the rows and columns share offsets larger than the noise of a dark
     pixel. The reference is the normal density with the whole covariance of a frame,
     written out as a matrix, about the camera at the values drawn. Its noise is that of
-    the light there. What the law leaves out of its solve is below 1e-6 here. At the
-    truth no misfit stands out.
+    the light at the end for every draw. What the law leaves out of its solve is below
+    1e-6 here. At the truth no misfit stands out.
     """
     kernel = np.array([[0.0, 0.006, 0.0], [0.007, 0.974, 0.007], [0.0, 0.006, 0.0]])
     hardware = Hardware(
@@ -366,14 +366,18 @@ def test_draws_are_weighed_with_noise_that_pixels_share(monkeypatch):
     shared = row_e**2 * rows @ rows.T + column_e**2 * columns @ columns.T
     dark, read_e2 = 10.0, 2.0**2  # electrons in 1000 s, and the variance of a read
 
+    def lights(x):
+        ready = prepare_all(*fit._model(x), exposures)
+        found = [collect(one) for one in ready]
+        light = [f.charge.weigh("component", jnp.ones(len(f.missing_e))) for f in found]
+        return zip(ready, light, strict=True)
+
     def by_hand(x):
-        total = 0.0
-        for ready, frame in zip(
-            prepare_all(*fit._model(x), exposures), fit.frames, strict=True
+        total, end = 0.0, lights(linear.at.x)
+        for (ready, light), (_, held), frame in zip(
+            lights(x), end, fit.frames, strict=True
         ):
-            found = collect(ready)
-            light = found.charge.weigh("component", jnp.ones(len(found.missing_e)))
-            charge = np.asarray(light.data)
+            charge = np.asarray(held.data)
             after = read_e2 + (flat * charge[1:-1, 1:-1].ravel()) ** 2
             covariance = couple @ np.diag(charge.ravel() + dark) @ couple.T + shared
             law = multivariate_normal(
@@ -387,6 +391,49 @@ def test_draws_are_weighed_with_noise_that_pixels_share(monkeypatch):
     assert np.ptp(expected) > 1.0
     numbers = {name: float(value) for name, value in end.misfits().items()}
     assert max(map(abs, numbers.values())) < 5, numbers
+
+
+@pytest.mark.medium(reason="two fits of the light of one star, and their draws, 15 s")
+def test_light_that_the_model_lacks_does_not_pull_the_draws():
+    """Fails if the noise of a draw follows its light, or two lights are compared.
+
+    A star of 30 electrons in a pixel, and a checkerboard that neither the model nor the
+    law has, so that the chi square of a pixel is above 3. The record is linear in the
+    brightness of the star, so the normal law of the end is exact, and the draws have
+    its mean. Noise at the light of each draw would move them by (chi square - 1) / 2
+    electrons in each pixel, which is several quoted errors.
+
+    One fit has two evidences at two lights, and the two are not compared. An end is as
+    probable as itself, at whatever light its climb formed the noise.
+    """
+    star = Free("star", lambda sky, _: sky["a"].star.flux_scale, 1.0)
+    sky, small = {"a": system(60.0, 0.0)}, telescope(modes=(), order=24, nodes=1)
+    fit = make_fit([star], sky=sky, exposures=TWO_ROLLS, observatory=small)
+    light = jnp.stack([frame.data for frame in fit.frames]) - 3.0
+    y, x = np.mgrid[:9, :9]
+    pattern = jnp.where((x + y) % 2, 1.0, -1.0) * jnp.sqrt(2.5 * light)
+    frames = tuple(
+        replace(frame, data=frame.data + extra)
+        for frame, extra in zip(fit.frames, pattern, strict=True)
+    )
+    fit = eqx.tree_at(lambda f: f.data[0].frames, fit, frames)
+    end = maximize(fit)
+    assert end.converged and end.misfits()["sum"] > 5
+    drawn, error = end.draws(1000), jnp.linalg.norm(end.belief.root[0])
+    assert drawn.effective > 500
+    assert abs(drawn.mean[0] - end.belief.mean[0]) < 0.15 * error
+    np.testing.assert_allclose(drawn.sd[0], error, rtol=0.1)
+
+    fainter = jax.tree.map(lambda charge: 0.8 * charge, end.noise_charge)
+    again = end.draws(1000, noise_charge=fainter)
+    assert abs(again.evidence - drawn.evidence) > 5
+    with pytest.raises(RuntimeError, match="different light"):
+        again.gain_over(drawn)
+    same = end.draws(1000, jax.random.key(1), noise_charge=end.noise_charge)
+    assert abs(same.gain_over(drawn)) < 0.15
+    other = replace(end, linear=visit_fit._at_light(end.linear, fainter))
+    assert abs(other.linear.value - end.linear.value) > 5
+    np.testing.assert_allclose(visit_fit._odds(other, end), 0, atol=1e-6)
 
 
 @pytest.mark.slow(reason="24 fits of one program, on frames of the camera")

@@ -59,7 +59,7 @@ import priorities
 from hwoutils.constants import GM_SUN_AU3_PER_D2, two_pi
 from hwoutils.conversions import arcsec_to_au
 from hwoutils.leaves import as_float_leaf, is_concrete, is_traced
-from hwoutils.model_paths import join, resolve
+from hwoutils.model_paths import assign, join, resolve
 from hwoutils.numerics import COARSEST
 from hwoutils.precision import like, require_float64
 from jaxtyping import Array
@@ -113,6 +113,29 @@ def _splice(held: FrameOrbit, rows, new: FrameOrbit, target: FrameOrbit) -> Fram
     )
 
 
+def at_epoch(orbit: FrameOrbit, epoch_d) -> FrameOrbit:
+    """Return the same orbit with its angles stated at another epoch.
+
+    Args:
+        orbit: The orbit.
+        epoch_d: The epoch in days, of the shape of ``orbit.epoch_d``.
+
+    Returns:
+        The orbit, unchanged where it is stated at that epoch already.
+    """
+    same = orbit.epoch_d == epoch_d
+    if is_concrete(same) and bool(jnp.all(same)):
+        return orbit
+    moved = FrameOrbit.from_cartesian(
+        *orbit.at_each(epoch_d), mu_AU3_per_d2=orbit.mu_AU3_per_d2, epoch_d=epoch_d
+    )
+
+    def pick(old, new):
+        return jnp.where(same if old.ndim == same.ndim else same[..., None], old, new)
+
+    return jax.tree.map(pick, orbit, moved)
+
+
 def _rated(orbit: FrameOrbit, mu) -> FrameOrbit:
     """The orbit with its mean motion set from ``mu``, geometry kept."""
     return eqx.tree_at(
@@ -147,6 +170,30 @@ class _SystemRowsBlock(AbstractBlock):
     @property
     def _planet_masses(self) -> str:
         return join(self.system, "planets.mass_Msun")
+
+    def coordinates_of(self, model, base) -> dict[str, Array]:
+        """Return the coordinates that give ``base`` the orbits of another model.
+
+        The angles of an orbit belong to an epoch, and the coordinates do not say to
+        which. So the orbits of ``model`` are moved along to the epochs that those of
+        ``base`` are stated at.
+
+        Args:
+            model: The model holding the orbits.
+            base: The model on which :meth:`forward` will be called.
+
+        Raises:
+            ValueError: If the two systems count time from different dates.
+        """
+        mine, theirs = (resolve(one, self.system).frame.epoch for one in (model, base))
+        if mine != theirs:
+            raise ValueError(
+                f"the system at {self.system!r} counts time from {mine}, and that of "
+                f"the fit from {theirs}: state both from one date"
+            )
+        epoch_d = resolve(base, self.owns).epoch_d
+        orbits = at_epoch(resolve(model, self.owns), epoch_d)
+        return self.inverse(assign(model, self.owns, orbits))
 
     def _layout_extra(self) -> tuple:
         """Static values beyond type, rows and system that set the layout."""

@@ -134,6 +134,24 @@ class AbstractBlock(eqx.Module):
             coordinate.
         """
 
+    def coordinates_of(self, model, base) -> dict[str, Array]:
+        """Return the coordinates that give ``base`` the owned node of another model.
+
+        :meth:`inverse` reads the node beside what else stands in its own model. A fit
+        writes coordinates into the model that it was built on, and what goes with them
+        may be stated otherwise there, such as the epoch of an orbit. A block of which
+        that is so states the node as ``base`` does, or refuses. Here it is
+        :meth:`inverse`.
+
+        Args:
+            model: The model holding the owned node to invert.
+            base: The model on which :meth:`forward` will be called.
+
+        Returns:
+            As :meth:`inverse`.
+        """
+        return self.inverse(model)
+
     @abstractmethod
     def log_prob(self, x: dict[str, ArrayLike], model) -> Array:
         """Return the scalar log density of ``x`` against Lebesgue ``dx``.
