@@ -750,17 +750,27 @@ class LinearBlock(AbstractBlock):
     def inverse(self, model) -> dict[str, Array]:
         """Return the numbers that give the leaves of a model.
 
-        They are NaN where the leaves do not go together as the matrices say.
+        They are NaN where the leaves do not go together as the matrices say. Each leaf
+        is judged by its own size and precision, and by what those of the others leave
+        open.
 
         Args:
             model: The model with the leaves.
         """
-        found = jnp.concatenate([jnp.ravel(resolve(model, p)) for p in self.paths])
-        away = found - jnp.concatenate([mean.ravel() for mean in self.means])
-        x = pinv(self._root) @ away
-        missed = jnp.max(jnp.abs(self._root @ x - away))
-        size = jnp.max(jnp.abs(found)) + jnp.max(jnp.abs(away))
-        return {"x": jnp.where(missed > _OUTSIDE * size, jnp.nan, x)}
+        away, unsure = [], []
+        for path, mean in zip(self.paths, self.means, strict=True):
+            leaf = jnp.asarray(resolve(model, path))
+            off = jnp.ravel(leaf - mean)
+            size = jnp.max(jnp.abs(leaf)) + jnp.max(jnp.abs(off))
+            share = max(_OUTSIDE, 8 * float(jnp.finfo(leaf.dtype).eps))
+            away.append(off)
+            unsure.append(jnp.full(off.shape, share * size))
+        away, unsure = jnp.concatenate(away), jnp.concatenate(unsure)
+        back = pinv(self._root)
+        x = back @ away
+        missed = jnp.abs(self._root @ x - away)
+        unsure = unsure + jnp.abs(self._root) @ (jnp.abs(back) @ unsure)
+        return {"x": jnp.where(jnp.any(missed > unsure), jnp.nan, x)}
 
     def log_prob(self, x, model) -> Array:
         """Return the standard normal log density of the numbers."""

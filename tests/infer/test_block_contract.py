@@ -391,7 +391,9 @@ def test_a_linear_block_writes_each_leaf_through_its_own_matrix():
     Two numbers move three modes in front, and a fraction 0.8 of them is taken out in a
     table of 3 by 1 behind. The leaves are sums written out. Before the data the two
     leaves go against each other with the covariance of the matrices. A fit that is
-    built again on a drawn model keeps the center of the first.
+    built again on a drawn model keeps the center of the first. Fails too if a small
+    leaf that is seven times off is lost beside a large one, or if the rounding of a
+    leaf in single precision is taken for a leaf that is off.
     """
     root = np.array([[2.0, 0.0], [0.5, 1.0], [0.0, -3.0]])
     model = _Defocus(jnp.array([10.0, 20.0, 30.0]), jnp.array([[1.0], [2.0], [3.0]]))
@@ -415,6 +417,18 @@ def test_a_linear_block_writes_each_leaf_through_its_own_matrix():
     assert np.all(np.isnan(fit.entries_at(apart)["front"]["x"]))
     with pytest.raises(ValueError, match="two writers"):
         Fit(model, {"front": block, "behind": Normal(0.0, 1.0)})
+    # Leaves of other units, and leaves of single precision.
+    one = np.ones((1, 1))
+    small = _Defocus(jnp.array([500.0]), jnp.array([0.0]))
+    pair = LinearBlock.about(small, {"front": 1e3 * one, "behind": 1e-9 * one})
+    for behind, x in ((1e-9, 1.0), (7e-9, np.nan)):
+        there = _Defocus(jnp.array([1500.0]), jnp.array([behind]))
+        np.testing.assert_allclose(pair.inverse(there)["x"], [x], rtol=1e-12)
+    single = _Defocus(*(jnp.array([v], jnp.float32) for v in (500.0, 0.1)))
+    one = jnp.asarray(one, jnp.float32)
+    pair = LinearBlock.about(single, {"front": one, "behind": one * jnp.float32(0.3)})
+    there = _Defocus(*(jnp.array([v], jnp.float32) for v in (500.7, 0.31)))
+    np.testing.assert_allclose(pair.inverse(there)["x"], [0.7], atol=1e-3)
     with pytest.raises(ValueError, match="move no leaf by themselves"):
         LinearBlock.about(model, {"front": np.ones((3, 2))})
     with pytest.raises(ValueError, match="one row for each"):
