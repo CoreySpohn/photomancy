@@ -124,7 +124,7 @@ constants from their exact conditional (a collapsed, or Rao-Blackwellized, propo
 rounds. The returned draws and the evidence come from the last round alone.
 
 **This is the way for few epochs.** Its draws are independent, so none can be stuck. For
-three positions good to 12 mas over a sixth of an orbit, with semi-major axes from 0.5 to
+three positions good to 12 mas over a third of an orbit, with semi-major axes from 0.5 to
 10 AU and eccentricities to 0.9, the 16, 50 and 84 percent points were:
 
 | Method | Semi-major axis [AU] | Eccentricity |

@@ -403,9 +403,9 @@ on to `photomancy.posterior.Draws` as `status`, and a survey refuses such a star
 
 | Orbit fit, 20 runs of 4 chains each | Runs marked |
 |---|---|
-| Three positions over a sixth of the orbit, chains from the prior | 20, and 19 of them had a wrong semi-major axis |
+| Three positions over a third of the orbit, chains from the prior | 20, and in 19 of them the 16 percent point of the semi-major axis was too small by 0.17 to 0.68 AU |
 | Five positions and twenty velocities, chains from nested sampling | 0 |
-| The same five positions alone | 9, for the angles only |
+| The same five positions alone | 9, for the angles and the direction of the eccentricity |
 
 The last row is not a false alarm. Positions alone cannot tell an orbit from its reflection
 through the plane of the sky, which turns `W_rad` and the argument of periapsis by half a

@@ -378,7 +378,7 @@ def test_draws_are_weighed_with_noise_that_pixels_share(monkeypatch):
         return total
 
     expected = [by_hand(linear.at.x + step) for step in steps]
-    np.testing.assert_allclose(drawn.log_weight, expected, atol=1e-6)
+    np.testing.assert_allclose(drawn.log_weight, expected, rtol=0, atol=1e-6)
     assert np.ptp(expected) > 1.0
 
 

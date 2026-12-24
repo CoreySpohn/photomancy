@@ -427,6 +427,9 @@ def test_a_short_arc_with_a_law_of_the_axis_matches_a_brute_force():
         )
         np.testing.assert_allclose(found, expected, atol=0.14)
     np.testing.assert_allclose(post.log_evidence, 6.41, atol=0.2)
+    # Later rounds hide a wrong density of the first. Alone it is worth 150 draws.
+    first = run(fit, replace(ungated, n_rounds=1), KEY)
+    np.testing.assert_allclose(first.log_evidence, 6.41, atol=0.4)
     slowest, fastest = 0.995 / 10.0**3, 1.005 / 0.5**3
     np.testing.assert_allclose(
         log_rate_bounds(block, fit.model),
