@@ -155,28 +155,31 @@ All pixel coordinates use row j, column i centered at (x, y) = (i, j).
 - `examples/postproc_coronagraphoto_pipeline` - End-to-end example with coronagraphoto
 
 
-Detector count statistics, S/N and exposure time belong to optixstuff. This example uses aperture photon integrands, image photon
-integrands, with the wavelength quadrature carried by each rate record.
+## From a count to an exposure time
+
+How long a planet takes to reach a signal-to-noise ratio is worked out in coronagraphoto, from the image of an
+observatory. Its {class}`~coronagraphoto.aperture_counts.Subtraction` states what is left of the star and the disk,
+and how the reference was taken:
 
 ```python notest
-import optixstuff as ox
+from coronagraphoto.aperture_counts import (
+    Subtraction,
+    collect_background,
+    reduce_to_apertures,
+)
 from optixstuff import frames_for_time
+from optixstuff.apertures import Circular
 
-post_processing = ox.PostProcessing(
-    speckle_residual_fraction=0.1,
-    exozodi_residual_fraction=0.1,
-    background_variance_factor=2.0,  # differential imaging
+left = Subtraction(
+    star_residual=0.1,
+    disk_residual=0.1,
+    rolls=2,  # differential imaging
+    reference_share=0.0,
+    basis="set by hand",
 )
-needed = ox.exposure_time(
-    rates, detector, target_snr, frame_time_s=100.0, post_processing=post_processing
-)
-value = ox.snr(
-    rates, detector, needed.time_s, frame_time_s=100.0, post_processing=post_processing
-)
-plan = frames_for_time(needed.time_s, 100.0)  # whole frames
-electrons = detector.electrons(rates)
-mean, variance = detector.mean_and_variance(electrons, plan)
-# For image integrands (one detector pixel per spatial sample):
-image_electrons = detector.electrons(image_rates)
-counts = detector.draw(key, image_electrons, plan)
+table = reduce_to_apertures(ready, Circular(0.7), lattice)
+counts = collect_background(ready).counts(table, planet_offset_arcsec, left)
+visit_s = counts.visit_time_s(planet_flux, 5.0)
+value = counts.snr(planet_flux, visit_s)
+plan = frames_for_time(visit_s, 100.0)  # whole frames
 ```
