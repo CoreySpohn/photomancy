@@ -417,9 +417,10 @@ class Fit(eqx.Module):
         return None if images is None else images.image
 
     @property
-    def time_bins(self) -> int:
-        """Time bins of an exposure."""
-        return self.images.time_bins
+    def time_bins(self) -> int | None:
+        """Time bins of an exposure, or None without images."""
+        images = self.images
+        return None if images is None else images.time_bins
 
     @property
     def rows(self) -> tuple[Velocities | Brightness | Positions, ...]:

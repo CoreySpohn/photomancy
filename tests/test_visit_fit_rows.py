@@ -123,6 +123,7 @@ def test_the_sky_predicts_what_keplers_laws_say():
     velocities = replace(velocities, velocity_m_per_s=clean_v + 5.0)
     positions = replace(positions, offset_arcsec=clean_p)
     fit = Fit(sky(circle=True), OBSERVERS, [velocities, positions], [FLUX])
+    assert fit.images is None and fit.time_bins is None
     z, _, _ = fit._row_white(fit.x0)
     # The constant of 5 m/s is integrated out and nothing else is left.
     np.testing.assert_allclose(z[:40], 0, atol=1e-3)
