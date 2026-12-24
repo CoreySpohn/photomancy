@@ -189,8 +189,8 @@ def test_a_good_fit_leaves_nothing_over(drawn):
     weighed = after.given(drawn[1])[0].solve(miss)
     assert 0.73 < jnp.sum(miss * weighed) / miss.size < 1.27
     # The star image takes light away in half of the pixels, and the noise with it.
-    camera = end.linear._camera(end.linear.at)[2]
-    assert 0.3 < jnp.mean(end.linear.fresh.charge < camera) < 0.7
+    camera = end.linear.fit._camera(end.linear.at)[2]
+    assert 0.3 < jnp.mean(end.noise_charge < camera) < 0.7
 
 
 @pytest.mark.medium(reason="two fits of frames with one pixel spoiled")

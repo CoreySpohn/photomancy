@@ -10,8 +10,6 @@ coronagraph PSF datacube) thread as traced inputs to BlackJAX rather than being 
 into the compiled kernel as constants.
 """
 
-from typing import Protocol
-
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -21,19 +19,13 @@ from photomancy.infer.backends._chains import chain_draws, map_chains
 from photomancy.infer.backends._flat import require_no_walls, start_points
 from photomancy.infer.backends.base import (
     AbstractBackend,
+    AbstractPlace,
     BackendDraws,
     import_extra,
 )
 from photomancy.infer.posterior import Posterior
 
 _ACCEPTED = 0.8  # tol: algorithm, share of its steps that a chain should accept
-
-
-class AbstractPlace(Protocol):
-    """Something that knows where a fit has its peak, such as the end of a climb."""
-
-    def place_in(self, fit) -> tuple[jax.Array, jax.Array]:
-        """Return a flat vector of ``fit``, ``(d,)``, and a root of its covariance."""
 
 
 class ChainState(eqx.Module):
@@ -165,8 +157,8 @@ class NUTS(AbstractBackend):
     of the same cell. A fit with walls (:attr:`Fit.walls`) is refused before sampling:
     against a wall every rejected step is flagged as a divergence.
 
-    **From a climb.** ``NUTS(start=end)`` with the end of ``visit_fit.maximize`` starts
-    the chains at draws of the normal law that the climb found, and moves them by its
+    **From a climb.** ``NUTS(start=peak)`` with the end of ``maximize`` starts the
+    chains at draws of the normal law that the climb found, and moves them by its
     errors. Only the step is tuned then, in 100 steps unless ``n_warmup`` says
     otherwise. From the prior a fit of frames is out of reach: scaled by the widths of
     the priors an independent draw took thousands of gradients, and 4 to 30 by those of

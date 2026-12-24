@@ -36,6 +36,7 @@ from test_visit_fit_rows import sky as tilted_system
 from photomancy import Responses, point_evidence
 from photomancy.drift import DriftBlock
 from photomancy.infer import NUTS, AbstractTerm, Fit, run
+from photomancy.infer import maximize as maximize_any
 from photomancy.infer.blocks import AbstractBlock
 from photomancy.orbit import OrbitBlock
 from photomancy.records import (
@@ -223,8 +224,9 @@ def test_an_unknown_has_one_prior_and_a_frame_counts_once():
     with pytest.raises(ValueError, match="shared value"):
         kept.expose("light of observers[hwo]")
 
+    dark = Fit(world, {}, (frames_of_nothing(noise_charge=None),))
     with pytest.raises(ValueError, match="at which light"):
-        Fit(world, {}, (frames_of_nothing(noise_charge=None),))
+        dark.log_likelihood({})
     with pytest.raises(ValueError, match="no observer"):
         Fit(world, {}, (frames_of_nothing(observer="jwst"),))
 
@@ -295,7 +297,8 @@ def test_a_sampler_on_frames_finds_what_the_climb_found(lacking):
 
     Eight unknowns, 10 to 40 electrons in a pixel. In the second case the frames hold a
     checkerboard that neither the model nor the law has. With the noise of the light
-    tried the flux is then 0.7 widths higher.
+    tried the flux is then 0.7 widths higher. The climb of ``visit_fit`` and that of the
+    general fit are one, and a sampler starts from the end of the second.
     """
     observatory = telescope(order=24, nodes=1)
     parts = dict(sky=FAINT, exposures=TWO_ROLLS, observatory=observatory)
@@ -313,17 +316,24 @@ def test_a_sampler_on_frames_finds_what_the_climb_found(lacking):
 
     ring = RingBlock()
     free = {**free_values(), ring.owns: ring}
-    fit = Fit(World(FAINT, {"hwo": observatory}), free, (end.images,)).expose(DRIFT)
-    middle, root = end.place_in(fit)
+    whole = Fit(World(FAINT, {"hwo": observatory}), free, climb.data)
+    peak = maximize_any(whole)
+    ends, width = end.belief, jnp.linalg.norm(end.belief.root, axis=1)
+    for path, at in ((FLUX, slice(0, 1)), (STATIC_PATH, slice(3, 6))):
+        away = (peak.mean[path] - ends.mean[at]) / width[at]
+        np.testing.assert_allclose(away, 0, atol=0.05)
+        np.testing.assert_allclose(peak.sd[path] / width[at], 1, atol=0.01)
+
+    fit = peak.fit.expose(DRIFT)
+    middle, root = peak.place_in(fit)
     slope = jax.grad(lambda z: fit.real_log_prob(fit.unravel(z)))(middle)
     assert jnp.linalg.norm(root.T @ slope) < 0.3  # in widths: it is the same top
 
-    drawn = run(fit, NUTS(start=end, n_draws=200), jax.random.key(1))
+    drawn = run(fit, NUTS(start=peak, n_draws=200), jax.random.key(1))
     agreement = drawn.info.agreement
     assert jnp.max(agreement.r_hat) < 1.03 and jnp.min(agreement.bulk_draws) > 300
     assert drawn.info.gradients_per_draw < 15
     weighted = end.draws(2000)
-    ends, width = end.belief, jnp.linalg.norm(end.belief.root, axis=1)
     flux, static = drawn.samples[FLUX], drawn.samples[STATIC_PATH]
     for i, mine in ((0, flux[:, 0]), (4, static[:, 1]), (5, static[:, 2])):
         np.testing.assert_allclose(mine.mean(), ends.mean[i], atol=0.35 * width[i])

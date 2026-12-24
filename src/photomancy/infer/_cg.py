@@ -1,4 +1,4 @@
-"""Matrix-free conjugate gradients for the damped steps of ``visit_fit``."""
+"""Matrix-free conjugate gradients for the damped steps of a climb."""
 
 import jax
 import jax.numpy as jnp

@@ -82,6 +82,7 @@ from photomancy.infer.blocks import (
     check_ties,
     check_writers,
 )
+from photomancy.infer.expansion import AbstractExpansion, TermExpansion
 
 _DEFAULT_READ_REASON = "the term holds a build that cached it"
 
@@ -267,6 +268,66 @@ class AbstractTerm(eqx.Module):
         raise NotImplementedError(
             f"{type(self).__name__} cannot do without integrating {unknown!r}"
         )
+
+    # ----- what a climb asks (:mod:`photomancy.infer.expansion`) ----------------
+
+    def begin(self, problem, place) -> object:
+        """Return what the term carries along on a climb, at its first place.
+
+        Args:
+            problem: The density that is climbed, an ``AbstractProblem``.
+            place: The free values as the flat vector of the problem.
+
+        Returns:
+            A tree of arrays, or None for a term that integrates nothing by itself.
+        """
+        return None
+
+    def expand(self, problem, place, state, share) -> AbstractExpansion:
+        """Return the term about a place of a climb.
+
+        By default it is differentiated twice. A term with a better way overrides this.
+
+        Args:
+            problem: The density that is climbed.
+            place: The place.
+            state: What :meth:`begin` or the last step left.
+            share: Part of the way that a lagging state may go from the last one.
+        """
+        return TermExpansion.of(self, problem, place)
+
+    def needs_numbers(self, model) -> bool:
+        """Say whether the term has to know its numbers while a program is made.
+
+        Args:
+            model: The model of the fit.
+        """
+        return False
+
+    def stated(self, state) -> Self:
+        """Return the term with what a climb found stated, for samplers and evidence.
+
+        Args:
+            state: The state of the term at the end.
+        """
+        return self
+
+    def written(self, model, integrated):
+        """Return a model that states what the term integrated.
+
+        Args:
+            model: The model at the end.
+            integrated: What ``AbstractExpansion.shown`` gave, or a value beside it.
+        """
+        raise NotImplementedError(f"{type(self).__name__} integrates nothing to state")
+
+    def refusal(self, faults) -> str:
+        """Say why the term has no density at a place.
+
+        Args:
+            faults: What ``AbstractExpansion.faults`` gave there.
+        """
+        return f"{type(self).__name__} has no density there"
 
     @property
     def footprint_paths(self) -> tuple[str, ...]:
