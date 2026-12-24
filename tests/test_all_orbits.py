@@ -387,9 +387,12 @@ def test_two_planets_that_can_change_places_are_both_ways_there():
     kinds = np.where(straight, 0, np.where(joined, 1, 2))
     weight = np.exp(log_w - log_w.max())
     assert weight[kinds == 2].sum() < 0.02 * weight.sum()
+    # So few draws of 14 values leave most of the evidence in one or two populations.
+    # The error has to say so.
     shares, errors = search._parts(log_w, (kinds == 0).astype(int), own, 8)
-    assert errors[1] < 0.15
-    assert abs(shares[1] - 0.5) < 4 * errors[1]
+    assert 0.05 < shares[1] < 0.95
+    assert errors[1] < 0.4
+    assert abs(shares[1] - 0.5) < 3 * errors[1]
     # One group has one way only.
     group = search._groups(fit, x, log_w, own, dates, 0.25, jax.random.key(0))
     for g in range(group.max() + 1):

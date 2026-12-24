@@ -279,6 +279,8 @@ about the orbit, like the one on its size above, does not depend on this choice.
   ([Fit a scene](fit-a-scene)). Velocities tell which side of the star the planet is on.
 - If two planets may be there, free two orbits. If their priors are the same, nothing
   tells which is which, and the search lists each way to join the sources of the two
-  images as a group.
+  images as a group. The maps know only roughly how the light of two planets overlaps.
+  For two bright planets in one image that is not enough: a remark then says that the
+  draws are not to be trusted.
 - When enough images fix the orbit, `maximize(fit, found.groups[0].best)` climbs to the
   top of the first group with the full camera.

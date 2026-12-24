@@ -29,6 +29,10 @@ between the images or two. :func:`~photomancy.visit_fit.maximize` climbs to one 
 
 **What it cannot notice.** A group that no population ever had a draw in leaves no sign.
 A group that only some of the populations hold is reported: then take a larger ``size``.
+
+**Two bright planets in one image are not solved.** The maps know the light that two
+planets share by their distance only. An error of 2 percent there is 12 in log
+likelihood for two planets of 40 and 15 sigma. The camera sees it, and a remark tells.
 """
 
 import math
@@ -75,6 +79,9 @@ _NO_SAY = (
 _TURNS = 4  # searches until the noise is that of the light which they find
 _LIT = 8  # draws of a group whose mean light is taken
 _ONE_COLOR = 1e-6  # tol: physical, difference of two spectra that are one
+_LOST = (
+    5.0  # tol: statistical, scatter of the camera about the maps that no weight mends
+)
 _ROUGH = 0.2  # tol: statistical, error of an evidence that is told
 _GAP_D = 1.0  # tol: physical, days without an exposure that end a visit
 
@@ -1583,12 +1590,25 @@ def _remarked(result: Orbits, visits, size: int, settled: bool) -> tuple[str, ..
                 f"the camera could not place the planet for {lost} of "
                 f"{result.camera.difference.size} draws. For these the maps stand"
             )
-        if float(result.camera.scatter) > 1:
-            out.append(
-                f"in one group the camera and the maps differ by "
-                f"{float(result.camera.scatter):.1f} from draw to draw. Take "
-                "camera.draws and not draws, with a larger camera"
+        scatter = float(result.camera.scatter)
+        if scatter > 1:
+            told = (
+                f"in one group the camera and the maps differ by {scatter:.1f} from "
+                "draw to draw. "
             )
+            if scatter < _LOST:
+                told += "Take camera.draws and not draws, with a larger camera"
+            else:
+                told += (
+                    "The search went by maps that do not hold here, so neither draws "
+                    "nor camera.draws are to be trusted"
+                )
+                if len(result.fit._orbits) > 1:
+                    told += (
+                        ". Maps know the light that two bright planets of one image "
+                        "share only roughly"
+                    )
+            out.append(told)
     shared = [name for visit in visits for name in set(visit.exact[0].unknowns)]
     twice = {name for name in shared if shared.count(name) > 1}
     if "drift" in twice:
