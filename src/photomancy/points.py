@@ -274,8 +274,8 @@ class PointEvidence(eqx.Module):
         ============================== ====== ===== ===== ===== ===== =====
         drift in each mode, nm         0.003  0.01  0.02  0.03  0.05  0.15
         real over quoted error         1.01   1.01  1.05  1.16  2.05  8.6
-        share of the places marked     0      0     0.01  0.09  0.43  1
-        the same ratio at the others   1.01   1.01  1.04  1.03  1.09  none
+        share of the places marked     0      0     0.01  0.07  0.35  1
+        the same ratio at the others   1.01   1.01  1.04  1.04  1.11  none
         ============================== ====== ===== ===== ===== ===== =====
 
         Args:
