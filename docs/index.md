@@ -36,7 +36,7 @@ A fit names a model, its free entries with their priors, and the data terms, and
 turns it into a posterior. For one planet's orbit from relative astrometry, with an orbix
 `System` as the model:
 
-This sketch requires a user-supplied orbix `System` and `AstrometryData`.
+This sketch requires a user-supplied orbix `System` and `Positions`.
 
 ```python notest
 from photomancy.orbit import ThieleInnesBlock
@@ -44,14 +44,15 @@ from priorities import LogUniform, Uniform
 from skyscapes.population import OrbitLaw, kipping_eccentricity
 
 from photomancy.infer import Fit, run
-from photomancy.measurements import RelativeAstrometryTerm
 from photomancy.orbit import any_epoch, classical_elements
+from photomancy.records import Astrometer, RowsTerm
 
 law = OrbitLaw(
     period_d=LogUniform(50.0, 5000.0), eccentricity=kipping_eccentricity(0.9)
 )
 block = ThieleInnesBlock(law, Uniform(0.9, 1.1), rows=(0,), system="")
-fit = Fit(system, {"orbits": block}, (RelativeAstrometryTerm(data),))
+data = RowsTerm([positions], {"camera": Astrometer()})
+fit = Fit(system, {"orbits": block}, (data,))
 
 posterior = run(fit, any_epoch(), key)
 log_evidence = posterior.log_evidence  # NaN when the backend refuses its estimate
@@ -125,6 +126,7 @@ explanation/glossary
 
 how-to/fit-a-scene
 how-to/sample-a-visit
+how-to/weigh-a-planet-of-a-spotted-star
 how-to/fit_ready_orbits
 how-to/likelihood-ratio-map
 how-to/did-we-miss-it
