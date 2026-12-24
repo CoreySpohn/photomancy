@@ -941,8 +941,10 @@ class OrbitGroup(eqx.Module):
             maps), ``(K, V, 4)``.
         near_side: Share of the orbits whose planet is closer to us than the star, at
             each visit, ``(K, V)``.
-        turns: Turns around the star from the first visit to the last, positive from
-            north through east, the median, ``(K,)``.
+        turns: Turns around the star from the first visit to the last, the median,
+            ``(K,)``.
+        counterclockwise: Share of the orbits on which the planet goes from north
+            through east, ``(K,)``.
     """
 
     names: tuple[str, ...] = eqx.field(static=True)
@@ -960,6 +962,7 @@ class OrbitGroup(eqx.Module):
     fate: Array = eqx.field(converter=as_float_leaf)
     near_side: Array = eqx.field(converter=as_float_leaf)
     turns: Array = eqx.field(converter=as_float_leaf)
+    counterclockwise: Array = eqx.field(converter=as_float_leaf)
 
     def __str__(self) -> str:
         """Describe the group in a few lines."""
@@ -971,10 +974,10 @@ class OrbitGroup(eqx.Module):
         ]
         lines = [", ".join(values)]
         for k, planet in enumerate(self.planets if self.fate.shape[1] else ()):
-            sense = "north to east" if self.turns[k] > 0 else "north to west"
             lines.append(
-                f"{planet} goes around from {sense}, {abs(float(self.turns[k])):.2f} "
-                "turns from the first visit to the last"
+                f"{planet} goes around counterclockwise on "
+                f"{float(self.counterclockwise[k]):.0%} of the orbits, "
+                f"{float(self.turns[k]):.2f} turns from the first visit to the last"
             )
             for v in range(self.fate.shape[1]):
                 lines.append(f"  visit {v + 1}: {self._sighting(k, v)}")
@@ -1335,7 +1338,7 @@ def _described(
     low, median, high = _quantiles(values[mine], weights, circle)
     place = spread = np.zeros((planets, 0, 2))
     significance = near = np.zeros((planets, 0))
-    fate, turns = np.zeros((planets, 0, 4)), np.zeros(planets)
+    fate, turns, sense = np.zeros((planets, 0, 4)), *np.zeros((2, planets))
     if sights is not None:
         places, fates, shown, away, turned = (one[mine] for one in sights)
         place = np.einsum("d,dkva->kva", weights, places)
@@ -1352,7 +1355,8 @@ def _described(
                 for i in range(planets)
             ]
         )
-        turns = np.array([_median(turned[:, i], weights) for i in range(planets)])
+        turns = [_median(np.abs(turned[:, i]), weights) for i in range(planets)]
+        sense = weights @ (turned > 0)
     top = np.argmax(np.where(np.isfinite(log_mine), height[mine], -np.inf))
     return OrbitGroup(
         fit.names,
@@ -1362,7 +1366,7 @@ def _described(
         found_by,
         *map(jnp.asarray, (low, median, high)),
         jnp.asarray(values[mine][top]),
-        *map(jnp.asarray, (place, spread, significance, fate, near, turns)),
+        *map(jnp.asarray, (place, spread, significance, fate, near, turns, sense)),
     )
 
 

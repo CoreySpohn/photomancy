@@ -177,7 +177,10 @@ two groups have no such way between them. For each group you read:
   of the sky, from north through east. `longitude_rad` says where on the orbit the planet
   is on day zero, and `peri_rad` where its nearest point to the star is. `light` is the
   factor on the brightness.
-- **The sense and the number of turns** between the visits.
+- **How the planet goes around.** Counterclockwise is from north through east, as you see
+  it on the sky. The share says on how many orbits of the group it does so. Near a half
+  the images do not tell, and the two senses are one group because orbits seen from their
+  edge lie between them. The number of turns is that from the first visit to the last.
 - **What each visit does with the planet.** `shown` means that a planet on this orbit
   would stand out by more than 3 sigma there, and the number behind it is what the
   frames do show at that place. `hidden` means that it would be bright enough
@@ -191,10 +194,10 @@ source that the planet could be, and when the approximation described below was 
 
 ## A picture of the groups
 
-Each panel shows one group. The lines are orbits drawn by their probability, the dots are
-the places of the planet at visit 1 and visit 2, and the star is in the middle. Where a
-visit shows the planet, the dots sit on one spot. Where it does not, they spread over all
-the places at which the planet could have been missed.
+Each panel shows one group. The lines are orbits drawn by their probability, with the
+star in the middle. The markers are the places of the planet at the two visits, one for
+each orbit. Where a visit shows the planet, its markers sit on one spot. Where it does
+not, they spread over all the places at which the planet could have been missed.
 
 ```{code-cell} ipython3
 fig, axes = plot_orbit_groups(found)

@@ -4,12 +4,15 @@ import numpy as np
 
 from photomancy.viz._require import eyepiece
 
+_MARKERS = ("o", "x", "^", "s", "+", "D")  # of the visits, in their order
+
 
 def plot_orbit_groups(found, *, most=4, tracks=40, extent_arcsec=None, ncols=4):
     """Draw orbits of each group on the sky, one panel for each group.
 
     A panel shows one turn of some orbits, drawn by their weights, and where the planet
-    of each stands at every visit. North is up and east is left.
+    of each stands at every visit, with one marker for each visit. North is up and east
+    is left.
 
     Args:
         found: The ``Orbits`` of ``photomancy.all_orbits.all_orbits``, with images.
@@ -54,20 +57,23 @@ def plot_orbit_groups(found, *, most=4, tracks=40, extent_arcsec=None, ncols=4):
             ep.scene.sky_fan(lines, ax=ax, colors=[color] * tracks)
             for v in visits:
                 east, north = places[:, k, v].T
-                ax.plot(east, north, ".", ms=3, color="0.15", zorder=3)
-                middle = np.median(places[:, k, v], axis=0)
-                ax.annotate(
-                    f"{v + 1}",
-                    middle,
-                    xytext=(6, 6),
-                    textcoords="offset points",
-                    zorder=4,
-                )
+                marker = _MARKERS[v % len(_MARKERS)]
+                ax.plot(east, north, marker, ms=3.5, mew=0.6, color="0.15", zorder=3)
         ax.set_title(f"group {g + 1}: {float(group.share):.0%}")
         ax.set_xlim(extent_arcsec, -extent_arcsec)
         ax.set_ylim(-extent_arcsec, extent_arcsec)
     for ax in axes.flat[len(groups) :]:
         ax.set_visible(False)
+    # One entry for each visit, from the markers of the first planet.
+    marks = [line for line in axes.flat[0].lines if line.get_linestyle() == "None"]
+    marks = [line for line in marks if line.get_marker() in _MARKERS][: len(visits)]
+    fig.legend(
+        marks,
+        [f"visit {v + 1}" for v in visits],
+        loc="outside upper center",
+        ncols=len(visits),
+        frameon=False,
+    )
     fig.supxlabel("East [arcsec]")
     fig.supylabel("North [arcsec]")
     return fig, axes.ravel()

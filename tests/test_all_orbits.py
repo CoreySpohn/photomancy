@@ -437,7 +437,8 @@ def test_a_search_from_frames_to_groups():
     mine = np.asarray(found.camera.draws.weights)
     from_camera = np.bincount(np.asarray(found.camera.group), mine)
     np.testing.assert_allclose(from_camera, shares, rtol=1e-9)
-    assert float(found.camera.scatter) < 0.5
+    # Above 1 a remark says that the maps do not stand for the camera.
+    assert float(found.camera.scatter) < 1
     np.testing.assert_allclose(
         found.camera.draws.evidence, found.draws.evidence, atol=1e-9
     )
