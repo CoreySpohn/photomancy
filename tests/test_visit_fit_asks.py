@@ -3,13 +3,19 @@
 from dataclasses import replace
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from chargedup import IntegratingDetector as Hardware
+from chargedup import InterpixelCapacitance
+from chargedup.integration import IntegratingDetector
 from coronagraphoto.exposure import Frame, prepare_all
+from coronagraphoto.observatory import Observatory
 from coronagraphoto.visit import StarImage, law
 from hwoutils.status import PIXEL_UNKNOWN
 from orbix.system import FrameOrbit
+from priorities import GridNoise, ReadOffsets
 from skyscapes.light import sources
 from test_visit_fit import (
     EXPOSURES,
@@ -198,3 +204,58 @@ def test_one_bad_pixel_does_not_pass_in_silence(drawn):
     assert float(end.misfits()["sum"]) > 5.0
     left = end.residuals()[EXPOSURES[0].identity]
     assert np.unravel_index(np.argmax(np.abs(left)), left.shape) == (2, 3)
+
+
+class RowOffsets(eqx.Module):
+    """The noise of the detector, and one offset for each row of a frame."""
+
+    row_rms_e: jax.Array
+
+    def __call__(self, detector, charge_e, plan):
+        """Return the noise of one frame."""
+        noise = detector.noise(charge_e, plan)
+        none = jnp.zeros(1)
+        offsets = ReadOffsets(self.row_rms_e[None], none, none)
+        return GridNoise(noise.before[None], noise.after[None], noise.kernel, offsets)
+
+
+@pytest.mark.medium(reason="one fit of a window whose pixels are coupled")
+@pytest.mark.parametrize("image", [None, 1e-8], ids=["no image", "star image"])
+def test_a_window_of_coupled_pixels_is_asked_too(image):
+    """Fails if a window with a margin breaks a question, or offsets count as misfit.
+
+    The charge around a window of coupled pixels reaches its records. An offset of each
+    row adds as much variance as the rest, so without it 243 pixels of noise would have
+    a chi square of twice their number, which is 11 of its widths.
+    """
+    observatory = telescope()
+    share = 0.01
+    kernel = jnp.zeros((3, 3)).at[1].set(share).at[:, 1].set(share)
+    kernel = kernel.at[1, 1].set(1 - 4 * share)
+    whole = Hardware(
+        pixel_scale_arcsec=0.05,
+        shape=(13, 13),
+        qe=0.8,
+        ipc=InterpixelCapacitance.from_kernel(np.asarray(kernel)),
+        dark_current_e_per_pixel_s=0.01,
+        read_noise_e_rms=2.0,
+    )
+    window = IntegratingDetector(whole, offset_e=3.0, origin_yx=(2, 2), shape=(9, 9))
+    observatory = Observatory(
+        observatory.telescope, {"array": window}, observatory.instruments
+    )
+    assert window.charge_grid.shape == (11, 11)
+    plain = make_fit(STARS, observatory=observatory)
+    rms = jnp.sqrt(jnp.mean(plain._camera(plain._start(plain.x0)[0])[2]))
+    exposures = [replace(e, noise=RowOffsets(rms)) for e in EXPOSURES]
+    if image is not None:
+        image = StarImage([e.identity for e in EXPOSURES], image)
+    end = maximize(
+        make_fit(STARS, observatory=observatory, exposures=exposures, image=image)
+    )
+    assert end.converged, end.reason
+    asked = end.misfits()
+    assert set(asked) == {"sum", "differences"}
+    assert max(abs(float(v)) for v in asked.values()) < 5
+    z = np.stack(list(end.residuals().values()))
+    assert 0.7 < np.mean(z**2) < 1.3

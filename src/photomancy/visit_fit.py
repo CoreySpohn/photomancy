@@ -82,6 +82,7 @@ from priorities import (
     AbstractDistribution,
     Factor,
     Gaussian,
+    GridNoise,
     GroupedLaw,
     LogNormal,
     Normal,
@@ -437,13 +438,14 @@ def _solve(scored: Scored, images):
 def _precision_diagonal(scored: Scored, variance) -> Array:
     """Return the diagonal of the inverse covariance, times each pixel's own variance.
 
-    It is 1 for a pixel that shares nothing, and less for one of which the shared
-    unknowns take a part. Above ``_EXACT`` pixels it is read from that many random
-    signs, which leaves it uncertain by a few hundredths.
+    It is 1 for a pixel that shares nothing, less for one of which the shared unknowns
+    take a part, and more for one whose noise its neighbors or its row tell. Above
+    ``_EXACT`` pixels it is read from that many random signs, which leaves it uncertain
+    by a few hundredths.
 
     Args:
         scored: The data under their law.
-        variance: Own noise of each pixel, in the shape of the data.
+        variance: Noise of each pixel, in the shape of the data.
     """
     scale, unravel = ravel_pytree(jax.tree.map(jnp.sqrt, variance))
 
@@ -458,7 +460,7 @@ def _precision_diagonal(scored: Scored, variance) -> Array:
         probes = jax.random.rademacher(jax.random.key(0), (_EXACT, size), scale.dtype)
     taken = probes * jax.lax.map(apply, probes, batch_size=64)
     diagonal = jnp.sum(taken, axis=0) if exact else jnp.mean(taken, axis=0)
-    return unravel(jnp.clip(diagonal, 0.05, 1.0))
+    return unravel(jnp.maximum(diagonal, 0.05))
 
 
 def _stacked(images: list) -> Array | tuple[Array, ...]:
@@ -1082,9 +1084,18 @@ def _least(charge) -> Array | tuple[Array, ...]:
 
 def _gain(one, charge: Array) -> tuple:
     """Return what an electron adds to the record, and the transpose of the readout."""
-    _, pull = jax.vjp(partial(one.detector.read_out, plan=one.plan), charge)
+    record, pull = jax.vjp(partial(one.detector.read_out, plan=one.plan), charge)
     # The response is one of the record, and an electron may add less than one.
-    return jnp.max(pull(jnp.ones_like(charge))[0]), pull
+    return jnp.max(pull(jnp.ones_like(record))[0]), pull
+
+
+def _on_record(images: Array, shape: tuple[int, int]) -> Array:
+    """Cut the recorded pixels out of images on the charge grid of a detector.
+
+    Where neighbors are coupled, a window has a margin whose charge reaches a record.
+    """
+    top, left = ((n - m) // 2 for n, m in zip(images.shape[-2:], shape, strict=True))
+    return images[..., top : top + shape[0], left : left + shape[1]]
 
 
 def _arrange(images: list, groups) -> Array | tuple[Array, ...]:
@@ -1532,7 +1543,9 @@ class Fitted(eqx.Module):
         counts included. ``sum`` is that of all frames. ``differences`` is that of what
         differs between the exposures, after the part that grows with their time alone.
         ``planet <target>.<i>`` is that of the pixels within 1.5 wavelengths over the
-        diameter of a planet with a free value. Coupling between pixels is left out.
+        diameter of a planet with a free value. Each pixel counts with its whole
+        variance. What pixels share by coupling or along a line is left out of the
+        scatter, so with much of it noise alone gives larger numbers.
         Each observer of velocities or positions adds the chi square of its rows under
         its own name.
 
@@ -2327,14 +2340,16 @@ def _asked(linear: Linear, curvature: Array) -> tuple[dict, dict]:
     size, rank = len(curvature), pixels.belief.root.shape[1]
 
     # A root of the noise and the star image of each pixel. What couples pixels is
-    # left out of these numbers.
+    # left out of these numbers, and each keeps the whole variance of its own.
     used, roots, whites = [], [], []
     for each, places, gap, slope in zip(
         _laws(pixels), groups, miss, slopes, strict=True
     ):
         ok = ~is_unknown(each.status | fit._data((places,))[1])
-        noise = replace(each.noise, kernel=None, offsets=None)
-        root = pixel_root(noise, each.image, ok)
+        own = each.noise.variance
+        noise = GridNoise(jnp.zeros_like(own), own)
+        image = None if each.image is None else _on_record(each.image, ok.shape[1:])
+        root = pixel_root(noise, image, ok)
         reads = np.asarray(each.reads, dtype=int)
         shared = jnp.einsum("eyxk,ekm->eyxm", each.response, pixels.belief.root[reads])
         slope = jnp.moveaxis(slope, 0, -1)
@@ -2365,7 +2380,7 @@ def _asked(linear: Linear, curvature: Array) -> tuple[dict, dict]:
     for each, places, ok, root in zip(_laws(pixels), groups, used, roots, strict=True):
         own = jnp.where(ok, each.noise.variance, 1.0)
         gains = jnp.stack([_gain(prepared[i], charge[i])[0] for i in places])
-        before = jnp.where(ok, each.noise.before, 0.0)
+        before = jnp.where(ok, _on_record(each.noise.before, ok.shape[1:]), 0.0)
         counts.append(gains[:, None, None] ** 2 * before / own**2)
         unit = jnp.eye(len(places), dtype=own.dtype)[:, None, None]
         maps.append(root.whiten(unit * jnp.sqrt(own)[..., None]))
