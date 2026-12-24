@@ -303,7 +303,7 @@ def test_groups_have_the_share_of_a_sum_over_the_prior(missed):
     scatter = np.hypot(errors, np.sqrt(known * (1 - known) / worth))
     np.testing.assert_array_less(np.abs(shares - known), 4 * scatter + 0.01)
 
-    places, light, _, _ = map(np.asarray, search._sightings(fit, visits, x))
+    places, light, _ = map(np.asarray, search._sightings(fit, visits, x))
     fates, _ = search._fates(visits, places, light)
     weight = np.exp(log_w - log_w.max())
     shown = np.array([weight @ (fates[:, 0, 1] == f) / weight.sum() for f in range(4)])

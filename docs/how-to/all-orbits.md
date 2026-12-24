@@ -180,7 +180,7 @@ two groups have no such way between them. For each group you read:
 - **How the planet goes around.** Counterclockwise is from north through east, as you see
   it on the sky. The share says on how many orbits of the group it does so. Near a half
   the images do not tell, and the two senses are one group because orbits seen from their
-  edge lie between them. The number of turns is that from the first visit to the last.
+  edge lie between them. The number of turns is that from the first datum to the last.
 - **What each visit does with the planet.** `shown` means that a planet on this orbit
   would stand out by more than 3 sigma there, and the number behind it is what the
   frames do show at that place. `hidden` means that it would be bright enough

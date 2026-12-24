@@ -941,7 +941,7 @@ class OrbitGroup(eqx.Module):
             maps), ``(K, V, 4)``.
         near_side: Share of the orbits whose planet is closer to us than the star, at
             each visit, ``(K, V)``.
-        turns: Turns around the star from the first visit to the last, the median,
+        turns: Turns around the star from the first datum to the last, the median,
             ``(K,)``.
         counterclockwise: Share of the orbits on which the planet goes from north
             through east, ``(K,)``.
@@ -973,11 +973,11 @@ class OrbitGroup(eqx.Module):
             )
         ]
         lines = [", ".join(values)]
-        for k, planet in enumerate(self.planets if self.fate.shape[1] else ()):
+        for k, planet in enumerate(self.planets):
             lines.append(
                 f"{planet} goes around counterclockwise on "
                 f"{float(self.counterclockwise[k]):.0%} of the orbits, "
-                f"{float(self.turns[k]):.2f} turns from the first visit to the last"
+                f"{float(self.turns[k]):.2f} turns from the first datum to the last"
             )
             for v in range(self.fate.shape[1]):
                 lines.append(f"  visit {v + 1}: {self._sighting(k, v)}")
@@ -1311,15 +1311,15 @@ def _fates(visits, places, light) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _described(
-    fit, sights, values, height, log_w, group, own, k, shares, errors
+    fit, sights, turned, values, height, log_w, group, own, k, shares, errors
 ) -> OrbitGroup:
     """Return the numbers of one group.
 
     Args:
         fit: The fit.
         sights: What the visits make of every draw: its places, its fates, what the
-            frames show there, its distance beyond the star and its turns. None without
-            visits.
+            frames show there and its distance beyond the star. None without visits.
+        turned: Turns of the planets of every draw, as :func:`_motions` gives them.
         values: The free values of every draw.
         height: Log density of every draw.
         log_w: Log weight of every draw.
@@ -1338,9 +1338,11 @@ def _described(
     low, median, high = _quantiles(values[mine], weights, circle)
     place = spread = np.zeros((planets, 0, 2))
     significance = near = np.zeros((planets, 0))
-    fate, turns, sense = np.zeros((planets, 0, 4)), *np.zeros((2, planets))
+    fate = np.zeros((planets, 0, 4))
+    turns = [_median(np.abs(turned[mine, i]), weights) for i in range(planets)]
+    sense = weights @ (turned[mine] > 0)
     if sights is not None:
-        places, fates, shown, away, turned = (one[mine] for one in sights)
+        places, fates, shown, away = (one[mine] for one in sights)
         place = np.einsum("d,dkva->kva", weights, places)
         off = places - place
         both = np.einsum("d,dkva,dkvb->kvab", weights, off, off)
@@ -1355,8 +1357,6 @@ def _described(
                 for i in range(planets)
             ]
         )
-        turns = [_median(np.abs(turned[:, i]), weights) for i in range(planets)]
-        sense = weights @ (turned > 0)
     top = np.argmax(np.where(np.isfinite(log_mine), height[mine], -np.inf))
     return OrbitGroup(
         fit.names,
@@ -1484,27 +1484,39 @@ def _remarked(result: Orbits, visits, size: int) -> tuple[str, ...]:
 
 
 @eqx.filter_jit
-def _sightings(fit: Fit, visits, x) -> tuple[Array, Array, Array, Array]:
+def _sightings(fit: Fit, visits, x) -> tuple[Array, Array, Array]:
     """Return what a visit could see of the planets of each draw.
 
     Returns:
-        Places (draws, K, V, 2) in arcsec, contrasts (draws, K, V), distances beyond
-        the star in AU (draws, K, V), and turns from the first visit to the last
-        (draws, K), positive from north through east.
+        Places (draws, K, V, 2) in arcsec, contrasts (draws, K, V), and distances beyond
+        the star in AU (draws, K, V).
     """
-    time_d = _dates(visits)
+    planets = np.array([one.planet for one in fit._orbits])
 
     def one(x):
-        places, light = _places_and_light(fit, visits, x)
+        scene = fit._filled(x)[0][fit._orbits[0].target]
+        ephemeris = scene.ephemeris(_dates(visits))
+        at = ephemeris.position_AU
+        away = at[ephemeris.scene_planet_indices[planets], :, 2] - at[0, :, 2]
+        return *_places_and_light(fit, visits, x), away
+
+    return jax.lax.map(one, x, batch_size=4096)
+
+
+@eqx.filter_jit
+def _motions(fit: Fit, x, dates_d) -> Array:
+    """Return the turns of each planet from the first of some dates to the last.
+
+    Shape (draws, K), positive from north through east.
+    """
+
+    def one(x):
         orbits = fit._filled(x)[0][fit._orbits[0].target].dynamics.orbits
         chain = jnp.array([one.chain(fit.sky) for one in fit._orbits])
         chosen = jax.tree.map(lambda leaf: leaf[chain], orbits)
-        states = jax.vmap(jax.vmap(lambda o, t: o.at_each(t), (None, 0)), (0, None))
-        r, v = states(chosen, time_d)
-        sense = jnp.sign(r[:, 0, 1] * v[:, 0, 0] - r[:, 0, 0] * v[:, 0, 1])
-        span_d = jnp.max(time_d) - jnp.min(time_d)
-        turns = sense * chosen.n_rad_per_d * span_d / (2 * jnp.pi)
-        return places, light, r[..., 2], turns
+        r, v = jax.vmap(lambda orbit: orbit.at_each(dates_d[0]))(chosen)
+        sense = jnp.sign(r[:, 1] * v[:, 0] - r[:, 0] * v[:, 1])
+        return sense * chosen.n_rad_per_d * (dates_d[-1] - dates_d[0]) / (2 * jnp.pi)
 
     return jax.lax.map(one, x, batch_size=4096)
 
@@ -1608,10 +1620,13 @@ def all_orbits(
     values = np.where(circle, np.mod(values, 2 * np.pi), values)
     sights = None
     if visits:
-        places, light, away, turned = map(np.asarray, _sightings(fit, visits, x))
-        sights = places, *_fates(visits, places, light), away, turned
+        places, light, away = map(np.asarray, _sightings(fit, visits, x))
+        sights = places, *_fates(visits, places, light), away
+    turned = np.asarray(_motions(fit, x, dates_d))
     groups = tuple(
-        _described(fit, sights, values, height, log_w, group, own, k, shares, errors)
+        _described(
+            fit, sights, turned, values, height, log_w, group, own, k, shares, errors
+        )
         for k in range(len(shares))
     )
     each = np.array(
