@@ -305,7 +305,7 @@ def test_a_fit_finds_the_mass_and_the_rotation_of_a_spotted_star():
         width = jnp.linalg.norm(belief.root[i])
         assert abs(belief.mean[i] - value) < 3 * width, (name, belief.mean[i], width)
         assert width < 0.4 * value
-    assert {"harps", "ground", "ccd"} <= set(end.misfits())
+    assert {"harps", "ground", "ccd: against the rest"} <= set(end.misfits())
 
 
 def test_a_term_draws_light_and_velocity_of_one_star():

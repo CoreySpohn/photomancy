@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -384,14 +385,16 @@ def dense_questions(fit, x, curvature, name, observers):
     the constants integrated out the data have the covariance ``C``. What the others
     predict of some of them is the mean and covariance of these given the others.
     """
+    slope = jax.jit(lambda x: fit._row_slope(x))
+    for _ in range(20):
+        # The top itself, where the climb ends only near it.
+        x = x + jnp.linalg.solve(curvature, slope(x) - x)
     miss, variance, basis, _ = (None if a is None else np.asarray(a)
                                 for a in fit._row_parts(x)[0])  # fmt: skip
-    slopes = np.asarray(jax.jacfwd(lambda x: fit._row_parts(x)[0][0])(x))
+    slopes = np.asarray(jax.jit(jax.jacfwd(lambda x: fit._row_parts(x)[0][0]))(x))
     noise = np.diag(variance) + basis @ basis.T
-    slope = -slopes.T @ np.linalg.solve(noise, miss) - np.asarray(x)
-    step = np.linalg.solve(curvature, slope)
     # What the data differ by from the mean of the prior.
-    data = miss + slopes @ step - slopes @ (np.asarray(x) + step)
+    data = miss - slopes @ np.asarray(x)
     whole = noise + slopes @ slopes.T
     mine = np.array([o == name for o in observers])
     gain = whole[np.ix_(mine, ~mine)] @ np.linalg.inv(whole[np.ix_(~mine, ~mine)])
@@ -422,7 +425,9 @@ def test_the_questions_to_rows_are_those_of_one_normal_law():
     The matrices are written out, with every row and every observer left out in turn.
     The slopes are those of the fit. The zero of an instrument is only 60 noises wide,
     since what is left of a row is the small difference of large numbers here. The two
-    agree to 1e-4.
+    agree to 1e-4. A climb may end 0.05 quoted errors away from the top. Asked there,
+    the numbers are the same to 0.05, though the rest knows some values a hundred times
+    worse than that. (Once such an end gave 6 for data without a fault.)
     """
     data = [replace(e, zero_sd_m_per_s=jnp.asarray(30.0)) if e.observer != "hwo" else e
             for e in seasons(0)]  # fmt: skip
@@ -436,17 +441,21 @@ def test_the_questions_to_rows_are_those_of_one_normal_law():
         row, rest = dense_questions(fit, x, curvature, name, observers)
         found = [numbers[f"{name}: worst row"], numbers[f"{name}: against the rest"]]
         np.testing.assert_allclose(found, [row, rest], atol=1e-4)
+    away = 0.05 * jax.scipy.linalg.solve_triangular(
+        jnp.linalg.cholesky(end._curvature).T, jnp.ones(x.size)
+    )
+    short = eqx.tree_at(lambda e: e.linear.at.x, end, x + away).misfits()
+    for name, value in numbers.items():
+        np.testing.assert_allclose(short[name], value, atol=0.05, err_msg=name)
 
 
-@pytest.mark.medium(reason="six climbs of one structure")
+@pytest.mark.medium(reason="four climbs of one structure")
 def test_a_fault_of_one_observer_stands_out_and_its_absence_does_not():
     """Fails if a fault is not told, or told of data that are right.
 
     One of 30 velocities is off by 12 of its errors, and one spectrograph jumps by 8.
-    Seed 13 of the good data had once a number of 6: the climb ends 0.02 errors below
-    the top, which is far for data that know a value a hundred times worse.
     """
-    for seed in (0, 1, 13):
+    for seed in (0, 1):
         end = maximize(Fit(sky(), PAIR, seasons(seed), [ORBIT, MASS]), other_tilt=False)
         numbers = end.misfits()
         assert end.fits and max(numbers.values()) < 3.5, numbers
