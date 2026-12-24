@@ -1324,6 +1324,14 @@ def _parts(log_w, group, own, populations) -> tuple[np.ndarray, np.ndarray]:
     return shares, errors
 
 
+def _evidences(log_w, own) -> np.ndarray:
+    """Return the log evidence of each population."""
+    log_w, own = np.asarray(log_w), np.asarray(own)
+    size = np.count_nonzero(own == 0)
+    logs = [float(logsumexp(log_w[own == p])) for p in range(own.max() + 1)]
+    return np.array(logs) - math.log(size)
+
+
 def _weighed(
     fit, x, log_w, log_ratio, group, parts, count, scored, about, squares, light, key
 ) -> tuple:
@@ -1547,9 +1555,13 @@ def _remarked(result: Orbits, visits, size: int, settled: bool) -> tuple[str, ..
                 "larger size"
             )
     if float(result.evidence_error) > _ROUGH:
+        each = _evidences(result.draws.log_weight, result.population)
+        scatter = np.std(each[np.isfinite(each)], ddof=1)
+        # The mean of a few draws of a lognormal law misses its tail.
+        low = f"about {scatter**2 / 2:.1f}" if scatter < 4 else "an unknown amount"
         out.append(
-            f"the populations differ by {float(result.evidence_error):.0%} of the "
-            "evidence in the mean, so shares are rough: take a larger size"
+            f"the log evidences of the populations scatter by {scatter:.1f}. So shares "
+            f"are rough, and draws.evidence is low by {low}: take a larger size"
         )
     if not settled:
         out.append(
@@ -1792,9 +1804,7 @@ def all_orbits(
         )
         for k in range(len(shares))
     )
-    each = np.array(
-        [logsumexp(jnp.asarray(log_w[own == p])) for p in range(populations)]
-    )
+    each = _evidences(log_w, own)
     each = np.exp(each - each.max())
     result = Orbits(
         groups,
