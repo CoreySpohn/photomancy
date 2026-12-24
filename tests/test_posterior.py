@@ -574,7 +574,8 @@ def test_a_rare_object_that_a_population_lacks_draws_of_is_bounded(matters):
 def test_the_error_of_draws_that_hang_together_is_that_of_their_batches():
     """Average draws that come in eight batches of one value each.
 
-    Fails if eight values that are each repeated 50 times count as 400.
+    Fails if eight values that are each repeated 50 times count as 400, or if a batch
+    of which no draw weighs anything is not counted.
     """
     rng = np.random.default_rng(0)
     pulls = []
@@ -591,6 +592,18 @@ def test_the_error_of_draws_that_hang_together_is_that_of_their_batches():
             lambda d: jnp.log(2 * d["u"]), min_draws=1, max_khat=np.inf
         )
         pulls.append(float(found.log_prob / found.object_error))
+    assert 0.8 < np.sqrt(np.mean(np.square(pulls))) < 1.4
+    pulls = []
+    for _ in range(200):
+        value = np.repeat(rng.uniform(size=16), 25)
+        rows = Draws(
+            {"u": value[None]},
+            np.where(value < 0.5, -math.log(400), -np.inf)[None],
+            np.zeros((1, 400)),
+            batch=np.repeat(np.arange(16), 25),
+        )
+        found = Posterior(rows, parents=["a"]).evidence(min_draws=1, max_khat=np.inf)
+        pulls.append(float((found.log_prob - math.log(0.5)) / found.object_error))
     assert 0.8 < np.sqrt(np.mean(np.square(pulls))) < 1.4
 
 
@@ -624,12 +637,15 @@ def test_heavy_weights_are_refused_and_errors_are_honest():
     Fails if hundreds of effective draws hide a heavy tail, or if the quoted error of
     the mild one is not the scatter over 200 samples (5 percent on that scatter). The
     tail index is itself an estimate: 13 of the 200 heavy samples pass both checks.
+    The same holds for draws of which the data exclude nine in ten: it fails if those
+    are not counted, since the error is then zero for alike draws. In a stack of
+    another size the error is the same, as the places filled up are no draws.
     """
 
-    def score(key, power):
+    def score(key, power, share=1.0):
         n = 2000
-        flat = jnp.full((1, n), -math.log(n))
         value = {"u": jax.random.uniform(key, (1, n))}
+        flat = jnp.where(value["u"] < share, -math.log(n), -jnp.inf)
         sample = Posterior(Draws(value, flat, jnp.zeros((1, n))), parents=["a"])
 
         def density(draw):
@@ -644,6 +660,25 @@ def test_heavy_weights_are_refused_and_errors_are_honest():
     np.testing.assert_allclose(
         jnp.std(mild.log_prob), jnp.mean(mild.object_error), rtol=0.2
     )
+    cut = jax.jit(jax.vmap(score, in_axes=(0, None, None)))(keys, 1.0, 0.1)
+    np.testing.assert_allclose(
+        jnp.std(cut.log_prob), jnp.mean(cut.object_error), rtol=0.2
+    )
+    few, many = (
+        Posterior(
+            Draws({"u": jnp.zeros((1, n))}, weight[None, :n], jnp.zeros((1, n))),
+            parents=[str(n)],
+        )
+        for n, weight in ((40, jnp.where(jnp.arange(40) < 30, 0.0, -jnp.inf)),
+                          (90, jnp.zeros(90)))
+    )  # fmt: skip
+    ask = dict(min_draws=1, max_khat=jnp.inf)
+    alone = few.evidence(lambda draw: 0 * draw["u"], **ask)
+    stacked = eqx.filter_vmap(lambda one: one.evidence(lambda d: 0 * d["u"], **ask))
+    np.testing.assert_allclose(
+        stacked(stack([few, many])).object_error, [alone.object_error, 0], atol=1e-8
+    )
+    np.testing.assert_allclose(alone.object_error, math.sqrt(1 / 30 - 1 / 40))
     crowded = heavy.effective_draws[:, 0] > 100
     refused = heavy.status == OBJECT_UNRESOLVED
     assert jnp.sum(crowded) > 10

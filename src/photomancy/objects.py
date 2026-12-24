@@ -623,8 +623,7 @@ class _Engine:
         if not np.isfinite(self.log_evidence[g, k]):
             most[g, k] = -np.inf
             return
-        used = np.isfinite(row.log_weight)
-        error = _batch_error(row.log_weight, row.batch, used)
+        error = _batch_error(row.log_weight, row.batch)
         self.above[g, k] = bool(above)
         self.tilt[g, k] = logsumexp(
             row.log_weight[:, None] + row.tilt - self.log_evidence[g, k], axis=0

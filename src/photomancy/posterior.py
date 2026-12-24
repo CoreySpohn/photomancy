@@ -101,32 +101,31 @@ def _raise_if(invalid, message):
 def _resolution(log_terms, draws, min_draws, max_khat):
     """Say how well draws resolve the sums of their terms over the last axis.
 
-    Returns the effective number of draws, the relative error of each sum, and whether
-    it is too poor to be used.
+    Draws that weigh nothing count as well: that many landed where a term is zero,
+    which is what scatters. Returns the effective number of draws, the relative error
+    of each sum, and whether it is too poor to be used.
     """
     log_terms = stop_gradient(log_terms)
-    used = ~jnp.isneginf(draws.log_weight)
-    number = jnp.sum(used, axis=-1)
     if draws.batch is None:
         effective = kish_ess(log_terms)
-        error = jnp.sqrt(jnp.maximum(1 / effective - 1 / number, 0.0))
+        error = jnp.sqrt(jnp.maximum(1 / effective - 1 / draws.count, 0.0))
     else:
-        spread = jnp.vectorize(_batch_error, signature="(n),(n),(n)->()")
-        error = spread(log_terms, draws.batch, used)
-        effective = 1 / (error**2 + 1 / jnp.maximum(number, 1))
+        spread = jnp.vectorize(_batch_error, signature="(n),(n)->()")
+        error = spread(log_terms, draws.batch)
+        effective = 1 / (error**2 + 1 / jnp.maximum(draws.count, 1))
     poor = effective < min_draws
     if not (is_concrete(max_khat) and np.isposinf(max_khat)):
         poor |= ~(pareto_khat(log_terms) <= max_khat)
     return effective, error, poor
 
 
-def _batch_error(log_terms, batch, used):
+def _batch_error(log_terms, batch):
     """Return the relative error of a sum from the scatter between batches of draws."""
     size = log_terms.size
     peak = jnp.max(log_terms)
     terms = jnp.exp(log_terms - jnp.where(jnp.isfinite(peak), peak, 0.0))
     sums = jnp.zeros(size).at[batch].add(terms)
-    count = jnp.sum(jnp.zeros(size).at[batch].max(jnp.where(used, 1.0, 0.0)))
+    count = jnp.sum(jnp.zeros(size).at[batch].set(1.0))
     share = sums / jnp.where(jnp.sum(sums) > 0, jnp.sum(sums), 1.0)
     scatter = jnp.maximum(jnp.sum(share**2) - 1 / jnp.maximum(count, 1), 0.0)
     known = (count > 1) & (jnp.sum(sums) > 0)
@@ -236,6 +235,9 @@ class Draws(eqx.Module):
             ``(..., N)``. Draws of one batch may depend on each other, as those of one
             population of a sampler do, and batches do not. The error of a sum is then
             that of the sums of the batches. ``None`` for independent draws.
+        count: Number of draws that were made for each object, shape ``(...)``. By
+            default ``N``: a draw that weighs nothing was made too, and the error of a
+            sum counts it. Give the smaller number if places were filled up.
     """
 
     value: dict[str, Array]
@@ -243,6 +245,7 @@ class Draws(eqx.Module):
     log_reference: Array
     status: Array
     batch: Array | None
+    count: Array
 
     def __init__(
         self,
@@ -251,6 +254,7 @@ class Draws(eqx.Module):
         log_reference: Array,
         status: Array = 0,
         batch: Array | None = None,
+        count: Array | None = None,
     ):
         """Store the draws, and one status word for each object."""
         self.value = {name: as_array_leaf(x) for name, x in value.items()}
@@ -262,6 +266,9 @@ class Draws(eqx.Module):
         if batch is not None:
             batch = jnp.asarray(batch, dtype=jnp.int32)
             self.batch = jnp.broadcast_to(batch, jnp.shape(self.log_weight))
+        if count is None:
+            count = max(jnp.shape(self.log_weight)[-1:], default=0)
+        self.count = jnp.broadcast_to(as_array_leaf(count), objects)
 
     def __check_init__(self):
         """Refuse shapes that disagree, and weights that are not a number."""
