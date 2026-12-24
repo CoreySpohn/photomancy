@@ -282,9 +282,10 @@ class Depth(eqx.Module):
                 objects that are asked about.
             places: How well a place is measured.
             numbers: Whether a miss counts for what the frames say at the place, and not
-                only as nothing reported. Two objects could then both claim a faint
-                light that is in no list, so the list has to go down to a significance
-                of 3.5 or less. A dot belongs to one object only.
+                only as nothing reported. The law of these maps has to hold the light of
+                all dots of the list, or it would speak for objects beside them. And
+                the list has to hold all light above a significance of 3.5, or two
+                objects would both claim it. A visit refuses maps with such light.
 
         Returns:
             The depth.
@@ -333,11 +334,19 @@ class Depth(eqx.Module):
         fields = _bilinear(self._fields, jnp.asarray(place_arcsec), self.step_arcsec)
         return _snr(fields, contrast, self._floor)[0]
 
+    def lattice(self) -> Array:
+        """Return the places (east, north) of the points, shape (Y, X, 2)."""
+        ny, nx = self.information.shape
+        x, y = jnp.arange(nx) - (nx - 1) / 2, jnp.arange(ny) - (ny - 1) / 2
+        return jnp.stack(jnp.meshgrid(x, y), axis=-1) * self.step_arcsec
+
     @property
     def _floor(self) -> Array:
         return _BLIND * jnp.max(self.information)
 
-    def false_alarms(self, threshold, searched_arcsec=(0.0, math.inf)) -> Array:
+    def false_alarms(
+        self, threshold, searched_arcsec=(0.0, math.inf), roll_deg=0.0
+    ) -> Array:
         """Expected number of peaks of noise that the rule reports in a region.
 
         For a smooth normal map of unit width the number of maxima above a high
@@ -349,26 +358,22 @@ class Depth(eqx.Module):
         Args:
             threshold: Significance above which a peak is reported.
             searched_arcsec: Inner and outer radius of the region.
+            roll_deg: Roll of the visit, which turns the place errors.
 
         Returns:
             The number.
         """
-        _, total = self._crowd(searched_arcsec, jnp.zeros((1, 2)))
+        _, total = self._crowd(searched_arcsec, jnp.zeros((1, 2)), roll_deg)
         height = threshold * jnp.exp(-0.5 * threshold**2) / (2 * jnp.pi) ** 1.5
         return height * total
 
-    def _crowd(self, searched_arcsec, places) -> tuple[Array, Array]:
+    def _crowd(self, searched_arcsec, places, roll_deg) -> tuple[Array, Array]:
         """Return how close independent places stand, and their number in a region."""
 
         def dense(at):
-            # A turn does not change the determinant, so any roll will do.
-            return 1 / jnp.sqrt(jnp.linalg.det(self.places.at(at, 0.0)))
+            return 1 / jnp.sqrt(jnp.linalg.det(self.places.at(at, roll_deg)))
 
-        ny, nx = self.information.shape
-        x, y = jnp.meshgrid(
-            jnp.arange(nx) - (nx - 1) / 2, jnp.arange(ny) - (ny - 1) / 2
-        )
-        at = jnp.stack((x, y), axis=-1) * self.step_arcsec
+        at = self.lattice()
         r = jnp.hypot(at[..., 0], at[..., 1])
         inside = (r >= searched_arcsec[0]) & (r <= searched_arcsec[1])
         inside = inside & (self.information > self._floor)
@@ -515,14 +520,9 @@ class Visit(eqx.Module):
         self.threshold = as_float_leaf(threshold)
         self.searched_arcsec = as_float_leaf(searched_arcsec)
         if false_alarms is None:
-            false_alarms = depth.false_alarms(threshold, searched_arcsec)
+            false_alarms = depth.false_alarms(threshold, searched_arcsec, roll_deg)
         self.false_alarms = as_float_leaf(false_alarms)
         require_range("threshold", self.threshold, 0.0, open_low=True)
-        if depth.score is not None and threshold > _CLAIMED:
-            raise ValueError(
-                f"{identity}: with the numbers of an image the list has to go down to "
-                f"a significance of {_CLAIMED}, or two objects claim one faint light"
-            )
         require_range("false_alarms", self.false_alarms, 0.0)
         apart = depth.places.lod_arcsec if apart_arcsec is None else apart_arcsec
         self.apart_arcsec = as_float_leaf(apart)
@@ -552,6 +552,8 @@ class Visit(eqx.Module):
         self.offset_arcsec, self.covariance = map(as_float_leaf, (places, covariance))
         self.contrast = None if contrast is None else as_float_leaf(contrast)
         self.bands = tuple(bands)
+        if depth.score is not None:
+            self._refuse_unlisted(places)
         r = np.hypot(*places.T)
         inner, outer = np.asarray(self.searched_arcsec)
         if np.any((r < inner) | (r > outer)):
@@ -568,6 +570,26 @@ class Visit(eqx.Module):
             raise ValueError(
                 f"{identity}: a dot has a significance of {lowest:.3g}, and the rule "
                 f"reports none below {float(threshold):.3g}"
+            )
+
+    def _refuse_unlisted(self, places) -> None:
+        """Refuse an image with light that stands out and is in no list."""
+        depth = self.depth
+        at = np.asarray(depth.lattice())
+        r, information = np.hypot(at[..., 0], at[..., 1]), np.asarray(depth.information)
+        inner, outer = np.asarray(self.searched_arcsec)
+        free = (r >= inner) & (r <= outer) & (information > float(depth._floor))
+        beside = _LIGHT_OF_A_DOT * float(depth.places.lod_arcsec)
+        for place in places:
+            free &= np.hypot(*np.moveaxis(at - place, -1, 0)) > beside
+        height = np.asarray(depth.score) / np.sqrt(np.where(free, information, 1.0))
+        height = np.where(free, height, -np.inf)
+        if height.max() > _CLAIMED:
+            east, north = at[np.unravel_index(np.argmax(height), height.shape)]
+            raise ValueError(
+                f"{self.identity}: the image has light of the significance "
+                f"{height.max():.2g} at ({east:.3f}, {north:.3f}) that is in no list. "
+                f"List all above {_CLAIMED}, and take maps whose law holds the dots"
             )
 
     @property
@@ -605,7 +627,8 @@ class Visit(eqx.Module):
         depth, count = self.depth, self.count
         if not count:
             return np.zeros(0)
-        dense, total = depth._crowd(self.searched_arcsec, self.offset_arcsec)
+        region = self.searched_arcsec, self.offset_arcsec, self.roll_deg
+        dense, total = depth._crowd(*region)
         out = np.log(np.asarray(self.false_alarms)) + np.log(dense / total)
         if self.contrast is None:
             return out

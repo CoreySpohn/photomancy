@@ -238,23 +238,27 @@ def test_noise_alone_makes_the_stated_number_of_dots(quiet):
 def test_a_miss_counts_for_what_the_image_says(quiet):
     """Compare a miss with the maps themselves, away from a dot and beside one.
 
-    Two rolls of a star without drift show a planet of flux 8. It is found as a dot.
-    A fainter object elsewhere is neither found nor ruled out by the threshold, and the
-    maps say how the frames look with it.
+    Two rolls of a star without drift show a planet of flux 8. It is found as a dot, and
+    the maps for the misses come from a law that holds it. A fainter object elsewhere is
+    neither found nor ruled out by the threshold, and the maps say how the frames look
+    with it.
 
     Fails if a miss is one bit although the image is at hand, if the light of a dot
-    counts for another object, if the dot is not where the planet is, or if light of a
-    significance of four may be claimed twice because no list holds it.
+    counts for another object, if the dot is not where the planet is, or if light that
+    no list holds can be claimed by two objects.
     """
     setting, places = quiet
     frames = simulate(
         _skies(8.0), setting.observatory, EXPOSURES, jax.random.key(0), windows=4
     )
-    maps = point_evidence(
-        setting.null, setting.table, setting.prepared, frames, reach_arcsec=REACH
-    )
-    depth = Depth.from_maps(maps, places, numbers=True)
-    dots = find_dots(maps, places, 0.0, 3.5)
+
+    def maps_of(law):
+        rest = setting.table, setting.prepared, frames
+        return point_evidence(law, *rest, reach_arcsec=REACH)
+
+    with_planet, without = maps_of(setting.null), maps_of(setting.law(8.0))
+    dots = find_dots(with_planet, places, 0.0, 3.5)
+    depth = Depth.from_maps(without, places, numbers=True)
     rule = {"threshold": 3.5, "searched_arcsec": (0.0, REACH), "false_alarms": 0.0}
     seen = Visit("v", 0.0, 0.0, depth, **rule, **dots)
     assert seen.count == 1
@@ -263,7 +267,8 @@ def test_a_miss_counts_for_what_the_image_says(quiet):
     far = np.array([0.03, -0.2])
     flux = 1.5 / float(depth.snr(far, 1.0))
     found = seen.trial(far, flux)
-    np.testing.assert_allclose(found.log_missed, maps.log_ratio(far, flux), atol=0.05)
+    said = without.log_ratio(far, flux)
+    np.testing.assert_allclose(found.log_missed, said, atol=0.05)
     assert abs(float(found.log_missed) - math.log(_phi(3.5 - 1.5))) > 0.2
     beside = seen.trial(setting.place + 0.3 * LOD, 0.5)
     assert float(beside.log_missed) == 0.0
@@ -271,5 +276,6 @@ def test_a_miss_counts_for_what_the_image_says(quiet):
     np.testing.assert_allclose(
         blind.trial(far, flux).log_missed, np.log(_phi(3.5 - 1.5)), atol=1e-3
     )
-    with pytest.raises(ValueError, match="claim one faint light"):
-        Visit("v", 0.0, 0.0, depth, **(rule | {"threshold": 5.0}))
+    raw = Depth.from_maps(with_planet, places, numbers=True)
+    with pytest.raises(ValueError, match="in no list"):
+        Visit("v", 0.0, 0.0, raw, **rule)
