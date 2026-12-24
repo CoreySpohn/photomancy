@@ -322,6 +322,27 @@ def test_a_mode_has_its_own_width_on_the_seam_and_beside_another(split_cloud, mi
     np.testing.assert_allclose(widths, 0.001, rtol=1e-4)
 
 
+def test_an_angle_without_data_has_the_evidence_of_its_law():
+    """The law of the angle is normalized and there is no term, so the evidence is one.
+
+    Fails if the curvature, which is that of nothing, gives a proposal wider than the
+    images that its wrapped density sums. What they miss then counts as evidence.
+    """
+    fit = Fit(_radius_model(), {KEY: _Turn()})
+    post = run(fit, Laplace(n_draws=4000), jax.random.key(0))
+    error = float(post.log_evidence_se)
+    assert error < 0.01 and abs(float(post.log_evidence)) < 5 * error
+
+
+@pytest.mark.parametrize("place", [0.0, 1e8])
+def test_a_mixture_has_the_same_density_far_from_zero(place):
+    """Two kernels of width one, one apart. Fails if their distance is lost at 1e8."""
+    fit = Fit(_radius_model(), {KEY: Normal(0.0, 1.0)})
+    mixture = MixtureProposal(jnp.array([[0.0], [1.0]]) + place, jnp.eye(1))
+    got = mixture.log_prob(jnp.array([[0.5]]) + place, fit)
+    np.testing.assert_allclose(got, jax.scipy.stats.norm.logpdf(0.5), rtol=1e-6)
+
+
 def test_cluster_to_mixture_takes_init_centers_and_checks_their_shape(split_cloud):
     """``init`` fixes the starting centers; a wrong count is refused.
 
