@@ -1731,6 +1731,25 @@ def test_no_way_to_build_a_fit_counts_a_datum_twice():
     assert both.replace_term(0, again).terms == (again, two)
 
 
+class _Integrating(_ReadsNothing):
+    def integrates(self, model):
+        return {"a of its own": None}
+
+    def expose(self, unknown, model):
+        return _ReadsNothing(), model, _FloatWritingBlock()
+
+
+def test_expose_adds_an_entry_and_replaces_none():
+    """Fails if a law that is there gives way to that of the term without a word."""
+    model = _Written(*jnp.arange(3.0))
+    fit = Fit(model, {}, (_Integrating(),))
+    freed = fit.expose("a of its own")
+    assert list(freed.free) == ["a"] and not freed.terms[0].integrates(model)
+    fit = Fit(model, {"a": _FloatWritingBlock()}, (_Integrating(),))
+    with pytest.raises(ValueError, match="'a' is free already"):
+        fit.expose("a of its own")
+
+
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_block_forward_respects_instance_write_paths():
     """Only descendants of the first element may change, with no alias duplicates."""

@@ -2251,7 +2251,7 @@ class Fit(eqx.Module):
             unknown: Its name, as the term has it (:meth:`AbstractTerm.integrates`).
 
         Raises:
-            ValueError: If no term integrates it.
+            ValueError: If no term integrates it, or it is free already.
         """
         known = {}
         for i, term in enumerate(self.terms):
@@ -2260,6 +2260,8 @@ class Fit(eqx.Module):
             raise ValueError(f"no term integrates {unknown!r}, only {sorted(known)}")
         i = known[unknown]
         term, model, block = self.terms[i].expose(unknown, self.model)
+        if block.owns in self.free:
+            raise ValueError(f"{block.owns!r} is free already, with a law of its own")
         terms = (*self.terms[:i], term, *self.terms[i + 1 :])
         return Fit(model, {**self.free, block.owns: block}, terms, held=self.held)
 
