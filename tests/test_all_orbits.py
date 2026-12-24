@@ -30,7 +30,7 @@ from photomancy import all_orbits as search
 from photomancy.all_orbits import all_orbits
 from photomancy.infer._anneal import anneal
 from photomancy.points import PointEvidence, _lattice, _points
-from photomancy.records import Images
+from photomancy.records import Astrometer, Images, Positions
 from photomancy.visit_fit import Fit, Free, FreeOrbit
 from photomancy.viz import plot_orbit_groups
 
@@ -200,16 +200,21 @@ def test_steps_keep_the_planet_where_they_say():
         return np.asarray(places[0]), np.asarray(light[0]), np.asarray(away[1, :, 2])
 
     places, light, away = seen(y)
-    mirrored = seen(sky(jax.random.key(0), y)[0])
-    np.testing.assert_allclose(mirrored[0], places, atol=1e-12)
-    np.testing.assert_allclose(mirrored[2], -away, atol=1e-12)
-    kept, solved = set(), 0
-    for seed in range(8):
-        turned = seen(planet(jax.random.key(seed), y)[0])
-        np.testing.assert_allclose(turned[1], light, rtol=1e-10)
-        stays = np.linalg.norm(turned[0] - places, axis=1) < 1e-12
-        assert stays.sum() == 1
-        kept.add(int(np.argmax(stays)))
+    kept, solved, reflected = set(), 0, 0
+    for seed in range(12):
+        there = sky(jax.random.key(seed), y)[0]
+        if np.any(there != y):  # half of the reflections are not taken
+            mirrored = seen(there)
+            np.testing.assert_allclose(mirrored[0], places, atol=1e-12)
+            np.testing.assert_allclose(mirrored[2], -away, atol=1e-12)
+            reflected += 1
+        there = planet(jax.random.key(seed), y)[0]
+        if np.any(there != y):
+            turned = seen(there)
+            np.testing.assert_allclose(turned[1], light, rtol=1e-10)
+            stays = np.linalg.norm(turned[0] - places, axis=1) < 1e-12
+            assert stays.sum() == 1
+            kept.add(int(np.argmax(stays)))
         there = around(jax.random.key(seed), y)[0]
         if not np.isfinite(there).all():
             continue  # no size of the prior puts the planet there
@@ -218,7 +223,29 @@ def test_steps_keep_the_planet_where_they_say():
         stays = np.linalg.norm(moved[0] - places, axis=1) < 1e-10
         assert stays.sum() == 1
         np.testing.assert_allclose(moved[1][stays], light[stays], rtol=1e-8)
-    assert kept == {0, 1} and solved > 3
+    assert kept == {0, 1} and solved > 3 and 2 < reflected < 10
+
+
+@pytest.mark.medium(reason="a search over two positions")
+def test_an_orbit_and_its_reflection_have_equal_shares():
+    """Fails if one side is lost, or a search only ever swaps the two sides.
+
+    Positions alone cannot tell on which side of the star a planet is. A step that is
+    always taken gives each side the draws of the other, and their numbers stay as the
+    start had them: an error of 0.03 here in place of 0.007.
+    """
+    sky = {"star": _scene()}
+    dates = np.array(DATES_D)
+    offsets = jnp.stack(sky["star"].ephemeris(dates).offset_arcsec(1, 0), axis=-1)
+    measured = Positions("star", "camera", dates, 0, offsets, 9e-6 * np.eye(2))
+    orbit = FreeOrbit("b", "star", 0, LAW)
+    fit = Fit(sky, {"camera": Astrometer()}, [measured], [orbit])
+    x, log_w, _ = _searched(fit, (), 512)
+    paths = np.asarray(search._paths(fit, x, jnp.asarray(dates)))
+    beyond = (paths[:, 0, 0, 2] > 0).astype(int)
+    shares, errors = search._parts(log_w, beyond, np.repeat(np.arange(8), 512), 8)
+    assert errors[1] < 0.02
+    assert abs(shares[1] - 0.5) < 4 * max(errors[1], 0.005)
 
 
 @pytest.mark.medium(reason="steps of 16 thousand draws")

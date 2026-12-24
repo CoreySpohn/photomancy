@@ -595,6 +595,10 @@ def _steps(
       That is a long way along the sheet of orbits that one image allows.
     - Two planets with one prior change names.
 
+    Of the steps that are their own way back, half are not taken, at random. Where the
+    data cannot tell the two orbits apart each would be taken, and two groups would only
+    change places from sweep to sweep, and never share their draws anew.
+
     Args:
         fit: The fit.
         visits: The visits.
@@ -607,6 +611,15 @@ def _steps(
     else:
         measured = [one.time_d for one in fit.rows if isinstance(one, Positions)]
         time_d = jnp.concatenate([jnp.zeros(0), *measured])
+
+    def half_of(step):
+        def one(key, y):
+            first, second = jax.random.split(key)
+            there, gain = step(second, y)
+            stay = jax.random.bernoulli(first)
+            return jnp.where(stay, y, there), jnp.where(stay, 0.0, gain)
+
+        return one
 
     def through_the_sky(node, longitude, key, y):
         return y.at[jnp.array([node, longitude])].add(0.5), jnp.zeros(())
@@ -716,14 +729,14 @@ def _steps(
                 span.start + names.index(n)
                 for n in ("node_rad", "cos_i", "longitude_rad")
             )
-            steps.append(partial(through_the_sky, node, longitude))
+            steps.append(half_of(partial(through_the_sky, node, longitude)))
             if not time_d.size:
                 continue
-            steps.append(partial(through_the_planet, one, span, node, tilt))
+            steps.append(half_of(partial(through_the_planet, one, span, node, tilt)))
             light = lights[planet] if visits else None
             steps.append(partial(around_the_place, one, span, planet, light))
     steps += [
-        lambda key, y, order=order: (_exchanged(fit, order, y), jnp.zeros(()))
+        half_of(lambda key, y, order=order: (_exchanged(fit, order, y), jnp.zeros(())))
         for order in exchanges
     ]
     return steps
