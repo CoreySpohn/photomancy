@@ -17,8 +17,9 @@ The node's library declares the tie and the host checks it, so neither names the
 other. The module knows no domain: orbit, disk and composition blocks subclass
 :class:`AbstractBlock` in the libraries that own them.
 
-:class:`Tie` is the one concrete block here: it writes one value to several leaves of
-equal shape, so a fit frees them as one.
+Two concrete blocks are here. :class:`Tie` writes one value to several leaves of equal
+shape, so a fit frees them as one. :class:`LinearBlock` writes several leaves that all
+move with the same few normal numbers, each through a matrix of its own.
 """
 
 from abc import abstractmethod
@@ -27,7 +28,9 @@ from collections.abc import Iterable, Mapping
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from hwoutils.leaves import is_traced
+import numpy as np
+from hwoutils.leaves import as_float_leaf, is_concrete, is_traced
+from hwoutils.linalg import pinv, svd
 from hwoutils.model_paths import (
     ancestors,
     canonical_path,
@@ -35,8 +38,12 @@ from hwoutils.model_paths import (
     paths_overlap,
     resolve,
 )
+from hwoutils.numerics import roundoff
 from jax import Array
+from jax.scipy.special import ndtri
 from jax.typing import ArrayLike
+
+_OUTSIDE = 1e-9  # tol: algorithm, miss of leaves that a matrix cannot reach
 
 
 class AbstractBlock(eqx.Module):
@@ -76,6 +83,16 @@ class AbstractBlock(eqx.Module):
     reads: eqx.AbstractVar[tuple[str, ...]]
     writes: eqx.AbstractVar[tuple[str, ...]]
     coordinate_names: eqx.AbstractVar[tuple[str, ...]]
+
+    @property
+    def frees(self) -> tuple[str, ...]:
+        """Names of the unknowns that the block makes free: what it writes, here.
+
+        A block may stand for an unknown that has another place in the model, such as a
+        drift, of which it writes what came of it. A fit refuses a term that integrates
+        an unknown that a block has free (:meth:`AbstractTerm.integrates`).
+        """
+        return self.writes
 
     @property
     def periods(self) -> tuple[float | None, ...]:
@@ -565,3 +582,154 @@ class Tie(AbstractBlock):
             True when the layouts match and both laws are bounded alike.
         """
         return self.same_layout(other) and self.law.bounds == other.law.bounds
+
+
+def _floats(arrays) -> tuple[Array, ...]:
+    """Convert each of several arrays."""
+    return tuple(as_float_leaf(one) for one in arrays)
+
+
+class LinearBlock(AbstractBlock):
+    """A few normal numbers that write several leaves, each through its own matrix.
+
+    With ``x`` standard normal before the data, the leaf at ``paths[k]`` is
+    ``means[k] + roots[k] @ x``. So one value can stand in two places with any factor
+    between them, such as a defocus that acts in front of a mask and is taken out behind
+    it, or segments of a mirror that move together::
+
+        free = {front: LinearBlock.about(model, {front: root, behind: -root})}
+
+    The prior of the leaves is a normal law with the covariance ``roots @ roots.T`` of
+    all of them together, which ties them exactly. Its center is stated in the block and
+    never read from the model. Otherwise a fit that is built again where another one
+    ended would have moved its prior to there, and its data would count twice.
+
+    Attributes:
+        paths: Paths of the leaves. The first is the key of the entry.
+        means: Center of each leaf, in its shape.
+        roots: Change of each leaf for one unit of each number, in the order of the
+            flattened leaf, ``(size, n)``.
+    """
+
+    paths: tuple[str, ...] = eqx.field(static=True, converter=tuple)
+    means: tuple[Array, ...] = eqx.field(converter=_floats)
+    roots: tuple[Array, ...] = eqx.field(converter=_floats)
+
+    def __check_init__(self):
+        """Refuse matrices that do not fit, and numbers that nothing would show."""
+        if not self.paths or len(set(self.paths)) != len(self.paths):
+            raise ValueError(f"a block needs paths, each once: {self.paths}")
+        if not len(self.paths) == len(self.means) == len(self.roots):
+            raise ValueError("a block needs one center and one matrix for each path")
+        for path, mean, root in zip(self.paths, self.means, self.roots, strict=True):
+            if root.ndim != 2 or root.shape != (mean.size, self.roots[0].shape[-1]):
+                raise ValueError(
+                    f"the matrix of {path!r} has shape {root.shape}, and the leaf has "
+                    f"{mean.size} entries: it needs one row for each, and as many "
+                    "columns as the others"
+                )
+        if not is_concrete(self.roots):
+            return
+        width = np.asarray(svd(self._root, full_matrices=False)[1])
+        floor = roundoff(width.max(initial=0.0), n_ops=self._root.size)
+        if len(width) < self.unit_size or not np.all(width > floor):
+            raise ValueError(
+                "some of the numbers of this block move no leaf by themselves: a "
+                "column of its matrices is zero, or a sum of the others"
+            )
+
+    @classmethod
+    def about(cls, model, roots: Mapping[str, ArrayLike]) -> "LinearBlock":
+        """Return the block whose center is what stands in a model now.
+
+        Args:
+            model: The model.
+            roots: The matrix of each path. The first path is the key of the entry.
+        """
+        means = [resolve(model, path) for path in roots]
+        return cls(tuple(roots), means, tuple(roots.values()))
+
+    @property
+    def _root(self) -> Array:
+        """The matrices of all leaves below each other."""
+        return jnp.concatenate(self.roots)
+
+    @property
+    def owns(self) -> str:
+        """The first path."""
+        return self.paths[0]
+
+    @property
+    def reads(self) -> tuple[str, ...]:
+        """None: the center of each leaf is in the block."""
+        return ()
+
+    @property
+    def writes(self) -> tuple[str, ...]:
+        """All paths."""
+        return self.paths
+
+    @property
+    def coordinate_names(self) -> tuple[str, ...]:
+        """The one coordinate, ``x``."""
+        return ("x",)
+
+    def forward(self, x, model) -> dict[str, Array]:
+        """Return each leaf at ``x``.
+
+        Args:
+            x: Coordinates, ``{"x": (n,)}``.
+            model: Not read.
+        """
+        x = jnp.asarray(x["x"])
+        return {
+            path: mean + (root @ x).reshape(mean.shape)
+            for path, mean, root in zip(self.paths, self.means, self.roots, strict=True)
+        }
+
+    def inverse(self, model) -> dict[str, Array]:
+        """Return the numbers that give the leaves of a model.
+
+        They are NaN where the leaves do not go together as the matrices say.
+
+        Args:
+            model: The model with the leaves.
+        """
+        found = jnp.concatenate([jnp.ravel(resolve(model, p)) for p in self.paths])
+        away = found - jnp.concatenate([mean.ravel() for mean in self.means])
+        x = pinv(self._root) @ away
+        missed = jnp.max(jnp.abs(self._root @ x - away))
+        size = jnp.max(jnp.abs(found)) + jnp.max(jnp.abs(away))
+        return {"x": jnp.where(missed > _OUTSIDE * size, jnp.nan, x)}
+
+    def log_prob(self, x, model) -> Array:
+        """Return the standard normal log density of the numbers."""
+        x = jnp.asarray(x["x"])
+        return -0.5 * x @ x - 0.5 * x.size * jnp.log(2 * jnp.pi)
+
+    def sample(self, key, model) -> dict[str, Array]:
+        """Draw the numbers."""
+        return {"x": jax.random.normal(key, self.roots[0].shape[1:])}
+
+    @property
+    def unit_size(self) -> int:
+        """Number of coordinates."""
+        return self.roots[0].shape[1]
+
+    def from_unit(self, c, model) -> dict[str, Array]:
+        """Map a point of the unit cube to standard normal numbers."""
+        return {"x": ndtri(jnp.asarray(c))}
+
+    def same_layout(self, other) -> bool:
+        """Whether ``other`` writes the same paths from as many numbers."""
+        return (
+            type(other) is type(self)
+            and other.paths == self.paths
+            and [root.shape for root in other.roots] == [r.shape for r in self.roots]
+        )
+
+    def same_map(self, other) -> bool:
+        """Whether ``other`` writes the same leaves at the same numbers."""
+        if not self.same_layout(other) or not is_concrete((self, other)):
+            return False
+        return bool(eqx.tree_equal(self, other))

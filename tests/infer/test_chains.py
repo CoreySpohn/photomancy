@@ -124,3 +124,79 @@ def test_stuck_chains_mark_the_result_and_the_mark_stays():
     gate["min_n_eff"] = 1e9
     fresh = update(stuck, _Peaks(15.0), again, jax.random.key(2), **gate)
     assert int(fresh.status) == 0
+
+
+class _Peak(eqx.Module):
+    """A peak that something else has found: where it is, and a root of its widths."""
+
+    middle: jax.Array
+    root: jax.Array
+
+    def place_in(self, fit):
+        """Return both as they are."""
+        return self.middle, self.root
+
+
+class _Narrow(AbstractTerm):
+    """A normal law of two values with widths of 1e-4 and 1e3, tied to each other."""
+
+    middle: jax.Array
+    root: jax.Array
+    reads = ()
+
+    def __call__(self, model):
+        z = jnp.linalg.solve(self.root, model.x - self.middle)
+        return -0.5 * z @ z
+
+    def draw(self, key, model):
+        raise NotImplementedError
+
+
+class _Pair(eqx.Module):
+    x: jax.Array
+
+
+@pytest.mark.medium(reason="compiles NUTS with a known scale, 10 s cold")
+def test_chains_start_from_a_peak_and_go_on_from_where_they_stand():
+    """Fails if the scale of a start is lost, or chains that go on begin again.
+
+    The widths differ by 1e7, and chains that adapt from the prior would not find them
+    in 60 steps. What goes on keeps the old draws of each chain in front of its new
+    ones. With a step of almost nothing the new ones stand where the old ones ended.
+    """
+    middle = jnp.array([1.0, -50.0])
+    root = jnp.array([[1e-4, 0.0], [600.0, 800.0]])
+    target = _Narrow(middle, root)
+    fit = Fit(_Pair(jnp.zeros(2)), {"x": Normal(0.0, 1e6)}, (target,))
+    peak = NUTS(start=_Peak(middle, root), n_warmup=60, n_draws=600)
+    drawn = run(fit, peak, jax.random.key(0))
+    assert not drawn.status, drawn.reason
+    z = np.linalg.solve(root, (drawn.samples["x"] - middle).T)
+    np.testing.assert_allclose(z.mean(1), 0, atol=0.15)
+    np.testing.assert_allclose(np.cov(z), np.eye(2), atol=0.2)
+    assert 1 < drawn.info.gradients_per_draw < 10
+    expected = fit.log_density(drawn.samples)
+    np.testing.assert_allclose(drawn.log_target, expected, rtol=1e-9)
+
+    more = run(fit, NUTS(start=drawn, n_draws=50), jax.random.key(0))
+    old, new = (r.samples["x"].reshape(4, -1, 2) for r in (drawn, more))
+    assert new.shape == (4, 650, 2) and more.log_weights.shape == (2600,)
+    np.testing.assert_array_equal(new[:, :600], old)
+    np.testing.assert_array_equal(more.info.chain, np.repeat(np.arange(4), 650))
+    np.testing.assert_array_equal(more.info.step_size, drawn.info.step_size)
+    assert np.all(more.info.gradients > drawn.info.gradients)
+    assert not np.array_equal(new[:, 600:], old[:, :50])
+    np.testing.assert_allclose(more.log_target, fit.log_density(more.samples))
+
+    small = eqx.tree_at(lambda r: r.info.state.step_size, drawn, jnp.full(4, 1e-12))
+    still = run(fit, NUTS(start=small, n_draws=1), jax.random.key(1))
+    ends = still.samples["x"].reshape(4, 601, 2)
+    np.testing.assert_allclose(ends[:, 600], old[:, 599], rtol=1e-6)
+
+    other = Fit(fit.model, fit.free, (_Narrow(middle + 1.0, root),))
+    with pytest.raises(ValueError, match="walked on another fit"):
+        run(other, NUTS(start=drawn), jax.random.key(0))
+    with pytest.raises(ValueError, match="without the state"):
+        run(fit, NUTS(start=drawn.resample(jax.random.key(0))), jax.random.key(0))
+    with pytest.raises(ValueError, match="one of the two"):
+        NUTS(start=drawn, init=drawn)

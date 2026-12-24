@@ -96,6 +96,7 @@ from priorities import (
 from skyscapes.population import AbstractOrbitLaw, IsotropicInclination
 from skyscapes.scene import Scene
 
+from photomancy.drift import DriftBlock, history_during
 from photomancy.infer._cg import _cg
 from photomancy.orbit.blocks import at_epoch
 from photomancy.posterior import Posterior, Validity
@@ -105,6 +106,7 @@ from photomancy.records import (
     Positions,
     Velocimeter,
     Velocities,
+    World,
     _integrated,
     _one_images,
     _row_names,
@@ -138,6 +140,7 @@ _FAINT_E = 1.0  # tol: physical, electrons, least light that forms the noise of 
 _EXACT = 1024  # tol: algorithm, solves for the own scatter of each residual
 _EDGE = 1e-4  # tol: algorithm, a start is this share of its law from the law's ends
 _ASKED_EDGE = 1e-12  # tol: algorithm, the same for a start that a caller states
+_TIED = 1e-7  # tol: algorithm, share of a width at which two values are one
 
 REASONS = (
     "it has not ended",
@@ -1482,21 +1485,25 @@ class Draws(eqx.Module):
         Args:
             other: Draws of another fit to the same frames.
 
+        Returns:
+            The gain. Inside a compiled function it is NaN where the light differs.
+
         Raises:
-            RuntimeError: If the two have their noise at different light.
+            ValueError: If the two have their noise at different light.
         """
         mine, theirs = (jax.tree.leaves(x.noise_charge) for x in (self, other))
-        same = [a.shape for a in mine] == [a.shape for a in theirs]
-        if same:
-            same = jnp.all(
-                jnp.array([jnp.all(a == b) for a, b in zip(mine, theirs, strict=True)])
+        alike = [a.shape for a in mine] == [a.shape for a in theirs]
+        pairs = zip(mine, theirs, strict=True) if alike else ()
+        same = jnp.asarray(alike)
+        for a, b in pairs:
+            same = same & jnp.all(a == b)
+        if is_concrete(same) and not bool(same):
+            raise ValueError(
+                "the noise of these two was formed at different light, so their "
+                "evidences do not compare. Give draws of both the noise_charge of one "
+                "of the fits"
             )
-        return eqx.error_if(
-            self.evidence - other.evidence,
-            jnp.logical_not(same),
-            "the noise of these two was formed at different light, so their evidences "
-            "do not compare. Give draws of both the noise_charge of one of the fits",
-        )
+        return jnp.where(same, self.evidence - other.evidence, jnp.nan)
 
 
 # A second orbit with less of the probability than this is not worth a word.
@@ -1792,6 +1799,107 @@ class Fitted(eqx.Module):
             for k, i in enumerate(places):
                 out[fit.exposures[i].identity] = z[k]
         return {e.identity: out[e.identity] for e in fit.exposures}
+
+    @property
+    def images(self) -> Images | None:
+        """The images of the fit with the light of its noise stated.
+
+        They are an entry of ``photomancy.infer.Fit`` as they stand.
+        """
+        images = self.linear.fit.images
+        if images is None:
+            return None
+        return replace(images, noise_charge=self.noise_charge)
+
+    def place_in(self, fit) -> tuple[Array, Array]:
+        """Return where this end is in another fit of the same values, and how wide.
+
+        ``NUTS(start=end)`` asks it, so that a sampler starts where the climb ended and
+        moves by the errors that the climb found. The two fits may write a value in two
+        ways, such as an orbit in two charts and at two epochs. What the fits hold in
+        common is the model, so this end is read from there. A drift that the climb
+        integrated and the other fit has free starts where the frames show it.
+
+        Neither the density nor the prior of the other fit is looked at. A sampler finds
+        the right answer from a bad start too, if later.
+
+        Args:
+            fit: A ``photomancy.infer.Fit`` on a :class:`~photomancy.records.World`.
+
+        Returns:
+            The place in the flat vector of ``fit`` (``Fit.to_flat``), ``(d,)``, and a
+            root of the covariance about it, ``(d, k)``.
+
+        Raises:
+            ValueError: If this fit has not converged, if its end lies outside the
+                priors of the other, or if the other has something free that did not
+                move here.
+        """
+        if is_concrete(self.stop) and not bool(self.converged):
+            raise ValueError(f"nothing to start from: {self.reason}")
+        if not isinstance(fit.model, World):
+            raise ValueError("a climb of frames starts a fit on a photomancy World")
+        linear, mine = self.linear, self.linear.fit
+        point, size = linear.at.x, linear.at.x.size
+        root = solve_triangular(jnp.linalg.cholesky(self._curvature).T, jnp.eye(size))
+        blocks = [b for b in fit.blocks.values() if isinstance(b, DriftBlock)]
+        if blocks and mine.windows:
+            follows, left = _compiled_following(linear)
+            point = jnp.concatenate((point, linear.at.drift_nm))
+            above = jnp.hstack((root, jnp.zeros((size, left.shape[1]))))
+            root = jnp.vstack((above, jnp.hstack((follows @ root, left))))
+            ready = prepare_all(*mine._model(linear.at.x), mine.exposures)
+            order = np.argsort([float(one.start_s) for one in ready])
+
+        def place(point):
+            sky, observers = mine._filled(point[:size])
+            if blocks and mine.windows:
+                name = mine.images.observer
+                states = point[size:].reshape(len(order), -1)
+                past = history_during(
+                    mine.observatory.telescope,
+                    blocks[0].windows_s,
+                    states[order, : len(mine.modes)],
+                )
+                observers = {
+                    **observers,
+                    name: eqx.tree_at(
+                        lambda o: o.telescope.history,
+                        observers[name],
+                        past,
+                        is_leaf=lambda x: x is None,
+                    ),
+                }
+            return fit.to_flat(fit.entries_at(World(sky, observers)))
+
+        middle, push = jax.linearize(place, point)
+        if not bool(jnp.all(jnp.isfinite(middle))):
+            raise ValueError("this end lies outside the priors of the other fit")
+        root = jax.vmap(push, 1, 1)(root)
+        if not bool(jnp.all(jnp.isfinite(root))):
+            raise ValueError(
+                "a coordinate of the other fit has no slope at this end, as the angles "
+                "of a circular orbit have none. Take another chart there"
+            )
+        width = jnp.linalg.norm(root, axis=1)
+        segments = zip(*fit.flat_layout(), strict=True)
+        names = [
+            key if name is None else f"{key}.{name}"
+            for (key, name), count in segments
+            for _ in range(count)
+        ]
+        still = sorted({n for n, w in zip(names, width, strict=True) if not w > 0})
+        if still:
+            raise ValueError(
+                f"{still} did not move in this fit, so it does not know their widths. "
+                "Free them here too, or hold them there"
+            )
+        if svd(root / width[:, None])[1][-1] < _TIED:
+            raise ValueError(
+                "some values of the other fit went together here, as size and period "
+                "do where a mass is held, so their widths are not known one by one"
+            )
+        return middle, root
 
     def held_by_prior(self, share: float = 0.1) -> list[dict[str, float]]:
         """Return the directions in which the prior knows more than the frames.
@@ -2257,6 +2365,30 @@ def _still(linear: Linear, charge) -> FrameLaw:
     return linear.fit._law(linear.at, held)
 
 
+@eqx.filter_jit
+def _compiled_following(linear: Linear) -> tuple[Array, Array]:
+    """Return how the window means follow the free values, and what is left of them.
+
+    Returns:
+        The change of each mean with each value, ``(windows, n)``, and a root of the
+        covariance of the means where the values are known.
+    """
+    law, (data, status) = linear._restate(), linear.data
+
+    def found(v):
+        shifted = jax.tree.map(jnp.subtract, data, linear.push(v))
+        return linear._drift(linear.scored.rescore(law, shifted, status)).mean
+
+    none = jnp.zeros_like(linear.at.x)
+    units = jnp.eye(none.size)
+    along = jax.lax.map(
+        lambda v: jax.jvp(found, (none,), (v,))[1],
+        units,
+        batch_size=min(_BATCH, none.size),
+    )
+    return along.T, linear._drift(linear.scored).root
+
+
 class _Saddle(eqx.Module):
     """Directions of the drift in which a point is no maximum.
 
@@ -2665,7 +2797,9 @@ def maximize(
             is tilted the other way, ``cos_i`` of the other sign. Images of few dates
             often allow both. ``Fitted.second`` says how probable the lesser one is,
             and the result is the better one. It costs a second fit for each free orbit
-            whose law has a ``cos_i``, and is skipped inside a compiled function.
+            whose law has a ``cos_i``, and is skipped inside a compiled function. It
+            finds no other kind of second orbit. With two or three images ask
+            :func:`photomancy.all_orbits.all_orbits` instead.
 
     One program serves every fit of the same shapes. **Cameras that expose at the same
     time** are an exception: the law then has to know the times as numbers, so the fit

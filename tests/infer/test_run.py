@@ -57,7 +57,11 @@ from photomancy.infer import (
 )
 from photomancy.infer.backends import mclmc, nuts
 from photomancy.infer.backends._chains import map_chains
-from photomancy.infer.backends._flat import draw_template, start_points
+from photomancy.infer.backends._flat import (
+    draw_template,
+    flat_density,
+    start_points,
+)
 from photomancy.infer.backends.base import AbstractBackend, BackendDraws
 from photomancy.infer.backends.grid import gauss_legendre_rule, midpoint_rule
 from photomancy.infer.backends.laplace import _merge_modes
@@ -692,7 +696,9 @@ def test_sharded_draws_preserve_diagnostic_order(monkeypatch, sampler):
     steps = jnp.arange(1.0, 5.0) / 8
     if sampler is NUTS:
         module, name = nuts, "_nuts_chains"
-        outputs = positions, row % 3 == 0, row + 1, steps
+        state = nuts.ChainState(positions[:, -1], steps, positions[:, 0])
+        value = jax.vmap(jax.vmap(flat_density(fit)))(positions)
+        outputs = positions, value, row % 3 == 0, row + 1, row[:, 0], state
     else:
         module, name = mclmc, "_mclmc_chains"
         outputs = positions, row / 4, steps + 1, steps
@@ -801,7 +807,7 @@ def test_chain_key_is_fresh_after_prior_starts(monkeypatch):
         # Separate derivations can give identical bits without reusing an object.
         assert start_key is not None
         assert not np.array_equal(start_key, jax.random.key_data(key))
-        jax.random.split(key, starts.shape[0])
+        jax.random.split(key, jax.tree.leaves(starts)[0].shape[0])
         raise ChainsReached
 
     monkeypatch.setattr("photomancy.infer.backends.nuts.start_points", record_key)

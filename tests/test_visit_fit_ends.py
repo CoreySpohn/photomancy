@@ -427,8 +427,9 @@ def test_light_that_the_model_lacks_does_not_pull_the_draws():
     fainter = jax.tree.map(lambda charge: 0.8 * charge, end.noise_charge)
     again = end.draws(1000, noise_charge=fainter)
     assert abs(again.evidence - drawn.evidence) > 5
-    with pytest.raises(RuntimeError, match="different light"):
+    with pytest.raises(ValueError, match="different light"):
         again.gain_over(drawn)
+    assert jnp.isnan(eqx.filter_jit(lambda a, b: a.gain_over(b))(again, drawn))
     same = end.draws(1000, jax.random.key(1), noise_charge=end.noise_charge)
     assert abs(same.gain_over(drawn)) < 0.15
     other = replace(end, linear=visit_fit._at_light(end.linear, fainter))

@@ -105,6 +105,17 @@ class SheetSum(AbstractProposingTerm):
         own = f"{self.orbit_path}[{self.planet}].sheet"
         return (own, *(m for t in self.terms for m in t.marginalizes))
 
+    def integrates(self, model) -> dict[str, object]:
+        """What :attr:`marginalizes` names, and what each held term integrates.
+
+        Args:
+            model: The model of the fit.
+        """
+        out = dict.fromkeys(self.marginalizes)
+        for term in self.terms:
+            out |= term.integrates(model)
+        return out
+
     @property
     def parents(self) -> tuple[str, ...]:
         """The data of every held term."""

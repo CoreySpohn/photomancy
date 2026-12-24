@@ -7,11 +7,15 @@ from typing import ClassVar
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 from hwoutils.model_paths import assign, join
+from priorities import Normal
 
+from photomancy.infer import Fit
 from photomancy.infer.blocks import (
     AbstractBlock,
+    LinearBlock,
     Tie,
     block_order,
     check_ties,
@@ -356,6 +360,49 @@ def test_tie_claims_every_path_and_compares_by_layout():
     object.__setattr__(bounded, "bounds", "lower")
     walled = Tie("cams[0]", ("cams[1]",), bounded)
     assert walled.walls == ("value",) and not tie.same_map(walled)
+
+
+class _Defocus(eqx.Module):
+    """Modes that act in front of a mask, and what is taken out of them behind it."""
+
+    front: jax.Array
+    behind: jax.Array
+
+
+def test_a_linear_block_writes_each_leaf_through_its_own_matrix():
+    """Fails on a wrong sign, a leaf with the matrix of another, or a moved prior.
+
+    Two numbers move three modes in front, and a fraction 0.8 of them is taken out in a
+    table of 3 by 1 behind. The leaves are sums written out. Before the data the two
+    leaves go against each other with the covariance of the matrices. A fit that is
+    built again on a drawn model keeps the center of the first.
+    """
+    root = np.array([[2.0, 0.0], [0.5, 1.0], [0.0, -3.0]])
+    model = _Defocus(jnp.array([10.0, 20.0, 30.0]), jnp.array([[1.0], [2.0], [3.0]]))
+    block = LinearBlock.about(model, {"front": root, "behind": -0.8 * root})
+    fit = Fit(model, {"front": block})
+    x = {"front": {"x": jnp.array([1.0, -2.0])}}
+    there = fit.model_at(x)
+    np.testing.assert_allclose(there.front, [12.0, 18.5, 36.0])
+    np.testing.assert_allclose(there.behind, [[-0.6], [3.2], [-1.8]])
+    np.testing.assert_allclose(fit.entries_at(there)["front"]["x"], x["front"]["x"])
+    np.testing.assert_allclose(fit.log_prior(x), -2.5 - np.log(2 * np.pi), rtol=1e-12)
+
+    drawn = jax.vmap(fit.model_at)(fit.sample_prior(jax.random.key(0), (20_000,)))
+    both = np.cov(drawn.front.T, drawn.behind[..., 0].T)
+    np.testing.assert_allclose(both[:3, 3:], -0.8 * root @ root.T, atol=0.25)
+
+    again = Fit(there, fit.free)
+    np.testing.assert_allclose(again.model_at({"front": {"x": jnp.zeros(2)}}).front,
+                               model.front)  # fmt: skip
+    apart = eqx.tree_at(lambda m: m.behind, there, model.behind)
+    assert np.all(np.isnan(fit.entries_at(apart)["front"]["x"]))
+    with pytest.raises(ValueError, match="two writers"):
+        Fit(model, {"front": block, "behind": Normal(0.0, 1.0)})
+    with pytest.raises(ValueError, match="move no leaf by themselves"):
+        LinearBlock.about(model, {"front": np.ones((3, 2))})
+    with pytest.raises(ValueError, match="one row for each"):
+        LinearBlock.about(model, {"front": root.T})
 
 
 def test_resolved_block_paths(named_parent):
