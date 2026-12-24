@@ -1933,9 +1933,9 @@ def _frame_offsets(noise: GridNoise) -> tuple[GridNoise, Array]:
 def _asked(linear: Linear, curvature: Array) -> tuple[dict, dict]:
     """Return the numbers of :meth:`Fitted.misfits`, and which of them can be asked."""
     fit, near = linear.fit, linear.frames
-    pixels, groups, frames = near.pixels, near.groups, near.frames
+    pixels, groups = near.pixels, near.groups
     slopes = each_of(pixels, near.slopes())
-    miss = each_of(pixels, frames.misfit(groups, pixels))
+    miss = each_of(pixels, near.frames.misfit(groups, pixels))
     prepared = prepare_all(*fit._model(linear.at.x), fit.exposures)
     charge = near.camera(linear.at.x, linear.at.drift_nm)[2]
     size, rank = len(curvature), pixels.belief.root.shape[1]
@@ -1950,7 +1950,7 @@ def _asked(linear: Linear, curvature: Array) -> tuple[dict, dict]:
     for g, (each, places, gap, slope) in enumerate(
         zip(laws_of(pixels), groups, miss, slopes, strict=True)
     ):
-        ok = ~is_unknown(each.status | frames.data((places,))[1])
+        ok = ~is_unknown(each.status | near.frames.data((places,))[1])
         noise, frames = split[g]
         frames = jnp.pad(frames, ((0, 0),) * 3 + ((ends[g], ends[-1] - ends[g + 1]),))
         variance = noise.variance
@@ -1998,7 +1998,7 @@ def _asked(linear: Linear, curvature: Array) -> tuple[dict, dict]:
         return _number(u, fitted, maps, mask, none, counts)
 
     # The sum is asked under the whole law, with all that pixels share.
-    left = frames.misfit(groups, near.restate())
+    left = near.frames.misfit(groups, near.restate())
     pull = solve(near.scored, left)
     chi = sum(
         jnp.sum(a * b)
