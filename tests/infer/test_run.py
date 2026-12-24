@@ -1026,6 +1026,30 @@ def test_nested_sampling_recovers_the_evidence():
     assert bool(jnp.isfinite(block_fit.log_density(stored)))
 
 
+class _TurnOfTwo(_Turn):
+    """The same angle from two numbers of the cube, of which one says nothing."""
+
+    unit_size = 2
+
+    def from_unit(self, u, model):
+        return {"t": two_pi * u[0]}
+
+
+@pytest.mark.medium(reason="compiles one jaxns run")
+def test_nested_sampling_of_a_chart_with_more_cube_than_coordinates():
+    """An orbit in a FrameChart takes eight numbers of the cube for seven coordinates.
+
+    The law is flat over one turn and the data are a normal law well inside it, so the
+    evidence is that of the data over a turn. Fails if draws are as long as the cube.
+    """
+    pytest.importorskip("jaxns")
+    fit = Fit(_radius_model(), {KEY: _TurnOfTwo()}, _leaf_fit().terms)
+    post = run(fit, NestedSampling(max_samples=2048), jax.random.key(0))
+    assert post.samples[KEY]["t"].shape == post.log_weights.shape
+    exact = _exact_log_z() + math.log(HIGH / two_pi)
+    assert abs(float(post.log_evidence) - exact) < 5 * float(post.log_evidence_se)
+
+
 def _stack(fits):
     """Stack fits of one structure along a new leading world axis."""
     static = eqx.partition(fits[0], eqx.is_array)[1]

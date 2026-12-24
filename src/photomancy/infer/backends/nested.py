@@ -79,7 +79,9 @@ class NestedSampling(AbstractBackend):
         unit = fit.unit_template()
         dim = ravel_pytree(unit)[0].shape[0]
         unravel_u = ravel_pytree(unit)[1]
-        unravel_x = ravel_pytree(draw_template(fit))[1]
+        # A chart can take more numbers of the cube than it has coordinates.
+        template, unravel_x = ravel_pytree(draw_template(fit))
+        wide = template.size
 
         def to_flat_x(u):
             return ravel_pytree(fit.from_unit(unravel_u(u)))[0]
@@ -95,7 +97,7 @@ class NestedSampling(AbstractBackend):
                 return (dim,)
 
             def _shape(self):
-                return (dim,)
+                return (wide,)
 
             def _forward(self, U):
                 return to_flat_x(U)
@@ -118,7 +120,7 @@ class NestedSampling(AbstractBackend):
             root_allocation_degree=self.n_live,
         )
         results = ns.run(key=key).to_result().trim()
-        flat = jnp.asarray(results.X_samples["x"]).reshape(-1, dim)
+        flat = jnp.asarray(results.X_samples["x"]).reshape(-1, wide)
         converged = jnp.asarray(results.termination_reason) == 0
         nan = _as_wide(jnp.nan)
         return BackendDraws(
