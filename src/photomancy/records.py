@@ -12,8 +12,9 @@ together. Its spots are one unknown of all rows of that star, integrated out too
 make its velocities and its brightness have something in common, near dates more than
 far ones. The numbers of the law, such as the period of the rotation, can be free. Then
 quote the widths of draws and not those about the top of the density, which hold the
-law at its best numbers: over 100 drawn stars the real errors of a mass were 1.3 to 1.5
-times these.
+law at its best numbers: over 100 drawn stars the real errors of a mass were 1.3 to 1.6
+times these. Look at how many draws they are worth, too. Where those of a climb are
+worth only some tens they fall short as well, by 1.2 times, and a sampler has to go on.
 
 All of them also go to any sampler of ``photomancy.infer``. :class:`Images` is an entry
 of ``photomancy.infer.Fit`` as it stands, on a model that holds the sky and the
@@ -31,7 +32,15 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from coronagraphoto.exposure import Exposure, Frame, prepare_all
-from coronagraphoto.visit import FrameLaw, Shared, StarImage, State, law, settled
+from coronagraphoto.visit import (
+    MISFIT_LIMIT,
+    FrameLaw,
+    Shared,
+    StarImage,
+    State,
+    law,
+    settled,
+)
 from hwoutils.constants import arcsec2rad, d2s, mas2arcsec, pc2m, yr2d, yr2s
 from hwoutils.leaves import as_float_leaf, is_concrete
 from hwoutils.linalg import eigh
@@ -39,6 +48,7 @@ from hwoutils.model_paths import assign, resolve
 from hwoutils.precision import require_float64
 from jax import Array
 from jax.scipy.linalg import solve_triangular
+from jax.scipy.special import ndtr, ndtri
 from orbix.system import System, sky_design
 from priorities import Normal
 from skyscapes.scene import Scene, SpotLaw
@@ -52,12 +62,21 @@ from photomancy.frames import (
     law_with,
     said_of,
 )
-from photomancy.infer.expansion import Asked, TermExpansion
+from photomancy.infer.expansion import (
+    AGAINST,
+    Asked,
+    TermExpansion,
+    disagreement,
+    in_sigmas,
+)
 from photomancy.infer.fit import (
     AbstractLinearGaussianTerm,
     AbstractTerm,
     LinearGaussian,
 )
+
+_SAID = 1e-9  # tol: algorithm, share of the largest variance that says something
+_ALONE = 1e-14  # tol: algorithm, share of the precision of a row that no other predicts
 
 __all__ = [
     "Astrometer",
@@ -266,6 +285,17 @@ class Images(AbstractTerm):
         """Return the images with the light of their noise stated."""
         return replace(self, noise_charge=state.charge)
 
+    misfit_limit: ClassVar[float] = MISFIT_LIMIT
+
+    def remarks(self, problem, found, numbers) -> tuple[str, ...]:
+        """Say that no pixel counts, where that is so."""
+        if any(name.split(" (terms[")[0] == self.observer for name in numbers):
+            return ()
+        return (
+            "no pixel of the frames counts in this fit: see their status. What it says "
+            "comes from the prior and the other data",
+        )
+
     def refusal(self, faults) -> str:
         """Name what the law holds against the frames, and the pixels that it lost."""
         return said_of(faults, self.exposures)
@@ -470,10 +500,13 @@ class Photometer(eqx.Module):
             quadrature. The flicker of the star is in it.
         darkness: Share of its light that the surface loses under a spot in this band,
             or None for that of the law of the spots. Spots are fainter in the red.
+        faculae: Light of the bright regions around a spot in this band, or None for
+            that of the law. They are fainter in the red too.
     """
 
     extra: Array = eqx.field(converter=as_float_leaf, default=0.0)
     darkness: Array | None = eqx.field(converter=_optional, default=None)
+    faculae: Array | None = eqx.field(converter=_optional, default=None)
 
 
 def _wide(sd) -> bool:
@@ -544,9 +577,9 @@ class Brightness(eqx.Module):
     and what a planet adds is left out. The usual brightness of the star is one constant
     for each entry of this kind, integrated out with the width ``level_sd``.
 
-    The law knows no light of the bright regions around spots. On a star like the Sun
-    they give back what the spots take, and a fit that trusts the brightness then quotes
-    an error up to 1.8 times too small.
+    **The bright regions around spots** give back light, on a star like the Sun about as
+    much as the spots take. State or free ``faculae`` of the law there: with it at zero,
+    a fit that trusts the brightness quotes an error up to 1.8 times too small.
 
     The time of a fit grows as the cube of the number of its rows. Spots turn in days,
     so average a dense series over a few hours.
@@ -722,6 +755,35 @@ def _check_spots(entry, system) -> None:
             )
 
 
+def _spot_rows(entries: tuple, target: str, system, observers: Mapping) -> tuple | None:
+    """Return the rows that see the spots of a star, their dates, and what they see.
+
+    Args:
+        entries: The rows of a fit.
+        target: Name of the star.
+        system: Its scene.
+        observers: The observers.
+
+    Returns:
+        Places among all rows ``(k,)``, dates ``(k,)`` and what each strength of
+        ``SpotLaw.process`` does to each, ``(k, M)``. Or None if no row sees spots.
+    """
+    law, mine, dates, seen = _spot_law(system), [], [], []
+    for entry, at in zip(entries, _row_places(entries), strict=True):
+        if law is None or entry.target != target or isinstance(entry, Positions):
+            continue
+        if isinstance(entry, Velocities):
+            seen.append(law.velocity_m_per_s(entry.time_d, system.star_radius_m))
+        else:
+            band = observers[entry.observer]
+            seen.append(-law.light(entry.time_d, band.darkness, band.faculae))
+        dates.append(entry.time_d)
+        mine.append(at)
+    if not mine:
+        return None
+    return np.concatenate(mine), jnp.concatenate(dates), jnp.concatenate(seen)
+
+
 def _spot_covariance(
     entries: tuple, sky: Mapping[str, Scene], observers: Mapping
 ) -> Array | None:
@@ -737,26 +799,15 @@ def _spot_covariance(
     Returns:
         The covariance, in the order of :func:`_row_terms`, or None without spots.
     """
-    places = _row_places(entries)
-    total = None
+    total, size = None, sum(map(len, _row_places(entries)))
     for target in dict.fromkeys(entry.target for entry in entries):
-        law, system = _spot_law(sky[target]), sky[target]
-        dates, seen, mine = [], [], []
-        for entry, at in zip(entries, places, strict=True):
-            if law is None or entry.target != target or isinstance(entry, Positions):
-                continue
-            if isinstance(entry, Velocities):
-                seen.append(law.velocity_m_per_s(entry.time_d, system.star_radius_m))
-            else:
-                darkness = observers[entry.observer].darkness
-                seen.append(-law.light(entry.time_d, darkness))
-            dates.append(entry.time_d)
-            mine.append(at)
-        if mine:
-            rows, size = np.concatenate(mine), sum(map(len, places))
-            shared = law.covariance(jnp.concatenate(dates), jnp.concatenate(seen))
-            total = jnp.zeros((size, size)) if total is None else total
-            total = total.at[np.ix_(rows, rows)].set(shared)
+        found = _spot_rows(entries, target, sky[target], observers)
+        if found is None:
+            continue
+        rows, dates, seen = found
+        total = jnp.zeros((size, size)) if total is None else total
+        shared = _spot_law(sky[target]).covariance(dates, seen)
+        total = total.at[np.ix_(rows, rows)].set(shared)
     return total
 
 
@@ -875,11 +926,16 @@ def _integrated(
     return b - q @ (q.T @ b), logdet, q[: miss.size]
 
 
-def _inverse(variance: Array, basis: Array, spots: Array | None) -> Array:
-    """Return the inverse covariance of rows, with all that they share, ``(m, m)``."""
-    white, _ = _whitener(variance, spots)
-    root = white(jnp.eye(variance.size))
-    q = _integrated(variance, variance, basis, spots)[2]
+def _precision(variance: Array, basis: Array, spots: Array | None = None) -> Array:
+    """Return the inverse of the covariance of rows, ``(m, m)``.
+
+    Args:
+        variance: Variance of the noise of each row, ``(m,)``.
+        basis: The columns of the constants, ``(m, k)``.
+        spots: As :func:`_spot_covariance` gives it.
+    """
+    root = _whitener(variance, spots)[0](jnp.eye(variance.size))
+    q = _integrated(jnp.zeros_like(variance), variance, basis, spots)[2]
     return root.T @ (root - q @ (q.T @ root))
 
 
@@ -896,7 +952,7 @@ def _information(rows, x: Array) -> Array:
     """
     _, variance, basis, spots = rows(x)
     slopes = jax.jacfwd(lambda x: _integrated(rows(x)[0], variance, basis, spots)[0])(x)
-    inverse = _inverse(variance, basis, spots)
+    inverse = _precision(variance, basis, spots)
 
     def covariance(x):
         _, variance, _, spots = rows(x)
@@ -904,6 +960,82 @@ def _information(rows, x: Array) -> Array:
 
     bends = jnp.einsum("ab,bci->aci", inverse, jax.jacfwd(covariance)(x))
     return slopes.T @ slopes + 0.5 * jnp.einsum("abi,baj->ij", bends, bends)
+
+
+def _sigmas(chance: Array) -> Array:
+    """Return the chance to be this far off or more in standard deviations.
+
+    Zero for even odds, negative for data that fit better than most, and 37 at most.
+    """
+    return -ndtri(jnp.clip(chance, 1e-300, 1.0 - 1e-16))
+
+
+def _questions(rows: tuple, slopes: Array, curvature: Array, observers) -> dict:
+    """Ask the rows of each observer three questions at the top of a density.
+
+    All follow from the residuals at the top, and hold where the data are linear in the
+    free values. The sum is asked of each observer by itself. The other two hold its
+    rows against what everything else predicts, the prior included: each row against all
+    other rows, and what an observer says of the free values against what the rest says.
+
+    Args:
+        rows: As :func:`_integrated` takes them, at the top.
+        slopes: Change of ``rows[0]`` along each free value, ``(m, n)``.
+        curvature: Curvature of the whole density at the top, ``(n, n)``.
+        observers: Name of the observer of each row.
+
+    Returns:
+        By name the number, and whether it can be asked.
+    """
+    miss, variance, basis, spots = rows
+    observers = np.array(observers)
+    known = jnp.linalg.inv(curvature)
+    inverse = _precision(variance, basis, spots)
+    # With the free values and their prior integrated out too, ``left`` is the precision
+    # of the rows, and ``pull`` that times what is left of them about the prior mean.
+    pull, against = inverse @ miss, inverse @ slopes
+    left = inverse - against @ known @ against.T
+    alone = jnp.maximum(jnp.diagonal(left), _ALONE * jnp.diagonal(inverse))
+    each = jnp.abs(pull) / jnp.sqrt(alone)
+    out = {}
+    for name in dict.fromkeys(observers.tolist()):
+        mine = np.flatnonzero(observers == name)
+        block = np.ix_(mine, mine)
+
+        def white(rows, mine=mine, block=block):
+            shared = None if spots is None else spots[block]
+            z, _, q = _integrated(rows, variance[mine], basis[mine], shared)
+            return z[: mine.size], q
+
+        z, q = white(miss[mine])
+        turned = jax.vmap(lambda rows: white(rows)[0], 1, 1)(slopes[mine])
+        # The covariance that ``z`` should have, and the chi square of its size.
+        spread = jnp.eye(mine.size) - q @ q.T - turned @ known @ turned.T
+        square = jnp.sum(spread**2)
+        out[name] = in_sigmas(z @ z, jnp.trace(spread), 2 * square, square > 0.1)
+
+        one = 2 * ndtr(-jnp.max(each[mine]))
+        # That any of them is as far off.
+        chance = -jnp.expm1(mine.size * jnp.log1p(-jnp.minimum(one, 1 - 1e-16)))
+        out[f"{name}: worst row"] = _sigmas(chance), out[name][1]
+        says = jnp.linalg.solve(left[block], against[mine]).T
+        out[name + AGAINST] = disagreement(says @ pull[mine], says @ against[mine])
+    return out
+
+
+class RowsExpansion(TermExpansion):
+    """Rows about a place. Each observer of them is asked by itself."""
+
+    def misfits(self, curvature, step):
+        """Return the numbers of :func:`_questions` at the top."""
+
+        def rows(place):
+            return self.term._rows(self.problem.model_at(place))
+
+        slopes = jax.jacfwd(lambda place: rows(place)[0])(self.place)
+        miss, *others = rows(self.place)
+        rows = (miss + slopes @ step, *others)
+        return _questions(rows, slopes, curvature, _row_observers(self.term.data))
 
 
 class RowsTerm(AbstractLinearGaussianTerm):
@@ -1023,14 +1155,33 @@ class RowsTerm(AbstractLinearGaussianTerm):
         rows = [name for one in self.data for name in _row_names(one)]
         return (*dict.fromkeys(read), *rows)
 
-    def expand(self, problem, place, state, share) -> TermExpansion:
+    def _rows(self, model) -> tuple:
+        """Return the rows at a model, as :func:`_integrated` takes them."""
+        return _row_parts(self.data, *self._seen(model)[:2])[0]
+
+    def expand(self, problem, place, state, share) -> RowsExpansion:
         """Return the rows about a place of a climb, with their information."""
+        known = _information(lambda place: self._rows(problem.model_at(place)), place)
+        return RowsExpansion.of(self, problem, place, known)
 
-        def rows(place):
-            seen = self._seen(problem.model_at(place))
-            return _row_parts(self.data, *seen[:2])[0]
-
-        return TermExpansion.of(self, problem, place, _information(rows, place))
+    def remarks(self, problem, found, numbers) -> tuple[str, ...]:
+        """Say which free noise is found to be most of the scatter of its rows."""
+        out, before, after = [], self._seen(problem.model)[1], self._seen(found)[1]
+        for name in dict.fromkeys(_row_observers(self.data)):
+            for extra, quoted in (("extra_m_per_s", "sd_m_per_s"), ("extra", "sd")):
+                if not hasattr(after[name], extra):
+                    continue
+                told, grown = getattr(before[name], extra), getattr(after[name], extra)
+                mine = [getattr(e, quoted) for e in self.data if e.observer == name]
+                usual = jnp.mean(jnp.concatenate([jnp.ravel(sd) for sd in mine]) ** 2)
+                if grown**2 > 2 * told**2 + usual:
+                    out.append(
+                        f"the extra noise of {name!r} grew to {float(grown):.3g}, from "
+                        f"{float(told):.3g} as stated, and is most of the scatter of "
+                        "its rows. A free noise takes up what the model lacks, and "
+                        "then no number of misfits shows it"
+                    )
+        return tuple(out)
 
     def asked(self, model) -> dict[str, Asked]:
         """Return the rows of each observer by its name.
@@ -1041,7 +1192,7 @@ class RowsTerm(AbstractLinearGaussianTerm):
         """
         (miss, *noise), _ = _row_parts(self.data, *self._seen(model)[:2])
         variance, basis, spots = jax.lax.stop_gradient(noise)
-        inverse, out = _inverse(variance, basis, spots), {}
+        inverse, out = _precision(variance, basis, spots), {}
         own = jnp.diagonal(inverse)
         # A row that alone tells a constant says nothing of the model.
         told = own * variance > _NOTHING
@@ -1073,6 +1224,52 @@ class RowsTerm(AbstractLinearGaussianTerm):
         z, logdet, _ = _integrated(*rows)
         constant = 0.5 * rows[0].size * math.log(2 * math.pi)
         return -0.5 * z @ z - logdet - units - constant
+
+    def spots(self, model, time_d: Array) -> dict[str, tuple[Array, Array]]:
+        """Return what the rows say that the spots of the star did at some dates.
+
+        Args:
+            model: The model holding the system at ``system_path``, such as that at the
+                end of a fit.
+            time_d: Dates in days from the scene's epoch, ``(T,)``.
+
+        Returns:
+            ``"light"``, the change of the brightness as a share of the light, in the
+            band of the law, and ``"velocity_m_per_s"``. Each is the mean and the
+            standard deviation, ``(T,)``, with the model held. The constant part of both
+            cannot be told from the zero of an instrument.
+
+        Raises:
+            ValueError: If the star has no law of its spots, or no row sees them.
+        """
+        system = resolve(model, self.system_path)
+        law, target = _spot_law(system), self.data[0].target
+        found = _spot_rows(self.data, target, system, self.observers)
+        if found is None:
+            raise ValueError("no row here sees the spots of a star with a law of them")
+        rows, dates, seen = found
+        miss, variance, basis, _ = _row_terms(
+            self.data, {target: system}, self.observers
+        )
+        time_d = jnp.asarray(time_d)
+        ask = -law.light(time_d), law.velocity_m_per_s(time_d, system.star_radius_m)
+        # The asked values and the rows are one normal law.
+        whole = law.covariance(
+            jnp.concatenate((time_d, time_d, dates)), jnp.concatenate((*ask, seen))
+        )
+        count = 2 * time_d.size
+        across, shared = whole[:count, count:], whole[count:, count:]
+        inverse = _precision(variance[rows], basis[rows], shared)
+        mean = across @ inverse @ miss[rows]
+        spread = jnp.diagonal(whole)[:count] - jnp.sum(across @ inverse * across, 1)
+        sd = jnp.sqrt(jnp.maximum(spread, 0.0))
+        return {
+            name: (mean[at], sd[at])
+            for name, at in (
+                ("light", slice(time_d.size)),
+                ("velocity_m_per_s", slice(time_d.size, count)),
+            )
+        }
 
     @property
     def widest_arcsec(self) -> Array:

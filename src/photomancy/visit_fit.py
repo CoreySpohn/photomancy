@@ -33,7 +33,6 @@ import numpy as np
 from coronagraphoto.exposure import Exposure, Frame
 from coronagraphoto.observatory import Observatory
 from coronagraphoto.visit import (
-    MISFIT_LIMIT,
     FrameLaw,
     Shared,
     StarImage,
@@ -84,8 +83,8 @@ from photomancy.infer.climb import (
     placed,
     unsettled,
 )
-from photomancy.infer.expansion import AbstractProblem, TermExpansion
-from photomancy.infer.questions import _held, _told, in_words, reach_along
+from photomancy.infer.expansion import AGAINST, AbstractProblem, TermExpansion
+from photomancy.infer.questions import _held, answers, in_words, reach_along, told
 from photomancy.orbit.blocks import at_epoch
 from photomancy.posterior import Posterior, Validity
 from photomancy.records import (
@@ -121,6 +120,7 @@ _EVEN = 1e-3  # tol: algorithm, share of its light that a sign of the drift may 
 _DRAWN = 100  # tol: statistical, independent draws that a result is made from, least
 _EDGE = 1e-4  # tol: algorithm, a start is this share of its law from the law's ends
 _ASKED_EDGE = 1e-12  # tol: algorithm, the same for a start that a caller states
+_ROW_LIMIT = 3.0  # tol: statistical, standard deviations by which rows stand out
 
 
 def _prior(prior):
@@ -1090,42 +1090,52 @@ class Fitted(eqx.Module):
         **A fault can spoil a mass and stay unseen**, above all a companion that is not
         in the sky, with a period longer than the velocities span. If a mass matters,
         state ``slope_sd_m_per_s_per_yr`` and ``bend_sd_m_per_s_per_yr2`` of the
-        velocities, fit again and compare the two.
+        velocities, fit again and compare the two. In 48 fits with such a companion that
+        put the mass off by 2.9 quoted errors, these numbers told of it in 5. A free
+        noise hides a fault as well, since it grows until the chi square is right:
+        :meth:`remarks` says so.
 
         A question that cannot be asked is not in the result: ``differences`` of one
         exposure, or a planet of which no pixel is known or the frames say nothing.
         Inside a compiled function all are there, and such a one is zero.
 
-        A number above 5 says that the fit sits on a wrong maximum, or that the frames
-        hold something that neither the model nor the law knows, or less noise than it
-        says: see :attr:`fits`. **None above 5 does not say that nothing is missing.**
+        A number above 5, or above 3 for rows, says that the fit sits on a wrong
+        maximum, or that the data hold something that neither the model nor the law
+        knows, or less noise than they are said to: see :attr:`fits`. **None above it
+        does not say that nothing is missing.**
         A planet that the sky lacks can pass unseen, and a map of :meth:`law` shows it.
         A second maximum that fits as well can pass too, such as a static error of the
         other sign, which the frames cannot tell apart. A number below -5 says that the
         frames scatter less than the law allows, and nothing about the errors of the
         free values. :meth:`remarks` puts what stands out into words.
         """
-        fit = self.linear.fit
-        ask = _asked if _overlap(fit) else _compiled_asked
-        numbers = _told(ask(self.linear.parts, self._curvature))
-        if fit.images is None:
-            return numbers
-        mine = fit.images.observer
-        return {
-            "sum" if name == mine else name.removeprefix(f"{mine} "): value
-            for name, value in numbers.items()
-        }
+        return {name: value for name, (value, _) in self._numbers().items()}
+
+    def _numbers(self) -> dict[str, tuple[Array, float]]:
+        """Return the numbers of :meth:`misfits`, each with its limit."""
+        near = self.linear
+        ask = answers if _overlap(near.fit) else _compiled_answers
+        each = list(ask(near.parts, near.slope, self._curvature))
+        if near.fit.images is not None:
+            mine = near.fit.images.observer
+            short = {mine: "sum", mine + AGAINST: "images" + AGAINST}
+            each[0] = {
+                short.get(name, name.removeprefix(f"{mine} ")): value
+                for name, value in each[0].items()
+            }
+        return told(tuple(each), near.fit._problem().terms)
 
     @property
     def fits(self) -> Array:
-        """Whether the fit has converged and no number of :meth:`misfits` is above 5.
+        """Whether the fit has converged and no number of :meth:`misfits` stands out.
 
-        Above it the frames hold something that the model does not have, and the values
-        can be anywhere. It does not say that nothing is missing: a map of :meth:`law`
-        looks for one more planet.
+        That is one above 5 for frames, or above 3 for the numbers of rows, which come
+        by chance once in 700. Then the data hold something that the model does not
+        have, and the values can be anywhere. It does not say that nothing is missing: a
+        map of :meth:`law` looks for one more planet.
         """
-        numbers = jnp.stack(list(self.misfits().values()))
-        return self.converged & jnp.all(numbers < MISFIT_LIMIT)
+        numbers = [value < limit for value, limit in self._numbers().values()]
+        return self.converged & jnp.all(jnp.stack(numbers))
 
     def remarks(self) -> tuple[str, ...]:
         """Say in words what stands out in :meth:`misfits`, and what it does not say.
@@ -1139,9 +1149,17 @@ class Fitted(eqx.Module):
         a third of the true size stated they were larger on the same frames.
 
         Returns:
-            One sentence for each number beyond 5 on either side, or none.
+            One sentence for each number that stands out, as in :attr:`fits`, one for
+            frames that scatter too little or of which no pixel counts, and one for a
+            noise that grew. Or none.
         """
-        return in_words(self.misfits())
+        fit, numbers, found = self.linear.fit, self._numbers(), World(*self.model())
+        named = numbers
+        if fit.images is not None and "sum" in numbers:
+            named = {**numbers, fit.images.observer: numbers["sum"]}
+        problem = fit._problem()
+        more = [term.remarks(problem, found, named) for term in problem.terms]
+        return in_words(numbers) + sum(more, ())
 
     def model(self) -> tuple[Mapping[str, Scene], Mapping]:
         """Return the sky and the observers with the free values at the end."""
@@ -1700,12 +1718,7 @@ def _shown(near: FrameExpansion) -> tuple | None:
     return near.shown()
 
 
-def _asked(parts: tuple, curvature: Array) -> tuple:
-    """Return the numbers of :meth:`Fitted.misfits` from each entry of the data."""
-    return tuple(part.misfits(curvature) for part in parts)
-
-
-_compiled_asked = eqx.filter_jit(_asked)
+_compiled_answers = eqx.filter_jit(answers)
 
 
 def _overlap(fit: Fit) -> bool:

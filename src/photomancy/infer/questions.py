@@ -38,11 +38,12 @@ from photomancy.infer.climb import (
     expand,
 )
 from photomancy.infer.diagnostics import weighted_cov
+from photomancy.infer.expansion import AGAINST
+from photomancy.infer.fit import AbstractTerm
 from photomancy.infer.place import at_model
 from photomancy.infer.posterior import Posterior
 
 __all__ = [
-    "MISFIT_LIMIT",
     "held_by_prior",
     "misfits",
     "reach",
@@ -50,9 +51,7 @@ __all__ = [
     "residuals",
 ]
 
-MISFIT_LIMIT = 5.0
-"""A number of :func:`misfits` above this says that the fit cannot be believed."""
-
+_LOW = -5.0  # tol: statistical, standard deviations by which data scatter too little
 _AGAIN = 3  # tol: algorithm, times that an entry is expanded about what it finds
 _NEAREST = 1 / 64  # tol: algorithm, least share of the way at which a reach is asked
 
@@ -127,22 +126,49 @@ def misfits(end: Peak | Posterior) -> dict[str, Array]:
     Args:
         end: The end of a climb, or the draws of a sampler.
     """
-    return _told(compiled(_misfits, *_place_of(end)))
+    problem, *place = _place_of(end)
+    numbers = told(compiled(_misfits, problem, *place), problem.terms)
+    return {name: value for name, (value, _) in numbers.items()}
 
 
-def _told(each: tuple) -> dict[str, Array]:
-    """Put the answers of all entries into one dictionary, without the empty ones."""
+def told(each: tuple, terms: tuple) -> dict[str, tuple[Array, float]]:
+    """Put the answers of all entries into one dictionary, without the empty ones.
+
+    Returns:
+        By name the number, and the limit above which it stands out.
+    """
     counts, out = Counter(name for one in each for name in one), {}
-    for i, one in enumerate(each):
+    for i, (one, term) in enumerate(zip(each, terms, strict=True)):
         for name, (value, can) in one.items():
             if is_concrete(can) and not bool(can):
                 continue
-            out[f"{name} (terms[{i}])" if counts[name] > 1 else name] = value
+            kind = AbstractTerm if name.endswith(AGAINST) else term
+            name = f"{name} (terms[{i}])" if counts[name] > 1 else name
+            out[name] = value, kind.misfit_limit
     return out
 
 
+def answers(nears: tuple, slope: Array, curvature: Array) -> tuple:
+    """Ask each entry of the data what :func:`misfits` holds, at the top itself.
+
+    Args:
+        nears: The entries about the end of a climb.
+        slope: Slope of the whole log density there. It is small, but not zero.
+        curvature: Curvature of minus the log density there.
+    """
+    step = jnp.linalg.solve(curvature, slope)
+    out = tuple(near.misfits(curvature, step) for near in nears)
+    if sum(name.endswith(AGAINST) for one in out for name in one) > 1:
+        return out
+    # One set of data has nothing beside it but the prior.
+    return tuple({k: v for k, v in x.items() if not k.endswith(AGAINST)} for x in out)
+
+
 def _misfits(problem, state, curvature) -> tuple:
-    return tuple(near.misfits(curvature) for near in expand(problem, state))
+    nears = expand(problem, state)
+    slope = jax.grad(problem.log_prior)(state.place)
+    slope += sum(near.line(jnp.zeros(())).slope for near in nears)
+    return answers(nears, slope, curvature)
 
 
 def residuals(end: Peak | Posterior) -> dict[str, Array]:
@@ -301,22 +327,27 @@ def remarks(end: Peak | Posterior) -> tuple[str, ...]:
     image of its true size.
 
     Returns:
-        One sentence for each number beyond 5 on either side, or none.
+        One sentence for each number that stands out, for data that scatter too little,
+        for frames of which no pixel counts, and for a noise that grew. Or none.
     """
-    return in_words(misfits(end))
+    problem, state, curvature = _place_of(end)
+    numbers = told(compiled(_misfits, problem, state, curvature), problem.terms)
+    found = problem.model_at(state.place)
+    more = [term.remarks(problem, found, numbers) for term in problem.terms]
+    return in_words(numbers) + sum(more, ())
 
 
-def in_words(numbers: dict[str, Array]) -> tuple[str, ...]:
-    """Return the sentences of :func:`remarks` for some numbers of misfits."""
+def in_words(numbers: dict[str, tuple[Array, float]]) -> tuple[str, ...]:
+    """Return the sentences of :func:`remarks` for the numbers of :func:`told`."""
     out = []
-    for name, value in numbers.items():
-        if value > MISFIT_LIMIT:
+    for name, (value, limit) in numbers.items():
+        if value > limit:
             out.append(
                 f"{name!r} is {value:.1f}: these data hold something that neither the "
                 "model nor the law has, or less noise than they are said to. The free "
                 "values can be anywhere"
             )
-        if value < -MISFIT_LIMIT:
+        if value < _LOW:
             out.append(
                 f"{name!r} is {value:.1f}: these data scatter less than the law "
                 "allows, as they do where a star image covers a few patterns. This "

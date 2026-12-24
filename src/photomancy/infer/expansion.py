@@ -27,6 +27,12 @@ __all__ = ["AbstractExpansion", "AbstractProblem", "Asked", "Line", "TermExpansi
 
 _BATCH = 32  # directions that are pushed or solved for at a time
 
+AGAINST = ": against the rest"
+"""What stands behind the name of data that are held against all else."""
+
+_SAID = 1e-9  # tol: algorithm, share of the largest variance that says something
+_KNOWS = 1e-6  # tol: algorithm, information over that of the prior that says something
+
 
 class AbstractProblem(eqx.Module):
     """A density of one flat vector, the *place*: a prior and some entries of data.
@@ -179,11 +185,13 @@ class AbstractExpansion(eqx.Module):
         """
         return None
 
-    def misfits(self, curvature: Array) -> dict[str, tuple[Array, Array]]:
+    def misfits(self, curvature: Array, step: Array) -> dict[str, tuple[Array, Array]]:
         """Return how much worse the data fit than expected, asked in several ways.
 
         Args:
             curvature: Curvature of minus the log density at the end of a climb.
+            step: The way from there to the top itself. It is a small part of a quoted
+                error, which is far for data that know a value much better.
 
         Returns:
             By name the number of :func:`in_sigmas`, and whether that can
@@ -224,6 +232,46 @@ def in_sigmas(chi, mean, variance, asked) -> tuple[Array, Array]:
     part = jnp.where(asked, variance, 1.0) / (3 * mean) ** 2
     value = (jnp.cbrt(chi / mean) - 1 + part) / jnp.sqrt(part)
     return jnp.where(asked, value, 0.0), asked
+
+
+def disagreement(pull: Array, spread: Array) -> tuple[Array, Array]:
+    """Return how far some data are from what all others say, in standard deviations.
+
+    Args:
+        pull: What they say of the free values, less what the others predict that they
+            say, ``(n,)``.
+        spread: The covariance that this should have, ``(n, n)``. Where it is zero the
+            data say nothing.
+
+    Returns:
+        The number, and whether the data say anything.
+    """
+    scale = jnp.sqrt(jnp.maximum(jnp.diagonal(spread), 0.0))
+    scale = jnp.where(scale > 0, scale, 1.0)
+    values, vectors = eigh(spread / jnp.outer(scale, scale))
+    said = values > _SAID
+    along = vectors.T @ (pull / scale)
+    chi = jnp.sum(jnp.where(said, along**2 / jnp.where(said, values, 1.0), 0.0))
+    count = jnp.sum(said)
+    return in_sigmas(chi, 1.0 * count, 2.0 * count, count > 0)
+
+
+def against_the_rest(near, curvature: Array, step: Array) -> tuple[Array, Array]:
+    """Hold what an entry says of the free values against what all else says of them.
+
+    The prior is part of the rest. An entry that knows next to nothing is not asked.
+
+    Args:
+        near: The entry about the end of a climb.
+        curvature: Curvature of minus the whole log density there, ``(n, n)``.
+        step: The way from there to the top itself, ``(n,)``.
+    """
+    form = near.form(coarse=False)
+    pull = near.line(jnp.zeros(())).slope - form @ step
+    ahead = form @ jnp.linalg.inv(curvature - form)
+    value, can = disagreement(pull + ahead @ pull, form + ahead @ form)
+    can = can & (jnp.max(jnp.diagonal(form)) > _KNOWS)
+    return jnp.where(can, value, 0.0), can
 
 
 def columns(push, size: int) -> Array:
@@ -299,11 +347,12 @@ class TermExpansion(AbstractExpansion):
     def _asked(self, place) -> dict[str, Asked]:
         return self.term.asked(self.problem.model_at(place))
 
-    def misfits(self, curvature):
-        """Return the chi square of each set of data that the term names.
+    def misfits(self, curvature, step):
+        """Return the chi square of each set of data that the term names, and one more.
 
-        Its degrees of freedom are the data, less the share of them that the integrated
-        constants and the free values take.
+        That one holds what the term says of the free values against what the rest says.
+        The degrees of freedom of a chi square are the data, less the share of them that
+        the integrated constants and the free values take.
         """
         slopes = jax.jacfwd(
             lambda place: {k: one.white for k, one in self._asked(place).items()}
@@ -316,7 +365,8 @@ class TermExpansion(AbstractExpansion):
             taken = jnp.sum(slope.T * jnp.linalg.solve(curvature, slope.T))
             left = jnp.sum(known) - one.taken - taken
             out[name] = in_sigmas(z @ z, left, 2 * left, left > 0.1)
-        return out
+        name = type(self.term).__name__ + AGAINST
+        return {**out, name: against_the_rest(self, curvature, step)}
 
     def residuals(self):
         """Return what is left of each datum of the term."""

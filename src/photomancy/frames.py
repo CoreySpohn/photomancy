@@ -56,9 +56,11 @@ from optixstuff.light import Wavefront
 from priorities import Gaussian, GridNoise, GroupedLaw, Scored, SetLaw, pixel_root
 
 from photomancy.infer.expansion import (
+    AGAINST,
     AbstractExpansion,
     AbstractProblem,
     Line,
+    against_the_rest,
     columns,
     in_sigmas,
 )
@@ -737,9 +739,11 @@ class FrameExpansion(AbstractExpansion):
         along = columns(lambda step: jax.jvp(found, (none,), (step,))[1], none.size)
         return self.state.drift_nm, along.T, self.drift(self.scored).root
 
-    def misfits(self, curvature):
-        """Return the numbers of :func:`misfits_of`."""
-        return misfits_of(self, curvature)
+    def misfits(self, curvature, step):
+        """Return the numbers of :func:`misfits_of`, and the frames against the rest."""
+        name = self.frames.images.observer + AGAINST
+        out = misfits_of(self, curvature)
+        return {**out, name: against_the_rest(self, curvature, step)}
 
     def residuals(self):
         """Return the images of :func:`residuals_of`."""
