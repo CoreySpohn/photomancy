@@ -85,7 +85,9 @@ def _fit(planets=1, free=None, sky=None):
         light = Free("light", lambda sky, _: sky["star"].planets[0].flux_scale, LIGHT)
         free.append(light)
     sky = {"star": _scene(planets)} if sky is None else sky
-    return Fit(sky, {"hwo": telescope()}, [Images("hwo", exposures, frames)], free)
+    return Fit(
+        sky, {"hwo": telescope(order=66)}, [Images("hwo", exposures, frames)], free
+    )
 
 
 def _written(date_d, *planets, noise=1.0, mask_lod=0.0, reach=REACH):
@@ -352,6 +354,29 @@ def test_two_planets_that_can_change_places_are_both_ways_there():
         mine = np.bincount(kinds[group == g], weight[group == g], minlength=3)
         if mine.sum() > 0.05 * weight.sum():
             assert mine[:2].max() > 0.9 * mine.sum()
+
+
+def test_a_bright_planet_behind_the_mask_is_not_unknown():
+    """Fails if a place counts for nothing because a dim planet would be hidden there.
+
+    Close to the star the mask lets through a small share of the light. A planet that
+    would have a significance of 3000 beside the mask still has to show there, and the
+    frames show nothing.
+    """
+    visit = _visit(1, 0.0, mask_lod=1.2)
+    place = jnp.array([[0.08 * LOD, 0.0]])
+    share = 1 - np.exp(
+        -0.5 * (0.08 / 1.2) ** 2
+    )  # of the light, so A goes as its square
+    assert share**2 < 1e-5
+    for beside in (30.0, 3000.0):
+        flux = jnp.array([beside / 10 * CONTRAST])
+        expected = -0.5 * (beside * share) ** 2
+        for exact in (False, True):
+            told = visit.log_ratio(place, flux, exact)
+            # tol: physical, a map is right to about 1e-7 of its largest value
+            np.testing.assert_allclose(told, expected, atol=beside**2 * 2e-7)
+    assert expected < -15
 
 
 def test_planets_that_change_names_keep_their_orbits():
