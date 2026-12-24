@@ -40,6 +40,8 @@ class MCLMCInfo(eqx.Module):
         trajectory_length: Tuned ``L`` of each chain ``(n_chains,)``.
         step_size: Tuned step size of each chain ``(n_chains,)``.
         thin: Thinning factor: every ``thin``-th transition is stored.
+        agreement: The :class:`~photomancy.infer.ChainAgreement` on each value, or
+            ``None`` for chains on several devices until ``check_chains`` compares them.
     """
 
     chain: jax.Array
@@ -47,6 +49,7 @@ class MCLMCInfo(eqx.Module):
     trajectory_length: jax.Array
     step_size: jax.Array
     thin: int = eqx.field(static=True)
+    agreement: eqx.Module | None = None
 
 
 @eqx.filter_jit

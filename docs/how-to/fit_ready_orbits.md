@@ -402,8 +402,10 @@ ax.legend(fontsize="small", frameon=False);
 The climbs end on several peaks. The best sit at the true period, a few end on nearby periods
 that fit the three points almost as well, and the rest stop on shorter or much longer periods
 that fit poorly.
-A fit to sparse astrometry therefore samples the posterior with many chains rather than
-trusting one climb; the gradient is what makes each chain step cheap.
+So a fit to sparse astrometry takes the whole posterior and trusts no single climb. Chains
+that walk along the gradient get stuck on these peaks too. For few epochs use
+`photomancy.orbit.any_epoch`, which draws the orbits independently
+({doc}`../explanation/orbital-parameterizations`).
 
 ## Two orbits with one sky track
 

@@ -41,6 +41,7 @@ from hwoutils.status import (
     OBJECT_UNRESOLVED,
     OUTSIDE_RANGE,
     REACH_UNRESOLVED,
+    as_status,
     is_unknown,
 )
 from jax import Array
@@ -200,13 +201,29 @@ class Draws(eqx.Module):
             infinity, still needs values at which a population has a density.
         log_reference: Log density of the reference, normalized over the same
             coordinates as the populations it will be compared with.
+        status: What is wrong with the draws of each object, shape ``(...)``, zero for
+            nothing. For those of a sampler give the ``status`` of its result: draws of
+            chains that do not agree are then refused wherever they are used.
     """
 
-    value: dict[str, Array] = eqx.field(
-        converter=lambda value: {name: as_array_leaf(x) for name, x in value.items()}
-    )
-    log_weight: Array = eqx.field(converter=as_float_leaf)
-    log_reference: Array = eqx.field(converter=as_float_leaf)
+    value: dict[str, Array]
+    log_weight: Array
+    log_reference: Array
+    status: Array
+
+    def __init__(
+        self,
+        value: Mapping[str, Array],
+        log_weight: Array,
+        log_reference: Array,
+        status: Array = 0,
+    ):
+        """Store the draws, and one status word for each object."""
+        self.value = {name: as_array_leaf(x) for name, x in value.items()}
+        self.log_weight = as_float_leaf(log_weight)
+        self.log_reference = as_float_leaf(log_reference)
+        objects = jnp.shape(self.log_weight)[:-1]
+        self.status = jnp.broadcast_to(as_status(status), objects)
 
     def __check_init__(self):
         """Refuse shapes that disagree, and weights that are not a number."""
@@ -473,8 +490,8 @@ class Posterior(eqx.Module):
         """Score a population and values of the shared quantities, equation (1).
 
         The result is NaN, with a status, when a value is outside the stated range,
-        a number is invalid, or the draws do not resolve an integral. An integral
-        that no draw contributes to is unresolved, and not zero.
+        a number is invalid, the draws came marked, or they do not resolve an integral.
+        An integral that no draw contributes to is unresolved, and not zero.
 
         Args:
             log_density: Log density of an object, a function of one draw, normalized
@@ -588,6 +605,8 @@ class Posterior(eqx.Module):
             )
             used = jnp.any(named & possible[:, None], axis=0)
             status |= jnp.where(jnp.any(used & poor), OBJECT_UNRESOLVED, 0)
+            words = jnp.where(used, self.rows.status, 0)
+            status |= jnp.bitwise_or.reduce(words)
             error = jnp.where(used, stop_gradient(shares @ named) * error, 0.0)
             object_error = jnp.sqrt(jnp.sum(error**2))
         if self.reach is not None:
@@ -596,7 +615,7 @@ class Posterior(eqx.Module):
             )
             log_prob -= rate * expected
             reach_error *= stop_gradient(rate)
-            status |= jnp.where(poor, REACH_UNRESOLVED, 0)
+            status |= jnp.where(poor, REACH_UNRESOLVED, 0) | self.reach.draws.status
             real = (rate >= 0) & jnp.isfinite(rate)
             status |= jnp.where(real, 0, INVALID_INPUT)
         status |= jnp.where(jnp.isnan(log_prob), NONFINITE, 0)

@@ -12,6 +12,7 @@ from skyscapes.population import OrbitLaw
 from skyscapes.scene import FlatStar, Planet, Scene
 from test_visit_fit import EXPOSURES, telescope, with_frames
 
+from photomancy.posterior import combined_parents
 from photomancy.records import (
     Astrometer,
     Images,
@@ -348,4 +349,13 @@ def test_images_velocities_and_positions_fit_together():
     assert end.converged and end.fits, (end.reason, end.misfits())
     assert {"harps", "hwo", "sum"} <= set(end.misfits())
     parents = end.posterior(["flux[0]"], count=0).parents
-    assert {"r1", "harps", "hwo"} <= set(parents)
+    assert "r1" in parents
+    assert any(name.startswith("harps: velocity of a at") for name in parents)
+    # A second star of the same spectrograph is other data, and the same star is not.
+    other = {"b": target["a"]}
+    entries = [replace(entry, target="b") for entry in drawn()]
+    second = Fit(other, OBSERVERS, entries, [replace(ORBIT, target="b")])
+    combined_parents(parents, second._parents)
+    again = Fit(sky(), OBSERVERS, drawn(), [ORBIT, MASS])
+    with pytest.raises(ValueError, match="counted twice"):
+        combined_parents(parents, again._parents)

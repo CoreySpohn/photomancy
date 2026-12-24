@@ -432,6 +432,13 @@ class RelativeAstrometryTerm(AbstractLinearGaussianTerm):
         """
         return _sample_radec(key, self, self.predict(model))
 
+    @property
+    def widest_arcsec(self):
+        """Largest offset from the star among the valid rows, zero with none."""
+        data = self.data
+        offsets = jnp.hypot(data.east_arcsec, data.north_arcsec)
+        return jnp.max(jnp.where(data.valid, offsets, 0.0))
+
     def linear_gaussian(self, model, planet=0) -> LinearGaussian:
         """The term as a Gaussian in the sky constants of orbit of ``planet``.
 

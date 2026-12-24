@@ -15,7 +15,7 @@ self-version constraint on shallow VCS checkouts.
 
 | Dependency | Declared floor | Resolved version | Groups |
 | --- | --- | --- | --- |
-| blackjax | >=1.6 | 1.6 | blackjax, samplers, docs, test |
+| blackjax | >=1.7 | 1.7.1 (not run at the floor) | blackjax, samplers, docs, test |
 | coronachrome | >=2.0.0 | not run at the floor (unreleased; sibling pin) | test |
 | coronagraphoto | >=7.0.0 | not run at the floor (unreleased; sibling pin) | runtime |
 | equinox | >=0.13.2 | 0.13.2 | runtime |
