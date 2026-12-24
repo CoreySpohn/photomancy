@@ -71,19 +71,22 @@ def test_student_t_sf_jit_and_grad():
     assert g < 0.0  # survival function decreases in t
 
 
-def test_masked_mean_ignores_masked_entries():
+@pytest.mark.parametrize("masked", [100.0, jnp.nan])
+def test_masked_mean_ignores_masked_entries(masked):
     """Test that masked_mean correctly ignores masked entries."""
-    values = jnp.array([1.0, 2.0, 100.0])
+    values = jnp.array([1.0, 2.0, masked])
     mask = jnp.array([1.0, 1.0, 0.0])
     assert float(masked_mean(values, mask)) == pytest.approx(1.5)
 
 
-def test_masked_std_uses_bessel_correction():
+@pytest.mark.parametrize("masked", [100.0, jnp.nan])
+def test_masked_std_uses_bessel_correction(masked):
     """Test that masked_std uses Bessel's correction (N-1 denominator)."""
-    values = jnp.array([1.0, 3.0, 100.0])
+    values = jnp.array([1.0, 3.0, masked])
     mask = jnp.array([1.0, 1.0, 0.0])
     # mean 2.0, residuals +/-1, variance = 2/(2-1) = 2
     assert float(masked_std(values, mask)) == pytest.approx(2.0**0.5, rel=1e-6)
+    assert jnp.isnan(masked_std(values, mask.at[1].set(0.0)))  # one value has none
 
 
 class TestNormalSf:

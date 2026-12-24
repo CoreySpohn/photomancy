@@ -19,7 +19,7 @@ def masked_mean(values: jnp.ndarray, mask: jnp.ndarray) -> float:
         Mean of valid values, or 0 if no valid values.
     """
     count = jnp.sum(mask)
-    masked_sum = jnp.sum(values * mask)
+    masked_sum = jnp.sum(jnp.where(mask, values, 0))
     return masked_sum / jnp.maximum(count, 1)
 
 
@@ -38,15 +38,15 @@ def masked_std(
         mean: Pre-computed mean. If None, computed from masked values.
 
     Returns:
-        Standard deviation of valid values.
+        Standard deviation of valid values, NaN below two of them.
     """
     if mean is None:
         mean = masked_mean(values, mask)
 
     count = jnp.sum(mask)
-    residuals = (values - mean) * mask
+    residuals = jnp.where(mask, values - mean, 0)
     variance = jnp.sum(residuals**2) / jnp.maximum(count - 1, 1)
-    return jnp.sqrt(variance)
+    return jnp.sqrt(jnp.where(count > 1, variance, jnp.nan))
 
 
 def small_sample_penalty(n: int | jnp.ndarray) -> float:
