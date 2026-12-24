@@ -1672,6 +1672,8 @@ def _row_draw(linear: Linear, key: Array, count: int) -> Draws:
 
 def _at_light(linear: Linear, noise_charge) -> Linear:
     """Return the law about the same point with its noise formed at another charge."""
+    if linear.frames is None:
+        return linear
     held = replace(linear.frames.state, charge=noise_charge)
     return linear.fit._linearize(linear.at, held)
 
