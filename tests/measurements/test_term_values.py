@@ -8,9 +8,10 @@ import jax
 import numpy as np
 import pytest
 from golden_systems import imaging_data, model_at, systems
-from infer.test_fit import _scene
+from infer.test_fit import FLAT, _scene
 
 from photomancy.measurements import DMagTerm
+from photomancy.records import RowsTerm, Velocities
 
 STORED = json.loads(
     (
@@ -20,14 +21,23 @@ STORED = json.loads(
 _N_POINTS = 6
 
 
+def _stored_name(term):
+    """Name the term that once held the data of this one."""
+    if not isinstance(term, RowsTerm):
+        return type(term).__name__
+    if isinstance(term.data[0], Velocities):
+        return "RadialVelocityTerm"
+    one_planet = term.data[0].planet is not None
+    return "RelativeAstrometryTerm" if one_planet else "StellarAstrometryTerm"
+
+
 @pytest.mark.parametrize("name", ["g1", "g2", "g3"])
 def test_terms_equal_the_stored_values(name):
-    """Fails if a term's arithmetic changed in the move to the measurements package.
+    """Fails if the density of a kind of data has changed.
 
-    ``STORED`` was computed before the move, at the six golden chart points of each
-    system. The same terms (data, kernels, path-resolved system) must return the same
-    value and prediction. Both sides run the same float64 operations in the same
-    order, so the bound is rounding: rtol 1e-12 on values of order 1e2 to 1e5.
+    ``STORED`` was computed long before, at the six golden chart points of each system,
+    when each kind had a term of its own. Rows hold the density and no prediction. The
+    bound is rounding: rtol 1e-12 on values of order 1e2 to 1e6.
     """
     scene, entry, terms = next(
         (scene, entry, terms) for n, scene, entry, terms in systems() if n == name
@@ -35,8 +45,12 @@ def test_terms_equal_the_stored_values(name):
     for i in range(_N_POINTS):
         model = model_at(scene, entry(i))
         for term in terms:
-            value, prediction = STORED[name][i][type(term).__name__]
+            value, prediction = STORED[name][i][_stored_name(term)]
+            if _stored_name(term) == "RadialVelocityTerm":
+                value += FLAT
             np.testing.assert_allclose(float(term(model)), value, rtol=1e-12, atol=0)
+            if isinstance(term, RowsTerm):
+                continue
             np.testing.assert_allclose(
                 np.asarray(term.predict(model)), prediction, rtol=1e-12, atol=1e-300
             )

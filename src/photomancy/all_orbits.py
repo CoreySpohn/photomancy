@@ -679,7 +679,8 @@ def _steps(
     if visits:
         time_d = _dates(visits)
     else:
-        measured = [one.time_d for one in fit.rows if isinstance(one, Positions)]
+        rows = [one for one in fit.rows if isinstance(one, Positions)]
+        measured = [one.time_d for one in rows if one.planet is not None]
         time_d = jnp.concatenate([jnp.zeros(0), *measured])
 
     def half_of(step):

@@ -202,6 +202,18 @@ DELETED = (
     "ImagingData",
     "loglike_imaging",
     "area_AU2",
+    "RelativeAstrometryTerm",
+    "StellarAstrometryTerm",
+    "FieldAstrometryTerm",
+    "FieldAstrometryData",
+    "RadialVelocityTerm",
+    "RadialVelocityData",
+    "ProperMotionAnomalyTerm",
+    "ProperMotionAnomalyData",
+    "loglike_relative_astrom",
+    "loglike_stellar_astrom",
+    "loglike_rv_marginalized",
+    "loglike_pm_anomaly",
     "RelativeAstromData",
     "StellarAstromData",
     "RVData",
@@ -325,13 +337,14 @@ def test_orbit_reaches_no_private_or_legacy_name_of_another_subpackage():
 def test_measurement_data_name_their_time_time_d_and_hide_the_padding_sizes():
     """Fails if a data class keeps a ``times`` or ``epochs`` field, or a capacity leaks.
 
-    Every ``*Data`` class of ``photomancy.measurements`` with a time field names it
+    Every ``*Data`` class of ``photomancy.measurements`` and every kind of row names it
     ``time_d``; the padding capacities (``MAX_RV`` and the rest) are the layout of the
     caller and are not importable from the package.
     """
     import dataclasses
 
     import photomancy.measurements as measurements
+    from photomancy.records import Brightness, Positions, Velocities
 
     data = [
         getattr(measurements, name)
@@ -339,6 +352,7 @@ def test_measurement_data_name_their_time_time_d_and_hide_the_padding_sizes():
         if name.endswith("Data")
         and dataclasses.is_dataclass(getattr(measurements, name))
     ]
+    data += [Brightness, Positions, Velocities]
     assert len(data) >= 6
     for cls in data:
         fields = {field.name for field in dataclasses.fields(cls)}

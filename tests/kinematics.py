@@ -5,13 +5,11 @@ mass ``Ms + Mp`` and reads the observable through orbix or the explicit system t
 Positions and velocities use the right-handed (east, north, away) rows.
 """
 
-import jax.numpy as jnp
 from hwoutils.constants import G, two_pi
 from orbix.system import FrameOrbit
 from orbix.system.observables import distance_AU, phase_angle_rad, separation_arcsec
 
 from photomancy.measurements import lambertian_dmag, lambertian_from_area
-from photomancy.measurements.proper_motion import _proper_motion_anomaly
 
 
 def predict_relative_astrometry(
@@ -33,34 +31,6 @@ def predict_stellar_astrometry(
     )
     fraction = Mp / (Ms + Mp)
     return -fraction * ra, -fraction * dec
-
-
-def predict_pm_anomaly(
-    t_hip,
-    t_gaia,
-    gaia_window,
-    n_epochs,
-    a,
-    e,
-    cos_i,
-    W,
-    cos_w,
-    sin_w,
-    tp,
-    Ms,
-    Mp,
-    dist_pc,
-):
-    """Hipparcos-Gaia proper-motion anomaly (arcsec/day) of the star."""
-
-    def reflex_path(time_d):
-        return jnp.stack(
-            predict_stellar_astrometry(
-                time_d, a, e, cos_i, W, cos_w, sin_w, tp, Ms, Mp, dist_pc
-            )
-        )
-
-    return _proper_motion_anomaly(t_hip, t_gaia, gaia_window, n_epochs, reflex_path)
 
 
 def predict_rv(times, T, Ms, Mp_sini, e, cos_w, sin_w, tp, *, Mp=0.0):

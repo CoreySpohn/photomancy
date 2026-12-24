@@ -105,10 +105,12 @@ from photomancy.records import (
     Velocimeter,
     Velocities,
     World,
+    _check_places,
     _check_spots,
     _disagreement,
     _information,
     _integrated,
+    _log_density,
     _one_images,
     _questions,
     _row_names,
@@ -133,6 +135,7 @@ _EXACT = 1024  # tol: algorithm, solves for the own scatter of each residual
 _EDGE = 1e-4  # tol: algorithm, a start is this share of its law from the law's ends
 _ASKED_EDGE = 1e-12  # tol: algorithm, the same for a start that a caller states
 _ROW_LIMIT = 3.0  # tol: statistical, standard deviations by which rows stand out
+_SAYS = 1e-6  # tol: algorithm, information over that of the prior that says something
 
 
 def _prior(prior):
@@ -499,9 +502,7 @@ class Fit(eqx.Module):
         """Return the log density of the velocities, brightness and positions."""
         if not self.rows:
             return jnp.zeros((), float_dtype())
-        z, half, q = self._row_white(x)
-        count = len(q) * jnp.log(2 * jnp.pi)
-        return -0.5 * (z @ z + count) - half
+        return _log_density(*self._row_parts(x))
 
     def __check_init__(self):
         """Refuse values that a fit cannot move, and data that do not fit."""
@@ -573,8 +574,7 @@ class Fit(eqx.Module):
                         f"proper motion makes, and {entry.target!r} has none"
                     )
                 continue
-            if not 0 <= entry.planet < len(scene.body_index):
-                raise ValueError(f"{entry.target!r} has no planet {entry.planet}")
+            _check_places(entry, scene, self.observers)
             twice = parents & set(entry.parents)
             if twice or exposures & set(entry.parents):
                 raise ValueError(
@@ -1936,10 +1936,6 @@ def _number(u, columns, maps, mask, even, counts, whole=None) -> tuple[Array, Ar
     asked = ~(spread <= 0.02)
     value = (chi - size + trace) / jnp.sqrt(jnp.where(asked, spread, 1.0))
     return jnp.where(asked, value, 0.0), asked
-
-
-# tol: algorithm, information of the frames over that of the prior that says something.
-_SAYS = 1e-6
 
 
 def _row_asked(linear: Linear, curvature: Array) -> tuple[dict, dict]:

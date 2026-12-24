@@ -477,6 +477,25 @@ def test_a_fault_of_one_observer_stands_out_and_its_absence_does_not():
     assert any("'es: against the rest'" in one for one in end.remarks())
 
 
+def test_positions_of_the_star_weigh_its_planet():
+    """Fails if the pull on the star loses its mass, or its positions go to the planet.
+
+    A planet of one Jupiter mass moves its star by 0.2 mas either way. Thirty positions
+    good to 0.03 mas give its orbit and its mass together.
+    """
+    model = eqx.tree_at(
+        lambda s: s["a"].dynamics.planets.mass_Msun, sky(), jnp.full(1, 1e-3)
+    )
+    dates, noise = np.linspace(0.0, 4 * YEAR_D, 30), 3e-5
+    places = np.asarray(model["a"].star_reflex(time_d=jnp.asarray(dates))).T
+    places = places + noise * np.random.default_rng(0).normal(size=(30, 2))
+    entry = Positions("a", "hwo", dates, None, places, noise**2 * np.eye(2))
+    end = maximize(Fit(model, {"hwo": Astrometer()}, [entry], [ORBIT, MASS]))
+    mean, width = float(end.belief.mean[-1]), jnp.linalg.norm(end.belief.root[-1])
+    assert end.converged and end.fits, (end.reason, end.misfits())
+    assert abs(mean - 1e-3) < 3 * width < 3e-4
+
+
 def test_a_noise_that_grew_is_told():
     """Fails if a free noise takes up a fault and nothing is said."""
     velocities, positions = drawn()

@@ -13,6 +13,7 @@ from priorities import LogNormal, LogUniform, Uniform
 from skyscapes.physical_model import LambertianPhysicalModel
 from skyscapes.population import OrbitLaw
 from skyscapes.scene import FlatStar, Planet, Scene, SpotLaw
+from system_helpers import with_empty_rows
 
 from photomancy.infer import Fit as GeneralFit
 from photomancy.infer import maximize as climb
@@ -26,6 +27,10 @@ from photomancy.records import (
     Velocimeter,
     Velocities,
     World,
+    _information,
+    _questions,
+    _row_observers,
+    _row_parts,
 )
 from photomancy.visit_fit import Fit, Free, FreeOrbit, maximize
 
@@ -338,6 +343,44 @@ def test_a_fit_finds_the_mass_and_the_rotation_of_a_spotted_star():
         width = jnp.linalg.norm(belief.root[i])
         assert jnp.abs(jnp.squeeze(peak.mean[where]) - belief.mean[i]) < 0.05 * width
         np.testing.assert_allclose(jnp.squeeze(peak.sd[where]), width, rtol=0.01)
+
+
+def test_empty_rows_change_nothing_that_the_spots_say():
+    """Fails if a row with an infinite error enters the noise that rows share.
+
+    Neither the density nor its slope in the numbers of the law may move, nor one of the
+    questions that a fit asks each observer, nor what the spots are found to have done.
+    """
+    days = runs(np.random.default_rng(1), 2, 5)
+    light = 1 + 1e-3 * np.sin(days)
+    data = [
+        Velocities("a", "es", days, 3 * np.cos(days), 1.0, perspective_removed=True),
+        Brightness("a", "tess", days + 0.3, light, 2e-4),
+        Positions("a", "ccd", days[:3], 0, 0.1 * np.ones((3, 2)), 4e-6 * np.eye(2)),
+    ]
+    longer = [with_empty_rows(one) for one in data]
+
+    @eqx.filter_jit
+    def ask(data, x):
+        law = replace(OTHER, rotation_d=x[0], strength=1e-3 * x[1])
+        term, sky = RowsTerm(data, OBSERVERS), scene(law, mass=1e-4 * x[2])
+
+        def rows(x):
+            law = replace(OTHER, rotation_d=x[0], strength=1e-3 * x[1])
+            seen = {"a": scene(law, mass=1e-4 * x[2])}
+            return _row_parts(term.data, seen, OBSERVERS)[0]
+
+        slopes = jax.jacfwd(lambda x: rows(x)[0])(x)
+        curvature = _information(rows, x) + jnp.eye(3)
+        asked = _questions(rows(x), slopes, curvature, _row_observers(term.data))
+        return term(sky), curvature, asked, term.spots(sky, jnp.array([1.0, 3.0]))
+
+    x = jnp.array([12.0, 2.0, 0.9])
+    for a, b in zip(*(jax.tree.leaves(ask(d, x)) for d in (data, longer)), strict=True):
+        np.testing.assert_allclose(b, a, rtol=1e-9, atol=1e-9)
+    slopes = [jax.grad(lambda x, d=d: ask(d, x)[0])(x) for d in (data, longer)]
+    np.testing.assert_allclose(*slopes, rtol=1e-9)
+    assert np.all(np.abs(slopes[0]) > 1e-3)
 
 
 def test_a_term_draws_light_and_velocity_of_one_star():

@@ -12,13 +12,6 @@ from kinematics import (
 )
 from orbix.kepler import Halley, kepler
 
-from photomancy.measurements import (
-    AstrometryData,
-    RadialVelocityData,
-    loglike_relative_astrom,
-    loglike_rv_marginalized,
-)
-
 # Enable float64 for numerical stability in gradient checks
 
 # ============================================================================
@@ -147,23 +140,6 @@ class TestKepler:
 # ============================================================================
 # Data containers (data.py)
 # ============================================================================
-
-
-class TestDataContainers:
-    """Tests for data container construction and properties."""
-
-    def test_rvdata_construction(self):
-        """RadialVelocityData should store fields correctly."""
-        data = RadialVelocityData(
-            time_d=jnp.array([0.0, 1.0, 2.0]),
-            rv=jnp.array([1.0, 2.0, 3.0]),
-            rv_err=jnp.array([0.1, 0.1, 0.1]),
-            inst_ids=jnp.array([0, 0, 1]),
-            valid=jnp.ones(3, dtype=bool),
-            instruments=("a", "b"),
-        )
-        assert data.time_d.shape == (3,)
-        assert data.n_inst == 2
 
 
 # ============================================================================
@@ -364,152 +340,6 @@ class TestPredictPhotometry:
 # ============================================================================
 # Likelihoods (likelihoods.py)
 # ============================================================================
-
-
-class TestLoglikeRV:
-    """Tests for the RV marginalized likelihood."""
-
-    def test_returns_finite(self):
-        """Should return a finite scalar."""
-        rv_obs = jnp.array([1.0, 2.0, 3.0]) * 1e-10
-        rv_model = jnp.array([1.1, 1.9, 3.1]) * 1e-10
-        rv_err = jnp.ones(3) * 0.5e-10
-        inst_ids = jnp.array([0, 0, 0])
-        jitters = jnp.array([0.1e-10])
-
-        ll = loglike_rv_marginalized(
-            rv_obs, rv_model, rv_err, inst_ids, 1, jitters, jnp.ones(3, dtype=bool)
-        )
-        assert jnp.isfinite(ll)
-        assert ll.shape == ()
-
-    def test_offset_invariance(self):
-        """Adding a constant offset to rv_model shouldn't change loglike.
-
-        This is the key property of the gamma marginalization: the zero-point
-        cancels for a single instrument.
-        """
-        rv_obs = jnp.array([1.0, 2.0, 3.0, 4.0]) * 1e-10
-        rv_model = jnp.array([0.9, 2.1, 2.8, 4.2]) * 1e-10
-        rv_err = jnp.ones(4) * 0.5e-10
-        inst_ids = jnp.zeros(4, dtype=jnp.int32)
-        jitters = jnp.array([0.1e-10])
-
-        ll1 = loglike_rv_marginalized(
-            rv_obs, rv_model, rv_err, inst_ids, 1, jitters, jnp.ones(4, dtype=bool)
-        )
-
-        # Shift model by a constant
-        offset = 5.0e-10
-        ll2 = loglike_rv_marginalized(
-            rv_obs,
-            rv_model + offset,
-            rv_err,
-            inst_ids,
-            1,
-            jitters,
-            jnp.ones(4, dtype=bool),
-        )
-
-        assert jnp.isclose(ll1, ll2, rtol=1e-10)
-
-    def test_differentiable(self):
-        """Should be differentiable w.r.t. rv_model."""
-        rv_obs = jnp.array([1.0, 2.0]) * 1e-10
-        rv_err = jnp.ones(2) * 0.5e-10
-        inst_ids = jnp.zeros(2, dtype=jnp.int32)
-        jitters = jnp.array([0.1e-10])
-
-        def loss(rv_model):
-            return loglike_rv_marginalized(
-                rv_obs,
-                rv_model,
-                rv_err,
-                inst_ids,
-                1,
-                jitters,
-                jnp.ones(2, dtype=bool),
-            )
-
-        g = jax.grad(loss)(jnp.array([1.1, 1.9]) * 1e-10)
-        assert jnp.all(jnp.isfinite(g))
-
-
-class TestLoglikeAstrom:
-    """Tests for the astrometry likelihood."""
-
-    def test_perfect_match(self):
-        """Zero residuals should give the maximum likelihood."""
-        data = AstrometryData(
-            time_d=jnp.array([0.0]),
-            east_arcsec=jnp.array([0.1]),
-            north_arcsec=jnp.array([0.2]),
-            east_err_arcsec=jnp.array([0.01]),
-            north_err_arcsec=jnp.array([0.01]),
-            corr=jnp.array([0.0]),
-            planet=jnp.array([0]),
-            valid=jnp.ones(1, dtype=bool),
-        )
-        ll = loglike_relative_astrom(jnp.array([0.1]), jnp.array([0.2]), data)
-        assert jnp.isfinite(ll)
-
-    def test_worse_with_residual(self):
-        """Larger residuals should give lower likelihood."""
-        data = AstrometryData(
-            time_d=jnp.array([0.0]),
-            east_arcsec=jnp.array([0.1]),
-            north_arcsec=jnp.array([0.2]),
-            east_err_arcsec=jnp.array([0.01]),
-            north_err_arcsec=jnp.array([0.01]),
-            corr=jnp.array([0.0]),
-            planet=jnp.array([0]),
-            valid=jnp.ones(1, dtype=bool),
-        )
-        ll_good = loglike_relative_astrom(jnp.array([0.1]), jnp.array([0.2]), data)
-        ll_bad = loglike_relative_astrom(jnp.array([0.15]), jnp.array([0.25]), data)
-        assert ll_good > ll_bad
-
-    def test_uncorrelated_reduces_to_chi2(self):
-        """With rho=0, should reduce to independent Gaussian in RA and DEC."""
-        data = AstrometryData(
-            time_d=jnp.array([0.0]),
-            east_arcsec=jnp.array([1.0]),
-            north_arcsec=jnp.array([2.0]),
-            east_err_arcsec=jnp.array([0.5]),
-            north_err_arcsec=jnp.array([0.5]),
-            corr=jnp.array([0.0]),
-            planet=jnp.array([0]),
-            valid=jnp.ones(1, dtype=bool),
-        )
-        ra_pred = jnp.array([1.1])
-        dec_pred = jnp.array([2.1])
-
-        ll = loglike_relative_astrom(ra_pred, dec_pred, data)
-
-        # Manual chi^2: ((1-1.1)/0.5)^2 + ((2-2.1)/0.5)^2 = 0.04 + 0.04 = 0.08
-        chi2 = (1.0 - 1.1) ** 2 / 0.5**2 + (2.0 - 2.1) ** 2 / 0.5**2
-        log_norm = jnp.log(0.5 * 0.5 * 1.0) + jnp.log(2 * jnp.pi)
-        expected = -0.5 * chi2 - log_norm
-        assert jnp.isclose(ll, expected, atol=1e-10)
-
-    def test_differentiable(self):
-        """Should be differentiable w.r.t. predictions."""
-        data = AstrometryData(
-            time_d=jnp.array([0.0]),
-            east_arcsec=jnp.array([0.1]),
-            north_arcsec=jnp.array([0.2]),
-            east_err_arcsec=jnp.array([0.01]),
-            north_err_arcsec=jnp.array([0.01]),
-            corr=jnp.array([0.0]),
-            planet=jnp.array([0]),
-            valid=jnp.ones(1, dtype=bool),
-        )
-
-        def loss(ra_pred):
-            return loglike_relative_astrom(ra_pred, jnp.array([0.2]), data)
-
-        g = jax.grad(loss)(jnp.array([0.1]))
-        assert jnp.all(jnp.isfinite(g))
 
 
 # ============================================================================

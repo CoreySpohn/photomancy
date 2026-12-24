@@ -139,16 +139,12 @@ class AbstractTerm(eqx.Module):
             containers are checked for narrow floating leaves. Declare names when
             the forward uses a raw array or when a module holds only observations.
             A held term applies its own declaration recursively.
-        own_vantage: True when the term's data are a record with its own stated
-            observer, not a render through the model's observatory. False by
-            default.
     """
 
     reads: eqx.AbstractVar[tuple[str, ...]]
     marginalizes: ClassVar[tuple[str, ...]] = ()
 
     forward_fields: ClassVar[tuple[str, ...] | None] = None
-    own_vantage: ClassVar[bool] = False
 
     def _check_forward_precision(self, operation, path):
         declared = self.forward_fields
