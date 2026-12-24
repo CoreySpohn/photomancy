@@ -19,7 +19,7 @@ from jax.flatten_util import ravel_pytree
 
 from photomancy.infer._scale import information_scale
 from photomancy.infer.backends._flat import flat_density, start_points
-from photomancy.infer.backends.base import AbstractBackend
+from photomancy.infer.backends.base import AbstractBackend, AbstractPlace
 from photomancy.infer.backends.importance import ImportanceInfo, modes_importance
 from photomancy.infer.fit import observed_hessian
 from photomancy.infer.posterior import Posterior
@@ -293,8 +293,9 @@ class Laplace(AbstractBackend):
         init: ``None`` for prior draws as starts, one constrained draw (repeated for
             every start), an entry dict whose every leaf has a leading axis of length
             ``n_modes`` (one explicit start each, so each alias keeps its own mode),
-            or a ``Posterior`` whose weights pick the starts; the starts are placed in
-            the flat vector by ``fit.to_flat``.
+            the :class:`~photomancy.infer.Peak` of a climb, or a ``Posterior`` whose
+            weights pick the starts; the starts are placed in the flat vector by
+            ``fit.to_flat``.
     """
 
     n_draws: int = eqx.field(static=True, default=2000)
@@ -303,7 +304,9 @@ class Laplace(AbstractBackend):
     min_eigenvalue: jax.Array = eqx.field(default=0.03, converter=as_float_leaf)
     max_decrement: jax.Array = eqx.field(default=1.0, converter=as_float_leaf)
     merge_distance: jax.Array = eqx.field(default=1.0, converter=as_float_leaf)
-    init: Posterior | dict | None = eqx.field(default=None, converter=_init_leaves)
+    init: Posterior | dict | AbstractPlace | None = eqx.field(
+        default=None, converter=_init_leaves
+    )
 
     @eqx.filter_jit
     def _run(self, fit, key, *, batch_size=None):

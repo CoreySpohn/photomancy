@@ -17,9 +17,9 @@ place, while a step is tried. So two densities differ by what the model predicts
 nothing else. After the step each entry is expanded anew, with the noise of the light
 that is there now.
 
-**Which top.** The top of a density depends on the coordinates. This one is that of
-``fit.real_log_prob`` in the flat vector of the fit, which is the density that every
-sampler walks on.
+**Which top.** The top of a density depends on the coordinates. This one is that of the
+free values in the quantiles of their priors (:mod:`photomancy.infer.place`), where
+every posterior has a top. For normal priors it is the usual one.
 
 **It has converged** when a step promises less than ``tol``, every entry is expanded
 anew at the same place, and a step still promises less.
@@ -48,6 +48,7 @@ from jax.scipy.linalg import solve_triangular
 from photomancy.infer._cg import _cg
 from photomancy.infer.expansion import AbstractProblem, downward
 from photomancy.infer.fit import Fit
+from photomancy.infer.place import FitProblem, at_model
 
 __all__ = ["REASONS", "ClimbState", "Peak", "maximize"]
 
@@ -80,9 +81,8 @@ class ClimbState(eqx.Module):
     """All that a climb goes on from: one more step from here is the same step.
 
     Attributes:
-        width: Unit of each value of the place, in the flat vector of the fit.
         begun: The place where the climb began.
-        place: Where it stands: the flat vector over ``width``.
+        place: Where it stands.
         entries: What each term carries along, or None (``AbstractTerm.begin``).
         phase: 0 before the entries are formed, 1 after the start was put off a flat
             spot, and 2 on the way.
@@ -99,7 +99,6 @@ class ClimbState(eqx.Module):
         trace: The last steps: gain, promised gain and what else a step reports.
     """
 
-    width: Array
     begun: Array
     place: Array
     entries: tuple
@@ -139,7 +138,7 @@ def _pick(take, new, old):
     return jax.tree.map(lambda a, b: jnp.where(take, a, b), new, old)
 
 
-def _expand(problem: AbstractProblem, state: ClimbState) -> tuple:
+def expand(problem: AbstractProblem, state: ClimbState) -> tuple:
     """Return every entry about the place of a climb."""
     return tuple(
         term.expand(problem, state.place, own, state.share)
@@ -147,20 +146,19 @@ def _expand(problem: AbstractProblem, state: ClimbState) -> tuple:
     )
 
 
-def _begin(problem: AbstractProblem, place: Array) -> tuple:
+def _entries_at(problem: AbstractProblem, place: Array) -> tuple:
     """Return what each entry carries at a place that it has not seen."""
     return tuple(term.begin(problem, place) for term in problem.terms)
 
 
-def _start(problem: AbstractProblem, place: Array, width: Array) -> ClimbState:
+def begin(problem: AbstractProblem, place: Array) -> ClimbState:
     """Return the state of a climb that has not begun."""
-    shapes = jax.eval_shape(lambda: _begin(problem, place))
+    shapes = jax.eval_shape(lambda: _entries_at(problem, place))
     entries = jax.tree.map(lambda leaf: jnp.zeros(leaf.shape, leaf.dtype), shapes)
     zero, count = jnp.zeros(()), jnp.zeros((), jnp.int32)
     no, never = jnp.zeros((), bool), jnp.full((), jnp.inf, place.dtype)
     size = place.size
     return ClimbState(
-        width=width,
         begun=place,
         place=place,
         entries=entries,
@@ -185,9 +183,9 @@ def _advance(
     """Take one step, or put a start off a flat spot."""
     place, size = state.place, state.place.size
     entries = jax.lax.cond(
-        state.phase < 2, lambda: _begin(problem, place), lambda: state.entries
+        state.phase < 2, lambda: _entries_at(problem, place), lambda: state.entries
     )
-    nears = _expand(problem, replace(state, entries=entries))
+    nears = expand(problem, replace(state, entries=entries))
     before, prior_slope = jax.value_and_grad(problem.log_prior)(place)
     prior = downward(-jax.hessian(problem.log_prior)(place))
     value = before + _sum((near.value for near in nears), 0.0)
@@ -422,10 +420,19 @@ def _run(problem, state, until, tol, formed, max_products) -> ClimbState:
 @eqx.filter_jit
 def _curvature(problem, state) -> Array:
     """Return the curvature of minus the log density at the end, ``(n, n)``."""
-    nears = _expand(problem, state)
+    nears = expand(problem, state)
     exact = -jax.hessian(problem.log_prior)(state.place)
     out = _sum((near.form(False) for near in nears), (exact + exact.T) / 2)
     return jnp.where(state.stop == 3, jnp.nan, out)
+
+
+def unsettled(state: ClimbState) -> Array:
+    """Return why a climb ended, a place in ``REASONS``, if it takes no more steps.
+
+    One whose lagging states are held back as far as they go would not have ended.
+    """
+    short = jnp.where(state.share <= _SHARE, 5, 4)
+    return jnp.where(state.stop == 0, short, state.stop)
 
 
 def compiled(function, problem: AbstractProblem, *args):
@@ -454,93 +461,25 @@ def climb(
     return compiled(_run, problem, state, until, jnp.asarray(tol), formed, most)
 
 
-class FitProblem(AbstractProblem):
-    """The density of a fit in its flat vector, each value over a unit of its own.
-
-    Attributes:
-        fit: The fit.
-        width: The unit of each value.
-    """
-
-    fit: Fit
-    width: Array
-
-    @property
-    def model(self):
-        """The model of the fit."""
-        return self.fit.model
-
-    @property
-    def terms(self):
-        """The terms of the fit."""
-        return self.fit.terms
-
-    def model_at(self, place):
-        """Return the model at a place."""
-        return self.fit.model_at(self.fit.from_flat(self.width * place)[0])
-
-    def log_prior(self, place):
-        """Return the log density of the flat vector before the data."""
-        x, volume = self.fit.from_flat(self.width * place)
-        return self.fit.log_prior(x) + volume
-
-
-def _of_laws(fit: Fit) -> np.ndarray:
-    """Return which values of the flat vector have a law of their own."""
-    names, sizes = fit.flat_layout()
-    return np.repeat([name is None for _, name in names], sizes)
-
-
-def _widths(fit: Fit, flat: Array) -> Array:
-    """Return the unit of each value: the width that its prior has at a flat vector.
-
-    That of a normal law is its standard deviation. The coordinates of a block are made
-    to be about one, and one is the most that a unit of them can be.
-    """
-    prior = FitProblem(fit, jnp.ones_like(flat)).log_prior
-    curves = -jnp.diagonal(jax.hessian(prior)(flat))
-    own = 1 / jnp.sqrt(jnp.where(curves > 0, curves, 1.0))
-    return jnp.where(_of_laws(fit), own, jnp.minimum(own, 1.0))
-
-
-def _start_at(fit: Fit, model) -> Array:
-    """Return the flat vector of a model, or refuse one that the priors do not allow."""
-    x = fit.entries_at(model)
-    flat = fit.to_flat(x)
-    if not is_concrete(flat):
-        return flat
-    lost = [
-        key
-        for key in fit.free
-        if not np.isfinite(float(fit._walk(x, scored=(key,))[1]))
-    ]
-    if lost or not np.all(np.isfinite(np.asarray(flat))):
-        raise ValueError(
-            f"the prior has no density at the start: {lost or sorted(fit.free)}. Give "
-            "another start, such as maximize(fit, {path: value})"
-        )
-    return flat
-
-
 class Peak(eqx.Module):
     """The end of a climb, and how well each value is known there.
 
     Attributes:
-        climbed: The fit as it was given.
+        problem: The fit as it was given, and how its values are written in a place.
         state: Where the climb stands, from which the same climb goes on.
-        curvature: Curvature of minus the log density in the flat vector over
-            ``state.width``, ``(n, n)``: what the data say with what they integrate
-            integrated, and the prior. None in a file of a climb that has not ended.
+        curvature: Curvature of minus the log density in the place, ``(n, n)``: what the
+            data say with what they integrate integrated, and the prior. None in a file
+            of a climb that has not ended.
     """
 
-    climbed: Fit
+    problem: FitProblem
     state: ClimbState
     curvature: Array | None = None
 
     @property
-    def problem(self) -> FitProblem:
-        """The density that was climbed."""
-        return FitProblem(self.climbed, self.state.width)
+    def climbed(self) -> Fit:
+        """The fit as it was given."""
+        return self.problem.fit
 
     @property
     def fit(self) -> Fit:
@@ -557,9 +496,7 @@ class Peak(eqx.Module):
     @property
     def stop(self) -> Array:
         """Why the climb ended, a place in ``REASONS``."""
-        unsettled = self.state.share <= _SHARE
-        short = jnp.where(unsettled, 5, 4)
-        return jnp.where(self.state.stop == 0, short, self.state.stop)
+        return unsettled(self.state)
 
     @property
     def converged(self) -> Array:
@@ -573,6 +510,8 @@ class Peak(eqx.Module):
     def reason(self) -> str:
         """Why the climb ended, in words."""
         words = REASONS[int(self.stop)]
+        if self.curvature is None and int(self.state.stop) == 0:
+            return f"{REASONS[0]}: {int(self.state.steps)} steps so far"
         if int(self.stop) != 3:
             return words
         found = compiled(_faults, self.problem, self.state)
@@ -591,30 +530,27 @@ class Peak(eqx.Module):
     @property
     def mean(self) -> dict:
         """The free values at the end, by path, a block by its coordinates."""
-        return self.climbed.from_flat(self.state.width * self.state.place)[0]
+        return self.problem.walk(self.state.place)[0]
 
     @property
     def root(self) -> Array:
-        """A root of the covariance of the flat vector of the fit, ``(d, d)``."""
+        """A root of the covariance of the place, ``(n, n)``."""
         curvature = self.curvature
         if curvature is None:
             curvature = compiled(_curvature, self.problem, self.state)
         lower = jnp.linalg.cholesky(curvature)
-        return self.state.width[:, None] * solve_triangular(
-            lower.T, jnp.eye(len(lower))
-        )
+        return solve_triangular(lower.T, jnp.eye(len(lower)))
 
     def _known(self, function) -> tuple:
-        """Return a function of the flat vector at the end, and its quoted error."""
-        flat = self.state.width * self.state.place
-        value, push = jax.linearize(function, flat)
+        """Return a function of the place at the end, and its quoted error."""
+        value, push = jax.linearize(function, self.state.place)
         slopes = jax.vmap(push, in_axes=1, out_axes=-1)(self.root)
         return value, jax.tree.map(lambda a: jnp.linalg.norm(a, axis=-1), slopes)
 
     @property
     def sd(self) -> dict:
         """The quoted error of each value of :attr:`mean`, all others unknown."""
-        return self._known(lambda flat: self.climbed.from_flat(flat)[0])[1]
+        return self._known(lambda place: self.problem.walk(place)[0])[1]
 
     def of(self, function) -> tuple:
         """Return what a function of the model is at the end, and its quoted error.
@@ -626,11 +562,7 @@ class Peak(eqx.Module):
         Args:
             function: Takes the model and returns arrays.
         """
-
-        def there(flat):
-            return function(self.climbed.model_at(self.climbed.from_flat(flat)[0]))
-
-        return self._known(there)
+        return self._known(lambda place: function(self.problem.model_at(place)))
 
     def place_in(self, fit: Fit) -> tuple[Array, Array]:
         """Return where this end is in another fit of the same values, and how wide.
@@ -653,36 +585,35 @@ class Peak(eqx.Module):
         Raises:
             ValueError: If this climb has not converged, if its end lies outside the
                 priors of the other fit, or if the other has something free that did not
-                move here.
+                move here. Inside a compiled function nothing is refused.
         """
         if is_concrete(self.state.stop) and not bool(self.converged):
             raise ValueError(f"nothing to start from: {self.reason}")
-        flat, root = self.state.width * self.state.place, self.root
+        place, root = self.state.place, self.root
         same = eqx.tree_equal(self.climbed.free, fit.free)
         if is_concrete(same) and bool(same):
-            return flat, root
+            # No coordinate is lost, as some are on the way through a model.
+            flat = lambda place: fit.to_flat(self.problem.walk(place)[0])  # noqa: E731
+            middle, push = jax.linearize(flat, place)
+            return middle, jax.vmap(push, 1, 1)(root)
         # What the climb integrated and the other fit has free goes along.
         freed = {name for block in fit.blocks.values() for name in block.frees}
         terms, shown = self.climbed.terms, [None] * len(self.climbed.terms)
         if any(freed & set(term.integrates(self.climbed.model)) for term in terms):
             shown = compiled(_shown, self.problem, self.state)
-        size, points, roots = flat.size, [flat], [root]
+        size, points, roots = place.size, [place], [root]
         for one in shown:
             if one is not None:
                 means, along, left = one
                 points.append(means)
                 roots = [jnp.pad(a, ((0, 0), (0, left.shape[1]))) for a in roots]
-                follows = along @ (root / self.state.width[:, None])
                 gap = jnp.zeros((len(means), roots[0].shape[1] - size - left.shape[1]))
-                roots.append(jnp.hstack((follows, gap, left)))
+                roots.append(jnp.hstack((along @ root, gap, left)))
         ends = np.cumsum([len(point) for point in points])
 
         def model_at(point):
-            flat, *means = jnp.split(point, ends[:-1])
-            model, rest = (
-                self.climbed.model_at(self.climbed.from_flat(flat)[0]),
-                iter(means),
-            )
+            place, *means = jnp.split(point, ends[:-1])
+            model, rest = self.problem.model_at(place), iter(means)
             for term, one in zip(terms, shown, strict=True):
                 if one is not None:
                     model = term.written(model, next(rest))
@@ -708,9 +639,11 @@ def placed(fit: Fit, model_at, point: Array, root: Array) -> tuple[Array, Array]
         return fit.to_flat(fit.entries_at(model_at(point)))
 
     middle, push = jax.linearize(place, point)
+    root = jax.vmap(push, 1, 1)(root)
+    if not is_concrete((middle, root)):
+        return middle, root
     if not bool(jnp.all(jnp.isfinite(middle))):
         raise ValueError("this end lies outside the priors of the other fit")
-    root = jax.vmap(push, 1, 1)(root)
     if not bool(jnp.all(jnp.isfinite(root))):
         raise ValueError(
             "a coordinate of the other fit has no slope at this end, as the angles "
@@ -740,13 +673,13 @@ def placed(fit: Fit, model_at, point: Array, root: Array) -> tuple[Array, Array]
 @eqx.filter_jit
 def _shown(problem, state) -> tuple:
     """Return what each entry found of what it integrates."""
-    return tuple(near.shown() for near in _expand(problem, state))
+    return tuple(near.shown() for near in expand(problem, state))
 
 
 @eqx.filter_jit
 def _faults(problem, state) -> tuple:
     """Return whether each entry has a density, and what stands against it."""
-    nears = _expand(problem, state)
+    nears = expand(problem, state)
     return tuple((jnp.isfinite(near.value), near.faults()) for near in nears)
 
 
@@ -760,6 +693,7 @@ def maximize(
     max_steps: int = 50,
     max_products: int = 200,
     formed: bool = True,
+    flat: bool = False,
 ) -> Peak:
     """Climb to the most probable values of a fit.
 
@@ -792,6 +726,10 @@ def maximize(
             frames, each is a push and a pull through the camera.
         formed: Whether to form a coarse matrix of the information of frames, which
             makes the solves short. False for more values than can be pushed.
+        flat: Whether to climb the density of the flat vector of the fit, on which
+            ``Laplace`` and the samplers stand, and not that of the quantiles of the
+            priors. The two agree where the data say much more than the priors. Where
+            they say little, this one can have its top at infinity.
 
     Returns:
         The peak. Look at ``Peak.reason`` first.
@@ -806,49 +744,43 @@ def maximize(
     settings = dict(tol=tol, formed=formed, max_products=max_products)
     before = start if isinstance(start, Peak) and _same(start.climbed, fit) else None
     if before is None:
-        before = _begun(fit, start)
+        before = _begun(fit, start, flat)
     if file is not None and os.path.exists(file):
         before = _from_file(file, fit, None if start is None else before)
-    state = before.state
+    problem, state = before.problem, before.state
     while True:
         until = max_steps
         if file is not None:
             until = min(max_steps, int(state.steps) + save_every)
-        problem = FitProblem(fit, state.width)
         state = climb(problem, state, until=until, **settings)
         if file is None or int(state.stop) or int(state.steps) >= max_steps:
             break
-        save(file, Peak(fit, state))
-    peak = Peak(fit, state, compiled(_curvature, problem, state))
+        save(file, Peak(problem, state))
+    peak = Peak(problem, state, compiled(_curvature, problem, state))
     if file is not None:
         save(file, peak)
     return peak
 
 
-def _begun(fit: Fit, start) -> Peak:
+def _begun(fit: Fit, start, flat: bool) -> Peak:
     """Return a climb of no steps."""
+    model = fit.model
     if isinstance(start, Peak):
-        flat = start.place_in(fit)[0]
-    else:
-        model = fit.model
-        if isinstance(start, Mapping):
-            start = {
-                path: jax.tree.map(
-                    lambda new, old: jnp.broadcast_to(
-                        jnp.asarray(new, old.dtype), old.shape
-                    ),
-                    value,
-                    resolve(model, path),
-                )
-                for path, value in start.items()
-            }
-            model = assign_many(model, start)
-        elif start is not None:
-            model = start
-        flat = _start_at(fit, model)
-    width = _widths(fit, flat)
-    problem = FitProblem(fit, width)
-    return Peak(fit, _start(problem, flat / width, width))
+        model = fit.model_at(fit.from_flat(start.place_in(fit)[0])[0])
+    elif isinstance(start, Mapping):
+
+        def alike(new, old):
+            return jnp.broadcast_to(jnp.asarray(new, old.dtype), old.shape)
+
+        start = {
+            path: jax.tree.map(alike, value, resolve(model, path))
+            for path, value in start.items()
+        }
+        model = assign_many(model, start)
+    elif start is not None:
+        model = start
+    problem, place = at_model(fit, model, flat)
+    return Peak(problem, begin(problem, place))
 
 
 def _same(one: Fit, other: Fit) -> bool:
@@ -868,9 +800,8 @@ def _from_file(file, fit: Fit, begun: Peak | None) -> Peak:
             "its own, or delete that one"
         )
     if begun is not None:
-        state, mine = before.state, begun.state
-        apart = mine.place * mine.width - state.begun * state.width
-        if not bool(jnp.all(jnp.abs(apart) <= _TIED * state.width)):
+        mine = begun.problem.units, begun.state.begun
+        if difference(mine, (before.problem.units, before.state.begun)) is not None:
             raise ValueError(
                 f"the climb in {file} began at another place. Leave start out to go on "
                 "with it, or give this one a file of its own"

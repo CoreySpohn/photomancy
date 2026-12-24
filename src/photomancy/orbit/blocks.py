@@ -185,15 +185,17 @@ class _SystemRowsBlock(AbstractBlock):
         Raises:
             ValueError: If the two systems count time from different dates.
         """
+        return self.inverse(assign(model, self.owns, self._restated(model, base)))
+
+    def _restated(self, model, base) -> FrameOrbit:
+        """Return the orbits of a model at the epochs of those of another."""
         mine, theirs = (resolve(one, self.system).frame.epoch for one in (model, base))
         if mine != theirs:
             raise ValueError(
                 f"the system at {self.system!r} counts time from {mine}, and that of "
                 f"the fit from {theirs}: state both from one date"
             )
-        epoch_d = resolve(base, self.owns).epoch_d
-        orbits = at_epoch(resolve(model, self.owns), epoch_d)
-        return self.inverse(assign(model, self.owns, orbits))
+        return at_epoch(resolve(model, self.owns), resolve(base, self.owns).epoch_d)
 
     def _layout_extra(self) -> tuple:
         """Static values beyond type, rows and system that set the layout."""
@@ -423,6 +425,27 @@ class OrbitBlock(_SystemRowsBlock):
         if per_row is None:
             return None
         return len(self.rows) * (per_row + self.chart.gauge_unit_size)
+
+    @property
+    def unit_circles(self) -> tuple[bool, ...]:
+        """The angles of the law, for each row."""
+        gauge = (False,) * self.chart.gauge_unit_size
+        return (*self.law.unit_circles, *gauge) * len(self.rows)
+
+    def unit_of(self, model, base) -> Array | None:
+        """Return the unit-cube point of the freed rows of a model.
+
+        A gauge of the chart has no value in an orbit, and gets one.
+
+        Args:
+            model: Model holding the System at the block's system path.
+            base: The model whose epochs the angles belong to.
+        """
+        if self.law.unit_size is None:
+            return None
+        cube = self.law.to_unit(_take(self._restated(model, base), self.rows))
+        gauge = jnp.full((len(self.rows), self.chart.gauge_unit_size), 0.25)
+        return jnp.concatenate((cube, gauge), axis=-1).ravel()
 
     def from_unit(self, c, model) -> dict[str, Array]:
         """Map a unit-cube point to coordinates with the law of ``sample``.
@@ -708,6 +731,24 @@ class ThieleInnesBlock(_SystemRowsBlock):
         if per_row is None or not self.star_mass_Msun.has_icdf:
             return None
         return 1 + per_row
+
+    @property
+    def unit_circles(self) -> tuple[bool, ...]:
+        """The angles of the law of the orbit."""
+        return (False, *self.law.unit_circles)
+
+    def unit_of(self, model, base) -> Array | None:
+        """Return the unit-cube point of the star mass and the freed row of a model.
+
+        Args:
+            model: Model holding the System at the block's system path.
+            base: The model whose epoch the angles belong to.
+        """
+        if self.unit_size is None:
+            return None
+        [cube] = self.law.to_unit(_take(self._restated(model, base), self.rows))
+        mass = self.star_mass_Msun.cdf(resolve(model, self._star_mass))
+        return jnp.concatenate((jnp.reshape(mass, (1,)), cube))
 
     def from_unit(self, c, model) -> dict[str, Array]:
         """Map a unit-cube point to coordinates with the law of ``sample``.

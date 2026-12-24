@@ -658,6 +658,9 @@ def _integrated(miss: Array, variance: Array, basis: Array) -> tuple:
     return b - q @ (q.T @ b), logdet, q[: miss.size]
 
 
+_MEASURED_BY = {Velocities: Velocimeter, Positions: Astrometer}
+
+
 def _information(rows, x: Array) -> Array:
     """Return the information of rows about some values, ``(n, n)``.
 
@@ -680,10 +683,15 @@ def _information(rows, x: Array) -> Array:
 class RowsTerm(AbstractLinearGaussianTerm):
     """The likelihood of velocities and positions for ``photomancy.infer.Fit``.
 
-    It is the density that ``visit_fit.Fit`` gives the same rows, with the zero of
-    each instrument, a slope and a bend, and the north and scale of an astrometer
-    integrated out. So a fit of an orbit to measured places and velocities, with no
-    camera, runs with every sampler of ``photomancy.infer``::
+    The zero of each instrument, a slope and a bend, and the north and scale of an
+    astrometer are integrated out. On a :class:`World` the rows alone are enough: each
+    entry names its star and its observer there, and the noise of an observer can be
+    free. So the rows of all stars of a fit go into one term::
+
+        Fit(World(sky, observers), free, (images, RowsTerm([positions, velocities])))
+
+    A fit of an orbit to measured places and velocities, with no camera and no world,
+    says who measured them, and runs with every sampler of ``photomancy.infer``::
 
         data = RowsTerm([positions, velocities], {"ccd": Astrometer(), "es": rv})
         run(Fit(system, {"orbits": block}, (data,)), NUTS(), key)
@@ -694,31 +702,64 @@ class RowsTerm(AbstractLinearGaussianTerm):
     of their own, ``SheetSum((RowsTerm([velocities], observers),), "orbits")``.
 
     Attributes:
-        data: ``Velocities`` and ``Positions`` of one star.
-        observers: The ``Velocimeter`` or ``Astrometer`` of each entry, by name.
-        system_path: Model path of the star's scene, or of a bare orbix ``System``.
-            The empty path is the model itself. The ``target`` of the entries is this
-            system.
+        data: ``Velocities`` and ``Positions``, of one star if ``observers`` are given.
+        observers: The ``Velocimeter`` or ``Astrometer`` of each entry, by name, or None
+            for those of the model.
+        system_path: Model path of the star's scene, or of a bare orbix ``System``, if
+            ``observers`` are given. The empty path is the model itself. The ``target``
+            of the entries is this system.
     """
 
     data: tuple = eqx.field(converter=tuple)
-    observers: dict
+    observers: dict | None = None
     system_path: str = eqx.field(static=True, default="")
     forward_fields = ()
     reads: ClassVar[tuple[str, ...]] = ()
 
     def __check_init__(self):
         """Refuse rows of no star or of several, and rows that nobody measured."""
-        kinds = {Velocities: Velocimeter, Positions: Astrometer}
-        if not self.data or any(type(one) not in kinds for one in self.data):
+        if not self.data or any(type(one) not in _MEASURED_BY for one in self.data):
             raise TypeError("data takes one or more Velocities and Positions")
+        if self.observers is None:
+            return
         if len({one.target for one in self.data}) > 1:
             raise ValueError("one RowsTerm holds the rows of one star")
+        self._check_observers(self.observers)
+
+    def _check_observers(self, observers) -> None:
         for one in self.data:
-            if not isinstance(self.observers.get(one.observer), kinds[type(one)]):
-                raise TypeError(
-                    f"observer {one.observer!r} must be a {kinds[type(one)].__name__}"
-                )
+            kind = _MEASURED_BY[type(one)]
+            if not isinstance(observers.get(one.observer), kind):
+                raise TypeError(f"observer {one.observer!r} must be a {kind.__name__}")
+
+    def check(self, model) -> None:
+        """Refuse a model without the stars or the observers of the rows.
+
+        Args:
+            model: The model, a :class:`World` for a term without observers.
+        """
+        if self.observers is not None:
+            return
+        sky = getattr(model, "sky", {})
+        lost = sorted({one.target for one in self.data} - set(sky))
+        if lost:
+            raise ValueError(
+                f"{lost} are no scenes of this model. On a model that is no World, say "
+                "who measured the rows, and the path of the star"
+            )
+        self._check_observers(model.observers)
+
+    def _seen(self, model) -> tuple[Mapping, Mapping, dict[str, str]]:
+        """Return the stars and the observers of the rows, and the path of each star."""
+        targets = dict.fromkeys(one.target for one in self.data)
+        if self.observers is None:
+            return model.sky, model.observers, {t: f"sky[{t}]" for t in targets}
+        system = resolve(model, self.system_path)
+        return (
+            dict.fromkeys(targets, system),
+            self.observers,
+            dict.fromkeys(targets, self.system_path),
+        )
 
     def integrates(self, model) -> dict[str, object]:
         """Return what several terms could share: a trend, and the north of a camera.
@@ -727,15 +768,17 @@ class RowsTerm(AbstractLinearGaussianTerm):
         belong to the star, and north and scale to the camera, whoever holds the rows.
 
         Args:
-            model: Not read.
+            model: The model of the fit.
         """
+        _, observers, paths = self._seen(model)
         widths = {}
         for one in self.data:
             if isinstance(one, Velocities):
-                widths[f"slope:{self.system_path}"] = one.slope_sd_m_per_s_per_yr
-                widths[f"bend:{self.system_path}"] = one.bend_sd_m_per_s_per_yr2
+                star = paths[one.target]
+                widths[f"slope:{star}"] = one.slope_sd_m_per_s_per_yr
+                widths[f"bend:{star}"] = one.bend_sd_m_per_s_per_yr2
             else:
-                camera = self.observers[one.observer]
+                camera = observers[one.observer]
                 widths[f"north:{one.observer}"] = camera.north_sd_deg
                 widths[f"scale:{one.observer}"] = camera.scale_sd
         return dict.fromkeys(name for name, sd in widths.items() if _wide(sd))
@@ -749,9 +792,7 @@ class RowsTerm(AbstractLinearGaussianTerm):
 
     def _terms(self, model) -> tuple[Array, Array, Array, Array]:
         """Return the rows at a model, as :func:`_row_terms` gives them."""
-        system = resolve(model, self.system_path)
-        sky = {one.target: system for one in self.data}
-        return _row_terms(self.data, sky, self.observers)
+        return _row_terms(self.data, *self._seen(model)[:2])
 
     def expand(self, problem, place, state, share) -> TermExpansion:
         """Return the rows about a place of a climb, with their information."""
@@ -811,7 +852,10 @@ class RowsTerm(AbstractLinearGaussianTerm):
             )
         if any(one.planet != planet for one in self.data):
             raise ValueError(f"a position belongs to another planet than {planet}")
-        system = resolve(model, self.system_path)
+        sky, observers, _ = self._seen(model)
+        if len(sky := {one.target: sky[one.target] for one in self.data}) > 1:
+            raise ValueError("positions of two stars belong to two orbits")
+        [system] = sky.values()
         dynamics = system if isinstance(system, System) else system.dynamics
         if dynamics.orbits.a_AU.shape[-1] > 1:
             raise ValueError(
@@ -825,7 +869,7 @@ class RowsTerm(AbstractLinearGaussianTerm):
             # The design, the offsets, and one north and scale for each camera.
             design = sky_design(shape, one.time_d) / dynamics.frame.dist_pc
             both = jnp.concatenate((design, one.offset_arcsec[..., None]), axis=-1)
-            columns = _camera_columns(one, self.observers)
+            columns = _camera_columns(one, observers)
             shared = [
                 columns if name == one.observer else jnp.zeros_like(columns)
                 for name in cameras
@@ -859,18 +903,17 @@ class RowsTerm(AbstractLinearGaussianTerm):
         Returns:
             The term with new velocities and offsets at the same dates.
         """
-        system = resolve(model, self.system_path)
+        sky, observers, _ = self._seen(model)
         keys = jax.random.split(key, len(self.data))
         data = []
         for one, key in zip(self.data, keys, strict=True):
-            sky = {one.target: system}
             if isinstance(one, Velocities):
-                miss, variance = _velocity_rows(one, sky, self.observers)
+                miss, variance = _velocity_rows(one, sky, observers)
                 noise = jax.random.normal(key, miss.shape) * jnp.sqrt(variance)
                 values = one.velocity_m_per_s - miss + noise
                 data.append(replace(one, velocity_m_per_s=values))
             else:
-                places = sky_positions(system, one.time_d)[:, one.planet].T
+                places = sky_positions(sky[one.target], one.time_d)[:, one.planet].T
                 noise = jax.random.normal(key, places.shape)
                 noise = jnp.einsum("nij,nj->ni", one._root, noise)
                 data.append(replace(one, offset_arcsec=places + noise))
