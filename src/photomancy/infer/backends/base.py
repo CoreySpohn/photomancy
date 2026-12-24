@@ -2,6 +2,7 @@
 
 import importlib
 from abc import abstractmethod
+from typing import Protocol
 
 import equinox as eqx
 import jax
@@ -31,6 +32,13 @@ def import_extra(module, extra):
             f"{package} is not installed. This backend needs the optional "
             f"dependency: pip install 'photomancy[{extra}]'."
         ) from error
+
+
+class AbstractPlace(Protocol):
+    """Something that knows where a fit has its peak, such as the end of a climb."""
+
+    def place_in(self, fit) -> tuple[jax.Array, jax.Array]:
+        """Return a flat vector of ``fit``, ``(d,)``, and a root of its covariance."""
 
 
 class BackendDraws(eqx.Module):

@@ -9,6 +9,8 @@ negative-log-density Hessian at the MAP, computed by Hessian-vector products
 variance instead of inverting to an enormous one.
 """
 
+from dataclasses import replace
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -19,7 +21,7 @@ from jax.flatten_util import ravel_pytree
 
 from photomancy.infer._scale import information_scale
 from photomancy.infer.backends._flat import flat_density, start_points
-from photomancy.infer.backends.base import AbstractBackend
+from photomancy.infer.backends.base import AbstractBackend, AbstractPlace
 from photomancy.infer.backends.importance import ImportanceInfo, modes_importance
 from photomancy.infer.fit import observed_hessian
 from photomancy.infer.posterior import Posterior
@@ -293,8 +295,9 @@ class Laplace(AbstractBackend):
         init: ``None`` for prior draws as starts, one constrained draw (repeated for
             every start), an entry dict whose every leaf has a leading axis of length
             ``n_modes`` (one explicit start each, so each alias keeps its own mode),
-            or a ``Posterior`` whose weights pick the starts; the starts are placed in
-            the flat vector by ``fit.to_flat``.
+            the :class:`~photomancy.infer.Peak` of a climb, or a ``Posterior`` whose
+            weights pick the starts; the starts are placed in the flat vector by
+            ``fit.to_flat``.
     """
 
     n_draws: int = eqx.field(static=True, default=2000)
@@ -303,10 +306,19 @@ class Laplace(AbstractBackend):
     min_eigenvalue: jax.Array = eqx.field(default=0.03, converter=as_float_leaf)
     max_decrement: jax.Array = eqx.field(default=1.0, converter=as_float_leaf)
     merge_distance: jax.Array = eqx.field(default=1.0, converter=as_float_leaf)
-    init: Posterior | dict | None = eqx.field(default=None, converter=_init_leaves)
+    init: Posterior | dict | AbstractPlace | None = eqx.field(
+        default=None, converter=_init_leaves
+    )
+
+    def _run(self, fit, key, *, batch_size=None):
+        """Read the end of a climb, which may refuse, before anything is compiled."""
+        if hasattr(self.init, "place_in"):
+            there, _ = fit.from_flat(self.init.place_in(fit)[0])
+            return replace(self, init=there)._found(fit, key, batch_size)
+        return self._found(fit, key, batch_size)
 
     @eqx.filter_jit
-    def _run(self, fit, key, *, batch_size=None):
+    def _found(self, fit, key, batch_size):
         """Find the modes, then draw and weight from the mixture of the kept ones."""
         k_start, k_draw = jax.random.split(key)
         density = flat_density(fit)

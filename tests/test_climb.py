@@ -1,0 +1,337 @@
+"""One climb for every fit: orbits, frames of two telescopes, a file, a start."""
+
+from dataclasses import replace
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from coronagraphoto.exposure import prepare_all
+from coronagraphoto.frames import simulate
+from coronagraphoto.observation import collect
+from hwoutils.files import difference, load
+from hwoutils.leaves import is_concrete
+from hwoutils.model_paths import resolve
+from hwoutils.status import is_unknown
+from orbix.system import FrameOrbit
+from orbix.system.charts import EccentricityVectorChart
+from priorities import LogUniform, Normal, Uniform
+from scipy.optimize import least_squares
+from skyscapes.population import OrbitLaw
+from test_visit_fit import TWO_ROLLS, Ring, system, telescope
+from test_visit_fit_rows import (
+    A_AU,
+    DIST_PC,
+    OBSERVERS,
+    ORBIT,
+    YEAR_D,
+    drawn,
+    sky,
+)
+from test_visit_fit_rows import (
+    STAR as MASS_MSUN,
+)
+
+from photomancy.infer import Fit, ForwardTerm, Laplace, maximize, run
+from photomancy.infer.climb import compiled
+from photomancy.infer.likelihoods import gaussian_loglike
+from photomancy.infer.place import at_model
+from photomancy.orbit import OrbitBlock, SheetSum, ThieleInnesBlock
+from photomancy.records import Images, Positions, RowsTerm, World
+
+pytestmark = pytest.mark.float64_only(reason="log densities of millions of electrons")
+
+SYSTEM = "sky[a].dynamics"
+ORBITS, MASS = f"{SYSTEM}.orbits", f"{SYSTEM}.planets.mass_Msun"
+
+
+def orbit_fit(kind="chart"):
+    """An orbit and a mass, with 30 velocities and five positions."""
+    velocities, positions = drawn()
+    free = {MASS: LogUniform(1e-6, 1e-2)}
+    if kind == "chart":
+        free[ORBITS] = OrbitBlock(EccentricityVectorChart(), ORBIT.law, (0,), SYSTEM)
+        rows = RowsTerm([velocities, positions])
+        return Fit(World(sky(), OBSERVERS), free, (rows,))
+    free[ORBITS] = ThieleInnesBlock(ORBIT.law, Uniform(0.9, 1.1), (0,), SYSTEM)
+    terms = [RowsTerm([one], OBSERVERS, "sky[a]") for one in (positions, velocities)]
+    terms = (terms[0], SheetSum((terms[1],), ORBITS))
+    return Fit(World(sky(), {}), free, terms)
+
+
+def another_orbit():
+    """An orbit some twenty errors away from that of the sky."""
+    mu = sky()["a"].dynamics.orbits.mu_AU3_per_d2
+    size = jnp.array([2.35])
+    return FrameOrbit.from_classical(size, 0.3, 1.3, 1.0, 1.4, 0.2, mu_AU3_per_d2=mu)
+
+
+@pytest.mark.medium(reason="a climb of rows, and the curvature by L-BFGS")
+@pytest.mark.parametrize("kind", ["chart", "constants"])
+def test_orbits_alone_end_at_the_top_of_their_density(kind):
+    """Fails if a slope, a prior or the volume of a chart is missing, or has its sign.
+
+    From far away. With ``flat`` the climb and ``Laplace`` mean one density, that of the
+    flat vector, and ``Laplace`` finds the same top and widths by L-BFGS.
+    """
+    fit = orbit_fit(kind)
+    peak = maximize(fit, {ORBITS: another_orbit()}, flat=True)
+    assert peak.reason == "converged" and int(peak.state.steps) > 4
+    flat, root = peak.place_in(fit)
+    density = jax.grad(lambda z: fit.real_log_prob(fit.unravel(z)))
+    assert jnp.linalg.norm(root.T @ density(flat)) < 0.05
+
+    info = run(fit, Laplace(n_draws=64, init=peak), jax.random.key(0)).info
+    away = jnp.linalg.solve(root, info.flat_means[0] - flat)
+    assert jnp.linalg.norm(away) < 0.05
+    widths = jnp.sqrt(jnp.diag(info.flat_covs[0])) / jnp.linalg.norm(root, axis=1)
+    # A climb quotes the information of the rows, Laplace the second derivative.
+    np.testing.assert_allclose(widths, 1, atol=0.03)
+
+
+@pytest.mark.medium(reason="a climb of rows, and the volume of its coordinates")
+def test_the_usual_top_is_that_of_the_quantiles():
+    """Fails if a place is no quantile of its prior, or an angle is drawn to a start.
+
+    The density in the quantiles is that of the flat vector with the volume between the
+    two, and at the end the slopes of both cancel. That end is another one than that of
+    the flat vector, and here, where the data say most, close to it.
+    """
+    fit = orbit_fit()
+    density = jax.grad(lambda z: fit.real_log_prob(fit.unravel(z)))
+    usual = maximize(fit, {ORBITS: another_orbit()})
+    assert usual.converged
+    there, root = usual.place_in(fit)
+    flat, _ = maximize(fit, flat=True).place_in(fit)
+    assert 0.01 < jnp.linalg.norm(jnp.linalg.solve(root, there - flat)) < 0.5
+
+    def volume(place):
+        to_flat = jax.jacfwd(lambda y: fit.to_flat(usual.problem.walk(y)[0]))
+        return jnp.linalg.slogdet(to_flat(place))[1]
+
+    to_flat = jax.jacfwd(lambda y: fit.to_flat(usual.problem.walk(y)[0]))
+    place = usual.state.place
+    slope = to_flat(place).T @ density(there) + jax.grad(volume)(place)
+    assert jnp.linalg.norm(usual.root.T @ slope) < 0.05
+
+    size, error = usual.of(lambda world: world.sky["a"].dynamics.orbits.a_AU[0])
+    assert abs(size - 2.2) < 4 * error and 0.005 < error < 0.03
+
+
+@pytest.mark.medium(reason="three climbs of one program, and two of their files")
+def test_a_climb_goes_on_from_its_file_to_the_last_bit(tmp_path):
+    """Fails if a file lacks a part of the state, or is taken for another fit.
+
+    The climb is cut after two of its steps. A file of another prior, and one that began
+    elsewhere, are refused by name.
+    """
+    fit, start = orbit_fit(), {ORBITS: another_orbit()}
+    whole = maximize(fit, start)
+    file = tmp_path / "star.fit"
+    maximize(fit, start, file=file, save_every=1, max_steps=2)
+    cut = load(file)
+    assert int(cut.state.steps) == 2 and cut.reason == "too many steps"
+    assert difference(maximize(fit, start, file=file, save_every=3), whole) is None
+    assert difference(load(file), whole) is None
+    assert difference(maximize(fit, cut), whole) is None
+
+    wider = Fit(fit.model, {**fit.free, MASS: LogUniform(1e-6, 1e-1)}, fit.terms)
+    with pytest.raises(ValueError, match=r"another fit: \.free\[.*mass_Msun"):
+        maximize(wider, file=file)
+    with pytest.raises(ValueError, match="has flat=False"):
+        maximize(fit, file=file, flat=True)
+    with pytest.raises(ValueError, match="began at another place"):
+        maximize(fit, {MASS: jnp.array([1e-4])}, file=file)
+
+
+@pytest.mark.medium(reason="three climbs of rows")
+def test_a_fit_that_is_built_again_where_one_ended_ends_there():
+    """Fails if a prior moves to where a climb starts: its data would count twice.
+
+    Positions say 2.2 AU and the prior 2.6, and both weigh about the same. A prior that
+    moved would let a second climb go on to where the positions are. The angles have
+    uniform laws, and an end that is drawn to their start would move by 0.14 errors.
+    """
+    fit = orbit_fit()
+    law = OrbitLaw(Uniform(0.0, 0.4), a_AU=Normal(2.6, 0.2))
+    block = OrbitBlock(EccentricityVectorChart(), law, (0,), SYSTEM)
+    rough = replace(drawn()[1], covariance_arcsec2=0.03**2 * jnp.eye(2))
+    fit = Fit(fit.model, {ORBITS: block}, (RowsTerm([rough]),))
+
+    def size(peak):
+        assert peak.converged
+        return peak.of(lambda world: world.sky["a"].dynamics.orbits.a_AU[0])
+
+    first = maximize(fit, tol=1e-9)
+    middle, error = size(first)
+    assert error < abs(middle - 2.6) and error < abs(middle - 2.2)
+    built = maximize(Fit(first.model, fit.free, fit.terms), tol=1e-9)
+    elsewhere = maximize(fit, {ORBITS: another_orbit()}, tol=1e-9)
+    for again in (built, elsewhere):
+        there, width = size(again)
+        assert abs(there - middle) < 1e-3 * error
+        np.testing.assert_allclose(width, error, rtol=1e-3)
+
+
+class Bent(eqx.Module):
+    """The size of an orbit less that of the sky, through a root without a slope."""
+
+    def __call__(self, model):
+        """Return a number that is finite at the sky, where its slope is not."""
+        return jnp.sqrt((model.sky["a"].dynamics.orbits.a_AU - A_AU) ** 2)
+
+
+@pytest.mark.medium(reason="two climbs of rows")
+def test_a_circular_orbit_has_a_slope_in_a_chart_that_has_none():
+    """Fails if a climb asks the coordinates of a chart for the way to an orbit.
+
+    The law holds a circle seen face on, where the chart of two eccentricities has no
+    slope. Four positions of it are solved in NumPy.
+    """
+    dates, sd = np.array([0.0, 0.7, 1.3, 2.1]) * YEAR_D, 0.01
+    law, centers, widths = Ring(), np.array([2.2, 0.0]), np.array([0.5, 0.53])
+
+    def places(values):
+        size, longitude = values
+        angle = longitude + 2 * np.pi * np.sqrt(MASS_MSUN / size**3) * dates / YEAR_D
+        return size / DIST_PC * np.stack((np.sin(angle), np.cos(angle)), axis=-1)
+
+    noise = sd * np.random.default_rng(4).normal(size=(4, 2))
+    seen = places([2.35, 0.3]) + noise
+    rows = Positions("a", "hwo", dates, 0, seen, sd**2 * np.eye(2))
+    block = OrbitBlock(EccentricityVectorChart(), law, (0,), SYSTEM)
+    fit = Fit(World(sky(circle=True), OBSERVERS), {ORBITS: block}, (RowsTerm([rows]),))
+    peak = maximize(fit, tol=1e-7)
+    assert peak.reason == "converged"
+
+    def left(values):
+        gaps = ((places(values) - seen) / sd).ravel()
+        return np.concatenate((gaps, (values - centers) / widths))
+
+    by_hand = least_squares(left, centers, xtol=1e-12, ftol=1e-12)
+    errors = np.sqrt(np.diag(np.linalg.inv(by_hand.jac.T @ by_hand.jac)))
+
+    def where(world):
+        # The angles of a circle have no slope, and the place of the planet has one.
+        [[east], [north]] = world.sky["a"].ephemeris(jnp.zeros(1)).offset_arcsec(1, 0)
+        return jnp.array([jnp.hypot(east, north) * DIST_PC, jnp.arctan2(east, north)])
+
+    ends, found = peak.of(where)
+    assert np.max(np.abs(ends - by_hand.x) / errors) < 1e-2
+    np.testing.assert_allclose(found, errors, rtol=1e-2)
+
+    # An entry without a slope says so, and does not blame the prior.
+    root = ForwardTerm(Bent(), gaussian_loglike(jnp.zeros(1), 1.0))
+    lost = maximize(Fit(fit.model, fit.free, (*fit.terms, root)))
+    assert lost.reason == "the score is refused: ForwardTerm has no slope there"
+
+
+class Timed(ForwardTerm):
+    """An entry that has to know its numbers while a program is made."""
+
+    def needs_numbers(self, model):
+        """Say so, as frames of two cameras that expose at the same time do."""
+        return True
+
+
+@pytest.mark.parametrize("kind", [ForwardTerm, Timed])
+def test_an_entry_that_needs_its_numbers_has_them(kind):
+    """Fails if a problem that is built into a program is traced inside of it."""
+    entry = kind(Bent(), gaussian_loglike(jnp.zeros(1), 1.0))
+    model = World(sky(), OBSERVERS)
+    problem, _ = at_model(Fit(model, {STAR: Normal(1.0, 1.0)}, (entry,)), model)
+
+    def known(problem):
+        return is_concrete(problem)
+
+    assert compiled(known, problem) == (kind is Timed)
+
+
+def test_a_start_without_density_is_named():
+    """Fails if a climb begins outside of its priors, or with nothing to move."""
+    fit = orbit_fit()
+    with pytest.raises(ValueError, match=r"no density at the start: \['sky.*mass_Msun"):
+        maximize(fit, {MASS: jnp.array([1.0])})
+    with pytest.raises(ValueError, match="nothing is free"):
+        maximize(Fit(fit.model, {}, fit.terms))
+
+
+STAR, FLUX = "sky[a].star.flux_scale", "sky[a].planets[0].flux_scale"
+OFFSET = "observers[one].detectors[array].offset_e"
+
+
+@pytest.mark.medium(reason="a climb on frames of two telescopes, and its file")
+def test_light_in_proportion_has_the_normal_law_of_two_telescopes(tmp_path):
+    """Fails if noise follows the light tried, or an entry is lost from a sum.
+
+    A planet, a star and an offset of one camera, solved in NumPy from two images: that
+    of the star and that of the planet. The noise is that of the light where the fit
+    ends. The frames hold a checkerboard that the model lacks, with a chi square of 3 a
+    pixel. With noise of the light tried, the star would be several errors off.
+
+    The matrix that preconditions a step holds each entry, so one product solves it.
+    """
+    small = telescope(modes=(), order=24, nodes=1)
+    there = {"a": system(60.0, 3e-3)}
+    y, x = np.mgrid[:9, :9]
+    entries = []
+    for name, exposure in zip(("one", "two"), TWO_ROLLS, strict=True):
+        [frame] = simulate(there, small, [exposure], jax.random.key(3), windows=2)
+        light = jnp.maximum(frame.data - 3.0, 1.0)
+        extra = jnp.where((x + y) % 2, 1.0, -1.0) * jnp.sqrt(2.0 * light)
+        frame = replace(frame, data=frame.data + extra)
+        entries.append(Images(name, [exposure], [frame]))
+    world = World(there, {"one": small, "two": small})
+    widths = {FLUX: 1.0, OFFSET: 30.0, STAR: 1.0}
+    centers = {path: resolve(world, path) for path in widths}
+    fit = Fit(world, {p: Normal(centers[p], widths[p]) for p in widths}, entries)
+    file = tmp_path / "two.fit"
+    peak = maximize(fit, {STAR: 1.4, FLUX: jnp.zeros(1)}, file=file, tol=1e-7)
+    assert peak.reason == "converged"
+    products = peak.state.trace["products"][: int(peak.state.steps)]
+    assert products[0] == 1 and np.max(products) <= 3
+
+    def light(flux):
+        """Return the light of the star in both cameras, with a planet of this flux."""
+        model, out = fit.model_at({**centers, FLUX: jnp.array([flux])}), []
+        for entry in entries:
+            one = model.observers[entry.observer]
+            [ready] = prepare_all(model.sky, one, entry.exposures)
+            out.append(np.ravel(collect(ready).total().data))
+        return np.concatenate(out)
+
+    alone = light(0.0)
+    planet = light(1.0) - alone
+    data = np.concatenate([np.ravel(entry.frames[0].data) for entry in entries])
+    # The camera marks some pixels at the rim as unknown, and they say nothing.
+    status = [np.ravel(entry.frames[0].status) for entry in entries]
+    known = ~np.asarray(is_unknown(np.concatenate(status)))
+    prior, middle = np.array([1.0, 1 / 30.0, 1.0]) ** 2, np.array([1.0, 3.0, 1.0])
+    offset = np.repeat([1.0, 0.0], data.size // 2)
+    dark, read_e2 = 10.0, 2.0**2  # electrons in 1000 s, and the variance of a read
+    values = middle
+    for _ in range(100):
+        # An offset is no light: it is in the record and brings no noise.
+        flux, level, star = values
+        seen = star * (alone + flux * planet) + dark
+        weight = known / (seen + read_e2)
+        record = seen + level * offset + 3.0 * (1 - offset)
+        columns = np.stack((star * planet, offset, alone + flux * planet), axis=1)
+        inverse = columns.T @ (columns * weight[:, None]) + np.diag(prior)
+        slope = columns.T @ ((data - record) * weight) - prior * (values - middle)
+        values = values + np.linalg.solve(inverse, slope)
+    sd = np.sqrt(np.diag(np.linalg.inv(inverse)))
+    for path, by_hand, error in zip(widths, values, sd, strict=True):
+        away = float(jnp.squeeze(peak.mean[path])) - by_hand
+        assert abs(away) < 1e-3 * error, path
+        np.testing.assert_allclose(jnp.squeeze(peak.sd[path]), error, rtol=1e-4)
+    assert np.sum((data - record) ** 2 * weight) > 2.5 * known.sum()
+
+    # What others take from the end is stated in its fit, and a file holds it all.
+    stated = np.concatenate([np.ravel(one.noise_charge) for one in peak.fit.terms])
+    np.testing.assert_allclose(stated, seen - dark, rtol=1e-3)
+    with pytest.raises(ValueError, match="at which light"):
+        fit.log_likelihood(peak.mean)
+    assert np.isfinite(float(peak.fit.log_likelihood(peak.mean)))
+    assert difference(load(file), peak) is None
