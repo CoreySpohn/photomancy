@@ -1560,10 +1560,10 @@ class Fitted(eqx.Module):
         counts included. ``sum`` is that of all frames. ``differences`` is that of what
         differs between the exposures, after the part that grows with their time alone.
         ``planet <target>.<i>`` is that of the pixels within 1.5 wavelengths over the
-        diameter of a planet with a free value. In these two, what neighbors couple and
-        lines share counts as noise of each pixel by itself, so where a level or an
-        offset is most of the noise they see little. ``sum`` is asked under the whole
-        law, which takes out what the pixels say of it together.
+        diameter of a planet with a free value. ``sum`` is asked under the whole law.
+        In the other two, what neighbors couple and lines share counts as noise of each
+        pixel by itself. Where lines share most of the noise, those two see little, and
+        can be beyond 5 on either side where all is right.
         Each observer of velocities or positions adds the chi square of its rows under
         its own name.
 
@@ -2377,9 +2377,6 @@ def _number(u, columns, maps, mask, even, counts, whole=None) -> tuple[Array, Ar
         hm = jnp.einsum("fyxe,fyxr->eyxr", b, own * m[..., None])
         diagonal = jnp.einsum("fyxe,fyx->eyx", b**2, m.astype(b.dtype))
         diagonal += jnp.sum((h @ inner - 2 * hm) * h, axis=-1)
-        # It is that of a projection. The columns can be longer than that, where the
-        # curvature knows of an offset that this root of single pixels does not.
-        diagonal = jnp.clip(diagonal, 0.0, 1.0)
         excess = excess + jnp.sum(diagonal**2 * kappa)
         chi = chi + jnp.sum((x * m) ** 2)
     if whole is not None:
@@ -2424,6 +2421,30 @@ def _recorded(charge: Array | None, record: Array) -> Array | None:
     return charge[..., top : top + ny, left : left + nx]
 
 
+def _frame_offsets(noise: GridNoise) -> tuple[GridNoise, Array]:
+    """Take out of a noise the offsets that all pixels of an integration share.
+
+    The level is one number for each integration, and so is the offset that alternates
+    from column to column. They are few, so a chi square can take them out as it does a
+    drift.
+
+    Returns:
+        The noise without them, and their images for unit normal values, of shape
+        ``(E, ny, nx, k)``.
+    """
+    offsets = noise.offsets
+    exposures, *frame = noise.after.shape
+    if offsets is None:
+        return noise, jnp.zeros((exposures, *frame, 0), noise.after.dtype)
+    count = offsets.count(tuple(frame))
+    places = np.arange(exposures * offsets.integrations * count).reshape(-1, count)
+    kept = places[:, sum(frame) :].ravel()  # behind the rows and the columns
+    units = jnp.zeros((places.size, len(kept)), noise.after.dtype)
+    units = units.at[kept, np.arange(len(kept))].set(1.0)
+    lines = replace(offsets, alternating=0 * offsets.alternating, level=None)
+    return replace(noise, offsets=lines), offsets.images(units, tuple(frame))
+
+
 def _asked(linear: Linear, curvature: Array) -> tuple[dict, dict]:
     """Return the numbers of :meth:`Fitted.misfits`, and which of them can be asked."""
     fit, pixels, groups = linear.fit, linear.pixels, linear.groups
@@ -2435,19 +2456,24 @@ def _asked(linear: Linear, curvature: Array) -> tuple[dict, dict]:
 
     # A root of the noise and the star image of each pixel. What couples pixels, and
     # what lines share, counts here as noise of each pixel by itself. The sum below
-    # does without it.
+    # does without it. What a whole frame shares is a column, beside those of the drift.
+    split = [_frame_offsets(each.noise) for each in _laws(pixels)]
+    ends = np.cumsum([0, *(images.shape[-1] for _, images in split)])
+    rank += int(ends[-1])
     used, roots, whites = [], [], []
-    for each, places, gap, slope in zip(
-        _laws(pixels), groups, miss, slopes, strict=True
+    for g, (each, places, gap, slope) in enumerate(
+        zip(_laws(pixels), groups, miss, slopes, strict=True)
     ):
         ok = ~is_unknown(each.status | fit._data((places,))[1])
-        variance = each.noise.variance
+        noise, frames = split[g]
+        frames = jnp.pad(frames, ((0, 0),) * 3 + ((ends[g], ends[-1] - ends[g + 1]),))
+        variance = noise.variance
         noise = GridNoise(jnp.zeros_like(variance), variance)
         root = pixel_root(noise, _recorded(each.image, variance), ok)
         reads = np.asarray(each.reads, dtype=int)
         shared = jnp.einsum("eyxk,ekm->eyxm", each.response, pixels.belief.root[reads])
         slope = jnp.moveaxis(slope, 0, -1)
-        both = jnp.concatenate((gap[..., None], slope, shared), axis=-1)
+        both = jnp.concatenate((gap[..., None], slope, shared, frames), axis=-1)
         used.append(ok)
         roots.append(root)
         whites.append(root.whiten(both))
@@ -2470,15 +2496,14 @@ def _asked(linear: Linear, curvature: Array) -> tuple[dict, dict]:
         for a, w in zip(lower, whites, strict=True)
     ]
 
-    counts, alone, maps = [], [], []
-    for each, places, ok, root in zip(_laws(pixels), groups, used, roots, strict=True):
-        own = jnp.where(ok, each.noise.variance, 1.0)
+    counts, maps = [], []
+    for each, (noise, _), places, ok, root in zip(
+        _laws(pixels), split, groups, used, roots, strict=True
+    ):
+        own = jnp.where(ok, noise.variance, 1.0)
         gains = jnp.stack([_gain(prepared[i], charge[i])[0] for i in places])
         before = jnp.where(ok, _recorded(each.noise.before, own), 0.0)
-        fourth = gains[:, None, None] ** 2 * before
-        counts.append(fourth / own**2)
-        single = jnp.where(ok, replace(each.noise, offsets=None).variance, 1.0)
-        alone.append(fourth / single**2)
+        counts.append(gains[:, None, None] ** 2 * before / own**2)
         unit = jnp.eye(len(places), dtype=own.dtype)[:, None, None]
         maps.append(root.whiten(unit * jnp.sqrt(own)[..., None]))
     none = [False] * len(used)
@@ -2486,8 +2511,7 @@ def _asked(linear: Linear, curvature: Array) -> tuple[dict, dict]:
     def number(mask):
         return _number(u, fitted, maps, mask, none, counts)
 
-    # The sum is asked under the whole law. A level that all pixels share can have more
-    # variance than all else in a pixel, and then hides everything from the others.
+    # The sum is asked under the whole law, with all that pixels share.
     left = _misfit(fit, groups, linear._restate())
     pull = _solve(linear.scored, left)
     chi = sum(
@@ -2496,7 +2520,7 @@ def _asked(linear: Linear, curvature: Array) -> tuple[dict, dict]:
     )
     taken = jnp.eye(size) - inverse @ inverse.T
     whole = (chi, jnp.trace(taken), jnp.sum(taken**2))
-    out = {"sum": _number(u, fitted, maps, used, none, alone, whole)}
+    out = {"sum": _number(u, fitted, maps, used, none, counts, whole)}
 
     # What differs between exposures: the part in proportion to their time is taken
     # out of each pixel.

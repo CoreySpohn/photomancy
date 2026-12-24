@@ -261,20 +261,23 @@ def test_a_window_of_coupled_pixels_with_a_star_image_is_asked_too():
     assert 0.7 < np.mean(z**2) < 1.3
 
 
-@pytest.mark.medium(reason="one fit of frames that share a level")
+@pytest.mark.medium(reason="two fits of frames that share a level")
 def test_a_level_that_all_pixels_share_hides_no_bad_pixel():
     """Fails if a level that is 30 times as wide as the noise of a pixel hides a fault.
 
-    Counted with its whole variance, a pixel that is 20 of its own widths off is off by
-    less than one, and the fit says that all is well. The free offset of the detector
-    does nearly the same as the level, which a scatter from single pixels gets wrong.
+    It is one number for each frame. Counted as noise of each pixel by itself, it makes
+    good frames seem to scatter too little by 7 widths, and a pixel that is 20 of its
+    own widths off passes. The free offset of the detector does nearly the same as the
+    level. Without a level that pixel gives 12 in all, and 8 between the exposures.
     """
     rms = jnp.array(18.0)  # of the noise of a pixel, over the frames
     exposures = [replace(e, noise=SharedOffsets(0 * rms, 30 * rms)) for e in EXPOSURES]
     offset = Free("offset", lambda _, o: o["hwo"].detectors["array"].offset_e, 30 * rms)
     fit = make_fit((*STARS, offset), exposures=exposures)
+    good = maximize(fit)
+    assert max(abs(float(v)) for v in good.misfits().values()) < 4, good.misfits()
     first, *rest = fit.data[0].frames
     spoiled = replace(first, data=first.data.at[2, 3].add(20 * rms))
     end = maximize(eqx.tree_at(lambda f: f.data[0].frames, fit, (spoiled, *rest)))
-    # It is 12.7, and 9.5 with a scatter that takes the offset for free light.
-    assert float(end.misfits()["sum"]) > 11 and not bool(end.fits)
+    asked = end.misfits()
+    assert float(asked["sum"]) > 10 and float(asked["differences"]) > 5, asked
