@@ -106,7 +106,7 @@ def sky_axes():
     return fig, ax
 
 
-first = astrometry([0.0, 60.0], jax.random.key(0))
+first = astrometry([0.0, 60.0], jax.random.key(60))
 
 fig, ax = sky_axes()
 ax.plot(*track(truth), color="0.6", lw=1, label="true orbit")
@@ -184,7 +184,7 @@ not the tail of the old weights.
 ```{code-cell} ipython3
 history = [(2, np.percentile(elements["period_d"], [5, 50, 95]))]
 for i, t in enumerate([250.0, 450.0, 700.0]):
-    term = astrometry([t], jax.random.key(10 + i))
+    term = astrometry([t], jax.random.key(70 + i))
     posterior = update(
         posterior.resample(jax.random.key(20 + i)),
         term,
