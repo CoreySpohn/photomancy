@@ -646,7 +646,10 @@ class Fit(eqx.Module):
                 continue
             value = next(leaves)
             if isinstance(one.prior, AbstractDistribution):
-                out = one.prior.icdf(ndtr(own))
+                # Above 8.2 the cube rounds to 1, where a law without an end is inf.
+                cube = ndtr(own)
+                cube = jnp.minimum(cube, 1 - jnp.finfo(cube.dtype).epsneg)
+                out = one.prior.icdf(cube)
             else:
                 width = jnp.broadcast_to(one.prior, value.shape).ravel()
                 out = value.ravel() + width * own
