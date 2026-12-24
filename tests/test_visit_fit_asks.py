@@ -28,6 +28,7 @@ from test_visit_fit import (
     telescope,
 )
 
+from photomancy.frames import _precision_diagonal, solve
 from photomancy.points import Responses, point_evidence
 from photomancy.records import Images
 from photomancy.visit_fit import Fit, Free, maximize
@@ -221,6 +222,31 @@ def test_one_bad_pixel_does_not_pass_in_silence(drawn):
     assert float(end.misfits()["sum"]) > 5.0
     left = end.residuals()[EXPOSURES[0].identity]
     assert np.unravel_index(np.argmax(np.abs(left)), left.shape) == (2, 3)
+
+
+@pytest.mark.medium(reason="one law of a frame, and a solve for each pixel")
+@pytest.mark.parametrize("pixels", [5, 33])
+def test_a_wide_star_image_does_not_make_a_residual_small(pixels):
+    """One exposure under a star image that takes all but 1e-4 of each pixel or less.
+
+    A bad pixel is seen only through the little that is left. Fails if its residual is
+    measured with a share that is larger. 33 by 33 pixels are read from random signs,
+    which leaves 1 / sqrt(2 * 1024) of a residual uncertain; 6 of these are allowed.
+    """
+    camera = telescope(modes=(), pixels=pixels, nodes=1)
+    image = Leftover(["r1"], floor=3e-7, common=1)
+    one = Free("star", lambda sky, _: sky["a"].star.flux_scale, 0.02)
+    fit = make_fit([one], exposures=EXPOSURES[:1], observatory=camera, image=image)
+    linear = fit._linearize(*fit._start(fit.x0))
+    variance = linear.frames.restate().noise.variance
+    got = np.ravel(_precision_diagonal(linear.scored, variance))
+    each = jnp.eye(got.size).reshape(-1, *variance.shape)
+    every = jax.lax.map(lambda v: solve(linear.scored, v), each, batch_size=64)
+    exact = np.diag(np.reshape(every, (got.size, -1))) * np.ravel(variance)
+    seen = exact > 0  # the optic of the tests lights a disk of pixels, no others count
+    assert seen.sum() >= 25 and exact.max() < 1e-3
+    ratio = np.sqrt(got[seen] / exact[seen])
+    np.testing.assert_allclose(ratio, 1.0, atol=6 / np.sqrt(2 * 1024))
 
 
 class SharedOffsets(eqx.Module):

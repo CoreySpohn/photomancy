@@ -847,7 +847,7 @@ def _precision_diagonal(scored: Scored, variance) -> Array:
     It is 1 for a pixel that shares nothing, less for one of which the shared unknowns
     take a part, and more for one whose noise its neighbors or its row tell. Above
     ``_EXACT`` pixels it is read from that many random signs, which leaves it uncertain
-    by a few hundredths.
+    by a few per cent, and it is not told smaller than three errors of that reading.
 
     Args:
         scored: The data under their law.
@@ -865,8 +865,10 @@ def _precision_diagonal(scored: Scored, variance) -> Array:
     else:
         probes = jax.random.rademacher(jax.random.key(0), (_EXACT, size), scale.dtype)
     taken = probes * jax.lax.map(apply, probes, batch_size=64)
-    diagonal = jnp.sum(taken, axis=0) if exact else jnp.mean(taken, axis=0)
-    return unravel(jnp.maximum(diagonal, 0.05))
+    if exact:
+        return unravel(jnp.sum(taken, axis=0))
+    error = jnp.std(taken, axis=0) / jnp.sqrt(_EXACT)
+    return unravel(jnp.maximum(jnp.mean(taken, axis=0), 3 * error))
 
 
 def radius_pix(observatory, exposure) -> Array:
