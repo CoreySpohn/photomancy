@@ -1039,24 +1039,35 @@ class Fit(eqx.Module):
         return replace(linear, value=linear._value(here, at.x, at.drift_nm))
 
     def _seen(self, at, groups, pixels, scored, charge) -> Array | tuple[Array, ...]:
-        """Return the charge with that of the star image that the frames show."""
+        """Return the charge with that of the star image that the other frames show.
+
+        An exposure does not judge its own noise. Where its light came out high by
+        chance, or the image did, its weight would fall, and light that covers many
+        pixels would be read too faint: by several quoted errors in a faint disk. With
+        one exposure the image is left out, and its variance holds what it does.
+        """
         if all(law.image is None for law in _laws(pixels)):
             return charge
         backs = _each(pixels, _solve(scored, _misfit(self, groups, pixels)))
         prepared = prepare_all(*self._model(at.x), self.exposures)
+        words = _each(pixels, self._data(groups)[1])
         seen = [jnp.zeros_like(image) for image in charge]
-        for each_law, places, back in zip(_laws(pixels), groups, backs, strict=True):
+        each = zip(_laws(pixels), groups, backs, words, strict=True)
+        for each_law, places, back, word in each:
             if each_law.image is None:
                 continue
-            light, pulls, total = [], [], 0.0
+            used = ~is_unknown(word | each_law.status)
+            weight = jnp.where(used, 1.0 / each_law.noise.variance, 0.0)
+            light, shown, known = [], [], []
             for k, i in enumerate(places):
-                one = prepared[i]
-                gain, pull = _gain(one, charge[i])
+                gain, pull = _gain(prepared[i], charge[i])
                 light.append(each_law.image[k] / gain)
-                pulls.append(pull)
-                total = total + light[-1] * pull(back[k])[0]
-            for i, image in zip(places, light, strict=True):
-                seen[i] = image * total
+                shown.append(light[-1] * pull(back[k])[0])
+                known.append(light[-1] ** 2 * gain * pull(weight[k])[0])
+            # The image in its prior widths, from all frames and then without each.
+            mean, information = sum(shown), 1.0 + sum(known)
+            for i, image, own, knows in zip(places, light, shown, known, strict=True):
+                seen[i] = image * (mean - own / (information - knows))
 
         # An image takes light away as often as it adds some, and the noise follows
         # both. The frames may even show less than none, where the noise would vanish.
