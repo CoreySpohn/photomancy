@@ -1826,6 +1826,10 @@ class Fitted(eqx.Module):
         those of the end. It costs one camera for each draw. Where the other sign of
         the whole drift gives the same light, half of the draws are taken about it.
 
+        Where neighbors couple or lines share an offset, as in a frame of NIRCam, every
+        draw is scored with all pixels together, as the fit was. That took 0.4 s a draw
+        for four frames of 64 by 64 pixels on a laptop, and 1.1 s for 110 by 110.
+
         They are the draws of the law, which holds one wavefront for each exposure.
         In a toy with a planet at 7 to 12 sigma their widths were those of the exact
         posterior to 2 percent where the drift held still in an exposure, and the width
@@ -2191,8 +2195,15 @@ def _draw(linear: Linear, key: Array, count: int) -> Draws:
     proposal = jnp.where(both, two, proposal)
     prior = _standard(points)
 
+    # A solve for pixels that share noise fills the memory by itself.
+    linked = any(
+        each.noise.kernel is not None or each.noise.offsets is not None
+        for each in _laws(pixels)
+    )
     logs = jax.lax.map(
-        lambda point: likelihood(point, both), points, batch_size=min(16, count)
+        lambda point: likelihood(point, both),
+        points,
+        batch_size=1 if linked else min(16, count),
     )
     values = fit.values(points[:, :n])
     return Draws(fit.names, values, logs + prior - proposal)
