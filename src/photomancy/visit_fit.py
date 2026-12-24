@@ -56,6 +56,7 @@ from coronagraphoto.exposure import Exposure, Frame, for_each, prepare_all
 from coronagraphoto.observation import collect, read
 from coronagraphoto.observatory import Observatory
 from coronagraphoto.visit import (
+    MISFIT_LIMIT,
     FrameLaw,
     Shared,
     StarImage,
@@ -132,7 +133,6 @@ _DRAWN = 100  # tol: statistical, independent draws that a result is made from, 
 _STALE = 8  # tol: algorithm, products of a solve after which the slopes are retaken
 _TRIES = 12  # dampings that one step may try
 _BATCH = 32  # images that are pushed or solved for at a time
-_MISFIT = 5.0  # tol: statistical, standard deviations
 _FAINT_E = 1.0  # tol: physical, electrons, least light that forms the noise of a pixel
 _EXACT = 1024  # tol: algorithm, solves for the own scatter of each residual
 _EDGE = 1e-4  # tol: algorithm, a start is this share of its law from the law's ends
@@ -438,13 +438,14 @@ def _solve(scored: Scored, images):
 def _precision_diagonal(scored: Scored, variance) -> Array:
     """Return the diagonal of the inverse covariance, times each pixel's own variance.
 
-    It is 1 for a pixel that shares nothing, and less for one of which the shared
-    unknowns take a part. Above ``_EXACT`` pixels it is read from that many random
-    signs, which leaves it uncertain by a few hundredths.
+    It is 1 for a pixel that shares nothing, less for one of which the shared unknowns
+    take a part, and more for one whose noise its neighbors or its row tell. Above
+    ``_EXACT`` pixels it is read from that many random signs, which leaves it uncertain
+    by a few hundredths.
 
     Args:
         scored: The data under their law.
-        variance: Own noise of each pixel, in the shape of the data.
+        variance: Noise of each pixel, in the shape of the data.
     """
     scale, unravel = ravel_pytree(jax.tree.map(jnp.sqrt, variance))
 
@@ -459,7 +460,7 @@ def _precision_diagonal(scored: Scored, variance) -> Array:
         probes = jax.random.rademacher(jax.random.key(0), (_EXACT, size), scale.dtype)
     taken = probes * jax.lax.map(apply, probes, batch_size=64)
     diagonal = jnp.sum(taken, axis=0) if exact else jnp.mean(taken, axis=0)
-    return unravel(jnp.clip(diagonal, 0.05, 1.0))
+    return unravel(jnp.maximum(diagonal, 0.05))
 
 
 def _stacked(images: list) -> Array | tuple[Array, ...]:
@@ -1559,9 +1560,10 @@ class Fitted(eqx.Module):
         counts included. ``sum`` is that of all frames. ``differences`` is that of what
         differs between the exposures, after the part that grows with their time alone.
         ``planet <target>.<i>`` is that of the pixels within 1.5 wavelengths over the
-        diameter of a planet with a free value. What neighbors couple and lines share
-        counts as noise of each pixel by itself, so where lines share most of the noise
-        these numbers scatter by more than 1.
+        diameter of a planet with a free value. ``sum`` is asked under the whole law.
+        In the other two, what neighbors couple and lines share counts as noise of each
+        pixel by itself. Where lines share most of the noise, those two see little, and
+        can be beyond 5 on either side where all is right.
         Each observer of velocities or positions adds the chi square of its rows under
         its own name.
 
@@ -1605,7 +1607,7 @@ class Fitted(eqx.Module):
         looks for one more planet.
         """
         numbers = jnp.stack(list(self.misfits().values()))
-        return self.converged & jnp.all(numbers < _MISFIT)
+        return self.converged & jnp.all(numbers < MISFIT_LIMIT)
 
     def remarks(self) -> tuple[str, ...]:
         """Say in words what stands out in :meth:`misfits`, and what it does not say.
@@ -1625,13 +1627,13 @@ class Fitted(eqx.Module):
         """
         out = []
         for name, value in self.misfits().items():
-            if value > _MISFIT:
+            if value > MISFIT_LIMIT:
                 out.append(
                     f"{name!r} is {value:.1f}: these data hold something that neither "
                     "the model nor the law has, or less noise than they are said to. "
                     "The free values can be anywhere"
                 )
-            if value < -_MISFIT:
+            if value < -MISFIT_LIMIT:
                 out.append(
                     f"{name!r} is {value:.1f}: these data scatter less than the law "
                     "allows, as they do where a star image covers a few patterns. This "
@@ -2340,7 +2342,7 @@ def _radius_pix(fit: Fit, exposure: Exposure) -> Array:
     return radius / detector.hardware.pixel_scale_arcsec
 
 
-def _number(u, columns, maps, mask, even, counts) -> tuple[Array, Array]:
+def _number(u, columns, maps, mask, even, counts, whole=None) -> tuple[Array, Array]:
     """Return a chi square less its mean over its scatter, and whether it can be asked.
 
     The whitened residual is ``Q (1 - G G') B e`` of raw noise ``e`` with unit
@@ -2355,6 +2357,8 @@ def _number(u, columns, maps, mask, even, counts) -> tuple[Array, Array]:
         mask: The pixels asked about.
         even: Whether something was taken out along ``even``, for each pixel.
         counts: Fourth moment of ``e`` less that of a normal one.
+        whole: Chi square under the whole law, with all that pixels share, and the
+            trace of ``G G'`` and of its square there, in place of those found here.
     """
     masked = [
         (c * m[..., None]).reshape(m.size, -1)
@@ -2362,6 +2366,7 @@ def _number(u, columns, maps, mask, even, counts) -> tuple[Array, Array]:
     ]
     masked = jnp.concatenate(masked)
     inner = masked.T @ masked
+    trace, square = jnp.trace(inner), jnp.sum(inner**2)
     size = sum(jnp.sum(m) for m in mask) - sum(
         jnp.sum(jnp.any(m, axis=0) & out) for m, out in zip(mask, even, strict=True)
     )
@@ -2374,11 +2379,13 @@ def _number(u, columns, maps, mask, even, counts) -> tuple[Array, Array]:
         diagonal += jnp.sum((h @ inner - 2 * hm) * h, axis=-1)
         excess = excess + jnp.sum(diagonal**2 * kappa)
         chi = chi + jnp.sum((x * m) ** 2)
-    spread = 2 * (size - 2 * jnp.trace(inner) + jnp.sum(inner**2)) + excess
+    if whole is not None:
+        chi, trace, square = whole
+    spread = 2 * (size - 2 * trace + square) + excess
     # Below this, less than a tenth of one pixel is left free of what was fitted. A
     # NaN is a fault, and stays.
     asked = ~(spread <= 0.02)
-    value = (chi - size + jnp.trace(inner)) / jnp.sqrt(jnp.where(asked, spread, 1.0))
+    value = (chi - size + trace) / jnp.sqrt(jnp.where(asked, spread, 1.0))
     return jnp.where(asked, value, 0.0), asked
 
 
@@ -2414,6 +2421,30 @@ def _recorded(charge: Array | None, record: Array) -> Array | None:
     return charge[..., top : top + ny, left : left + nx]
 
 
+def _frame_offsets(noise: GridNoise) -> tuple[GridNoise, Array]:
+    """Take out of a noise the offsets that all pixels of an integration share.
+
+    The level is one number for each integration, and so is the offset that alternates
+    from column to column. They are few, so a chi square can take them out as it does a
+    drift.
+
+    Returns:
+        The noise without them, and their images for unit normal values, of shape
+        ``(E, ny, nx, k)``.
+    """
+    offsets = noise.offsets
+    exposures, *frame = noise.after.shape
+    if offsets is None:
+        return noise, jnp.zeros((exposures, *frame, 0), noise.after.dtype)
+    count = offsets.count(tuple(frame))
+    places = np.arange(exposures * offsets.integrations * count).reshape(-1, count)
+    kept = places[:, sum(frame) :].ravel()  # behind the rows and the columns
+    units = jnp.zeros((places.size, len(kept)), noise.after.dtype)
+    units = units.at[kept, np.arange(len(kept))].set(1.0)
+    lines = replace(offsets, alternating=0 * offsets.alternating, level=None)
+    return replace(noise, offsets=lines), offsets.images(units, tuple(frame))
+
+
 def _asked(linear: Linear, curvature: Array) -> tuple[dict, dict]:
     """Return the numbers of :meth:`Fitted.misfits`, and which of them can be asked."""
     fit, pixels, groups = linear.fit, linear.pixels, linear.groups
@@ -2424,19 +2455,25 @@ def _asked(linear: Linear, curvature: Array) -> tuple[dict, dict]:
     size, rank = len(curvature), pixels.belief.root.shape[1]
 
     # A root of the noise and the star image of each pixel. What couples pixels, and
-    # what lines share, counts here as noise of each pixel by itself.
+    # what lines share, counts here as noise of each pixel by itself. The sum below
+    # does without it. What a whole frame shares is a column, beside those of the drift.
+    split = [_frame_offsets(each.noise) for each in _laws(pixels)]
+    ends = np.cumsum([0, *(images.shape[-1] for _, images in split)])
+    rank += int(ends[-1])
     used, roots, whites = [], [], []
-    for each, places, gap, slope in zip(
-        _laws(pixels), groups, miss, slopes, strict=True
+    for g, (each, places, gap, slope) in enumerate(
+        zip(_laws(pixels), groups, miss, slopes, strict=True)
     ):
         ok = ~is_unknown(each.status | fit._data((places,))[1])
-        variance = each.noise.variance
+        noise, frames = split[g]
+        frames = jnp.pad(frames, ((0, 0),) * 3 + ((ends[g], ends[-1] - ends[g + 1]),))
+        variance = noise.variance
         noise = GridNoise(jnp.zeros_like(variance), variance)
         root = pixel_root(noise, _recorded(each.image, variance), ok)
         reads = np.asarray(each.reads, dtype=int)
         shared = jnp.einsum("eyxk,ekm->eyxm", each.response, pixels.belief.root[reads])
         slope = jnp.moveaxis(slope, 0, -1)
-        both = jnp.concatenate((gap[..., None], slope, shared), axis=-1)
+        both = jnp.concatenate((gap[..., None], slope, shared, frames), axis=-1)
         used.append(ok)
         roots.append(root)
         whites.append(root.whiten(both))
@@ -2460,8 +2497,10 @@ def _asked(linear: Linear, curvature: Array) -> tuple[dict, dict]:
     ]
 
     counts, maps = [], []
-    for each, places, ok, root in zip(_laws(pixels), groups, used, roots, strict=True):
-        own = jnp.where(ok, each.noise.variance, 1.0)
+    for each, (noise, _), places, ok, root in zip(
+        _laws(pixels), split, groups, used, roots, strict=True
+    ):
+        own = jnp.where(ok, noise.variance, 1.0)
         gains = jnp.stack([_gain(prepared[i], charge[i])[0] for i in places])
         before = jnp.where(ok, _recorded(each.noise.before, own), 0.0)
         counts.append(gains[:, None, None] ** 2 * before / own**2)
@@ -2472,7 +2511,16 @@ def _asked(linear: Linear, curvature: Array) -> tuple[dict, dict]:
     def number(mask):
         return _number(u, fitted, maps, mask, none, counts)
 
-    out = {"sum": number(used)}
+    # The sum is asked under the whole law, with all that pixels share.
+    left = _misfit(fit, groups, linear._restate())
+    pull = _solve(linear.scored, left)
+    chi = sum(
+        jnp.sum(a * b)
+        for a, b in zip(*(_each(pixels, x) for x in (left, pull)), strict=True)
+    )
+    taken = jnp.eye(size) - inverse @ inverse.T
+    whole = (chi, jnp.trace(taken), jnp.sum(taken**2))
+    out = {"sum": _number(u, fitted, maps, used, none, counts, whole)}
 
     # What differs between exposures: the part in proportion to their time is taken
     # out of each pixel.
@@ -2801,14 +2849,16 @@ def _ascend(fit, x, *, nodes, tol, max_steps, max_products) -> Fitted:
     trace = {name: jnp.full(max_steps, jnp.nan, float_dtype()) for name in names}
 
     def advance(carry):
-        at, held, damping, quiet, k, _, _, trace, _, last, coarse, off = carry
+        at, held, damping, quiet, k, ended, was, trace, _, last, coarse, off = carry
         linear = fit._linearize(at, held)
+        # The steps are used up. This pass only takes the law anew where the last led.
+        done = ended < 0
         information, age = coarse
         if nodes != 0:
             # The slopes are the dearest part of a step. Their information serves as
             # long as the solves stay short.
             information = jax.lax.cond(
-                age > _STALE,
+                (age > _STALE) & ~done,
                 lambda: _form(linear.slopes(nodes), linear.scored),
                 lambda: information,
             )
@@ -2837,23 +2887,28 @@ def _ascend(fit, x, *, nodes, tol, max_steps, max_products) -> Fitted:
         row = (jnp.asarray(jnp.nan),) * len(names)
         first = (count, damping, at, held, no, no, row, jnp.zeros(()))
         _, damping, there, fresh, small, taken, row, most = jax.lax.while_loop(
-            lambda carry: ~carry[5] & (carry[0] < _TRIES) & scores, attempt, first
+            lambda carry: ~carry[5] & (carry[0] < _TRIES) & scores & ~done,
+            attempt,
+            first,
         )
         trace = {name: trace[name].at[k].set(row[i]) for i, name in enumerate(names)}
         gain, promised, left, *_ = row
+        left = jnp.where(done, was, left)
         less, more = damping / _GROW, jnp.maximum(damping * _GROW, 1.0)
         less = jnp.where(less < _LEAST, 0.0, less)
         change = jnp.where(gain < 0.25 * promised, more, damping)
         change = jnp.where(gain > 0.75 * promised, less, change)
         damping = jnp.where(small, damping, change)
         # Too many steps, with the tilt held back as far as it goes, is its own end.
-        stop = jnp.where(k + 1 == max_steps, jnp.where(held.share <= _SHARE, 5, 4), 0)
+        # Below zero, one more pass is to come.
+        stop = jnp.where(k + 1 == max_steps, jnp.where(held.share <= _SHARE, -5, -4), 0)
         stop = jnp.where(small & quiet, 1, stop)
         stop = jnp.where(~taken, 2, stop)
+        stop = jnp.where(done, -ended, stop)
         stop = jnp.where(scores, stop, 3).astype(jnp.int32)
         before = at.x
         at, held = jax.tree.map(
-            lambda a, b: jnp.where(stop == 0, a, b), (there, fresh), (at, held)
+            lambda a, b: jnp.where(stop <= 0, a, b), (there, fresh), (at, held)
         )
         if fit.windows:
             # A drift can rest on a saddle, where no step would leave it. It is put off
@@ -2873,7 +2928,7 @@ def _ascend(fit, x, *, nodes, tol, max_steps, max_products) -> Fitted:
             held = replace(held, spread_nm=jnp.where(leave, 0.0, held.spread_nm))
             small, off = small & ~leave, off | leave
         linear = replace(linear, fit=None)  # the loop need not carry it
-        step = jnp.where(stop == 0, at.x - before, last)
+        step = jnp.where(stop <= 0, at.x - before, last)
         if fit.windows:  # without a drift there is no tilt to hold back
             back = jnp.dot(step, last) < 0
             share = jnp.where(back, held.share / 2, 2 * held.share)
@@ -2895,7 +2950,7 @@ def _ascend(fit, x, *, nodes, tol, max_steps, max_products) -> Fitted:
     )
     start = (at, held, jnp.zeros(()), no, count, count, left, trace, blank, still)
     *_, stop, left, trace, linear, _, _, _ = jax.lax.while_loop(
-        lambda carry: carry[5] == 0, advance, (*start, coarse, no)
+        lambda carry: carry[5] <= 0, advance, (*start, coarse, no)
     )
     linear = replace(linear, fit=fit)
     curvature = jnp.where(stop == 3, jnp.nan, linear.curvature())

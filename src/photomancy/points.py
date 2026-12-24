@@ -16,6 +16,9 @@ that is read from them needs the frames again::
 
 The law has to be one **without** the planet.
 
+**Whether they hold** neither map shows. The status of :meth:`PointEvidence.at` does,
+place by place.
+
 **What the maps leave out.** They hold one planet that stands still. Its own photons
 are not in the noise, and neither is the scatter that a drift gives to its light, which
 the law of a sky with the planet would hold. Both are small beside the noise of the
@@ -36,9 +39,16 @@ import jax.numpy as jnp
 import numpy as np
 from coronagraphoto.exposure import Frame, PreparedExposure
 from coronagraphoto.observation import detector_places, place_responses
-from coronagraphoto.visit import FrameLaw
+from coronagraphoto.visit import MISFIT_LIMIT, SHIFT_LIMIT, FrameLaw
 from hwoutils.epoch import Epoch
-from hwoutils.status import SOURCE_LEFT_OUT, SOURCE_UNKNOWN, is_unknown, status_names
+from hwoutils.leaves import as_float_leaf
+from hwoutils.status import (
+    MISFIT_LEFT_OUT,
+    SOURCE_LEFT_OUT,
+    SOURCE_UNKNOWN,
+    is_unknown,
+    status_names,
+)
 from jax import Array
 from jax.scipy.special import ndtr
 from optixstuff import PixelGrid
@@ -51,6 +61,7 @@ _STEP = 0.375  # of the shortest wave in what a lattice holds
 _HALF = 16  # points on each side of a place that a read uses
 _FLOOR = 1e-5  # tol: physical, of the largest A, below which nothing is known
 _BATCH = 64  # places whose images are solved for together
+_PARTED = 0.5  # tol: statistical, lambda/D that a roll has to move a planet by
 
 
 def _lattice(cutoff, reach_arcsec) -> Lattice:
@@ -212,6 +223,13 @@ class PointEvidence(eqx.Module):
         unknowns: Names of what was integrated out and can appear in another visit:
             each shared value, ``"drift"`` and ``"star_image"``.
         reach_arcsec: Distance from the star up to which places are answered.
+        moved: What the starlight that the line of the law leaves out adds to ``b``,
+            in the shape of ``b``, or None before there are frames.
+        misfit: Chi square of the frames less its mean, over its scatter, with the one
+            planet that fits best taken out. None before there are frames.
+        parted_arcsec: Distance from the star from which on the rolls of a visit move a
+            planet by half a lambda/D over a star image, 0 without a star image or with
+            a reference star, and infinite for a single roll.
     """
 
     lattice: Lattice
@@ -224,6 +242,9 @@ class PointEvidence(eqx.Module):
     parents: tuple[str, ...] = eqx.field(static=True)
     unknowns: tuple[str, ...] = eqx.field(static=True)
     reach_arcsec: float = eqx.field(static=True)
+    moved: Array | None
+    misfit: Array | None
+    parted_arcsec: Array = eqx.field(converter=as_float_leaf)
 
     def at(self, offset_arcsec) -> tuple[Array | None, Array, Array]:
         """Return ``b`` and ``A`` at places, and where nothing is known.
@@ -231,6 +252,29 @@ class PointEvidence(eqx.Module):
         Nothing is known beyond ``reach_arcsec``, and where ``A`` is below 1e-5 of its
         largest value, such as deep under a mask: a read is right to about 1e-7 of the
         largest ``A``, which there is much of ``A`` itself. Both are then zero.
+
+        **Where the errors do not hold** a place carries ``MISFIT_LEFT_OUT``, and keeps
+        its numbers. Any of three things does it:
+
+        - The law takes starlight as a line in the drift, and what that leaves out moves
+          ``b / sqrt(A)`` there by more than one. Make the law with ``squares=True``, or
+          take the one that a fit ends with (``Fitted.law``).
+        - ``misfit`` is above 5: the frames hold more than one planet and starlight on a
+          line. Then no place is safe. One very bright planet does it too. Its own
+          photons are in no error here, which was 2.5 times too small at a significance
+          of 130 and 9 times at 2500. It was 1.5 times too small at 13 and 1.9 times at
+          50, without a mark. Put such a planet into the sky of the law.
+        - The rolls move a planet there by less than half a lambda/D, and the law has a
+          star image, which takes speckles for smaller than they are.
+
+        **A star image that stands for an error of a few shapes** spoils the errors with
+        any rolls, by a factor of 2 to 3, and no mark says so. State such an error as
+        modes of the drift (:class:`~coronagraphoto.visit.StarImage`).
+
+        Before there are frames only the third one can be seen. Behind a live vortex
+        real errors were 1.01 times the quoted ones for a drift of 0.01 nm, without a
+        mark in 100 visits. At 0.05 nm they were 2.05 times, and 1.11 times at the 65
+        percent of the places without a mark.
 
         Args:
             offset_arcsec: Places (east, north), shape (..., 2).
@@ -248,11 +292,19 @@ class PointEvidence(eqx.Module):
         known = jnp.diagonal(A, axis1=1, axis2=2) > _FLOOR * peak
         known = known & near[:, None]
         A = jnp.where(known[:, :, None] & known[:, None, :], A, 0.0)
-        status = jnp.where(known.all(axis=1), 0, SOURCE_UNKNOWN).reshape(shape)
-        b = None
-        if self.b is not None:
-            b = jnp.moveaxis(self.lattice.read(self.b, places)[0], -1, 0)
-            b = jnp.where(known, b, 0.0).reshape(*shape, count)
+
+        def read(values):
+            values = jnp.moveaxis(self.lattice.read(values, places)[0], -1, 0)
+            return jnp.where(known, values, 0.0)
+
+        b = None if self.b is None else read(self.b).reshape(*shape, count)
+        spoiled = jnp.hypot(*places.T) < self.parted_arcsec
+        if self.moved is not None:
+            width = _safe_sqrt(jnp.diagonal(A, axis1=1, axis2=2))
+            stays = jnp.all(jnp.abs(read(self.moved)) <= SHIFT_LIMIT * width, axis=1)
+            spoiled = spoiled | ~(stays & (self.misfit <= MISFIT_LIMIT))
+        word = jnp.where(spoiled, MISFIT_LEFT_OUT, 0)
+        status = jnp.where(known.all(axis=1), word, SOURCE_UNKNOWN).reshape(shape)
         return b, A.reshape(*shape, count, count), status
 
     def _numbers(self, flux) -> Array:
@@ -316,7 +368,8 @@ class PointEvidence(eqx.Module):
         prior in the detected light ``f sqrt(A)``, and there a normal flux with mean
         ``b / A`` and variance ``1 / A``, plus the planet's own photons as they are at
         the best place. So the spread of the fluxes is the error of flux and place
-        together. **Do not quote** ``A^-1/2`` at the best place for it.
+        together. **Do not quote** ``A^-1/2`` at the best place for it. Where :meth:`at`
+        marks the place, this spread does not hold either.
 
         Args:
             key: PRNG key.
@@ -341,7 +394,7 @@ class PointEvidence(eqx.Module):
         cells = cells[np.hypot(*cells.T) <= radius_arcsec]
         places = jnp.asarray(center_arcsec) + cells
         b, A, status = self.at(places)
-        known = status == 0
+        known = ~is_unknown(status)
         unit = jnp.eye(len(self.fluxes))
         covariance = jnp.linalg.inv(jnp.where(known[:, None, None], A, unit))
         mean = jnp.einsum("sfg,sg->sf", covariance, b)
@@ -381,10 +434,7 @@ def _noise_per_record(ready, charge) -> Array:
     _, variance = jax.jvp(
         lambda q: ready.detector.variance(q, ready.plan), (charge,), (even,)
     )
-    _, record = jax.jvp(
-        lambda q: ready.detector.read_out(q, ready.plan), (charge,), (even,)
-    )
-    ratio = variance / record
+    ratio = variance / ready.detector.push_forward(even, charge, ready.plan)
     return jnp.where(jnp.isfinite(ratio), ratio, 0.0)
 
 
@@ -412,10 +462,11 @@ def _images(table: Responses, places, live_s) -> Array:
 
 
 @eqx.filter_jit
-def _sums(law: FrameLaw, scored, images, weighted, gains) -> tuple[Array, Array, Array]:
-    """Return b, A and the own noise of one batch of columns.
+def _sums(law: FrameLaw, scored, images, weighted, gains) -> tuple[Array, ...]:
+    """Return b, A, the own noise and the moved part of b of one batch of columns.
 
-    ``images`` holds one array (ny, nx, F, N) per exposure of the law.
+    ``images`` holds one array (ny, nx, F, N) per exposure of the law, and ``weighted``
+    one (ny, nx, 2): the residual and the light that the law leaves out.
     """
     flat = [h.reshape(*h.shape[:2], -1) for h in images]
     solved = law.by_exposure(scored.solve(law.arrange(flat)))
@@ -423,12 +474,12 @@ def _sums(law: FrameLaw, scored, images, weighted, gains) -> tuple[Array, Array,
     for h, s, w, gain in zip(images, solved, weighted, gains, strict=True):
         s = s.reshape(h.shape)
         A = A + jnp.einsum("yxfs,yxgs->fgs", h, s)
-        b = b + jnp.einsum("yxfs,yx->fs", h, w)
+        b = b + jnp.einsum("yxfs,yxn->nfs", h, w)
         own = own + jnp.einsum("yxfs,yxfs,yx->fs", s * s, h, gain)
-    return b, (A + jnp.swapaxes(A, 0, 1)) / 2, own
+    return b[0], (A + jnp.swapaxes(A, 0, 1)) / 2, own, b[1]
 
 
-def _b_and_A(law: FrameLaw, frames, batches, gains) -> tuple[Array, Array, Array]:
+def _b_and_A(law: FrameLaw, frames, batches, gains) -> tuple:
     """Return b and A of every column of a table of responses, under one law.
 
     A column is anything that would add to the records in proportion to a number: this
@@ -444,8 +495,9 @@ def _b_and_A(law: FrameLaw, frames, batches, gains) -> tuple[Array, Array, Array
             exposure.
 
     Returns:
-        ``b`` of shape (F, total), ``A`` of shape (F, F, total), and what the light of
-        a column adds to the variance of its ``b``, shape (F, total).
+        The score of the frames, and a tuple: ``b`` of shape (F, total), ``A`` of shape
+        (F, F, total), what the light of a column adds to the variance of its ``b``,
+        and what the light that the law leaves out adds to ``b``, both (F, total).
 
     Raises:
         ValueError: If the law refuses the frames.
@@ -455,11 +507,14 @@ def _b_and_A(law: FrameLaw, frames, batches, gains) -> tuple[Array, Array, Array
         raise ValueError(f"the law refused the frames: {status_names(scored.status)}")
     recorded = [~is_unknown(frame.status) for frame in frames]
     center = law.by_exposure(law.pixels.center)
-    residual = [
-        jnp.where(good, frame.data - expected, 0.0)[..., None]
-        for frame, good, expected in zip(frames, recorded, center, strict=True)
+    left_out = law.by_exposure(scored.left_out)
+    both = [
+        jnp.stack((jnp.where(good, frame.data - expected, 0.0), left), axis=-1)
+        for frame, good, expected, left in zip(
+            frames, recorded, center, left_out, strict=True
+        )
     ]
-    weighted = [w[..., 0] for w in law.by_exposure(scored.solve(law.arrange(residual)))]
+    weighted = law.by_exposure(scored.solve(law.arrange(both)))
     parts = []
     for batch in batches:
         images = [
@@ -467,7 +522,18 @@ def _b_and_A(law: FrameLaw, frames, batches, gains) -> tuple[Array, Array, Array
             for good, column in zip(recorded, batch, strict=True)
         ]
         parts.append(_sums(law, scored, images, weighted, gains))
-    return tuple(jnp.concatenate(x, axis=-1) for x in zip(*parts, strict=True))
+    sums = tuple(jnp.concatenate(x, axis=-1) for x in zip(*parts, strict=True))
+    return scored, sums
+
+
+def _best_gain(b, A) -> Array:
+    """Return by how much the best planet anywhere lowers the chi square."""
+    b, A = jnp.moveaxis(b, -1, 0), jnp.moveaxis(A, -1, 0)
+    power = jnp.diagonal(A, axis1=1, axis2=2)
+    known = jnp.all(power > _FLOOR * jnp.max(power), axis=1)
+    A = jnp.where(known[:, None, None], A, jnp.eye(A.shape[-1]))
+    gains = jnp.sum(b * jnp.linalg.solve(A, b[..., None])[..., 0], axis=1)
+    return jnp.max(jnp.where(known, gains, 0.0))
 
 
 def point_evidence(
@@ -578,7 +644,17 @@ def point_evidence(
                 images.append(empty)
             yield images
 
-    b, A, own = (x[..., :number] for x in _b_and_A(law, frames, batches(), gains))
+    scored, sums = _b_and_A(law, frames, batches(), gains)
+    b, A, own, moved = (x[..., :number] for x in sums)
+    # A star image has to tell a speckle from a planet, and those are as wide.
+    parted = 0.0
+    if float(law.turned) < math.inf:
+        lod_arcsec = 2 / cutoff
+        parted = _PARTED * lod_arcsec / max(float(law.turned), 1e-300)
+    misfit = None
+    if seen:
+        gain = _best_gain(b, A)
+        misfit = scored.misfit - gain / scored.scatter
 
     def on_lattice(values):
         full = jnp.zeros((*values.shape[:-1], inside.size))
@@ -597,6 +673,9 @@ def point_evidence(
         law.exposures,
         _unknowns(law),
         float(reach_arcsec),
+        on_lattice(moved) if seen else None,
+        misfit,
+        parted,
     )
 
 

@@ -21,6 +21,7 @@ from coronagraphoto.observatory import Instrument, Observatory, Telescope
 from coronagraphoto.visit import StarImage, law
 from hwoutils.constants import Rearth2AU
 from hwoutils.epoch import Epoch
+from hwoutils.status import MISFIT_LEFT_OUT
 from jax.scipy.stats import norm
 from optixstuff import FramePlan, PixelGrid, Pointing
 from optixstuff.light import BandRule
@@ -376,6 +377,62 @@ def test_what_is_not_known_is_said(drifting, drifting_maps):
         )
     with pytest.raises(ValueError, match="tabulate it farther out"):
         drifting.maps(reach=2 * REACH)
+
+
+@pytest.mark.medium(reason="a table, and the maps of three sets of frames")
+def test_a_place_says_when_its_error_does_not_hold(drifting):
+    """Fails if a drift that is not small, or two planets, leave a map without a mark.
+
+    The part of b that comes from the light that the law leaves out is compared with
+    the maps of frames without that light. A planet of any brightness is no misfit,
+    because the maps are for one planet. At 25 nm the drift moves the significance by 9
+    to 15 at some places, while the chi square of the frames shows nothing.
+    """
+    # Away from east and west, where the mask is dark.
+    turn = np.radians([40, 65, 90, 115, 140, 220, 245, 270, 295, 320])
+    places = 2.0 * LOD * np.stack((np.cos(turn), np.sin(turn)), 1)
+    bright = simulate(
+        _skies(20.0), drifting.observatory, EXPOSURES, jax.random.key(5), windows=4
+    )
+    calm = point_evidence(
+        drifting.null, drifting.table, drifting.prepared, bright, reach_arcsec=REACH
+    )
+    assert calm.misfit < 5 < drifting.null.given(bright)[0].misfit
+    b, A, status = calm.at(places)
+    assert np.max(b[:, 0] / np.sqrt(A[:, 0, 0])) > 20 and not np.any(status)
+
+    wild = Setting(25.0, None)
+    maps, score = wild.maps(), wild.scored
+    b, A, status = maps.at(places)
+    wild.frames = [
+        dataclasses.replace(frame, data=frame.data - light)
+        for frame, light in zip(wild.frames, score.left_out, strict=True)
+    ]
+    moved = np.asarray(b - wild.maps().at(places)[0])[:, 0]
+    width = np.sqrt(np.asarray(A)[:, 0, 0])
+    seen = maps.lattice.read(maps.moved, places)[0][0]
+    np.testing.assert_allclose(seen, moved, rtol=0, atol=1e-6 * width.max())
+    marked = (np.abs(moved) > width) | bool(maps.misfit > 5)
+    np.testing.assert_array_equal(status, np.where(marked, MISFIT_LEFT_OUT, 0))
+    assert marked.any()
+
+
+@pytest.mark.medium(reason="maps of one roll and of three exposures")
+def test_a_star_image_that_one_roll_sees_is_no_error_of_a_planet(steady):
+    """Fails if a speckle counts for smaller than a planet without a mark."""
+    place = steady.place
+    for exposures, marked in ((EXPOSURES[:1], True), (EXPOSURES[:2], False)):
+        image = StarImage([e.identity for e in exposures], 4e-8)
+        null = law(_skies(0.0), steady.observatory, exposures, image=image)
+        held = {e.identity: steady.prepared[e.identity] for e in exposures}
+        for frames in (None, steady.frames[: len(exposures)]):
+            maps = point_evidence(null, steady.table, held, frames, reach_arcsec=REACH)
+            assert (int(maps.at(place)[2]) == MISFIT_LEFT_OUT) is marked
+    # 40 degrees move a place by half a lambda/D from 0.73 lambda/D on.
+    np.testing.assert_allclose(
+        maps.parted_arcsec, 0.5 * LOD / (2 * np.sin(np.radians(20))), rtol=1e-4
+    )
+    assert steady.maps().parted_arcsec == 0
 
 
 @pytest.mark.medium(reason="slopes of a read")

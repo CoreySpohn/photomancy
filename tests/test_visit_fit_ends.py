@@ -523,6 +523,28 @@ def test_a_question_that_cannot_be_asked_is_left_out():
     assert set(end.misfits()) == {"sum", "differences"} and bool(end.fits)
 
 
+@pytest.mark.medium(reason="one fit of two brightnesses, and its law at the start")
+def test_a_fit_that_runs_out_of_steps_keeps_its_last_one():
+    """Fails if a fit ends below what its trace says, at the point before its last step.
+
+    The law at the end has the value of the start and the gain of the step, up to the
+    noise. That is taken anew at the end, which moves the value by 0.2 percent of the
+    gain.
+    """
+    stars = [
+        Free(name, lambda sky, _, name=name: sky[name].star.flux_scale, 0.02)
+        for name in ("a", "ref")
+    ]
+    fit = make_fit(stars, observatory=telescope(modes=()))
+    far = fit.x0 + 20.0
+    end = maximize(fit, fit.values(far), max_steps=1)
+    assert end.reason == "too many steps"
+    start = eqx.filter_jit(lambda f, x: f._linearize(*f._start(x)).value)(fit, far)
+    gain = float(end._trace["gain"][0])
+    assert gain > 1e3
+    np.testing.assert_allclose(end.linear.value - start, gain, rtol=0.01)
+
+
 @pytest.mark.slow(reason="two compiled fits")
 def test_names_and_a_fit_inside_a_program():
     """Fails if a fit that has not ended passes inside a program, or names are lost."""

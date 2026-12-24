@@ -987,6 +987,23 @@ class PointEvidenceTerm(AbstractTerm):
             self.visits, places, fluxes, independent=self.independent
         )
 
+    def status(self, model):
+        """Return the status word of each visit at the place where the orbit puts it.
+
+        A likelihood has no room for a mark. So ask this at the orbits that a fit ends
+        with: ``MISFIT_LEFT_OUT`` says that the errors of a visit do not hold there
+        (:meth:`~photomancy.points.PointEvidence.at`).
+
+        Args:
+            model: As for :meth:`predict`.
+
+        Returns:
+            Words of shape (V,).
+        """
+        places, _ = self.predict(model)
+        pairs = zip(self.visits, places, strict=True)
+        return jnp.stack([visit.at(place)[2] for visit, place in pairs])
+
     def draw(self, key, model) -> Self:
         """Refuse: maps hold what frames said, and no frames can be drawn from them.
 
