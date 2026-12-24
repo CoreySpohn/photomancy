@@ -731,6 +731,7 @@ def maximize(
         start: Where to start. None for the values that stand in the model of the fit,
             ``{path: value}`` for others at some paths, a model, or a :class:`Peak`: of
             the same fit to go on with its climb, or of another one to start there.
+            A value in the outermost 1e-4 of its prior starts at the edge of that part.
         file: Where to write the climb, or None.
         save_every: Steps between two writes.
         tol: Gain in log probability that is not worth a step. A gain of 0.005 is a
