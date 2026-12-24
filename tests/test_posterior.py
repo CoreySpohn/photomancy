@@ -1,4 +1,4 @@
-"""One star's result: weighted draws, assignments of reports, and a reach.
+"""One star's result: weighted draws, the origins of its reports, and a reach.
 
 Equation numbers are those of ``photomancy.posterior``. Most tests put the draws on the
 nodes of a grid, so that every sum is exact. The reference then labels the objects: it
@@ -86,9 +86,20 @@ def groupings_of(visits):
     return objects, np.array(rows, dtype=int).reshape(len(rows), len(dots))
 
 
+def origins(visits, objects, log_clutter):
+    """Say which reports each object made, and that any report can be a false one."""
+    dots = [(v, d) for v, visit in enumerate(visits) for d in range(len(visit))]
+    made = [[dot in track for dot in dots] for track in objects]
+    return {
+        "made": np.reshape(made, (len(objects), len(dots))),
+        "others": np.eye(len(dots)),
+        "log_others": np.full(len(dots), log_clutter),
+    }
+
+
 def star(visits, name):
     """Hand on one star, with a draw on every node."""
-    objects, groupings = groupings_of(visits)
+    objects, _ = groupings_of(visits)
     shape = (len(objects), len(NODES))
     log_weight = np.log(np.broadcast_to(REFERENCE, shape)).copy()
     rhs = np.zeros((*shape, len(visits)))
@@ -105,7 +116,6 @@ def star(visits, name):
             constant[k] -= math.log(SIGMA * math.sqrt(2 * math.pi))
     build = partial(Factor, ("offset",), jnp.zeros(1))
     factor = jax.vmap(jax.vmap(build))(rows, rhs, constant)
-    false = np.sum(groupings < 0, axis=1) * math.log(CLUTTER)
     unseen = np.prod([1 - SEEN[v] for v in range(len(visits))], axis=0)
     log_reference = np.log(REFERENCE)
     rows = None
@@ -116,8 +126,8 @@ def star(visits, name):
         rows,
         factor=factor if objects else None,
         validity=OFFSET_STATED,
-        groupings=groupings,
-        log_grouping=false - CLUTTER * FIELD * len(visits),
+        **origins(visits, objects, math.log(CLUTTER)),
+        log_silent=-CLUTTER * FIELD * len(visits),
         reach=Reach(Draws({"u": NODES}, log_reference, log_reference), 1 - unseen),
         parents=[f"{name}/{v}" for v in range(len(visits))],
     )
@@ -192,12 +202,18 @@ def small_or_large(*chances, reports=1, false=0.2, name="star"):
     reach = Reach(Draws(kinds, half, half), 1 - (1 - first) * missed)
     log_weight = half + jnp.log(first) + jnp.log(missed)
     rows = Draws(*jax.tree.map(lambda x: x[None], (kinds, log_weight, half)))
-    parts = {"groupings": [[0], [-1]], "log_grouping": [-false, math.log(0.2) - false]}
+    parts = {"made": [[True]], "others": [[True]], "log_others": [math.log(0.2)]}
     if not reports:
-        rows, parts = None, {"log_grouping": [-false]}
-    parts["log_grouping"] = [x - later * false for x in parts["log_grouping"]]
+        rows, parts = None, {}
     parents = [name, *(f"{name}/{i}" for i in range(later))]
-    return Posterior(rows, reach=reach, validity=STATED, parents=parents, **parts)
+    return Posterior(
+        rows,
+        reach=reach,
+        validity=STATED,
+        parents=parents,
+        log_silent=-(1 + later) * false,
+        **parts,
+    )
 
 
 def test_one_report_and_one_blank_visit():
@@ -236,9 +252,7 @@ def test_only_visits_that_took_place_count():
         blank.evidence(rate=2.0, **GRID).log_prob, -1.0, rtol=1e-13
     )
     revisited = small_or_large(even, even, false=0.0)
-    revisited = eqx.tree_at(
-        lambda p: p.log_grouping, revisited, jnp.array([0, -jnp.inf])
-    )
+    revisited = eqx.tree_at(lambda p: p.log_others, revisited, jnp.array([-jnp.inf]))
     one_shown, it_is_missed, rest_is_missed = math.exp(-1), 0.5, math.exp(-0.5)
     np.testing.assert_allclose(
         jnp.exp(revisited.evidence(rate=2.0, **GRID).log_prob),
@@ -482,8 +496,8 @@ def test_marked_draws_are_refused_where_they_are_used():
     found = eqx.filter_vmap(lambda one: one.evidence(**ask))(stack([marked, clean]))
     np.testing.assert_array_equal(found.status, [OBJECT_UNRESOLVED, 0])
     np.testing.assert_array_equal(jnp.isnan(found.log_prob), [True, False])
-    unused = jnp.where(jnp.any(marked.groupings == 1, axis=1), -jnp.inf, 0.0)
-    alone = eqx.tree_at(lambda p: p.log_grouping, marked, unused)
+    unused = marked.made & (jnp.arange(3) != 1)[:, None]
+    alone = eqx.tree_at(lambda p: p.made, marked, unused)
     assert int(alone.evidence(**ask).status) == 0
     reach = eqx.tree_at(lambda p: p.reach.draws.status, clean, words[1])
     assert int(reach.evidence(**ask).status) == OBJECT_UNRESOLVED
@@ -606,9 +620,8 @@ def test_weights_may_span_hundreds_of_e_folds():
     Fails if a sum is taken outside logarithms, where both would be zero.
     """
     result = star(STARS["one"], "one")
-    false = jnp.all(result.groupings < 0, axis=1)
-    moved = result.rows.log_weight - 900.0, result.log_grouping - 900.0 * false
-    small = eqx.tree_at(lambda p: (p.rows.log_weight, p.log_grouping), result, moved)
+    moved = result.rows.log_weight - 900.0, result.log_others - 900.0
+    small = eqx.tree_at(lambda p: (p.rows.log_weight, p.log_others), result, moved)
     grads = jax.value_and_grad(log_prob, argnums=(1, 2, 3))
     value, slopes = grads(small, CENTER, RATE, OFFSET)
     expected, expected_slopes = grads(result, CENTER, RATE, OFFSET)
@@ -660,13 +673,14 @@ def test_invalid_numbers_are_found_in_compiled_code():
     result = small_or_large((0.2, 0.8))
 
     @jax.jit
-    def score(rate, seen, groupings, report):
+    def score(rate, seen, log_others, report):
         rebuilt = Posterior(
             result.rows,
             reach=Reach(result.reach.draws, seen),
             validity=STATED,
-            groupings=groupings,
-            log_grouping=result.log_grouping,
+            made=result.made,
+            others=result.others,
+            log_others=log_others,
             parents=["a"],
         )
         found = rebuilt.evidence(rate=rate, **GRID)
@@ -676,14 +690,14 @@ def test_invalid_numbers_are_found_in_compiled_code():
     good = {
         "rate": 1.0,
         "seen": result.reach.seen,
-        "groupings": result.groupings,
+        "log_others": result.log_others,
         "report": 0,
     }
     assert score(**good)[1] == 0 and jnp.isfinite(score(**good)[2])
     faults = {
         "rate": -1.0,
         "seen": jnp.array([-0.1, 0.5]),
-        "groupings": jnp.array([[2], [-1]]),
+        "log_others": jnp.array([jnp.nan]),
     }
     for name, value in faults.items():
         value, status, weights = score(**(good | {name: value}))
@@ -695,14 +709,14 @@ def test_invalid_numbers_are_found_in_compiled_code():
     assert broken.status & NONFINITE and jnp.isnan(broken.log_prob)
 
     rebuild = partial(Posterior, result.rows, reach=result.reach, validity=STATED)
-    with pytest.raises(ValueError, match="name objects below 1"):
-        rebuild(groupings=[[1]], parents=["a"])
-    with pytest.raises(ValueError, match="filled places"):
-        rebuild(groupings=[[-2]], parents=["a"])
+    with pytest.raises(ValueError, match="say which reports"):
+        rebuild(parents=["a"])
+    with pytest.raises(ValueError, match="without any origin"):
+        rebuild(made=[[True, False]], parents=["a"])
     with pytest.raises(ValueError, match="must name the data"):
-        rebuild(groupings=[[0]], parents=[])
+        rebuild(made=[[True]], parents=[])
     with pytest.raises(TypeError, match="not one string"):
-        rebuild(groupings=[[0]], parents="abc")
+        rebuild(made=[[True]], parents="abc")
     with pytest.raises(ValueError, match="between zero and one"):
         Reach(result.reach.draws, [1.1, 0.0])
     with pytest.raises(ValueError, match="finite weight"):
@@ -729,7 +743,7 @@ def draw_survey(rng, center=0.2, rate=0.6, width=0.5, sigma=0.15):
 
 def random_star(visits, name, rng, reach, n, sigma=0.15):
     """Hand on one star as random draws around each object's detections."""
-    objects, groupings = groupings_of(visits)
+    objects, _ = groupings_of(visits)
     draws, weights, columns = [], [], []
     for track in objects:
         track = dict(track)
@@ -749,10 +763,12 @@ def random_star(visits, name, rng, reach, n, sigma=0.15):
         "reach": reach,
         "validity": OFFSET_STATED,
         "parents": [name],
-        "log_grouping": np.sum(groupings < 0, axis=1) * math.log(0.05),
+        **origins(visits, objects, math.log(0.05)),
     }
     if not objects:
-        return Posterior(**stated)
+        return Posterior(
+            **(stated | {"made": None, "others": None, "log_others": None})
+        )
     shape = (len(objects), n)
     draws, weights = np.reshape(draws, shape), np.reshape(weights, shape)
     rows, rhs = np.reshape(columns, (*shape[:1], 2, n)).transpose(1, 0, 2)
@@ -760,7 +776,6 @@ def random_star(visits, name, rng, reach, n, sigma=0.15):
     return Posterior(
         Draws({"u": draws}, weights, np.log(normal(draws, 0.0, 1.2))),
         factor=factor(rows, rhs),
-        groupings=groupings,
         **stated,
     )
 
@@ -838,7 +853,7 @@ def test_a_population_is_measured_from_sixty_stars():
     fine grid. With 2000 draws an object, and evenly spread ones for the reach that all
     stars share, the result is within 0.1 of the exact widths.
 
-    Fails if draws, groupings, the shared offset or the reach carry less than the data
+    Fails if draws, origins, the shared offset or the reach carry less than the data
     said about the population.
     """
     rng = np.random.default_rng(0)
