@@ -199,10 +199,6 @@ def test_fit_density_adds_the_prior_to_the_term_value():
         np.testing.assert_allclose(float(fit.log_density(x)), expected, rtol=1e-12)
 
 
-class _Holding(_Scale):
-    view: object
-
-
 class _Twin(eqx.Module):
     mu: jax.Array
     other: jax.Array
@@ -286,17 +282,3 @@ def test_a_block_that_moves_the_field_of_view_needs_a_bounded_law():
     with pytest.raises(ValueError, match="outside the source"):
         Fit(model, {"other": Tie("other", ("mu",), Uniform(0.0, 3.0))}, (term,))
     Fit(model, {"other": Tie("other", ("mu",), Uniform(0.0, 2.0))}, (term,))
-
-
-class SelectedInstrument:
-    """Stands in for the derived view, which is known by its qualified name."""
-
-
-SelectedInstrument.__module__ = "optixstuff.observatory"
-
-
-def test_a_term_that_stores_a_view_of_an_instrument_is_refused():
-    """Fails if a fit holds a derived view, which its free leaves cannot reach."""
-    term = ForwardTerm(_Holding(jnp.ones(3), SelectedInstrument()), _Drawable(0.0))
-    with pytest.raises(TypeError, match="SelectedInstrument"):
-        Fit(_Model(jnp.ones(3)), {"mu": Normal(1.0, 1.0)}, (term,))

@@ -122,8 +122,7 @@ class AbstractTerm(eqx.Module):
     by path, a coronagraph bound to hardware in the model) overrides
     :meth:`resolved_reads` and :meth:`resolved_footprint`, which ``Fit`` calls with the
     model; the defaults return the static :attr:`reads` and :attr:`footprint_paths`, so
-    a term that needs no model is unchanged. A term must not store a derived view of
-    another owner (``optixstuff.SelectedInstrument``): ``Fit`` refuses one.
+    a term that needs no model is unchanged.
 
     Attributes:
         reads: Model paths a held build cached. ``Fit`` refuses a free path or block
@@ -850,17 +849,6 @@ def _root_hint(model, path):
     return f"; the model has no field {root!r}, its fields are {names}"
 
 
-_VIEW_TYPE = "optixstuff.observatory.SelectedInstrument"
-
-
-def _is_view(node):
-    """Whether ``node`` is a derived view of one instrument (by qualified name)."""
-    return any(
-        f"{cls.__module__}.{cls.__qualname__}" == _VIEW_TYPE
-        for cls in type(node).__mro__
-    )
-
-
 _OBSERVER_TYPE = "orbix.observatory.observer.AbstractObserver"
 
 
@@ -891,23 +879,6 @@ def _held_observers(term, model):
             elif _states_observers(node):
                 found.extend(node.observers(model))
     return tuple(found)
-
-
-def _check_stored_views(term, index):
-    """Refuse a term that stores a ``SelectedInstrument``, which is derived on use."""
-    for field in fields(term):
-        found = jax.tree_util.tree_flatten_with_path(
-            getattr(term, field.name), is_leaf=_is_view
-        )[0]
-        for keys, leaf in found:
-            if _is_view(leaf):
-                raise TypeError(
-                    f"terms[{index}] ({type(term).__name__}) stores a "
-                    f"SelectedInstrument at {field.name}{jax.tree_util.keystr(keys)}: "
-                    "a selected view is derived and built on use, so store the "
-                    "observatory or its path and call observatory.select(name) "
-                    "inside the term"
-                )
 
 
 def _explained(lookup, model, path, who):
@@ -1142,7 +1113,6 @@ class Fit(eqx.Module):
                         f"and again in terms[{i}]. Hold it in one term"
                     )
                 holders[name] = i
-            _check_stored_views(term, i)
             for read in term.resolved_reads(self.model):
                 target = self._require_path(read, f"{type(term).__name__}.reads")
                 for path, source in written:
