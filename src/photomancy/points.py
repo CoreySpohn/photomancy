@@ -271,16 +271,10 @@ class PointEvidence(eqx.Module):
         any rolls, by a factor of 2 to 3, and no mark says so. State such an error as
         modes of the drift (:class:`~coronagraphoto.visit.StarImage`).
 
-        Before there are frames only the third one can be seen. Four exposures behind a
-        live vortex with three drifting modes, 200 places between 2 and 6 lambda/D and
-        100 visits for each size of the drift gave:
-
-        ===================== ===== ===== ===== ===== =====
-        drift in a mode, nm   0.01  0.02  0.03  0.05  0.15
-        real / quoted error   1.01  1.05  1.16  2.05  8.6
-        places marked         0     0.01  0.07  0.35  1
-        ratio at the others   1.01  1.04  1.04  1.11  none
-        ===================== ===== ===== ===== ===== =====
+        Before there are frames only the third one can be seen. Behind a live vortex
+        real errors were 1.01 times the quoted ones for a drift of 0.01 nm, without a
+        mark in 100 visits. At 0.05 nm they were 2.05 times, and 1.11 times at the 65
+        percent of the places without a mark.
 
         Args:
             offset_arcsec: Places (east, north), shape (..., 2).
