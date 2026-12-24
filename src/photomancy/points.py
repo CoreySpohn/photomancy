@@ -434,10 +434,7 @@ def _noise_per_record(ready, charge) -> Array:
     _, variance = jax.jvp(
         lambda q: ready.detector.variance(q, ready.plan), (charge,), (even,)
     )
-    _, record = jax.jvp(
-        lambda q: ready.detector.read_out(q, ready.plan), (charge,), (even,)
-    )
-    ratio = variance / record
+    ratio = variance / ready.detector.push_forward(even, charge, ready.plan)
     return jnp.where(jnp.isfinite(ratio), ratio, 0.0)
 
 
