@@ -614,7 +614,7 @@ def _linearized_scores(
             alias_val = eig_detectability(
                 weights, det_w
             ) + p_det * eig_alias_breaking_from_covariances(
-                det_weights, y_preds, pred_cov
+                det_weights, jnp.where(reported, y_preds, 0.0), pred_cov
             )
         return weighted_geom + alias_val, weighted_geom, alias_val, y_preds, det_w
 

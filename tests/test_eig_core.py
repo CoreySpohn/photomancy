@@ -1083,17 +1083,19 @@ def test_always_null_record_carries_no_information():
 
     Two resolved modes would be worth ln 2 if observed, but a detection
     probability of zero for both means the only possible record is the same
-    null. Tolerance: floating-point.
+    null. That holds too where the model has no value to predict. Tolerance:
+    floating-point. Fails if a prediction that is never reported is read.
     """
-    res = eig_linearized(
-        _separated_null_posterior(),
-        jnp.array([0.0]),
-        lambda z, c: z,
-        1.0,
-        detectable=lambda z, c: jnp.array(0.0),
-    )
-    for name in ("total", "geometric", "alias"):
-        assert jnp.allclose(getattr(res, name), 0.0, rtol=0.0, atol=1e-12), name
+    for forward in (lambda z, c: z, lambda z, c: jnp.nan * z):
+        res = eig_linearized(
+            _separated_null_posterior(),
+            jnp.array([0.0]),
+            forward,
+            1.0,
+            detectable=lambda z, c: jnp.array(0.0),
+        )
+        for name in ("total", "geometric", "alias"):
+            assert jnp.allclose(getattr(res, name), 0.0, rtol=0.0, atol=1e-12), name
 
 
 def test_always_reported_record_recovers_the_continuous_score():
