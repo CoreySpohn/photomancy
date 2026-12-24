@@ -43,7 +43,7 @@ from photomancy import (
     point_evidence,
 )
 from photomancy.infer import Fit
-from photomancy.points import PointEvidence, _images, shared_light
+from photomancy.points import PointEvidence, _best_gain, _images, shared_light
 
 BAND = Band(3300.0, 3310.0)
 LOD = 3300e-9 / 6.5 * 206264.806  # arcsec, at the blue edge
@@ -568,6 +568,18 @@ def test_a_flux_that_is_no_number_has_no_chance(known):
     chance = partial(PointEvidence.report, maps, None, threshold=5.0)
     assert jnp.isnan(chance(jnp.full(known, jnp.nan).at[1:].set(1.0)))
     np.testing.assert_allclose(chance(jnp.zeros(known)), norm.sf(5.0), rtol=1e-12)
+
+
+def test_the_best_gain_does_not_know_the_unit_of_a_flux():
+    """Two bands of which each lowers the chi square by 9, 4 and 1 at three places.
+
+    Fails if places are left out because the information on one flux is small beside
+    that on another: one unit of the second band is a million of the first.
+    """
+    unit = jnp.array([1.0, 1e-6])[:, None]
+    b, power = unit * jnp.array([30.0, 20.0, 1.0]), unit**2 * jnp.array([100.0, 100, 1])
+    gain = _best_gain(b, power[:, None] * jnp.eye(2)[..., None])
+    np.testing.assert_allclose(gain, 18.0, rtol=1e-12)
 
 
 def test_a_found_planet_has_the_error_that_it_is_given(drifting):

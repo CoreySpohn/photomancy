@@ -593,7 +593,7 @@ def _best_gain(b, A) -> Array:
     """Return by how much the best planet anywhere lowers the chi square."""
     b, A = jnp.moveaxis(b, -1, 0), jnp.moveaxis(A, -1, 0)
     power = jnp.diagonal(A, axis1=1, axis2=2)
-    known = jnp.all(power > _FLOOR * jnp.max(power), axis=1)
+    known = jnp.all(power > _FLOOR * jnp.max(power, axis=0), axis=1)
     A = jnp.where(known[:, None, None], A, jnp.eye(A.shape[-1]))
     gains = jnp.sum(b * jnp.linalg.solve(A, b[..., None])[..., 0], axis=1)
     return jnp.max(jnp.where(known, gains, 0.0))
