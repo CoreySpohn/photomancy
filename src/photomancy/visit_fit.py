@@ -69,7 +69,7 @@ from hwoutils.leaves import as_float_leaf, is_concrete
 from hwoutils.linalg import eigh, pinv, svd
 from hwoutils.numerics import roundoff
 from hwoutils.precision import float_dtype, require_float64
-from hwoutils.status import is_unknown
+from hwoutils.status import LEFT_OUT_BITS, is_unknown, status_names
 from jax import Array
 from jax.flatten_util import ravel_pytree
 from jax.scipy.linalg import block_diag, solve_triangular
@@ -544,7 +544,9 @@ class Fit(eqx.Module):
         """Names of the data behind a result."""
         names = [exposure.identity for exposure in self.exposures]
         for entry in self.rows:
-            names += getattr(entry, "parents", ()) or (entry.observer,)
+            # Dates inside a compiled program have no names of their own.
+            rows = _row_names(entry) or (f"{entry.observer}: rows of {entry.target}",)
+            names += getattr(entry, "parents", ()) or rows
         return tuple(dict.fromkeys(names))
 
     @property
@@ -1496,14 +1498,38 @@ class Fitted(eqx.Module):
 
     @property
     def reason(self) -> str:
-        """Why the fit ended, in words, and whether a second orbit fits."""
+        """Why the fit ended, in words, and whether a second orbit fits.
+
+        A refused score comes with the status words of the law, as in
+        ``hwoutils.status``, and with the exposures whose pixels have them.
+        """
         words = REASONS[int(self.stop)]
+        if int(self.stop) == REASONS.index("the score is refused"):
+            words += f": {self._refusal}"
         if float(self.second) > _SECOND:
             words += (
                 f". A second orbit, tilted the other way, has {float(self.second):.1%} "
                 "of the probability: these values describe one of the two"
             )
         return words
+
+    @property
+    def _refusal(self) -> str:
+        """What the law holds against the frames, or that the rows are at fault."""
+        linear = self.linear
+        status = 0 if linear.scored is None else linear.scored.status
+        if not is_unknown(status):
+            return "the velocities and positions have no density there"
+        said = ", ".join(status_names(status & ~LEFT_OUT_BITS))
+        lost = []
+        laws = _laws(linear.pixels)
+        words = _each(linear.pixels, linear.data[1])
+        for each, places, word in zip(laws, linear.groups, words, strict=True):
+            bad = np.asarray(~is_unknown(word) & is_unknown(each.status))
+            for i, count in zip(places, bad.sum(axis=(1, 2)), strict=True):
+                if count:
+                    lost.append(f"{count} of {linear.fit.exposures[i].identity!r}")
+        return said + (f" at recorded pixels: {', '.join(lost)}" if lost else "")
 
     @property
     def _model(self) -> tuple[Mapping[str, Scene], Observatory]:
@@ -1551,7 +1577,8 @@ class Fitted(eqx.Module):
         A planet that the sky lacks can pass unseen, and a map of :meth:`law` shows it.
         A second maximum that fits as well can pass too, such as a static error of the
         other sign, which the frames cannot tell apart. A number below -5 says that the
-        frames scatter less than the law allows: see :attr:`errors_too_large`.
+        frames scatter less than the law allows, and nothing about the errors of the
+        free values. :meth:`remarks` puts what stands out into words.
         """
         values, asked = {}, {}
         if self.linear.fit.images is not None:
@@ -1577,17 +1604,38 @@ class Fitted(eqx.Module):
         numbers = jnp.stack(list(self.misfits().values()))
         return self.converged & jnp.all(numbers < _MISFIT)
 
-    @property
-    def errors_too_large(self) -> Array:
-        """Whether a number of :meth:`misfits` is below -5.
+    def remarks(self) -> tuple[str, ...]:
+        """Say in words what stands out in :meth:`misfits`, and what it does not say.
 
-        Then the frames scatter less than the stated errors allow, so the values hold
-        and their quoted errors are too large: state a smaller error of the star in its
-        :class:`~coronagraphoto.visit.StarImage`, and fit again. It says nothing about
-        :attr:`fits`.
+        **A low number is no reason to state a smaller error of the star.** A
+        :class:`~coronagraphoto.visit.StarImage` states an error for each pixel by
+        itself. A real one is a few patterns, which leave most pixels below their error
+        together, so frames scatter less than the law allows where all is stated right.
+        That was so in most fits to two toys with an unknown static error and a star
+        image of its true size. The real errors of the planet's light were 1.1 times
+        the quoted ones in one of them, and 2.4 times in the other, where two rolls 15
+        degrees apart hardly moved the planet. With a third of the true size stated,
+        those 2.4 became 3.5.
+
+        Returns:
+            One sentence for each number beyond 5 on either side, or none.
         """
-        numbers = jnp.stack(list(self.misfits().values()))
-        return jnp.any(numbers < -_MISFIT)
+        out = []
+        for name, value in self.misfits().items():
+            if value > _MISFIT:
+                out.append(
+                    f"{name!r} is {value:.1f}: these data hold something that neither "
+                    "the model nor the law has, or less noise than they are said to. "
+                    "The free values can be anywhere"
+                )
+            if value < -_MISFIT:
+                out.append(
+                    f"{name!r} is {value:.1f}: these data scatter less than the law "
+                    "allows, as they do where a star image covers a few patterns. This "
+                    "does not say whether the errors of the free values are right, and "
+                    "is no reason to state a smaller error"
+                )
+        return tuple(out)
 
     def model(self) -> tuple[Mapping[str, Scene], Mapping]:
         """Return the sky and the observers with the free values at the end."""
@@ -1793,15 +1841,10 @@ class Fitted(eqx.Module):
             no normal law covers them, and it says so.
 
         Raises:
-            ValueError: If the fit has not converged, or the noise of the pixels is
-                coupled or shared along lines.
+            ValueError: If the fit has not converged.
         """
         if is_concrete(self.stop) and not bool(self.converged):
             raise ValueError(f"nothing to draw about: {self.reason}")
-        frames = self.linear.fit.images is not None
-        for each in _laws(self.linear.pixels) if frames else ():
-            if each.noise.kernel is not None or each.noise.offsets is not None:
-                raise ValueError("draws need pixels whose noise is each its own")
         key = jax.random.key(0) if key is None else key
         if _cameras_overlap(self.linear.fit):
             return _draw(self.linear, key, count)
@@ -2019,7 +2062,8 @@ def _draw(linear: Linear, key: Array, count: int) -> Draws:
     record, slopes = _each(pixels, record), _each(pixels, linear.slopes())
     prepared = prepare_all(*fit._model(x0), fit.exposures)
 
-    def variance_before(charge) -> list[Array]:
+    def variances(charge) -> list[tuple[Array, Array]]:
+        """Return the variances before and after the coupling, for each group."""
         out = []
         for places in groups:
             each = []
@@ -2029,34 +2073,42 @@ def _draw(linear: Linear, key: Array, count: int) -> Draws:
                     noise = one.detector.noise(charge[i], one.plan)
                 else:
                     noise = one.noise(one.detector, charge[i], one.plan)
-                each.append(noise.before.reshape(charge[i].shape))
-            out.append(jnp.stack(each))
+                # A noise of its own comes with an axis for the exposure.
+                pair = noise.before, noise.after
+                each.append([x.reshape(x.shape[-2:]) for x in pair])
+            out.append(tuple(map(jnp.stack, zip(*each, strict=True))))
         return out
 
     still = _still(linear, charge)
     held_charge = jax.tree.map(jnp.add, charge, linear.scatter)
-    base = variance_before(charge)
+    base = variances(charge)
     of_spread = jax.tree.map(
-        jnp.subtract, variance_before(held_charge), variance_before(still.charge)
+        jnp.subtract, variances(held_charge), variances(still.charge)
     )
-    used, columns, centers = [], [], []
-    for each, inner, words, slope in zip(
+    size = n + rank
+    standard = Gaussian(
+        tuple(map(str, range(size))), jnp.zeros(size, x0.dtype), jnp.eye(size)
+    )
+    words, linear_laws, centers = [], [], []
+    for each, inner, word, slope in zip(
         _laws(pixels), _laws(still.pixels), status, slopes, strict=True
     ):
-        good = ~is_unknown(each.status | words)
         reads = np.asarray(each.reads, dtype=int)
         shared = jnp.einsum("eyxk,ekm->eyxm", each.response, belief.root[reads])
         both = jnp.concatenate((jnp.moveaxis(slope, 0, -1), shared), axis=-1)
-        root = pixel_root(each.noise, each.image, good)
-        columns.append(root.whiten(both).reshape(good.size, n + rank))
+        reads_all = (tuple(range(size)),) * len(reads)
+        linear_laws.append(
+            replace(each, response=both, belief=standard, reads=reads_all)
+        )
         light = jnp.einsum("eyxk,ek->eyx", inner.response, there[reads])
         centers.append(inner.mean + light)
-        used.append(good)
+        # What the law does not predict at the end is left out of every draw.
+        words.append(word | each.status)
 
     # A normal law of the values and the drift about the end, made wider.
-    columns = jnp.concatenate(columns)
-    size = n + rank
-    precision = columns.T @ columns + jnp.eye(size)
+    known = GroupedLaw(linear_laws, standard).given(data, words).belief
+    back = jnp.linalg.inv(known.root)
+    precision = back.T @ back
     precision = precision.at[:n, :n].add(fit._row_information(x0))
     lower = jnp.linalg.cholesky(precision)
     moved = _moved(key, count, lower)
@@ -2068,29 +2120,51 @@ def _draw(linear: Linear, key: Array, count: int) -> Draws:
         other = -points[..., n:] - offset
         return jnp.concatenate((points[..., :n], other), axis=-1)
 
+    # The unknowns of a draw are known, so its law has none.
+    certain = Gaussian(("none",), jnp.zeros(1), jnp.zeros((1, 1)))
+
     def likelihood(point, both):
         x, z = point[:n], point[n:]
         unknowns = belief.mean + belief.root @ z
         place = Point(x, unknowns[at])
-        light, words, charge = linear._camera(place)
-        light, words = _each(pixels, light), _each(pixels, words)
+        light, said, charge = linear._camera(place)
+        light, said = _each(pixels, light), _each(pixels, said)
         # Light is even in a wavefront: on the other side its slope changes sign.
         across = jnp.vdot(unknowns[seen], there[seen]) < 0
         side = jnp.where(both & across, -1.0, 1.0)
         rest = (side * unknowns - there).at[at].set(0.0)
-        total, refused = 0.0, False
-        new, least = variance_before(charge), variance_before(_least(charge))
+        refused, laws = False, []
+        new, least = variances(charge), variances(_least(charge))
         for g, each in enumerate(_laws(pixels)):
             reads = np.asarray(each.reads, dtype=int)
             mean = centers[g] + light[g] - record[g]
             mean += jnp.einsum("eyxk,ek->eyx", each.response, rest[reads])
             # The noise of the draw's own charge, with what the star image changes.
-            before = each.noise.before - of_spread[g] + new[g] - base[g]
-            noise = replace(each.noise, before=jnp.maximum(before, least[g]))
-            root = pixel_root(noise, each.image, used[g])
-            white = root.whiten(jnp.where(used[g], data[g] - mean, 0.0)[..., None])
-            total += root.constant - 0.5 * jnp.sum(white**2)
-            refused |= jnp.any(used[g] & is_unknown(words[g]))
+            before, after = (
+                jnp.maximum(held - spread + own - old, floor)
+                for held, spread, own, old, floor in zip(
+                    (each.noise.before, each.noise.after),
+                    of_spread[g],
+                    new[g],
+                    base[g],
+                    least[g],
+                    strict=True,
+                )
+            )
+            nothing = jnp.zeros((*mean.shape, 0))
+            laws.append(
+                replace(
+                    each,
+                    mean=mean,
+                    noise=replace(each.noise, before=before, after=after),
+                    response=nothing,
+                    belief=certain,
+                    reads=((),) * len(reads),
+                )
+            )
+            refused |= jnp.any(~is_unknown(words[g]) & is_unknown(said[g]))
+        # The law's own score, with what pixels couple and what lines share.
+        total = GroupedLaw(laws, certain).given(data, words).log_prob
         total += fit._row_log_prob(x)
         return jnp.where(refused | ~jnp.isfinite(total), -jnp.inf, total)
 

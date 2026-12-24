@@ -8,14 +8,18 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from chargedup import IntegratingDetector as Hardware
+from chargedup import InterpixelCapacitance
 from chargedup.integration import IntegratingDetector
-from coronagraphoto.exposure import Frame
+from coronagraphoto.exposure import Frame, prepare_all
+from coronagraphoto.observation import collect, read
 from coronagraphoto.observatory import Instrument, Observatory
 from coronagraphoto.visit import StarImage
 from optixstuff.light import BandRule, Pose
 from optixstuff.spectral import Band, Transmission
 from optixstuff.toy_optics import ToyCoronagraph
-from priorities import Gaussian, Process
+from priorities import Gaussian, GridNoise, Process, ReadOffsets
+from scipy.signal import convolve2d
+from scipy.stats import multivariate_normal
 from test_visit_fit import (
     EXPOSURES,
     MODES,
@@ -29,6 +33,7 @@ from test_visit_fit import (
     planet_fit,
     system,
     telescope,
+    visit,
     with_frames,
 )
 
@@ -92,10 +97,14 @@ def test_the_end_is_the_maximum_of_the_law(fitted):
 
 @pytest.mark.medium(reason="one fit of a compiled program that ends at once")
 def test_a_refused_fit_says_so(fitted):
-    """Fails if a fit hides that it could not be scored, or hands it on."""
+    """Fails if a fit hides that it could not be scored, or why, or hands it on.
+
+    The planet stands beyond the light that the optics can place, in both rolls.
+    """
     lost = fitted.linear.at.x.at[1].set(10.0)
     ended = maximize(fitted.linear.fit, fitted.linear.fit.values(lost), nodes=1)
-    assert ended.reason == "the score is refused" and not ended.converged
+    why = "SOURCE_UNKNOWN at recorded pixels: 24 of 'r1', 24 of 'r2'"
+    assert ended.reason == f"the score is refused: {why}" and not ended.converged
     with pytest.raises(ValueError, match="refused"):
         ended.posterior()
 
@@ -294,6 +303,85 @@ def test_the_draws_take_the_charge_of_each_camera():
     np.testing.assert_allclose(drawn.sd / belief, 1, atol=0.2)
 
 
+class LinkedNoise(eqx.Module):
+    """Noise of a detector whose rows and columns share an offset, and a flat error."""
+
+    row_e: jax.Array
+    column_e: jax.Array
+    flat: jax.Array
+
+    def __call__(self, detector, charge_e, plan):
+        """Return the noise of the detector with these added."""
+        own = detector.noise(charge_e, plan)
+        after = own.after + (self.flat * charge_e) ** 2
+        offsets = ReadOffsets(self.row_e[None], self.column_e[None], jnp.zeros(1))
+        return GridNoise(own.before[None], after[None], own.kernel, offsets)
+
+
+@pytest.mark.medium(reason="a law and draws with coupled pixels, 12 s")
+def test_draws_are_weighed_with_noise_that_pixels_share(monkeypatch):
+    """Fails if a draw is weighed without what couples pixels, or what lines share.
+
+    Two rolls of 9 by 9 pixels. Each pixel gives 2.6 percent of its charge to its
+    neighbors, and the rows and columns share offsets larger than the noise of a dark
+    pixel. The reference is the normal density with the whole covariance of a frame,
+    written out as a matrix, about the camera at the values drawn. Its noise is that of
+    the light there. What the law leaves out of its solve is below 1e-6 here.
+    """
+    kernel = np.array([[0.0, 0.006, 0.0], [0.007, 0.974, 0.007], [0.0, 0.006, 0.0]])
+    coupling = InterpixelCapacitance.from_kernel(kernel)
+    observatory = eqx.tree_at(
+        lambda o: o.detectors["array"].hardware.ipc,
+        telescope(modes=()),
+        coupling,
+        is_leaf=lambda x: x is None,
+    )
+    row_e, column_e, flat = 8.0, 5.0, 0.01
+    noise = LinkedNoise(*map(jnp.asarray, (row_e, column_e, flat)))
+    exposures = tuple(replace(one, noise=noise) for one in TWO_ROLLS)
+    sky, free = {"a": SKY["a"]}, [PLANET[0], STATIC]
+    fit = make_fit(free, sky=sky, exposures=exposures, observatory=observatory)
+    linear = eqx.filter_jit(lambda x: fit._linearize(*fit._start(x)))(fit.x0)
+    linear = replace(linear, fit=fit)
+    ended, none = jnp.array(1, jnp.int32), jnp.zeros(())
+    end = visit_fit.Fitted(linear, linear.curvature(), ended, none, {}, none)
+
+    # Known steps, and no density of the prior or the proposal in the weights.
+    steps = 0.3 * np.random.default_rng(0).normal(size=(4, 4))
+    monkeypatch.setattr(visit_fit, "_moved", lambda *_: jnp.asarray(steps))
+    for name in ("_student", "_standard"):
+        monkeypatch.setattr(
+            visit_fit, name, lambda points, *_, **__: jnp.zeros(len(points))
+        )
+    drawn = end.draws(4)
+
+    ones = np.eye(81).reshape(81, 9, 9)
+    couple = np.stack([convolve2d(one, kernel, "same").ravel() for one in ones], 1)
+    rows, columns = np.kron(np.eye(9), np.ones((9, 1))), np.tile(np.eye(9), (9, 1))
+    shared = row_e**2 * rows @ rows.T + column_e**2 * columns @ columns.T
+    dark, read_e2 = 10.0, 2.0**2  # electrons in 1000 s, and the variance of a read
+
+    def by_hand(x):
+        total = 0.0
+        for ready, frame in zip(
+            prepare_all(*fit._model(x), exposures), fit.frames, strict=True
+        ):
+            found = collect(ready)
+            light = found.charge.weigh("component", jnp.ones(len(found.missing_e)))
+            before = np.asarray(light.data).ravel()
+            after = read_e2 + (flat * before) ** 2
+            covariance = couple @ np.diag(before + dark) @ couple.T + shared
+            law = multivariate_normal(
+                np.ravel(read(ready, light).data), covariance + np.diag(after)
+            )
+            total += law.logpdf(np.ravel(frame.data))
+        return total
+
+    expected = [by_hand(linear.at.x + step) for step in steps]
+    np.testing.assert_allclose(drawn.log_weight, expected, atol=1e-6)
+    assert np.ptp(expected) > 1.0
+
+
 @pytest.mark.slow(reason="24 fits of one program, on frames of the camera")
 def test_the_quoted_error_is_the_real_one(fitted):
     """Fails if fits from far away are lost in silence, or errors come out too small.
@@ -322,27 +410,62 @@ def test_the_quoted_error_is_the_real_one(fitted):
     assert 0.73 < np.sqrt(np.mean(np.square(away))) < 1.27
 
 
-@pytest.mark.slow(reason="a fit with a star image on frames of 24 x 24 pixels")
-def test_a_star_error_stated_too_large_is_no_misfit():
-    """Fails if a generous star image turns a right fit down, or passes in silence.
+@pytest.mark.slow(reason="twelve fits of one program on frames of 36 x 36 pixels")
+def test_frames_that_scatter_less_do_not_ask_for_smaller_errors():
+    """Fails if a low number turns a right fit down, or is said to mean too much.
 
-    The frames hold no error of the star beyond the static one, so they scatter less
-    than the stated image allows. The values are right and the quoted errors are too
-    large, which is another word than a wrong fit.
+    The frames hold a static error that the fit does not know. It is told its true size
+    in each pixel, and three patterns scatter less than that. The numbers are low, and
+    the real errors are not below the quoted ones. Who states a third of the size gets
+    numbers that look better, and errors that are worse on the same frames.
     """
-    bare = make_fit([*PLANET, STATIC], observatory=telescope(pixels=24))
-    image = StarImage([exposure.identity for exposure in EXPOSURES], 5e-9)
-    fit = eqx.tree_at(
-        lambda f: f.data[0].image, bare, image, is_leaf=lambda x: x is None
-    )
-    end = maximize(fit, nodes=1)
-    assert end.converged and end.misfits()["sum"] < -5
-    assert bool(end.errors_too_large) and bool(end.fits)
-    assert bool(end.posterior(count=0).validity.misfit_included)
-    away = (end.belief.mean - fit.center) / jnp.linalg.norm(end.belief.root, axis=1)
-    assert jnp.all(jnp.abs(away) < 3)
+    parts = {
+        "sky": {"a": SKY["a"]},
+        "exposures": (TWO_ROLLS[0], visit("r2", 1100.0, 85)),
+        "observatory": telescope(pixels=36),
+    }
+    planet = PLANET[0]
+    truth = make_fit([planet, replace(STATIC, prior=15.0)], **parts)
+
+    @eqx.filter_jit
+    def light(x):
+        ready = prepare_all(*truth._model(x), truth.exposures)[0]
+        found = collect(ready)
+        charge = found.charge.weigh("component", jnp.ones(len(found.missing_e)))
+        return charge.data / found.starlight_e
+
+    def drawn(key):
+        return truth.x0.at[1:].set(jax.random.normal(key, (3,)))
+
+    keys = jax.random.split(jax.random.key(5), 100)
+    changes = [light(drawn(key)) - light(truth.x0) for key in keys]
+    size = jnp.sqrt(jnp.mean(jnp.square(jnp.stack(changes)), axis=0))
+    names = [exposure.identity for exposure in parts["exposures"]]
+    fits = [
+        make_fit([planet], image=StarImage(names, share * size), **parts)
+        for share in (1.0, 1 / 3)
+    ]
+    camera, numbers, away = eqx.filter_jit(with_frames), [], []
+    for key in jax.random.split(jax.random.key(0), 6):
+        first, second = jax.random.split(key)
+        frames = camera(truth, drawn(first), second).frames
+        ends = [
+            maximize(eqx.tree_at(lambda f: f.data[0].frames, fit, frames), nodes=1)
+            for fit in fits
+        ]
+        assert all(bool(end.fits) for end in ends)
+        numbers.append([float(end.misfits()["sum"]) for end in ends])
+        beliefs = [end.belief for end in ends]
+        away.append([float((b.mean[0] - 1) / jnp.abs(b.root[0, 0])) for b in beliefs])
+        low = numbers[-1][0] < -5
+        assert low == any("scatter less" in words for words in ends[0].remarks())
+    stated, smaller = np.median(numbers, axis=0)
+    assert stated < -5 < smaller
+    right, wrong = np.sqrt(np.mean(np.square(away), axis=0))
+    assert right > 0.5 and wrong > 1.3 * right
 
 
+@pytest.mark.medium(reason="one fit with a star image and no drift, 10 s")
 def test_an_exposure_does_not_judge_its_own_noise():
     """Fails if the noise of an exposure is formed at light that only it shows.
 
@@ -371,6 +494,7 @@ def test_an_exposure_does_not_judge_its_own_noise():
         np.testing.assert_allclose(variance[i], seen + dark + read, rtol=1e-3)
 
 
+@pytest.mark.slow(reason="fits of one frame and of three, two programs, 150 s")
 def test_a_question_that_cannot_be_asked_is_left_out():
     """Fails if a missing number is NaN, is asked of another place, or fails a fit."""
     fit = make_fit([*PLANET, STATIC], exposures=TWO_ROLLS[:1])
@@ -417,6 +541,7 @@ def test_names_and_a_fit_inside_a_program():
             end.reach(wrong)
 
 
+@pytest.mark.slow(reason="a fit that starts on a saddle, 40 s")
 def test_a_fit_on_a_saddle_steps_off():
     """Fails if a fit stays where light is quadratic and has no slope.
 
@@ -440,6 +565,7 @@ def test_a_fit_on_a_saddle_steps_off():
         assert jnp.abs(end.belief.mean[1]) > 10
 
 
+@pytest.mark.slow(reason="one more program of a fit, 40 s")
 def test_a_value_with_a_wide_prior_does_not_hold_a_fit_open():
     """Fails if what a solve leaves, at a large curvature, counts as gain to be had."""
     bright = Free("star", lambda sky, _: sky["a"].star.flux_scale, 1e5)
