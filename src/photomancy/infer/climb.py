@@ -290,7 +290,8 @@ def _advance(
     change = jnp.where(gain < 0.25 * promised, more, end.damping)
     change = jnp.where(gain > 0.75 * promised, less, change)
     stop = jnp.where(end.small & state.quiet, 1, 0)
-    stop = jnp.where(~end.taken, 2, stop)
+    # A slope that is no number promises none either.
+    stop = jnp.where(~end.taken, jnp.where(jnp.isfinite(promised), 2, 3), stop)
     stop = jnp.where(scores, stop, 3).astype(jnp.int32)
 
     # An end keeps what its entries were made of, so that they can be made again.
@@ -514,12 +515,14 @@ class Peak(eqx.Module):
             return f"{REASONS[0]}: {int(self.state.steps)} steps so far"
         if int(self.stop) != 3:
             return words
-        found = compiled(_faults, self.problem, self.state)
-        said = [
-            term.refusal(faults)
-            for term, (scores, faults) in zip(self.climbed.terms, found, strict=True)
-            if not bool(scores)
-        ]
+        found, said = compiled(_faults, self.problem, self.state), []
+        for term, (scores, slopes, faults) in zip(
+            self.climbed.terms, found, strict=True
+        ):
+            if not bool(scores) and (why := term.refusal(faults)):
+                said.append(why)
+            elif not bool(scores & slopes):
+                said.append(f"{type(term).__name__} has no slope there")
         return f"{words}: {'; '.join(said) or 'the prior has no density there'}"
 
     @property
@@ -676,9 +679,16 @@ def _shown(problem, state) -> tuple:
 
 @eqx.filter_jit
 def _faults(problem, state) -> tuple:
-    """Return whether each entry has a density, and what stands against it."""
-    nears = expand(problem, state)
-    return tuple((jnp.isfinite(near.value), near.faults()) for near in nears)
+    """Return whether each entry has a density and a slope, and what is against it."""
+    nears, none = expand(problem, state), jnp.zeros(())
+    return tuple(
+        (
+            jnp.isfinite(near.value),
+            jnp.all(jnp.isfinite(near.line(none).slope)),
+            near.faults(),
+        )
+        for near in nears
+    )
 
 
 def maximize(

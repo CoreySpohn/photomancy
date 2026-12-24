@@ -98,11 +98,9 @@ class FitProblem(AbstractProblem):
         model = fit._assign_leaf_laws(x, fit.model)
         for key in fit.block_order:
             block = fit.blocks[key]
-            x[key], more = _of_block(block, self.units[key], parts[key], model)
+            x[key], node, more = _of_block(block, self.units[key], parts[key], model)
             total = total + more
-            model = _write_block(
-                model, block.forward(x[key], model), declared_paths=block.writes
-            )
+            model = _write_block(model, node, declared_paths=block.writes)
         return x, model, total
 
     def model_at(self, place):
@@ -141,16 +139,17 @@ def _of_law(law, unit: Unit, part: Array, shape) -> tuple[Array, Array]:
     return value, total + _sum_leaf(volume, len(shape), law)
 
 
-def _of_block(block, unit: Unit, part: Array, model) -> tuple[dict, Array]:
-    """Return the coordinates of a block, and their log density."""
+def _of_block(block, unit: Unit, part: Array, model) -> tuple[dict, dict, Array]:
+    """Return the coordinates of a block, what it writes, and their log density."""
     if unit.kind == "quantile":
         circle = np.array(block.unit_circles)
         cube = jnp.where(circle, unit.center + _TURN * part, ndtr(part))
         x = _wide_coordinates(block.from_unit(cube, model))
-        return x, _standard(jnp.where(circle, 0.0, part))
+        density = _standard(jnp.where(circle, 0.0, part))
+        return x, block.forward_unit(cube, model), density
     unravel = ravel_pytree(_wide_coordinates(block.inverse(model)))[1]
     x = unravel(unit.center + unit.width * part)
-    return x, block.log_prob(x, model)
+    return x, block.forward(x, model), block.log_prob(x, model)
 
 
 def _own(flat: Array, density, most: float) -> tuple[Unit, Array]:
@@ -225,8 +224,8 @@ def at_model(fit: Fit, model, flat: bool = False) -> tuple[FitProblem, Array]:
     for key in fit.block_order:
         block = fit.blocks[key]
         units[key], parts[key] = _block_at(block, model, base, flat)
-        x, _ = _of_block(block, units[key], parts[key], base)
-        base = _write_block(base, block.forward(x, base), declared_paths=block.writes)
+        _, node, _ = _of_block(block, units[key], parts[key], base)
+        base = _write_block(base, node, declared_paths=block.writes)
     if is_concrete(parts):
         lost = [key for key, part in parts.items() if not np.all(np.isfinite(part))]
         if lost:

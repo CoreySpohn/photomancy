@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -15,13 +16,26 @@ from hwoutils.status import is_unknown
 from orbix.system import FrameOrbit
 from orbix.system.charts import EccentricityVectorChart
 from priorities import LogUniform, Normal, Uniform
+from scipy.optimize import least_squares
 from skyscapes.population import OrbitLaw
-from test_visit_fit import TWO_ROLLS, system, telescope
-from test_visit_fit_rows import OBSERVERS, ORBIT, drawn, sky
+from test_visit_fit import TWO_ROLLS, Ring, system, telescope
+from test_visit_fit_rows import (
+    A_AU,
+    DIST_PC,
+    OBSERVERS,
+    ORBIT,
+    YEAR_D,
+    drawn,
+    sky,
+)
+from test_visit_fit_rows import (
+    STAR as MASS_MSUN,
+)
 
-from photomancy.infer import Fit, Laplace, maximize, run
+from photomancy.infer import Fit, ForwardTerm, Laplace, maximize, run
+from photomancy.infer.likelihoods import gaussian_loglike
 from photomancy.orbit import OrbitBlock, SheetSum, ThieleInnesBlock
-from photomancy.records import Images, RowsTerm, World
+from photomancy.records import Images, Positions, RowsTerm, World
 
 pytestmark = pytest.mark.float64_only(reason="log densities of millions of electrons")
 
@@ -155,6 +169,59 @@ def test_a_fit_that_is_built_again_where_one_ended_ends_there():
         there, width = size(again)
         assert abs(there - middle) < 1e-3 * error
         np.testing.assert_allclose(width, error, rtol=1e-3)
+
+
+class Bent(eqx.Module):
+    """The size of an orbit less that of the sky, through a root without a slope."""
+
+    def __call__(self, model):
+        """Return a number that is finite at the sky, where its slope is not."""
+        return jnp.sqrt((model.sky["a"].dynamics.orbits.a_AU - A_AU) ** 2)
+
+
+@pytest.mark.medium(reason="two climbs of rows")
+def test_a_circular_orbit_has_a_slope_in_a_chart_that_has_none():
+    """Fails if a climb asks the coordinates of a chart for the way to an orbit.
+
+    The law holds a circle seen face on, where the chart of two eccentricities has no
+    slope. Four positions of it are solved in NumPy.
+    """
+    dates, sd = np.array([0.0, 0.7, 1.3, 2.1]) * YEAR_D, 0.01
+    law, centers, widths = Ring(), np.array([2.2, 0.0]), np.array([0.5, 0.53])
+
+    def places(values):
+        size, longitude = values
+        angle = longitude + 2 * np.pi * np.sqrt(MASS_MSUN / size**3) * dates / YEAR_D
+        return size / DIST_PC * np.stack((np.sin(angle), np.cos(angle)), axis=-1)
+
+    noise = sd * np.random.default_rng(4).normal(size=(4, 2))
+    seen = places([2.35, 0.3]) + noise
+    rows = Positions("a", "hwo", dates, 0, seen, sd**2 * np.eye(2))
+    block = OrbitBlock(EccentricityVectorChart(), law, (0,), SYSTEM)
+    fit = Fit(World(sky(circle=True), OBSERVERS), {ORBITS: block}, (RowsTerm([rows]),))
+    peak = maximize(fit, tol=1e-7)
+    assert peak.reason == "converged"
+
+    def left(values):
+        gaps = ((places(values) - seen) / sd).ravel()
+        return np.concatenate((gaps, (values - centers) / widths))
+
+    by_hand = least_squares(left, centers, xtol=1e-12, ftol=1e-12)
+    errors = np.sqrt(np.diag(np.linalg.inv(by_hand.jac.T @ by_hand.jac)))
+
+    def where(world):
+        # The angles of a circle have no slope, and the place of the planet has one.
+        [[east], [north]] = world.sky["a"].ephemeris(jnp.zeros(1)).offset_arcsec(1, 0)
+        return jnp.array([jnp.hypot(east, north) * DIST_PC, jnp.arctan2(east, north)])
+
+    ends, found = peak.of(where)
+    assert np.max(np.abs(ends - by_hand.x) / errors) < 1e-2
+    np.testing.assert_allclose(found, errors, rtol=1e-2)
+
+    # An entry without a slope says so, and does not blame the prior.
+    root = ForwardTerm(Bent(), gaussian_loglike(jnp.zeros(1), 1.0))
+    lost = maximize(Fit(fit.model, fit.free, (*fit.terms, root)))
+    assert lost.reason == "the score is refused: ForwardTerm has no slope there"
 
 
 def test_a_start_without_density_is_named():

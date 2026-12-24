@@ -461,19 +461,34 @@ class OrbitBlock(_SystemRowsBlock):
         Returns:
             Coordinates keyed by coordinate_names, each of shape (len(rows),).
         """
-        c = _unit_rows(self, c)
-        held = _owned(self, model)
-        rows = jnp.asarray(self.rows)
-        n_law = self.law.unit_size
-        mu = self._mu(model)[..., rows]
-        orbit = self.law.from_unit(
-            c[:, :n_law], mu_AU3_per_d2=mu, epoch_d=held.epoch_d[..., rows]
-        )
-        coords = self.chart.unit_coordinates(c[:, n_law:], orbit)
+        orbit, gauge = self._unit_orbit(c, _owned(self, model), self._mu(model))
+        coords = self.chart.unit_coordinates(gauge, orbit)
         return _unstack(
             self.coordinate_names,
             self.chart.unconstrain(coords, self.chart_support(model)),
         )
+
+    def forward_unit(self, c, model) -> dict[str, FrameOrbit]:
+        """Build the freed rows from a unit-cube point, without the chart.
+
+        A chart has no slope at a circular orbit, and the law does.
+
+        Args:
+            c: Unit-cube point, as for :meth:`from_unit`.
+            model: Model holding the System at the block's system path.
+        """
+        held, mu = _owned(self, model), self._mu(model)
+        new, _ = self._unit_orbit(c, held, mu)
+        target = resolve(model, self.owns)
+        return {self.owns: _splice(_rated(held, mu), self.rows, new, target)}
+
+    def _unit_orbit(self, c, held, mu) -> tuple[FrameOrbit, Array]:
+        """Return the freed rows at a unit-cube point, and the numbers of the gauge."""
+        c, rows, size = _unit_rows(self, c), jnp.asarray(self.rows), self.law.unit_size
+        orbit = self.law.from_unit(
+            c[:, :size], mu_AU3_per_d2=mu[..., rows], epoch_d=held.epoch_d[..., rows]
+        )
+        return orbit, c[:, size:]
 
     def _layout_extra(self) -> tuple:
         return (self.chart,)
