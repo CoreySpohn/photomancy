@@ -384,7 +384,12 @@ class LowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
         """
         z = self._whiten(self._like(image))
         if self.U.shape[1]:
-            z = z - self.whitened @ self._coefficients(z)
+            modes = self._coefficients(z)
+            z = z - self.whitened @ modes
+            # What is left along a mode is its coefficient. Where a mode is far above
+            # the noise the difference has lost it to rounding, and it is put back.
+            lost = self.whitened.T @ z - modes
+            z = z - self.whitened @ solve_modes(self.cholesky, lost)
         return z.reshape(self.data.shape) / self._like(self.sigma)
 
     def posterior_term(self, predicted):

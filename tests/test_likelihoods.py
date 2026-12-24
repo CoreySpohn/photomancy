@@ -179,6 +179,23 @@ def test_noise_and_mask_do_not_repeat_the_data(name):
         build(data, 1.0, mask=np.ones((2, 3), bool))
 
 
+@pytest.mark.parametrize("height", [1.0, 1e4, 1e8])
+def test_the_inverse_covariance_holds_for_a_mode_far_above_the_noise(height):
+    """One mode of 20 pixels, and an image along it.
+
+    Exact: ``z`` along a unit vector comes back as ``z / (1 + height^2)``. Fails if the
+    small rest is the rounding of a difference of large numbers. A chi square made of
+    it would then be anything.
+    """
+    unit = np.random.default_rng(0).normal(size=20)
+    unit /= np.linalg.norm(unit)
+    like = low_rank_gaussian_loglike(np.zeros(20), 1.0, height * unit[:, None])
+    z = height * unit
+    np.testing.assert_allclose(
+        z @ like.solve(z), height**2 / (1 + height**2), rtol=1e-6
+    )
+
+
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 @pytest.mark.parametrize("name", [*BUILDERS, "low_rank"])
 def test_masked_elements_are_inert_even_when_nan(name):
