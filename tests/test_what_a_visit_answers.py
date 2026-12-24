@@ -19,6 +19,7 @@ from coronagraphoto.frames import simulate
 from coronagraphoto.observation import collect, expected
 from coronagraphoto.observatory import Instrument, Observatory
 from coronagraphoto.visit import law
+from hwoutils.status import MISFIT_LEFT_OUT
 from optixstuff import FramePlan
 from optixstuff.toy_optics import ToySpectrograph
 from skyscapes.disk import from_augereau
@@ -258,7 +259,9 @@ def test_a_dispersed_frame_is_fitted_and_mapped():
         reach_arcsec=reach,
     )
     b, A, status = maps.at(place)
-    assert not status
+    # The planet is so bright that its own photons are most of the noise, which the law
+    # of a sky without it does not know.
+    assert status == MISFIT_LEFT_OUT
     found, error = b[0] / A[0, 0], A[0, 0] ** -0.5
     # tol: algorithm, a map is right to a few parts in 1000, and the frame says more
     assert abs(found - 1) < 5e-3 and error < 0.05, (found, error)

@@ -263,7 +263,10 @@ class PointEvidence(eqx.Module):
           one. Make the law with ``squares=True``, or take the one that a fit ends with
           (``Fitted.law``).
         - ``misfit`` is above 5: the frames hold more than one planet and starlight on a
-          line. Then no place is safe.
+          line. Then no place is safe. One very bright planet does it too. Its own
+          photons are in no error here, which was 2.5 times too small at a significance
+          of 130 and 9 times at 2500. It was 1.5 times too small at 13 and 1.9 times at
+          50, without a mark. Put such a planet into the sky of the law.
         - The rolls move a planet there by less than half a lambda/D, and the law has a
           star image, which takes speckles for smaller than they are.
 
