@@ -14,6 +14,8 @@ from photomancy.records import (
     RowsTerm,
     Velocimeter,
     Velocities,
+    _row_observers,
+    _row_places,
 )
 
 
@@ -69,6 +71,15 @@ def test_rows_refuse_two_stars_and_a_wrong_observer():
         RowsTerm((one, two), {"rv": Velocimeter()})
     with pytest.raises(TypeError, match="must be a Velocimeter"):
         RowsTerm((one,), {"rv": Astrometer()})
+
+
+def test_a_fit_of_frames_alone_has_no_rows_to_name():
+    """Fails if the question who measured the rows needs a row.
+
+    A fit asks it before it says how much is too much for each number of its misfits.
+    """
+    assert _row_places(()) == []
+    assert _row_observers(()) == ()
 
 
 def test_a_fit_takes_no_row_twice():
