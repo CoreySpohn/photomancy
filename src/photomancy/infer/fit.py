@@ -1763,7 +1763,7 @@ class Fit(eqx.Module):
         fit with too many parameters for even one item (tens of thousands of disk
         pixel fluxes) is refused, and the way forward is the product ``v -> J^T (J v)``
         built with :func:`jax.linearize` and :func:`jax.linear_transpose`, as
-        ``tiptilt.MatrixFreeEFCController`` does.
+        ``tiptilt.CommandPath`` does.
 
         Args:
             x: One draw of entries (``Fit.log_density`` format, no batch axes).
