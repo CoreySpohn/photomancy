@@ -31,6 +31,7 @@ from coronagraphoto.exposure import Exposure, prepare_all
 from coronagraphoto.frames import simulate
 from coronagraphoto.observatory import Instrument, Observatory, Telescope
 from coronagraphoto.visit import law
+from hwoutils.status import is_unknown, status_names
 from optixstuff import FramePlan, Pointing
 from optixstuff.light import BandRule, Pose
 from optixstuff.spectral import Band, Transmission
@@ -136,7 +137,7 @@ maps = point_evidence(
 axis = np.linspace(-reach, reach, 81)
 east, north = np.meshgrid(axis, axis)
 b, A, status = maps.at(np.stack((east, north), axis=-1))
-snr = np.where(np.asarray(status) == 0, b[..., 0] / np.sqrt(A[..., 0, 0]), np.nan)
+snr = np.where(is_unknown(status), np.nan, b[..., 0] / np.sqrt(A[..., 0, 0]))
 
 fig, ax = plt.subplots(figsize=(4.8, 4), layout="constrained")
 extent = (-reach, reach, -reach, reach)
@@ -153,6 +154,23 @@ value of 5 is five standard deviations of the noise. Half its square is the gain
 likelihood that the best planet at that place brings. Blank places are those about which
 nothing is known, such as under the mask.
 
+## Does that width hold?
+
+It is the width that the law expects, so ask whether the frames agree with the law. `misfit`
+is their chi square less its mean, in units of its scatter, with the best planet taken out.
+Above 5 every place of the map carries the mark `MISFIT_LEFT_OUT`:
+
+```{code-cell} ipython3
+print(f"misfit {float(maps.misfit):.1f}")
+marked = np.bitwise_or.reduce(np.asarray(status)[~np.isnan(snr)])
+print("marks:", status_names(marked) or "none")
+```
+
+This telescope holds still. With a wavefront that drifts (`Telescope.drift`), make the law with
+`law(..., squares=True)`, because starlight is quadratic in the drift. Without that a map of a
+drift that is not small carries the same mark, at the places where the drift moves the
+significance by more than one.
+
 ## The flux that the best place holds
 
 The flux that fits best at a place is `b / A`, and its error `1 / sqrt(A)`, when the place
@@ -163,6 +181,7 @@ best = np.unravel_index(np.nanargmax(snr), snr.shape)
 print(f"peak at east {east[best]:+.3f}, north {north[best]:+.3f} arcsec")
 print(f"significance {snr[best]:.1f}")
 print(f"contrast {float(b[best][0] / A[best][0, 0]):.2e}")
+print("marks:", status_names(status[best]) or "none")
 ```
 
 Here the place comes from the same frames, and then the error of the flux is that of flux

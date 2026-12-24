@@ -32,6 +32,7 @@ from coronagraphoto.observatory import Instrument, Observatory, Telescope
 from coronagraphoto.visit import law
 from hwoutils.constants import G, Msun2kg, Rearth2AU
 from hwoutils.epoch import Epoch
+from hwoutils.status import status_names
 from optixstuff import FramePlan, Pointing
 from optixstuff.light import BandRule
 from optixstuff.spectral import Band, Transmission
@@ -113,12 +114,17 @@ The planet is in the sky that the frames come from, and not in the sky of the la
 The maps hold the noise of the law that they are made from, so make them from a law
 without the planet.
 
+`squares=True` is for the drift. Starlight is quadratic in it, and a law without it takes
+the light for a straight line, which quotes errors that are too small once the drift is
+not small. For the two modes here it costs three more images of each exposure. The drift
+of this page, 5 nm, is small enough for both.
+
 ```python continuation
 exposures = rolls("first", 0.0)
 empty, truth = {"star": scene(0.0)}, {"star": scene(1.0)}
 ready = prepare_all(empty, observatory, exposures)
 frames = simulate(truth, observatory, exposures, jax.random.key(0), windows=4)
-null = law(empty, observatory, exposures)
+null = law(empty, observatory, exposures, squares=True)
 ```
 
 `Responses` is the image of a planet from every place on the detector. It is made
@@ -150,10 +156,17 @@ place = np.array([0.0, 0.22])  # (east, north) in arcsec
 b, A, status = visit.at(place)
 print("flux", b[0] / A[0, 0], "+-", A[0, 0] ** -0.5)
 print("log ratio", visit.log_ratio(place, 1.0))
+print("marks", status_names(status))
 print(
     "chance that a flux of 1 is reported above 3 sigma", visit.report(place, 1.0, 3.0)
 )
 ```
+
+**No mark says that the error holds**, as far as the frames can tell. `MISFIT_LEFT_OUT` in
+`status` says that it does not: the frames hold more than one planet and starlight as the
+law knows it, or the law left out `squares` and the drift was not small, or it has a star
+image that the rolls do not tell from a planet at this place. The numbers are then still
+there, and the text of `PointEvidence.at` says what to do.
 
 `report` needs no frames: give `point_evidence` no frames and it says what a visit
 would be able to say.
@@ -186,7 +199,7 @@ for k in range(5):
     frames_k = simulate(truth, observatory, one, jax.random.key(10 + k), windows=4)
     visits.append(
         point_evidence(
-            law(empty, observatory, one),
+            law(empty, observatory, one, squares=True),
             table,
             {e.identity: r for e, r in zip(one, ready_k, strict=True)},
             frames_k,
@@ -230,7 +243,7 @@ contrasts = Responses.tabulate(ready[0], star, reach)
 exposures = rolls("orbit", 0.0)
 ready = prepare_all(empty, observatory, exposures)
 first = point_evidence(
-    law(empty, observatory, exposures),
+    law(empty, observatory, exposures, squares=True),
     contrasts,
     {e.identity: r for e, r in zip(exposures, ready, strict=True)},
     simulate(truth, observatory, exposures, jax.random.key(2), windows=4),
@@ -251,3 +264,10 @@ print("log likelihood", value, "slope in the albedo", slope)
 
 The value is that of the log likelihood of the frames over that without a planet.
 Add it to the other terms of a fit of the orbit.
+
+A likelihood has no room for a mark. So ask the term at the orbit that a fit ends with,
+which gives one word for each visit, 0 where its error holds:
+
+```python continuation
+print("marks at this orbit", term.status(truth["star"]))
+```
