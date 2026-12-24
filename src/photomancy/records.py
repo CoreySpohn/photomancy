@@ -29,10 +29,10 @@ from hwoutils.model_paths import resolve
 from hwoutils.precision import require_float64
 from jax import Array
 from jax.scipy.linalg import solve_triangular
-from orbix.system import System
+from orbix.system import System, sky_design
 from skyscapes.scene import Scene
 
-from photomancy.infer.terms import AbstractTerm
+from photomancy.infer.fit import AbstractLinearGaussianTerm, LinearGaussian
 
 __all__ = [
     "Astrometer",
@@ -276,11 +276,15 @@ def _position_rows(
     places = sky_positions(sky[entry.target], entry.time_d)
     predicted = places[:, entry.planet].T
     miss = entry._whiten((entry.offset_arcsec - predicted)[..., None])[:, 0]
+    return miss, _camera_columns(entry, observers)
+
+
+def _camera_columns(entry: Positions, observers: Mapping) -> Array:
+    """Return the columns of the north and scale of a camera, in units of the noise."""
     camera, p = observers[entry.observer], entry.offset_arcsec
     turned = jnp.stack((p[:, 1], -p[:, 0]), axis=-1)
     turned = turned * jnp.deg2rad(camera.north_sd_deg)
-    columns = jnp.stack((turned, p * camera.scale_sd), axis=-1)
-    return miss, entry._whiten(columns)
+    return entry._whiten(jnp.stack((turned, p * camera.scale_sd), axis=-1))
 
 
 def _row_observers(entries: tuple) -> tuple[str, ...]:
@@ -376,7 +380,7 @@ def _integrated(miss: Array, variance: Array, basis: Array) -> tuple:
     return b - q @ (q.T @ b), logdet, q[: miss.size]
 
 
-class RowsTerm(AbstractTerm):
+class RowsTerm(AbstractLinearGaussianTerm):
     """The likelihood of velocities and positions for ``photomancy.infer.Fit``.
 
     It is the density that ``visit_fit.Fit`` gives the same rows, with the zero of
@@ -386,6 +390,11 @@ class RowsTerm(AbstractTerm):
 
         data = RowsTerm([positions, velocities], {"ccd": Astrometer(), "es": rv})
         run(Fit(system, {"orbits": block}, (data,)), NUTS(), key)
+
+    Positions of one planet alone also go to ``photomancy.orbit.any_epoch``, the way for
+    few epochs. Velocities tell an orbit from its reflection through the plane of the
+    sky, which the ``ThieleInnesBlock`` of that way does not. Give them to it in a term
+    of their own, ``SheetSum((RowsTerm([velocities], observers),), "orbits")``.
 
     Attributes:
         data: ``Velocities`` and ``Positions`` of one star.
@@ -440,6 +449,74 @@ class RowsTerm(AbstractTerm):
         z, logdet, _ = _integrated(miss, variance, basis)
         constant = 0.5 * miss.size * math.log(2 * math.pi)
         return -0.5 * z @ z - logdet - units - constant
+
+    @property
+    def widest_arcsec(self) -> Array:
+        """Largest offset from the star among the positions, zero with none."""
+        offsets = [
+            jnp.hypot(*one.offset_arcsec.T)
+            for one in self.data
+            if isinstance(one, Positions)
+        ]
+        return jnp.max(jnp.concatenate([jnp.zeros(1), *offsets]))
+
+    def linear_gaussian(self, model, planet: int = 0) -> LinearGaussian:
+        """Return positions of one planet as a normal law of its four sky constants.
+
+        What positions share, the north and the scale of their camera, is integrated
+        out, and the records are turned so that each has a noise of its own.
+
+        Args:
+            model: The model holding the system at ``system_path``.
+            planet: Index of the planet.
+
+        Raises:
+            ValueError: If the term holds velocities or positions of another planet, or
+                the system has several planets, whose reflex moves the star.
+        """
+        if any(isinstance(one, Velocities) for one in self.data):
+            raise ValueError(
+                "velocities are not linear in the sky constants of an orbit, and tell "
+                "it from its reflection: put them in a RowsTerm of their own, inside a "
+                "SheetSum"
+            )
+        if any(one.planet != planet for one in self.data):
+            raise ValueError(f"a position belongs to another planet than {planet}")
+        system = resolve(model, self.system_path)
+        dynamics = system if isinstance(system, System) else system.dynamics
+        if dynamics.orbits.a_AU.shape[-1] > 1:
+            raise ValueError(
+                "the system has more than one planet row, so the other rows move with "
+                "the constants"
+            )
+        shape = jax.tree.map(lambda a: a[planet], dynamics.orbits)
+        rows, logdet = [], 0.0
+        cameras = list(dict.fromkeys(one.observer for one in self.data))
+        for one in self.data:
+            # The design, the offsets, and one north and scale for each camera.
+            design = sky_design(shape, one.time_d) / dynamics.frame.dist_pc
+            both = jnp.concatenate((design, one.offset_arcsec[..., None]), axis=-1)
+            columns = _camera_columns(one, self.observers)
+            shared = [
+                columns if name == one.observer else jnp.zeros_like(columns)
+                for name in cameras
+            ]
+            rows.append(jnp.concatenate((one._whiten(both), *shared), axis=1))
+            diagonal = jnp.diagonal(one._root, axis1=-2, axis2=-1)
+            logdet = logdet + jnp.sum(jnp.log(diagonal))
+        rows = jnp.concatenate(rows)
+        size, shared = len(rows), rows[:, 5:]
+        root = jnp.linalg.cholesky(jnp.eye(size) + shared @ shared.T)
+        logdet = logdet + jnp.sum(jnp.log(jnp.diagonal(root)))
+        white = solve_triangular(root, rows[:, :5], lower=True)
+        # One width for all records keeps the density that of the offsets.
+        width = jnp.exp(logdet / size)
+        turned = width * white.reshape(-1, 2, 5)
+        return LinearGaussian(
+            design=turned[..., :4],
+            target=turned[..., 4],
+            precision=jnp.broadcast_to(jnp.eye(2) / width**2, (size // 2, 2, 2)),
+        )
 
     def draw(self, key, model) -> "RowsTerm":
         """Return a copy with rows drawn about what ``model`` predicts of them.

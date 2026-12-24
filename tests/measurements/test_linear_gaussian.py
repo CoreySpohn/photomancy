@@ -26,6 +26,13 @@ from photomancy.measurements import (
     StellarAstrometryTerm,
 )
 from photomancy.orbit import OrbitBlock, ThieleInnesBlock
+from photomancy.records import (
+    Astrometer,
+    Positions,
+    RowsTerm,
+    Velocimeter,
+    Velocities,
+)
 
 TIMES = np.array([31.0, 120.0, 290.0, 470.0, 650.0])
 OPEN_LAW = OrbitLaw(
@@ -152,6 +159,37 @@ def test_a_fit_on_a_bare_system_joins_the_block_path():
     x = fit.sample_prior(jax.random.key(0), (3,))
     assert x["orbits"][block.coordinate_names[0]].shape == (3, 1)
     assert np.all(np.isfinite(fit.log_density(x)))
+
+
+@pytest.mark.medium(reason="compiles the form of the rows and their density, 8 s cold")
+def test_the_form_of_measured_positions_is_their_density():
+    """Fails if a shared north or scale, or the volume of the turned records, is wrong.
+
+    Two cameras, one of them with an unknown north and scale, two entries of the first.
+    Velocities and positions of another planet have no such form.
+    """
+    system = _system()
+    observers = {
+        "a": Astrometer(north_sd_deg=2.0, scale_sd=0.03),
+        "b": Astrometer(),
+        "rv": Velocimeter(),
+    }
+    covariance = np.array([[9e-6, 2e-6], [2e-6, 4e-6]])
+
+    def places(camera, time_d, planet=0):
+        offsets = 0.1 + 0.05 * np.arange(2.0 * len(time_d)).reshape(-1, 2)
+        return Positions("star", camera, time_d, planet, offsets, covariance)
+
+    data = places("a", TIMES[:2]), places("b", TIMES[2:4]), places("a", TIMES[4:])
+    term = RowsTerm(data, observers)
+    _assert_pinned(term, system, "", 1.0)
+    offsets = [np.hypot(*one.offset_arcsec.T).max() for one in data]
+    np.testing.assert_allclose(term.widest_arcsec, max(offsets))
+    speeds = Velocities("star", "rv", TIMES, TIMES, 1.0, perspective_removed=True)
+    with pytest.raises(ValueError, match="SheetSum"):
+        RowsTerm((*data, speeds), observers).linear_gaussian(system)
+    with pytest.raises(ValueError, match="another planet"):
+        RowsTerm((places("b", TIMES, 1),), observers).linear_gaussian(system)
 
 
 def test_relative_form_refuses_a_system_with_more_than_one_planet_row():

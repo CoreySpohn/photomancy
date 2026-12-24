@@ -37,6 +37,42 @@ _TABLE = 2**13
 _CLASSICAL = ClassicalChart()
 
 
+def log_rate_bounds(block, model):
+    """Bounds of ``ln n``, the log of the mean motion in rad per day, under a block.
+
+    A law of the period bounds it. A law of the semi-major axis bounds it together with
+    the law of the star mass: the widest range that Kepler's third law allows.
+
+    Args:
+        block: The ``ThieleInnesBlock``.
+        model: The model that holds its system.
+
+    Returns:
+        The lowest and the highest ``ln n``.
+
+    Raises:
+        EquinoxRuntimeError: If a law that is needed has no finite bounds above zero.
+    """
+    bounds = block.chart_support(model).get("ln_size")
+    if bounds is None:
+        (near, far), (light, heavy) = (
+            block.law.support()["a_AU"],
+            block.star_mass_Msun.support(),
+        )
+        inner = block._inner_mass(model)
+
+        def log_rate(mass, a):
+            return 0.5 * jnp.log(GM_SUN_AU3_PER_D2 * (mass + inner)) - 1.5 * jnp.log(a)
+
+        bounds = log_rate(light, far), log_rate(heavy, near)
+    return eqx.error_if(
+        bounds,
+        ~jnp.all(jnp.isfinite(jnp.stack(jnp.broadcast_arrays(*bounds)))),
+        "an orbit is drawn between the bounds of its period, or of its semi-major axis "
+        "and the mass of its star: give these laws finite bounds above zero",
+    )
+
+
 def eccentricity_table(block):
     """``(grid, cdf)``: the block law's eccentricity distribution function on a grid.
 
@@ -91,9 +127,10 @@ def log_density_e(e, table):
 class ShapePriorProposal(AbstractDensityProposal):
     """The block's own law of ``(ln n, ux, uy)`` as a proposal over those coordinates.
 
-    ``ln n`` is uniform on the period bounds, the eccentricity has the law's marginal
-    (a table of its distribution function, so ``log_q`` is the density of the draws
-    exactly) and the eccentricity angle is uniform, all in the stored coordinates of the
+    ``ln n`` is uniform between the bounds of the period, or between those that a law of
+    the semi-major axis and the mass of the star allow. The eccentricity has the law's
+    marginal (a table of its distribution function, so ``log_q`` is the density of the
+    draws exactly) and the eccentricity angle is uniform, all in the coordinates of the
     Thiele-Innes block. It is given a :class:`Completion` in place of the fit, whose
     ``shape`` is exactly the three block coordinates (``Completion.from_fit`` refuses
     any other free entry).
@@ -125,12 +162,14 @@ class ShapePriorProposal(AbstractDensityProposal):
         block = fit.block
         y = jnp.concatenate([z, _pad(z)], -1)
         x, log_jac = block.chart.constrain(y, block.chart_support(fit.model))
-        lo, hi = block.chart_support(fit.model)["ln_size"]
+        lo, hi = log_rate_bounds(block, fit.model)
         r2 = x[:, 1] ** 2 + x[:, 2] ** 2
         e = jnp.sqrt(r2 / (1.0 + r2))
         log_pe = log_density_e(e, eccentricity_table(block))
         log_x = -jnp.log(hi - lo) + log_pe - jnp.log(two_pi * e) - 2.0 * jnp.log1p(r2)
-        return log_x + log_jac
+        # The chart maps the bounds of a period, and not those of a semi-major axis.
+        inside = (x[:, 0] >= lo) & (x[:, 0] <= hi)
+        return jnp.where(inside, log_x + log_jac, -jnp.inf)
 
     def sample(self, key, fit, n):
         """Draw ``n`` points; return ``(z, log_q)``.
@@ -146,7 +185,7 @@ class ShapePriorProposal(AbstractDensityProposal):
         """
         block = fit.block
         k_n, k_e, k_a = jax.random.split(key, 3)
-        lo, hi = block.chart_support(fit.model)["ln_size"]
+        lo, hi = log_rate_bounds(block, fit.model)
         ln_n = lo + (hi - lo) * jax.random.uniform(k_n, (n,))
         e = draw_eccentricity(k_e, eccentricity_table(block), n)
         ang = two_pi * jax.random.uniform(k_a, (n,))
@@ -321,7 +360,7 @@ class ScaleRotateProposal(AbstractDensityProposal):
         orbit = _CLASSICAL.to_orbit(final, mu_AU3_per_d2=mu, epoch_d=epoch)
         x = block.chart.from_orbit(orbit)
         support = block.chart_support(fit.model)
-        lo, hi = support["ln_size"]
+        lo, hi = log_rate_bounds(block, fit.model)
         inside = (x[:, 0] > lo) & (x[:, 0] < hi)
         y = jnp.where(inside[:, None], block.chart.unconstrain(x, support), jnp.nan)
         x, log_jac = block.chart.constrain(y, support)
@@ -392,5 +431,5 @@ class ScaleRotateProposal(AbstractDensityProposal):
         table = eccentricity_table(block)
         mass = enclosed - inner
         log_q = self._density(block, data, row, e, t, mass, enclosed, x, log_jac, table)
-        lo, hi = support["ln_size"]
+        lo, hi = log_rate_bounds(block, fit.model)
         return jnp.where((x[:, 0] > lo) & (x[:, 0] < hi), log_q, -jnp.inf)
