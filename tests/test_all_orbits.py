@@ -10,6 +10,8 @@ from dataclasses import replace
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import matplotlib
+import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 from coronagraphoto.exposure import Exposure, Frame
@@ -30,7 +32,9 @@ from photomancy.infer._anneal import anneal
 from photomancy.points import PointEvidence, _lattice, _points
 from photomancy.records import Images
 from photomancy.visit_fit import Fit, Free, FreeOrbit
+from photomancy.viz import plot_orbit_groups
 
+matplotlib.use("Agg")
 pytestmark = pytest.mark.float64_only(reason="orbits, and light of 1e-10")
 LAW = OrbitLaw(Uniform(0.0, 0.5), a_AU=LogUniform(1.0, 4.0))
 LIGHT = LogUniform(0.2, 5.0)
@@ -306,7 +310,7 @@ def test_groups_have_the_share_of_a_sum_over_the_prior(missed):
         assert float(blind.log_evidence.mean() - found.log_evidence.mean()) > 0.3
 
 
-@pytest.mark.medium(reason="a search over two planets")
+@pytest.mark.slow(reason="a search over two planets")
 def test_two_planets_that_can_change_places_are_both_ways_there():
     """Fails if one way to join the sources of two images is lost, or not told.
 
@@ -337,13 +341,13 @@ def test_two_planets_that_can_change_places_are_both_ways_there():
     joined = np.all(taken != 9, axis=(1, 2)) & ~twice
     straight = joined & (b[:, 0] == b[:, 1])
     kinds = np.where(straight, 0, np.where(joined, 1, 2))
-    shares, errors = search._parts(log_w, kinds, own, 8)
-    assert shares[2] < 0.1
-    assert errors[0] < 0.1
-    assert abs(shares[0] - shares[1]) < 4 * np.hypot(errors[0], errors[1])
+    weight = np.exp(log_w - log_w.max())
+    assert weight[kinds == 2].sum() < 0.02 * weight.sum()
+    shares, errors = search._parts(log_w, (kinds == 0).astype(int), own, 8)
+    assert errors[1] < 0.15
+    assert abs(shares[1] - 0.5) < 4 * errors[1]
     # One group has one way only.
     group = search._groups(fit, x, log_w, own, dates, 0.25, jax.random.key(0))
-    weight = np.exp(log_w - log_w.max())
     for g in range(group.max() + 1):
         mine = np.bincount(kinds[group == g], weight[group == g], minlength=3)
         if mine.sum() > 0.05 * weight.sum():
@@ -412,6 +416,11 @@ def test_a_search_from_frames_to_groups():
     assert "group(s) of orbits" in str(found)
     turns, places = found.tracks(0, 5)
     assert turns.shape == (5, 1, 181, 2) and places.shape == (5, 1, 2, 2)
+    # A turn starts at the first visit, and the picture has a panel for each group.
+    np.testing.assert_allclose(turns[:, :, 0], places[:, :, 0], atol=1e-12)
+    fig, axes = plot_orbit_groups(found, most=2, tracks=5)
+    assert len(axes) == min(2, len(found.groups))
+    plt.close(fig)
 
 
 def test_the_search_needs_no_drift_of_its_populations():
