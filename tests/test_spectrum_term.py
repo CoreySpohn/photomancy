@@ -16,8 +16,12 @@ import pytest
 from chargedup import IntegratingDetector as Hardware
 from chargedup.counting import CountingDetector
 from chargedup.integration import IntegratingDetector
-from coronachrome.lenslets import LensletSpectrograph
-from coronachrome.measure import measure_spectrum
+from coronachrome import (
+    LensletSpectrograph,
+    RoundSpots,
+    SpotPlaces,
+    measure_spectrum,
+)
 from coronagraphoto.exposure import Exposure
 from coronagraphoto.observation import source_response
 from coronagraphoto.observatory import Instrument, Observatory, Telescope
@@ -97,7 +101,12 @@ def observatory(finer=1):
     see. ``finer`` splits each of the pieces that the nodes stand in.
     """
     camera = LensletSpectrograph(
-        BAND, 5, 0.01, 174.0, math.atan(0.5), [1300.0, 0.0], 660.0, 11.0, 13.0
+        BAND,
+        5,
+        0.01,
+        math.atan(0.5),
+        SpotPlaces.straight(174 / 13, (0.0, 100.0), 660.0),
+        RoundSpots(11 / 13, 660.0),
     )
     lod = math.degrees(660e-9 / 6.0) * 3600
     optic = ToyCoronagraph(BAND, 6.0, 4.0 * lod, stop=0.4, order=34)
