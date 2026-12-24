@@ -60,7 +60,16 @@ from priorities import AbstractDistribution, Gaussian
 from skyscapes.light import sources
 
 from photomancy.infer._anneal import Annealed, anneal
-from photomancy.points import _FLOOR, PointEvidence, Responses, _key, point_evidence
+from photomancy.points import (
+    _BLIND,
+    _FLOOR,
+    PointEvidence,
+    Responses,
+    SharedLight,
+    _key,
+    point_evidence,
+    shared_light,
+)
 from photomancy.records import Positions
 from photomancy.visit_fit import Draws, Fit, FreeOrbit
 
@@ -68,7 +77,6 @@ __all__ = ["OrbitGroup", "Orbits", "all_orbits"]
 
 _FINER = 4  # points of a map that the search reads, for each that it was made on
 _SIDE = 3  # points on each side of a place that such a read takes
-_BLIND = 1e-6  # tol: physical, of the largest A, below which b is error of reads
 _SEEN = 3.0  # tol: statistical, expected significance from which a planet would show
 _COMPARED = 16  # dates on which the paths of orbits are compared
 _FEW = 3000  # draws among which hills are looked for
@@ -175,9 +183,8 @@ class _Visit(eqx.Module):
         time_d: Middle of the exposures that see the planets.
         nodes_nm: Wavelengths at which the light of a planet is read.
         weights: Share of the light of the star at each. They add to one.
-        overlap: What two planets of one flux share of their information against the
-            distance between them, from zero in steps of ``step_arcsec``.
-        step_arcsec: Those steps.
+        shared: What the lights of two planets share, one for each pair of free
+            planets: the second with the first, the third with the first and the second.
     """
 
     maps: tuple[_Map, ...]
@@ -185,8 +192,7 @@ class _Visit(eqx.Module):
     time_d: Array = eqx.field(converter=as_float_leaf)
     nodes_nm: Array = eqx.field(converter=as_float_leaf)
     weights: Array = eqx.field(converter=as_float_leaf)
-    overlap: Array = eqx.field(converter=as_float_leaf)
-    step_arcsec: Array = eqx.field(converter=as_float_leaf)
+    shared: tuple[SharedLight, ...]
 
     def log_ratio(self, places, fluxes, exact=False) -> Array:
         """Return the log likelihood of the planets over that of none.
@@ -204,14 +210,15 @@ class _Visit(eqx.Module):
             _log_ratio(*read, flux, jnp.max(one.values[1]))
             for read, flux, one in zip(reads, fluxes, self.maps, strict=True)
         )
-        # Two planets at one place are one light, and must not be counted twice.
-        for i in range(len(reads)):
-            for j in range(i):
-                apart = jnp.hypot(*(places[i] - places[j])) / self.step_arcsec
-                alike = jnp.interp(apart, jnp.arange(self.overlap.size), self.overlap)
-                both = jnp.sqrt(reads[i][1] * reads[j][1]) * alike
-                noise = 1 + fluxes[i] * reads[i][2] / jnp.maximum(reads[i][1], 1e-300)
-                total = total - fluxes[i] * fluxes[j] * both / noise
+        # Light that two planets have in common must not be counted twice.
+        noise = [
+            1 + flux * own / jnp.maximum(A, 1e-300)
+            for flux, (_, A, own) in zip(fluxes, reads, strict=True)
+        ]
+        pairs = ((i, j) for i in range(len(reads)) for j in range(i))
+        for (i, j), shared in zip(pairs, self.shared, strict=True):
+            both = shared.read(places[i], places[j])
+            total -= fluxes[i] * fluxes[j] * both / jnp.sqrt(noise[i] * noise[j])
         return total
 
 
@@ -271,28 +278,6 @@ def _part_of(image, names) -> tuple[StarImage, ...]:
         for one in images
     ]
     return tuple(one for one in parts if one.exposures)
-
-
-def _overlap(table: Responses) -> tuple[Array, Array]:
-    """Return what the images of two places share, against their distance.
-
-    It is taken from the place whose image is brightest, and is a mean over directions.
-    """
-    images = table.images.reshape(-1, *table.lattice.grid.shape)
-    power = jnp.sum(images**2, axis=0)
-    y, x = jnp.unravel_index(jnp.argmax(power), power.shape)
-    shared = jnp.einsum("p,pyx->yx", images[:, y, x], images)
-    alike = shared / jnp.sqrt(jnp.maximum(power * power[y, x], 1e-300))
-    step = float(np.hypot(*np.asarray(table.lattice.grid.basis))[0])
-    rows, columns = jnp.indices(power.shape)
-    ring = jnp.round(jnp.hypot(rows - y, columns - x)).astype(int)
-    size = max(power.shape) // 2
-    good = (ring < size) & (power > 1e-3 * power[y, x])
-    ring = jnp.where(good, ring, size)
-    total = jnp.bincount(ring.ravel(), alike.ravel(), length=size + 1)
-    count = jnp.bincount(ring.ravel(), length=size + 1)
-    alike = total[:size] / jnp.maximum(count[:size], 1)
-    return alike.at[-1].set(0.0), jnp.asarray(step)
 
 
 def _rules(fit: Fit, about, squares: bool, image, light=None) -> dict:
@@ -456,7 +441,9 @@ def _visits(fit: Fit, reach_arcsec, gap_d, tables, about, squares, light=None) -
             if images.exposures[i].target == orbits[0].target
         }
         first = next(iter(seen.values()))
-        maps, reach = [], reach_arcsec
+        records = [frames[name] for name in names]
+        # Planets of one color have the same maps, and share the same light.
+        colors, color, reach = [], [], reach_arcsec
         for one in orbits:
             spectrum, nodes_nm, weights = _spectrum(scene, one.planet, first)
             reach = _corner(first, spectrum) if reach is None else reach
@@ -467,22 +454,26 @@ def _visits(fit: Fit, reach_arcsec, gap_d, tables, about, squares, light=None) -
                     jnp.allclose(table.spectrum, spectrum, rtol=_ONE_COLOR, atol=0.0)
                 )
 
+            known = [k for k, (used, _) in enumerate(colors) if fits(used[0])]
+            if known:
+                color.append(known[0])
+                continue
             for each in seen.values():
                 key = _key(each)
                 if not any(eqx.tree_equal(t.key, key) and fits(t) for t in tables):
                     tables.append(Responses.tabulate(each, spectrum, reach))
-            maps.append(
-                point_evidence(
-                    null,
-                    [table for table in tables if fits(table)],
-                    seen,
-                    [frames[name] for name in names],
-                    reach_arcsec=reach,
-                )
-            )
-        if light is not None:
-            maps = [replace(one, own=jnp.zeros_like(one.own)) for one in maps]
-        overlap = _overlap(next(t for t in tables if fits(t)))
+            used = [table for table in tables if fits(table)]
+            made = point_evidence(null, used, seen, records, reach_arcsec=reach)
+            if light is not None:
+                made = replace(made, own=jnp.zeros_like(made.own))
+            color.append(len(colors))
+            colors.append((used, made))
+        pairs = [(color[i], color[j]) for i in range(len(orbits)) for j in range(i)]
+        shared = {
+            pair: shared_light(null, [colors[k] for k in pair], seen, records)
+            for pair in dict.fromkeys(pairs)
+        }
+        maps = [colors[k][1] for k in color]
         visits.append(
             _Visit(
                 tuple(_Map.of(one) for one in maps),
@@ -490,7 +481,7 @@ def _visits(fit: Fit, reach_arcsec, gap_d, tables, about, squares, light=None) -
                 maps[0].windows_s.mean() / d2s,
                 nodes_nm,
                 weights,
-                *overlap,
+                tuple(shared[pair] for pair in pairs),
             )
         )
     return tuple(visits), tuple(tables)

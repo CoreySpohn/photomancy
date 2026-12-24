@@ -92,6 +92,25 @@ def _fit(planets=1, free=None, sky=None):
     )
 
 
+class _Alike(eqx.Module):
+    """What two planets share in the maps of :func:`_written`, as a formula."""
+
+    root: float
+    mask_lod: float
+
+    def read(self, place, other):
+        """Return it at two places."""
+        seen = [
+            1 - jnp.exp(-(one @ one) / (2 * (self.mask_lod * LOD) ** 2))
+            if self.mask_lod
+            else 1.0
+            for one in (place, other)
+        ]
+        away = jnp.sum((place - other) ** 2)
+        alike = jnp.exp(-away / (2 * (0.4 * LOD) ** 2))
+        return self.root**2 * seen[0] * seen[1] * alike
+
+
 def _written(date_d, *planets, noise=1.0, mask_lod=0.0, reach=REACH):
     """Maps of a visit that shows planets at places (east, north, significance).
 
@@ -126,23 +145,19 @@ def _written(date_d, *planets, noise=1.0, mask_lod=0.0, reach=REACH):
         misfit=jnp.zeros(()),
         parted_arcsec=0.0,
     )
-    # What two planets share of their information, with images of this width.
-    step = LOD / 10
-    overlap = np.exp(-((np.arange(60) * step) ** 2) / (2 * (0.4 * LOD) ** 2))
-    return maps, jnp.asarray(overlap), jnp.asarray(step)
+    return maps, _Alike(root, mask_lod)
 
 
 def _visit(planets, date_d, *seen, **rules):
     """The same as the search reads it."""
-    maps, overlap, step = _written(date_d, *seen, **rules)
+    maps, shared = _written(date_d, *seen, **rules)
     return search._Visit(
         (search._Map.of(maps),) * planets,
         (maps,) * planets,
         jnp.asarray(date_d),
         jnp.array([3400.0]),
         jnp.ones(1),
-        overlap,
-        step,
+        (shared,) * (planets * (planets - 1) // 2),
     )
 
 

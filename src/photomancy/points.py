@@ -41,7 +41,7 @@ from coronagraphoto.exposure import Frame, PreparedExposure
 from coronagraphoto.observation import detector_places, place_responses
 from coronagraphoto.visit import MISFIT_LIMIT, SHIFT_LIMIT, FrameLaw
 from hwoutils.epoch import Epoch
-from hwoutils.leaves import as_float_leaf
+from hwoutils.leaves import as_float_leaf, canonical
 from hwoutils.status import (
     MISFIT_LEFT_OUT,
     SOURCE_LEFT_OUT,
@@ -54,14 +54,27 @@ from jax.scipy.special import ndtr
 from optixstuff import PixelGrid
 from optixstuff.light import Lattice
 from priorities import GroupedLaw
+from sinchole.kernel import bump
+from sinchole.prefilter import design_axis
 
-__all__ = ["PointEvidence", "Responses", "log_ratio_of_visits", "point_evidence"]
+__all__ = [
+    "PointEvidence",
+    "Responses",
+    "SharedLight",
+    "log_ratio_of_visits",
+    "point_evidence",
+    "shared_light",
+]
 
 _STEP = 0.375  # of the shortest wave in what a lattice holds
 _HALF = 16  # points on each side of a place that a read uses
 _FLOOR = 1e-5  # tol: physical, of the largest A, below which nothing is known
 _BATCH = 64  # places whose images are solved for together
 _PARTED = 0.5  # tol: statistical, lambda/D that a roll has to move a planet by
+_BLIND = 1e-6  # tol: physical, of the largest A, below which b is error of reads
+_TAPS = 6  # points along each axis from which the light that two planets share is read
+_FILTER = 12  # points on each side that the values of such a read are filtered over
+_PIXELS = 512  # pixels whose images are filtered together
 
 
 def _lattice(cutoff, reach_arcsec) -> Lattice:
@@ -70,6 +83,11 @@ def _lattice(cutoff, reach_arcsec) -> Lattice:
     count = 2 * (math.ceil(reach_arcsec / step) + _HALF - 1) + 1
     grid = PixelGrid.regular((count, count), step, "arcsec")
     return Lattice(grid, cutoff, half=_HALF)
+
+
+def _step(lattice) -> float:
+    """Return the distance of the points of a lattice."""
+    return float(np.hypot(*np.asarray(lattice.grid.basis))[0])
 
 
 def _points(lattice) -> np.ndarray:
@@ -387,7 +405,7 @@ class PointEvidence(eqx.Module):
             raise ValueError(
                 "there are no frames yet, so there is no planet to measure"
             )
-        spacing = float(np.hypot(*np.asarray(self.lattice.grid.basis))[0]) / 4
+        spacing = _step(self.lattice) / 4
         n = math.ceil(radius_arcsec / spacing)
         axis = np.arange(-n, n + 1) * spacing
         cells = np.stack(np.meshgrid(axis, axis), axis=-1).reshape(-1, 2)
@@ -536,6 +554,29 @@ def _best_gain(b, A) -> Array:
     return jnp.max(jnp.where(known, gains, 0.0))
 
 
+def _chosen(law: FrameLaw, responses, prepared) -> dict[str, Responses]:
+    """Return the table of each exposure that sees the planet."""
+    tables = (responses,) if isinstance(responses, Responses) else tuple(responses)
+    strangers = sorted(set(prepared) - set(law.exposures))
+    if not prepared or strangers:
+        raise ValueError(
+            f"name the exposures that see the planet among {list(law.exposures)}, not "
+            f"{strangers or 'none'}"
+        )
+    chosen = {}
+    for name, ready in prepared.items():
+        key = _key(ready)
+        found = [table for table in tables if eqx.tree_equal(table.key, key)]
+        if len(found) != 1:
+            raise ValueError(
+                f"{len(found)} tables were made for the instrument, detector, frame "
+                f"time, command, history and drift of the exposure {name!r}, and it "
+                "needs one"
+            )
+        chosen[name] = found[0]
+    return chosen
+
+
 def point_evidence(
     law: FrameLaw,
     responses: Responses | Iterable[Responses],
@@ -566,24 +607,7 @@ def point_evidence(
         ValueError: If no table or more than one fits an exposure, if a table does not
             reach the places, or if the law refuses the frames.
     """
-    tables = (responses,) if isinstance(responses, Responses) else tuple(responses)
-    strangers = sorted(set(prepared) - set(law.exposures))
-    if not prepared or strangers:
-        raise ValueError(
-            f"name the exposures that see the planet among {list(law.exposures)}, not "
-            f"{strangers or 'none'}"
-        )
-    chosen = {}
-    for name, ready in prepared.items():
-        key = _key(ready)
-        found = [table for table in tables if eqx.tree_equal(table.key, key)]
-        if len(found) != 1:
-            raise ValueError(
-                f"{len(found)} tables were made for the instrument, detector, frame "
-                f"time, command, history and drift of the exposure {name!r}, and it "
-                "needs one"
-            )
-        chosen[name] = found[0]
+    chosen = _chosen(law, responses, prepared)
     fluxes = tuple(dict.fromkeys(table.flux for table in chosen.values()))
 
     if frames is None:
@@ -676,6 +700,210 @@ def point_evidence(
         on_lattice(moved) if seen else None,
         misfit,
         parted,
+    )
+
+
+class SharedLight(eqx.Module):
+    """What the lights of two planets share of their information, for any two places.
+
+    Planets of flux ``f`` and ``g`` that one visit sees together have a log likelihood
+    of the sum of their own ones, less ``f g C(place, other)``::
+
+        C(place, other) = t(place)' N^-1 t(other)
+
+    with the image ``t`` of a planet of flux 1 and the covariance ``N`` of the law. At
+    one place it is ``A``. Between two planets no function of their distance gives it:
+    2 lambda/D apart it was -0.10, 0.12 and 0.19 of ``sqrt(A A)`` at three places behind
+    one mask, and two planets of S/N 50 feel each 0.01 of that as 25 in log likelihood.
+
+    ``C`` is as band-limited in either place as the image of a planet. So the pairs of
+    points of a lattice hold all of it, and a short read of filtered values, 6 points
+    along each axis of each place, gives it in between.
+
+    Attributes:
+        values: Filtered values of each pair of kept points, and last a row and a column
+            of zeros, in single precision: there are as many as pairs of points.
+        rows: Row of each point of the lattice, shape (Y, X), and the last one for a
+            point that is not kept.
+        columns: The same for the second planet.
+        low_arcsec: Place of the first point along each axis.
+        step_arcsec: Distance of the points.
+        reach_arcsec: Distance from the star up to which places are answered.
+        beta: Shape of the kernel of a read.
+        scale: Sum of its weights.
+    """
+
+    values: Array
+    rows: Array
+    columns: Array
+    low_arcsec: Array = eqx.field(converter=as_float_leaf)
+    step_arcsec: Array = eqx.field(converter=as_float_leaf)
+    reach_arcsec: Array = eqx.field(converter=as_float_leaf)
+    beta: Array = eqx.field(converter=as_float_leaf)
+    scale: Array = eqx.field(converter=as_float_leaf)
+
+    def _near(self, rows, place) -> tuple[Array, Array]:
+        """Return the rows of the points around a place, and their weights."""
+        at = (place - self.low_arcsec) / self.step_arcsec
+        first = jnp.floor(at).astype(int) - (_TAPS // 2 - 1)
+        points = first[:, None] + np.arange(_TAPS)
+        weights = bump(at[:, None] - points, _TAPS, self.beta) / self.scale
+        near = jnp.hypot(*place) <= self.reach_arcsec
+        weights = jnp.where(near, weights, 0.0)
+        x, y = jnp.clip(points, 0, rows.shape[0] - 1)
+        return rows[y[:, None], x].ravel(), jnp.outer(weights[1], weights[0]).ravel()
+
+    def read(self, place, other) -> Array:
+        """Return what planets of flux 1 at two places (east, north) share.
+
+        It is zero beyond the reach.
+        """
+        rows, left = self._near(self.rows, place)
+        columns, right = self._near(self.columns, other)
+        values = self.values[rows[:, None], columns].astype(left.dtype)
+        return left @ values @ right
+
+
+@eqx.filter_jit
+def _filtered(table: Responses, places, scale, along, kept) -> Array:
+    """Return images of the points of a lattice, filtered for short reads.
+
+    Args:
+        table: The table, with some rows of its pixels only.
+        places: Those of the points on the detector.
+        scale: Seconds of light in the record of each pixel, or zero without a record.
+        along: What filters the values along one axis of the lattice, (N, N).
+        kept: The points that are wanted.
+
+    Returns:
+        One row for each pixel, one column for each kept point.
+    """
+    images = _images(table, places, 1.0) * scale[..., None]
+    images = images.reshape(-1, *along.shape)
+    return (along @ images @ along.T).reshape(len(images), -1)[:, kept]
+
+
+@eqx.filter_jit
+def _pairs(law: FrameLaw, scored, left, right) -> Array:
+    """Return the products of some columns with others, under the noise of a law."""
+    solved = law.by_exposure(scored.solve(law.arrange(right)))
+    return sum(
+        jnp.einsum("yxa,yxb->ab", a, b) for a, b in zip(left, solved, strict=True)
+    )
+
+
+def _around_seen(views, points, reach_arcsec: float, step: float) -> np.ndarray:
+    """Return the points of a square lattice that reads of light in the records take.
+
+    It asks for light and not for information. So the noise of a law changes no shape,
+    and the program that reads the table is compiled once for all of them.
+
+    Args:
+        views: The table and the places of the points on the detector, one pair for each
+            exposure.
+        points: The points, shape (N * N, 2).
+        reach_arcsec: Distance from the star up to which places are answered.
+        step: Distance of the points.
+    """
+    count = math.isqrt(len(points))
+    seen = np.zeros(len(points), dtype=bool)
+    for table, places in views:
+        power = np.asarray(jnp.sum(table.images**2, axis=(0, 1)))
+        first, size = _points(table.lattice)[0], table.lattice.grid.shape[0]
+        near = np.rint((np.asarray(places) - first) / _step(table.lattice)).astype(int)
+        inside = np.all((near >= 0) & (near < size), axis=-1)
+        x, y = np.moveaxis(np.clip(near, 0, size - 1), -1, 0)
+        seen |= np.any(inside & (power[y, x] > _BLIND * power.max()), axis=0)
+    seen &= np.hypot(*points.T) <= reach_arcsec + step
+    y, x = np.divmod(np.flatnonzero(seen), count)
+    kept = np.zeros((count, count), dtype=bool)
+    for j in range(-(_TAPS // 2), _TAPS // 2 + 1):
+        for i in range(-(_TAPS // 2), _TAPS // 2 + 1):
+            kept[np.clip(y + j, 0, count - 1), np.clip(x + i, 0, count - 1)] = True
+    return np.flatnonzero(kept)
+
+
+def shared_light(
+    law: FrameLaw,
+    planets: Iterable[tuple[Responses | Iterable[Responses], PointEvidence]],
+    prepared: Mapping[str, PreparedExposure],
+    frames: Iterable[Frame],
+) -> SharedLight:
+    """Make the table of what two planets share of their information in one visit.
+
+    It takes 4 bytes for each pair of the points at which a planet can be seen, 0.375
+    lambda/D apart.
+
+    Args:
+        law: The law of the frames without the planets, as for :func:`point_evidence`.
+        planets: For each of the two planets its tables, as for :func:`point_evidence`,
+            and the maps that this law gave with them.
+        prepared: As there.
+        frames: As there.
+
+    Returns:
+        The table.
+    """
+    planets = tuple(planets)
+    if planets[0][1] is planets[1][1]:  # one color, so one side is the other
+        planets = planets[:1]
+    by_name = {frame.exposure: frame for frame in frames}
+    frames = [by_name[name] for name in law.exposures]
+    scored, _ = law.given(frames)
+    step = 2 * min(_step(maps.lattice) for _, maps in planets)
+    reach = max(maps.reach_arcsec for _, maps in planets)
+    # The filter near the last points is one-sided, and worse.
+    side = math.ceil(reach / step) + _TAPS // 2 + _FILTER // 2
+    axis = np.arange(-side, side + 1) * step
+    points = np.stack(np.meshgrid(axis, axis), axis=-1).reshape(-1, 2)
+    design, sides = design_axis(_TAPS, _FILTER, _STEP, axis.size, False), []
+    for responses, _ in planets:
+        chosen, columns = _chosen(law, responses, prepared), []
+        places = {name: detector_places(prepared[name], points) for name in chosen}
+        views = [(chosen[name], places[name]) for name in chosen]
+        kept = _around_seen(views, points, reach, step)
+        for i, (name, frame) in enumerate(zip(law.exposures, frames, strict=True)):
+            shape = frame.data.shape
+            if name not in prepared:
+                columns.append(jnp.zeros((*shape, len(kept))))
+                continue
+            ready, table = prepared[name], chosen[name]
+            light = _bend(ready, law.charge[i]) * ready.plan.live_time_s
+            light = jnp.where(is_unknown(frame.status), 0.0, light)
+            some = max(1, _PIXELS // shape[1])
+            rows = [
+                _filtered(
+                    replace(table, images=table.images[k : k + some]),
+                    places[name],
+                    light[k : k + some],
+                    design.direct,
+                    kept,
+                )
+                for k in range(0, shape[0], some)
+            ]
+            columns.append(jnp.concatenate(rows).reshape(*shape, -1))
+        row = np.full(len(points), len(kept))
+        row[kept] = np.arange(len(kept))
+        sides.append((columns, jnp.asarray(row.reshape(axis.size, axis.size))))
+    (left, rows), (right, columns) = sides[0], sides[-1]
+    # At least one column of zeros, and batches of one size.
+    more = _BATCH - right[0].shape[-1] % _BATCH
+    right = [jnp.pad(one, ((0, 0), (0, 0), (0, more))) for one in right]
+    values = [
+        _pairs(law, scored, left, [one[..., k : k + _BATCH] for one in right])
+        for k in range(0, right[0].shape[-1], _BATCH)
+    ]
+    values = jnp.concatenate(values, axis=1)
+    values = jnp.pad(values[:, : values.shape[1] - more + 1], ((0, 1), (0, 0)))
+    return SharedLight(
+        canonical(values, precision="float32"),
+        rows,
+        columns,
+        axis[0],
+        step,
+        reach,
+        design.beta,
+        design.scale,
     )
 
 
