@@ -150,5 +150,6 @@ def test_a_second_planet_is_found_by_how_much_better_the_frames_fit(
         one = maximize(eqx.tree_at(lambda f: f.data[0].frames, drawn[0], frames))
     two = refit(drawn, frames)
     assert bool(two.converged), two.reason
-    gain = float(two.draws(200).evidence - one.draws(200).evidence)
+    without = one.draws(200, noise_charge=two.noise_charge)
+    gain = float(two.draws(200).gain_over(without))
     assert (gain > 15.0) == (snr == 12.0), gain

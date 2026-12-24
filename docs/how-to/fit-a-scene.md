@@ -219,10 +219,12 @@ print(f"largest significance of one more planet: {significance.max():.1f}")
 The significance is a number of standard deviations, and none here reaches 5. Where one
 does, put a planet there into the sky and fit again. Then compare the two fits by how much
 better the second explains the same frames. `draws` gives the log probability of the frames
-with all free values integrated out, the `evidence`:
+with all free values integrated out, the `evidence`. It holds the size of the noise too, so
+both fits need their noise at one light, that of the fit with the planet:
 
 ```python
-gain = with_planet.draws().evidence - without_planet.draws().evidence
+without = without_planet.draws(noise_charge=with_planet.noise_charge)
+gain = with_planet.draws().gain_over(without)
 ```
 
 By noise alone a gain `g` comes up with a chance of `exp(-g)` at most, so 15 is about as
