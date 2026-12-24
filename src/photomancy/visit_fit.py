@@ -2825,14 +2825,16 @@ def _ascend(fit, x, *, nodes, tol, max_steps, max_products) -> Fitted:
     trace = {name: jnp.full(max_steps, jnp.nan, float_dtype()) for name in names}
 
     def advance(carry):
-        at, held, damping, quiet, k, _, _, trace, _, last, coarse, off = carry
+        at, held, damping, quiet, k, ended, was, trace, _, last, coarse, off = carry
         linear = fit._linearize(at, held)
+        # The steps are used up. This pass only takes the law anew where the last led.
+        done = ended < 0
         information, age = coarse
         if nodes != 0:
             # The slopes are the dearest part of a step. Their information serves as
             # long as the solves stay short.
             information = jax.lax.cond(
-                age > _STALE,
+                (age > _STALE) & ~done,
                 lambda: _form(linear.slopes(nodes), linear.scored),
                 lambda: information,
             )
@@ -2861,23 +2863,28 @@ def _ascend(fit, x, *, nodes, tol, max_steps, max_products) -> Fitted:
         row = (jnp.asarray(jnp.nan),) * len(names)
         first = (count, damping, at, held, no, no, row, jnp.zeros(()))
         _, damping, there, fresh, small, taken, row, most = jax.lax.while_loop(
-            lambda carry: ~carry[5] & (carry[0] < _TRIES) & scores, attempt, first
+            lambda carry: ~carry[5] & (carry[0] < _TRIES) & scores & ~done,
+            attempt,
+            first,
         )
         trace = {name: trace[name].at[k].set(row[i]) for i, name in enumerate(names)}
         gain, promised, left, *_ = row
+        left = jnp.where(done, was, left)
         less, more = damping / _GROW, jnp.maximum(damping * _GROW, 1.0)
         less = jnp.where(less < _LEAST, 0.0, less)
         change = jnp.where(gain < 0.25 * promised, more, damping)
         change = jnp.where(gain > 0.75 * promised, less, change)
         damping = jnp.where(small, damping, change)
         # Too many steps, with the tilt held back as far as it goes, is its own end.
-        stop = jnp.where(k + 1 == max_steps, jnp.where(held.share <= _SHARE, 5, 4), 0)
+        # Below zero, one more pass is to come.
+        stop = jnp.where(k + 1 == max_steps, jnp.where(held.share <= _SHARE, -5, -4), 0)
         stop = jnp.where(small & quiet, 1, stop)
         stop = jnp.where(~taken, 2, stop)
+        stop = jnp.where(done, -ended, stop)
         stop = jnp.where(scores, stop, 3).astype(jnp.int32)
         before = at.x
         at, held = jax.tree.map(
-            lambda a, b: jnp.where(stop == 0, a, b), (there, fresh), (at, held)
+            lambda a, b: jnp.where(stop <= 0, a, b), (there, fresh), (at, held)
         )
         if fit.windows:
             # A drift can rest on a saddle, where no step would leave it. It is put off
@@ -2897,7 +2904,7 @@ def _ascend(fit, x, *, nodes, tol, max_steps, max_products) -> Fitted:
             held = replace(held, spread_nm=jnp.where(leave, 0.0, held.spread_nm))
             small, off = small & ~leave, off | leave
         linear = replace(linear, fit=None)  # the loop need not carry it
-        step = jnp.where(stop == 0, at.x - before, last)
+        step = jnp.where(stop <= 0, at.x - before, last)
         if fit.windows:  # without a drift there is no tilt to hold back
             back = jnp.dot(step, last) < 0
             share = jnp.where(back, held.share / 2, 2 * held.share)
@@ -2919,7 +2926,7 @@ def _ascend(fit, x, *, nodes, tol, max_steps, max_products) -> Fitted:
     )
     start = (at, held, jnp.zeros(()), no, count, count, left, trace, blank, still)
     *_, stop, left, trace, linear, _, _, _ = jax.lax.while_loop(
-        lambda carry: carry[5] == 0, advance, (*start, coarse, no)
+        lambda carry: carry[5] <= 0, advance, (*start, coarse, no)
     )
     linear = replace(linear, fit=fit)
     curvature = jnp.where(stop == 3, jnp.nan, linear.curvature())
