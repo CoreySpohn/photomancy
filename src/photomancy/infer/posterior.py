@@ -32,6 +32,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from hwoutils.constants import two_pi
 from hwoutils.leaves import as_float_leaf, is_traced
 from hwoutils.precision import PrecisionError
 from hwoutils.status import as_status, is_unknown
@@ -1040,7 +1041,10 @@ def cluster_to_mixture(
         diff = a - b
         return jnp.where(period > 0, diff - safe * jnp.round(diff / safe), diff)
 
-    mean = w @ x
+    # A mean of the numbers themselves is half a period off for a mode on the seam.
+    turn = two_pi * x / safe
+    round_mean = safe / two_pi * jnp.arctan2(w @ jnp.sin(turn), w @ jnp.cos(turn))
+    mean = jnp.where(period > 0, round_mean, w @ x)
     sd = jnp.sqrt(w @ offset(x, mean) ** 2)
     scale = jnp.where(sd > 0, sd, 1.0)
     if init is None:
@@ -1111,6 +1115,9 @@ def cluster_to_mixture(
     state = (centers, covs0, mass0)
     (centers, covs, mass), _ = jax.lax.scan(step, state, jnp.arange(n_steps))
     means, covs, mass = moments(centers, assign(centers, covs, mass))
+    # The floor of the rounds keeps an assignment stable. It is a hundredth of the
+    # whole cloud, which can be many widths of a mode, so the law does without it.
+    covs = covs - jnp.diag(floor - (1e-6 * scale) ** 2)
     covs = covs + cov_floor * jnp.eye(d)[None]
     log_mass = jnp.log(jnp.maximum(mass, 1e-30))
     return Mixture(log_mass, MultivariateNormal(means, jnp.linalg.cholesky(covs)))
