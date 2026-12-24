@@ -768,22 +768,29 @@ class Posterior(eqx.Module):
     def _term_ratio(self, term, old, batch_size):
         """Per-draw ``term(model) - old(model)`` (just ``term`` when ``old`` is None).
 
-        Both terms read the same model.
+        Both terms read the same model. The second value says whether the cloud has
+        weight wherever the new posterior has some: a draw inside the priors that the
+        old term made impossible and ``term`` allows shows that it has not.
         """
         fit = self.fit
 
         def one(x):
-            model = fit.model_at(x)
-            ratio = _as_wide(fit._terms_at((term,), model))
+            model, prior = fit._walk(x)
+            new = _as_wide(fit._terms_at((term,), model))
             if old is None:
-                return ratio
-            return ratio - _as_wide(fit._terms_at((old,), model))
+                return new, jnp.asarray(True)
+            was = _as_wide(fit._terms_at((old,), model))
+            opened = jnp.isneginf(was) & jnp.isfinite(new) & jnp.isfinite(prior)
+            return new - was, ~opened
 
         dead = jnp.isneginf(self.log_weights)
-        ratio = fit._over_batch(
-            one, _live_draws(self.samples, self.log_weights), batch_size
+        # A draw without weight is asked too, unless a swap has made it NaN.
+        numbers = jax.vmap(lambda x: jnp.all(jnp.isfinite(ravel_pytree(x)[0])))
+        usable = jnp.where(dead & ~numbers(self.samples), -jnp.inf, 0.0)
+        ratio, covered = fit._over_batch(
+            one, _live_draws(self.samples, usable), batch_size
         )
-        return jnp.where(dead, -jnp.inf, ratio)
+        return jnp.where(dead, -jnp.inf, ratio), jnp.all(covered)
 
     def append_term(self, term, *, min_n_eff, max_khat, batch_size=None):
         """Add one observation by importance reweighting; no old term is evaluated.
@@ -820,7 +827,7 @@ class Posterior(eqx.Module):
         """
         self._require_slice("append_term")
         new_fit = self.fit.append_term(term)
-        ratio = self._term_ratio(term, None, batch_size)
+        ratio, _ = self._term_ratio(term, None, batch_size)
         return self._reweighted(new_fit, ratio, min_n_eff, max_khat)
 
     def replace_term(self, index, term, *, min_n_eff, max_khat, batch_size=None):
@@ -837,8 +844,9 @@ class Posterior(eqx.Module):
         The use is a padded row: the old term holds the row as invalid padding and the
         new term the same data with the row valid. The structure is unchanged, so a
         stack of worlds does not recompile, and the result equals ``append_term`` of
-        that row on an unpadded fit. A draw where both terms are ``-inf`` gives a NaN
-        ratio and refuses the slice. ``index`` is a static Python integer.
+        that row on an unpadded fit. A stored draw that the old term made impossible and
+        the new one allows refuses the slice, for no weight can be given back. Where a
+        sampler never went no draw says so. ``index`` is a static Python integer.
 
         Args:
             index: Position of the term to replace in ``fit.terms``.
@@ -857,8 +865,10 @@ class Posterior(eqx.Module):
         """
         self._require_slice("replace_term")
         new_fit = self.fit.replace_term(index, term)
-        ratio = self._term_ratio(term, self.fit.terms[index], batch_size)
-        return self._reweighted(new_fit, ratio, min_n_eff, max_khat)
+        ratio, covered = self._term_ratio(term, self.fit.terms[index], batch_size)
+        return self._reweighted(
+            new_fit, ratio, min_n_eff, max_khat, support_covered=covered
+        )
 
     # ----- reading the draws through the fit -------------------------------------
 

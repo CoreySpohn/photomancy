@@ -110,6 +110,39 @@ def test_replace_term_with_itself_keeps_a_grid_cloud():
     )
 
 
+class _Wall(AbstractTerm):
+    """A likelihood that is one up to a largest radius and zero above it."""
+
+    top: jax.Array
+    reads = ()
+
+    def __call__(self, model):
+        over = model.planets[0].Rp_Rearth[0] > self.top
+        return jnp.where(over, -jnp.inf, 0.0)
+
+    def draw(self, key, model):
+        return self
+
+
+def test_replace_term_gives_no_evidence_where_the_old_term_left_no_draws():
+    """A flat radius up to 4 behind a wall at 2, which then moves.
+
+    Fails if a wall that moves out passes: the draws above the old one have no weight to
+    give back, and the evidence would stay at a half where it is one. A wall that moves
+    in is a cut like any other, and leaves a quarter.
+    """
+    wall = [_Wall(jnp.asarray(top, float)) for top in (2.0, HIGH, 1.0)]
+    fit = Fit(_radius_model(), {KEY: Uniform(0.0, HIGH)}, (wall[0],))
+    before = run(fit, Importance(PriorProposal(), N_DRAWS), jax.random.key(0))
+    out = before.replace_term(0, wall[1], **GATE)
+    assert bool(out.info.refused) and not bool(out.info.support_covered)
+    assert np.isnan(out.log_evidence)
+    cut = before.replace_term(0, wall[2], **GATE)
+    assert not bool(cut.info.refused) and bool(cut.info.support_covered)
+    error = float(cut.log_evidence_se)
+    assert error < 0.1 and abs(float(cut.log_evidence) - np.log(0.25)) < 4 * error
+
+
 @pytest.mark.slow(
     reason="compiles posterior updates for an appended row and a padded "
     "replacement, 7 s projected on CI"
