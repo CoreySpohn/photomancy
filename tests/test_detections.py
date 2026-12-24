@@ -6,6 +6,7 @@ setting of ``test_points``.
 
 import math
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -84,7 +85,9 @@ def test_the_density_of_a_report_adds_up_to_the_chance_of_one():
     # The visit itself has the noise SEEN, which is that of the reports here.
     np.testing.assert_allclose(error, SEEN, rtol=0.01)
     np.testing.assert_allclose(jnp.exp(found.log_shown), _phi(0.6), rtol=1e-6)
-    both = jnp.exp(found.log_shown) + jnp.exp(found.log_missed)
+    # Without the dots, which would hide the object.
+    empty = _visit().trial(place, contrast)
+    both = jnp.exp(empty.log_shown) + jnp.exp(empty.log_missed)
     np.testing.assert_allclose(both, 1.0, rtol=1e-12)
 
 
@@ -151,7 +154,7 @@ def test_false_reports_follow_the_peaks_of_noise():
 def test_dots_that_break_their_own_rule_are_refused():
     """Fails if a dot below the threshold, or outside the region, is taken."""
     errors = np.diag([1e-6, 1e-6, SEEN**2])[None]
-    with pytest.raises(ValueError, match="rule reports none below 5"):
+    with pytest.raises(ValueError, match="reports none below 5"):
         _visit(offset_arcsec=[[0.1, 0]], contrast=[4.9 * SEEN], covariance=errors)
     with pytest.raises(ValueError, match="outside the searched region"):
         _visit(offset_arcsec=[[0.6, 0]], contrast=[9 * SEEN], covariance=errors)
@@ -230,3 +233,40 @@ def test_noise_alone_makes_the_stated_number_of_dots(quiet):
         found += len(find_dots(maps, places, 0.0, 2.5)["contrast"])
     told = visits * float(Depth.from_maps(maps, places).false_alarms(2.5, (0, REACH)))
     assert abs(found - told) < 4 * math.sqrt(told) + 0.1 * told
+
+
+def test_a_miss_counts_for_what_the_image_says(quiet):
+    """Compare a miss with the maps themselves, away from a dot and beside one.
+
+    Two rolls of a star without drift show a planet of flux 8. It is found as a dot.
+    A fainter object elsewhere is neither found nor ruled out by the threshold, and the
+    maps say how the frames look with it.
+
+    Fails if a miss is one bit although the image is at hand, if the light of a dot
+    counts for another object, or if the dot is not where the planet is.
+    """
+    setting, places = quiet
+    frames = simulate(
+        _skies(8.0), setting.observatory, EXPOSURES, jax.random.key(0), windows=4
+    )
+    maps = point_evidence(
+        setting.null, setting.table, setting.prepared, frames, reach_arcsec=REACH
+    )
+    depth = Depth.from_maps(maps, places)
+    dots = find_dots(maps, places, 0.0, 5.0)
+    rule = {"threshold": 5.0, "searched_arcsec": (0.0, REACH), "false_alarms": 0.0}
+    seen = Visit("v", 0.0, 0.0, depth, **rule, **dots)
+    assert seen.count == 1
+    miss = np.append(seen.offset_arcsec[0] - setting.place, seen.contrast[0, 0] - 8.0)
+    assert miss @ np.linalg.solve(np.asarray(seen.covariance[0]), miss) < 16
+    far = np.array([0.03, -0.2])
+    flux = 2 / float(depth.snr(far, 1.0))
+    found = seen.trial(far, flux)
+    np.testing.assert_allclose(found.log_missed, maps.log_ratio(far, flux), atol=0.05)
+    assert abs(float(found.log_missed) - math.log(_phi(5 - 2))) > 0.2
+    beside = seen.trial(setting.place + 0.3 * LOD, 0.5)
+    assert float(beside.log_missed) == 0.0
+    blind = eqx.tree_at(lambda v: v.depth.score, seen, None)
+    np.testing.assert_allclose(
+        blind.trial(far, flux).log_missed, np.log(_phi(5 - 2)), atol=1e-3
+    )

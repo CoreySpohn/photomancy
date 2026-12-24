@@ -11,9 +11,14 @@ what the visit would have done with it, so a :class:`Visit` holds both::
     first.trial(place, contrast)        # the chance of a report, and its density
     Detections((first, second, third))  # what photomancy.objects sorts into objects
 
-**One threshold for all.** The rule reports a dot if the brightness that it measures is
-at least ``threshold`` times its error. The chance that an object is reported, that it
-is missed, the density of its report and the number of false reports all follow from it.
+**One threshold for all.** The rule reports a dot if its significance is at least
+``threshold``: the brightness over the error that it has at this place. The chance that
+an object is reported, that it is missed, the density of its report and the number of
+false reports all follow from it.
+
+**A source beside a dot is no miss.** A search reports two sources as one dot if they
+are closer than about one lambda/D. So an object that would stand that close to a dot of
+the visit is hidden by it.
 
 **A brightness is a contrast**, the flux of the object over that of the star, in one or
 more bands. The rule looks at the first.
@@ -43,7 +48,7 @@ __all__ = ["Depth", "Detections", "PlaceErrors", "Trial", "Visit", "find_dots"]
 
 _PARITY = -1  # as the camera of coronagraphoto draws the sky
 _BATCH = 2048
-_NEAR_A_DOT = 1.5  # tol: physical, lambda/D within which light belongs to a dot
+_LIGHT_OF_A_DOT = 1.5  # tol: physical, lambda/D within which an image shows the dot
 _BLIND = 1e-6  # tol: physical, of the largest information, below which none is left
 _LOST = 1e6  # arcsec^2, where a point has no image
 
@@ -397,9 +402,9 @@ class Trial(eqx.Module):
 
     Attributes:
         log_shown: Log of the chance that the visit reports it.
-        log_missed: Log of the chance that it does not. With the maps of the frames, the
-            log likelihood ratio of the object over none instead: how these frames look
-            with it, over how they look without.
+        log_missed: Log of the chance that it does not, zero beside another dot. With
+            the maps of the frames, the log likelihood ratio of the object over none
+            instead: how these frames look with it, over how they look without.
         log_density: Log density of each report of the visit if this object made it, per
             arcsec^2 and per unit contrast in each band, shape (n,). Its integral over
             all reports of the visit is the chance to be shown.
@@ -421,12 +426,14 @@ class Visit(eqx.Module):
         threshold: Signal-to-noise ratio from which the rule reports a dot.
         searched_arcsec: Inner and outer radius of the region that was searched.
         false_alarms: Expected number of dots that noise makes in that region.
+        apart_arcsec: Of two sources closer than this the search reports one dot.
         tail: ``None`` where noise is normal. A power ``p`` where false reports of the
             significance ``s`` are as common as ``s**-p``: residual starlight that is
             another one at each visit.
         offset_arcsec: Places (east, north) of the ``n`` dots, shape (n, 2).
         contrast: Their contrasts, shape (n, B), or ``None``.
         covariance: Joint covariance of place and contrasts, shape (n, 2 + B, 2 + B).
+        significance: What the rule compared with its threshold, shape (n,).
         bands: Names of the bands. The rule looks at the first. Static.
     """
 
@@ -437,10 +444,12 @@ class Visit(eqx.Module):
     threshold: Array
     searched_arcsec: Array
     false_alarms: Array
+    apart_arcsec: Array
     tail: Array | None
     offset_arcsec: Array
     contrast: Array | None
     covariance: Array
+    significance: Array
     bands: tuple[str, ...] = eqx.field(static=True)
 
     def __init__(
@@ -453,10 +462,12 @@ class Visit(eqx.Module):
         threshold: float,
         searched_arcsec: tuple[float, float],
         false_alarms: float | None = None,
+        apart_arcsec: float | None = None,
         tail: float | None = None,
         offset_arcsec=None,
         contrast=None,
         covariance=None,
+        significance=None,
         bands: Sequence[str] = ("contrast",),
     ):
         """Store a visit and check that its dots follow its own rule.
@@ -470,13 +481,20 @@ class Visit(eqx.Module):
             searched_arcsec: Inner and outer radius of the searched region.
             false_alarms: Expected number of dots made by noise. ``None`` takes that of
                 :meth:`Depth.false_alarms`, which holds for normal noise.
+            apart_arcsec: Distance below which two sources make one dot. ``None`` for
+                one lambda/D, as :func:`find_dots` has it.
             tail: Power of the significance of false reports, above one, or ``None``.
             offset_arcsec: Places of the dots, or ``None`` for no dot.
             contrast: Contrasts of the dots, shape (n, B), or (n,) for one band.
                 ``None`` if the list has only places: then nothing is learned from how
                 bright a dot is, but the chance to be reported still depends on it.
             covariance: Joint covariance of place and contrasts of each dot, or of the
-                place alone, shape (n, 2, 2), without contrasts.
+                place alone, shape (n, 2, 2), without contrasts. Beside a mask the two
+                go together: a dot that is taken to be nearer to it is taken to be
+                brighter.
+            significance: What the rule compared with its threshold. ``None`` takes the
+                first contrast over its error, which is less than that where the error
+                holds that of the place.
             bands: Names of the bands.
 
         Raises:
@@ -492,6 +510,8 @@ class Visit(eqx.Module):
         self.false_alarms = as_float_leaf(false_alarms)
         require_range("threshold", self.threshold, 0.0, open_low=True)
         require_range("false_alarms", self.false_alarms, 0.0)
+        apart = depth.places.lod_arcsec if apart_arcsec is None else apart_arcsec
+        self.apart_arcsec = as_float_leaf(apart)
         self.tail = None if tail is None else as_float_leaf(tail)
         if tail is not None:
             require_range("tail", self.tail, 1.0, open_low=True)
@@ -500,7 +520,10 @@ class Visit(eqx.Module):
         places = places.reshape(-1, 2)
         size = 2
         if contrast is not None:
-            contrast = np.asarray(contrast, dtype=float).reshape(len(places), -1)
+            contrast = np.asarray(contrast, dtype=float)
+            contrast = contrast.reshape(
+                len(places), contrast.shape[1] if contrast.ndim > 1 else 1
+            )
             size += contrast.shape[1]
             if contrast.shape[1] != len(bands):
                 raise ValueError(f"{contrast.shape[1]} contrasts for the bands {bands}")
@@ -521,18 +544,41 @@ class Visit(eqx.Module):
             raise ValueError(f"{identity}: a dot is outside the searched region")
         if np.any(np.linalg.eigvalsh(covariance) <= 0):
             raise ValueError(f"{identity}: a covariance is not positive")
-        if contrast is not None:
-            ratio = contrast[:, 0] / np.sqrt(covariance[:, 2, 2])
-            if np.any(ratio < threshold):
-                raise ValueError(
-                    f"{identity}: a dot has a contrast of {ratio.min():.3g} times its "
-                    f"error, and the rule reports none below {float(threshold):.3g}"
-                )
+        if significance is None:
+            significance = np.full(len(places), float(threshold))
+            if contrast is not None:
+                significance = contrast[:, 0] / np.sqrt(covariance[:, 2, 2])
+        self.significance = as_float_leaf(np.asarray(significance).reshape(len(places)))
+        lowest = float(jnp.min(self.significance, initial=jnp.inf))
+        if lowest < threshold:
+            raise ValueError(
+                f"{identity}: a dot has a significance of {lowest:.3g}, and the rule "
+                f"reports none below {float(threshold):.3g}"
+            )
 
     @property
     def count(self) -> int:
         """Number of dots."""
         return self.offset_arcsec.shape[0]
+
+    def quoted_over_stated(self) -> np.ndarray:
+        """Return the quoted errors over those that the depth gives, shape (n, 2).
+
+        For the place, by the root of the mean variance along two axes, and for the
+        first contrast at a known place. Ones for a list without contrasts, which cannot
+        be compared.
+        """
+        if self.contrast is None or not self.count:
+            return np.ones((self.count, 2))
+        depth, bright = self.depth, self.contrast[:, 0]
+        root, own, *_ = _bilinear(depth._fields, self.offset_arcsec, depth.step_arcsec)
+        error = jnp.sqrt(1 + bright * own) / jnp.maximum(root, 1e-300)
+        quoted = bright / self.significance
+        matrix = depth.places.at(self.offset_arcsec, self.roll_deg)
+        place = jnp.trace(self.covariance[:, :2, :2], axis1=1, axis2=2)
+        place = place / jnp.trace(matrix, axis1=1, axis2=2)
+        ratios = jnp.sqrt(place) * bright / quoted, quoted / error
+        return np.asarray(jnp.stack(ratios, axis=1))
 
     def log_noise_density(self) -> np.ndarray:
         """Return the log expected density of a false report at each dot, shape (n,).
@@ -553,8 +599,8 @@ class Visit(eqx.Module):
         for d in range(count):
             covariance = np.asarray(self.covariance[d])[2:, 2:]
             contrast = np.asarray(self.contrast[d])
-            error = math.sqrt(covariance[0, 0])
-            s = contrast[0] / error
+            s = float(self.significance[d])
+            error = contrast[0] / s
             if self.tail is None:
                 # The number of peaks of height s goes as s**2 exp(-s**2 / 2).
                 log_all = np.log(
@@ -638,6 +684,7 @@ class _Table(eqx.Module):
         searched: Inner and outer radius, shape (V, 2).
         band: Which contrast the rule looks at, shape (V,).
         lod: One lambda/D in arcsec, shape (V,).
+        apart: Distance below which two sources make one dot, shape (V,).
         exists: Whether a dot is there, shape (V, n).
         place: Shape (V, n, 2).
         contrast: Shape (V, n, B), zero where none was measured.
@@ -658,6 +705,7 @@ class _Table(eqx.Module):
     searched: Array
     band: Array
     lod: Array
+    apart: Array
     exists: Array
     place: Array
     contrast: Array
@@ -709,6 +757,7 @@ class _Table(eqx.Module):
             columns["searched"].append(visit.searched_arcsec)
             columns["band"].append(bands.index(visit.bands[0]))
             columns["lod"].append(depth.places.lod_arcsec)
+            columns["apart"].append(visit.apart_arcsec)
             columns["variability"].append(variability)
             for name, value in one.items():
                 columns[name].append(value)
@@ -742,11 +791,12 @@ class _Table(eqx.Module):
         log_missed = jnp.where(some, jnp.logaddexp(log_missed, out), log_missed)
         log_missed = jnp.minimum(log_missed, 0.0)  # of roundoff
         # The number in the image, except in the light of a dot.
-        apart = jnp.sum((place - self.place) ** 2, axis=-1)
-        near = jnp.any(self.exists & (apart < (_NEAR_A_DOT * self.lod) ** 2))
+        away = jnp.sum((place - self.place) ** 2, axis=-1)
+        away = jnp.sqrt(jnp.min(jnp.where(self.exists, away, jnp.inf)))
         ratio = _log_ratio(fields, bright, self.floor)
-        inside = (r <= outer) & (r >= inner)
-        said = jnp.where(self.imaged & inside & ~near, ratio, log_missed)
+        inside = (r <= outer) & (r >= inner) & (away > _LIGHT_OF_A_DOT * self.lod)
+        said = jnp.where(self.imaged & inside, ratio, log_missed)
+        said = jnp.where(away < self.apart, 0.0, said)
         return log_shown, said
 
     def density(self, dot, place, contrast, common) -> Array:
@@ -840,8 +890,8 @@ def find_dots(
         threshold: Significance above which a peak is reported.
 
     Returns:
-        ``offset_arcsec``, ``contrast`` and ``covariance`` as a :class:`Visit` takes
-        them, the brightest first.
+        ``offset_arcsec``, ``contrast``, ``covariance`` and ``significance`` as a
+        :class:`Visit` takes them, the most significant first.
     """
     depth = Depth.from_maps(maps, places)
     if depth.score is None:
@@ -888,16 +938,30 @@ def find_dots(
             kept.append(one)
     kept = np.reshape(kept, (-1, 3))
     offset, snr = jnp.asarray(kept[:, 1:]), jnp.asarray(kept[:, 0])
-    fields = _bilinear(depth._fields, offset, step)
-    error = 1 / fields[0]
-    contrast = snr * error
-    own = 1 + jnp.maximum(contrast, 0.0) * fields[1]
+    root, own, *_ = _bilinear(depth._fields, offset, step)
+    contrast = snr / root
+    # The same significance at another place means another brightness.
+    steps = step * np.array([[1.0, 0.0], [0.0, 1.0]])
+    slope = jnp.stack(
+        [
+            _bilinear(depth._fields[:1], offset + d, step)[0]
+            - _bilinear(depth._fields[:1], offset - d, step)[0]
+            for d in steps
+        ],
+        axis=-1,
+    )
+    slope = contrast[:, None] * slope / (2 * step * root[:, None])
     spread = places.at(offset, roll_deg) / snr[:, None, None] ** 2
+    along = jnp.einsum("nij,nj->ni", spread, slope)
     covariance = jnp.zeros((len(kept), 3, 3)).at[:, :2, :2].set(spread)
-    covariance = covariance.at[:, 2, 2].set(error**2)
-    covariance = covariance * own[:, None, None]
+    covariance = covariance.at[:, :2, 2].set(-along).at[:, 2, :2].set(-along)
+    bright = 1 / root**2 + jnp.sum(along * slope, axis=-1)
+    covariance = covariance.at[:, 2, 2].set(bright)
+    # The light of the dot itself has noise too.
+    more = 1 + jnp.maximum(contrast, 0.0) * own
     return {
         "offset_arcsec": offset,
         "contrast": contrast[:, None],
-        "covariance": covariance,
+        "covariance": covariance * more[:, None, None],
+        "significance": snr,
     }
