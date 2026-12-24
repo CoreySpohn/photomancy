@@ -701,8 +701,7 @@ def maximize(
     hold it.
 
     A climb goes up from where it starts, and stops at the first top. From far away
-    that is often a lesser one. Ask :func:`photomancy.infer.misfits` before you believe
-    it.
+    that is often a lesser one.
 
     **A long climb goes into a file.** With ``file="star.fit"`` the climb is written
     there every few steps. The same call goes on from the file if the program was
@@ -740,12 +739,21 @@ def maximize(
     if not fit.free:
         raise ValueError("nothing is free in this fit")
     settings = dict(tol=tol, formed=formed, max_products=max_products)
-    before = start if isinstance(start, Peak) and _same(start.climbed, fit) else None
+    before = None
+    if isinstance(start, Peak) and start.problem.flat == flat:
+        before = start if _same(start.climbed, fit) else None
     if before is None:
         before = _begun(fit, start, flat)
-    if file is not None and os.path.exists(file):
-        before = _from_file(file, fit, None if start is None else before)
+    if file is not None:
+        if os.path.exists(file):
+            before = _from_file(file, before, start is not None)
+        else:
+            # A fit that no file can hold is refused now, and not after some steps.
+            save(file, before)
     problem, state = before.problem, before.state
+    if before.curvature is not None and is_concrete(state):
+        if int(state.stop) or int(state.steps) >= max_steps:
+            return before
     while True:
         until = max_steps
         if file is not None:
@@ -786,22 +794,29 @@ def _same(one: Fit, other: Fit) -> bool:
     return is_concrete((one, other)) and difference(one, other) is None
 
 
-def _from_file(file, fit: Fit, begun: Peak | None) -> Peak:
-    """Return the climb in a file, or refuse that of another fit."""
+def _from_file(file, begun: Peak, started: bool) -> Peak:
+    """Return the climb in a file, or refuse another one than that which would begin.
+
+    Args:
+        file: The file.
+        begun: The climb that would begin.
+        started: Whether its start was asked for.
+    """
     before = load(file)
     if not isinstance(before, Peak):
         raise ValueError(f"{file} holds a {type(before).__name__}, and no climb")
-    other = difference(before.climbed, fit)
+    other = difference(before.climbed, begun.climbed)
     if other is not None:
         raise ValueError(
             f"{file} holds the climb of another fit: {other}. Give this one a file of "
             "its own, or delete that one"
         )
-    if begun is not None:
-        mine = begun.problem.units, begun.state.begun
-        if difference(mine, (before.problem.units, before.state.begun)) is not None:
-            raise ValueError(
-                f"the climb in {file} began at another place. Leave start out to go on "
-                "with it, or give this one a file of its own"
-            )
+    if before.problem.flat != begun.problem.flat:
+        raise ValueError(f"the climb in {file} has flat={before.problem.flat}")
+    mine, theirs = ((one.problem.units, one.state.begun) for one in (begun, before))
+    if started and difference(mine, theirs) is not None:
+        raise ValueError(
+            f"the climb in {file} began at another place. Leave start out to go on "
+            "with it, or give this one a file of its own"
+        )
     return before

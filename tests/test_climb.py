@@ -122,6 +122,8 @@ def test_a_climb_goes_on_from_its_file_to_the_last_bit(tmp_path):
     wider = Fit(fit.model, {**fit.free, MASS: LogUniform(1e-6, 1e-1)}, fit.terms)
     with pytest.raises(ValueError, match=r"another fit: \.free\[.*mass_Msun"):
         maximize(wider, file=file)
+    with pytest.raises(ValueError, match="has flat=False"):
+        maximize(fit, file=file, flat=True)
     with pytest.raises(ValueError, match="began at another place"):
         maximize(fit, {MASS: jnp.array([1e-4])}, file=file)
 

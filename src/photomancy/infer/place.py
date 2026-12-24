@@ -68,10 +68,12 @@ class FitProblem(AbstractProblem):
         fit: The fit.
         units: How each entry of ``fit.free`` is written, in the order of the sorted
             keys, which is that of the place.
+        flat: Whether that is in the coordinates of the flat vector.
     """
 
     fit: Fit
     units: dict[str, Unit]
+    flat: bool = eqx.field(static=True, default=False)
 
     @property
     def model(self):
@@ -233,4 +235,4 @@ def at_model(fit: Fit, model, flat: bool = False) -> tuple[FitProblem, Array]:
                 "such as maximize(fit, {path: value})"
             )
     place = jnp.concatenate([parts[key] for key in sorted(parts)])
-    return FitProblem(fit, units), place
+    return FitProblem(fit, units, flat), place
