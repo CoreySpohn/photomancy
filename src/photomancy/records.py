@@ -27,7 +27,7 @@ observers by name (:class:`World`), and :class:`RowsTerm` is the likelihood of r
 
 import math
 from collections.abc import Iterable, Mapping
-from dataclasses import replace
+from dataclasses import fields, replace
 from functools import partial
 from typing import ClassVar
 
@@ -36,7 +36,15 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from coronagraphoto.exposure import Exposure, Frame, prepare_all
-from coronagraphoto.visit import StarImage, State, law, settled
+from coronagraphoto.visit import (
+    MISFIT_LIMIT,
+    FrameLaw,
+    Shared,
+    StarImage,
+    State,
+    law,
+    settled,
+)
 from hwoutils.constants import arcsec2rad, d2s, mas2arcsec, pc2m, yr2d, yr2s
 from hwoutils.leaves import as_float_leaf, is_concrete
 from hwoutils.linalg import eigh
@@ -44,9 +52,10 @@ from hwoutils.model_paths import assign, resolve
 from hwoutils.precision import require_float64
 from jax import Array
 from jax.scipy.linalg import solve_triangular
-from jax.scipy.special import gammaincc, ndtr, ndtri
+from jax.scipy.special import ndtr, ndtri
 from orbix.observatory import AbstractObserver
 from orbix.system import System, sky_design
+from priorities import Normal
 from skyscapes.scene import Scene, SpotLaw
 
 from photomancy.drift import DriftBlock, history_during
@@ -55,16 +64,21 @@ from photomancy.frames import (
     Frames,
     FrameState,
     cameras_overlap,
+    law_with,
     said_of,
 )
-from photomancy.infer.expansion import TermExpansion
+from photomancy.infer.expansion import (
+    AGAINST,
+    TermExpansion,
+    disagreement,
+    in_sigmas,
+)
 from photomancy.infer.fit import (
     AbstractLinearGaussianTerm,
     AbstractTerm,
     LinearGaussian,
 )
 
-_SAID = 1e-9  # tol: algorithm, share of the largest variance that says something
 _ALONE = 1e-14  # tol: algorithm, share of the precision of a row that no other predicts
 
 __all__ = [
@@ -77,6 +91,7 @@ __all__ = [
     "Velocimeter",
     "Velocities",
     "World",
+    "law_at",
     "sky_positions",
 ]
 
@@ -273,6 +288,17 @@ class Images(AbstractTerm):
         """Return the images with the light of their noise stated."""
         return replace(self, noise_charge=state.charge)
 
+    misfit_limit: ClassVar[float] = MISFIT_LIMIT
+
+    def remarks(self, problem, found, numbers, drawn=False) -> tuple[str, ...]:
+        """Say that no pixel counts, where that is so."""
+        if any(name.split(" (terms[")[0] == self.observer for name in numbers):
+            return ()
+        return (
+            "no pixel of the frames counts in this fit: see their status. What it says "
+            "comes from the prior and the other data",
+        )
+
     def refusal(self, faults) -> str:
         """Name what the law holds against the frames, and the pixels that it lost."""
         return said_of(faults, self.exposures)
@@ -367,6 +393,53 @@ class Images(AbstractTerm):
             state = replace(new, belief=state.belief.select(new.belief.names))
         exposures = [replace(one, slew_kick_nm=None) for one in self.exposures]
         return replace(self, exposures=exposures, state=state), model, block
+
+
+def law_at(peak, observer: str | None = None) -> FrameLaw:
+    """Return the law of some frames at the end of a climb, to ask it for more.
+
+    A map for one more planet is ``photomancy.point_evidence`` of it. A free value with
+    a normal law, given by its path, is in it as an unknown: its prior stays where it
+    was, the frames are expanded about the end, and a map integrates it out. A value
+    with another law, and an orbit, are held at the end.
+
+    Over 68 draws of noise and drift on a camera of 9 by 9 pixels, such a map scattered
+    by 0.98 +- 0.03 of its quoted errors where no planet was, and read a planet of S/N 5
+    right. **A second fit is needed for a planet above a significance of 10**: the noise
+    of this law lacks its photons, so the quoted error is too small, by up to 1.6 times
+    at 20 and 2.7 at 80 in one trial.
+
+    Args:
+        peak: The end of a climb, from ``photomancy.infer.maximize``.
+        observer: Name of the observatory, or None if the fit has images of one.
+
+    Raises:
+        ValueError: If the fit has no such images, or those of several observatories.
+    """
+    fit = peak.climbed
+    found = [
+        (term, state)
+        for term, state in zip(fit.terms, peak.state.entries, strict=True)
+        if isinstance(term, Images) and observer in (None, term.observer)
+    ]
+    if len(found) != 1:
+        names = [one.observer for one in fit.terms if isinstance(one, Images)]
+        raise ValueError(f"name one observer with images: the fit has those of {names}")
+    [(images, state)] = found
+    name, shared, center = images.observer, [], fit.model
+
+    def pick(path, sky, observatory):
+        return resolve(World(sky, {name: observatory}), path)
+
+    for path, prior in fit.leaf_laws.items():
+        seen = path.startswith(("sky[", f"observers[{name}]"))
+        if isinstance(prior, Normal) and seen:
+            shared.append(Shared(path, partial(pick, path), prior.scale))
+            value = resolve(fit.model, path)
+            middle = jnp.broadcast_to(prior.loc, value.shape).astype(value.dtype)
+            center = assign(center, path, middle)
+    ends = [(world.sky, world.observers[name]) for world in (peak.model, center)]
+    return law_with(images, *ends, state, tuple(shared))
 
 
 def _one_images(data: Iterable) -> Images | None:
@@ -797,6 +870,7 @@ def _camera_columns(entry: Positions, observers: Mapping) -> Array:
     return entry._whiten(jnp.stack((turned, p * camera.scale_sd), axis=-1))
 
 
+_NOTHING = 1e-6  # tol: algorithm, share of a row that counts as none
 _MEASURED_BY = {Velocities: Velocimeter, Positions: Astrometer, Brightness: Photometer}
 
 
@@ -1073,26 +1147,7 @@ def _sigmas(chance: Array) -> Array:
     return -ndtri(jnp.clip(chance, 1e-300, 1.0 - 1e-16))
 
 
-def _disagreement(pull: Array, spread: Array) -> Array:
-    """Return how far some data are from what all others say, in standard deviations.
-
-    Args:
-        pull: What they say of the free values, less what the others predict that they
-            say, ``(n,)``.
-        spread: The covariance that this should have, ``(n, n)``. Where it is zero the
-            data say nothing.
-    """
-    scale = jnp.sqrt(jnp.maximum(jnp.diagonal(spread), 0.0))
-    scale = jnp.where(scale > 0, scale, 1.0)
-    values, vectors = eigh(spread / jnp.outer(scale, scale))
-    said = values > _SAID
-    along = vectors.T @ (pull / scale)
-    chi = jnp.sum(jnp.where(said, along**2 / jnp.where(said, values, 1.0), 0.0))
-    count = jnp.maximum(jnp.sum(said), 1)
-    return _sigmas(gammaincc(count / 2, chi / 2))
-
-
-def _questions(rows: tuple, slopes: Array, curvature: Array, observers) -> tuple:
+def _questions(rows: tuple, slopes: Array, curvature: Array, observers) -> dict:
     """Ask the rows of each observer three questions at the top of a density.
 
     All follow from the residuals at the top, and hold where the data are linear in the
@@ -1107,7 +1162,7 @@ def _questions(rows: tuple, slopes: Array, curvature: Array, observers) -> tuple
         observers: Name of the observer of each row.
 
     Returns:
-        The numbers by name, and whether each can be asked.
+        By name the number, and whether it can be asked.
     """
     miss, variance, basis, spots = rows
     said, observers = jnp.isfinite(variance), np.array(observers)
@@ -1119,7 +1174,7 @@ def _questions(rows: tuple, slopes: Array, curvature: Array, observers) -> tuple
     left = inverse - against @ known @ against.T
     alone = jnp.maximum(jnp.diagonal(left), _ALONE * jnp.diagonal(inverse))
     each = jnp.abs(pull) / jnp.sqrt(jnp.where(said, alone, 1.0))
-    values, asked = {}, {}
+    out = {}
     for name in dict.fromkeys(observers.tolist()):
         mine = np.flatnonzero(observers == name)
         block = np.ix_(mine, mine)
@@ -1134,24 +1189,46 @@ def _questions(rows: tuple, slopes: Array, curvature: Array, observers) -> tuple
         # The covariance that ``z`` should have, and the chi square of its size.
         spread = jnp.diag(1.0 * said[mine]) - q @ q.T - turned @ known @ turned.T
         square = jnp.sum(spread**2)
-        asked[name] = square > 0.1
-        unit = jnp.where(asked[name], square, 1.0) / jnp.trace(spread)
-        off = _sigmas(gammaincc(jnp.trace(spread) / unit / 2, z @ z / unit / 2))
-        values[name] = jnp.where(asked[name], off, 0.0)
+        out[name] = in_sigmas(z @ z, jnp.trace(spread), 2 * square, square > 0.1)
 
         one = 2 * ndtr(-jnp.max(each[mine]))
         # That any of them is as far off.
-        count = jnp.sum(said[mine])
+        count, asked = jnp.sum(said[mine]), out[name][1]
         chance = -jnp.expm1(count * jnp.log1p(-jnp.minimum(one, 1 - 1e-16)))
-        values[f"{name}: worst row"] = _sigmas(chance)
+        worst = jnp.where(asked, _sigmas(chance), 0.0)
+        out[f"{name}: worst row"] = worst, asked
         held = left[block] + jnp.diag(1.0 * ~said[mine])
         says = jnp.linalg.solve(held, against[mine]).T
-        values[f"{name}: against the rest"] = _disagreement(
-            says @ pull[mine], says @ against[mine]
-        )
-        asked[f"{name}: worst row"] = asked[name]
-        asked[f"{name}: against the rest"] = jnp.asarray(True)
-    return values, asked
+        out[name + AGAINST] = disagreement(says @ pull[mine], says @ against[mine])
+    return out
+
+
+class RowsExpansion(TermExpansion):
+    """Rows about a place. Each observer of them is asked by itself."""
+
+    def misfits(self, curvature, step):
+        """Return the numbers of :func:`_questions` at the top."""
+
+        def rows(place):
+            return self.term._rows(self.problem.model_at(place))
+
+        slopes = jax.jacfwd(lambda place: rows(place)[0])(self.place)
+        miss, *others = rows(self.place)
+        rows = (miss + slopes @ step, *others)
+        return _questions(rows, slopes, curvature, _row_observers(self.term.data))
+
+    def residuals(self):
+        """Return the rows of each observer against what all other rows say of them."""
+        miss, variance, *shared = self.term._rows(self.problem.model_at(self.place))
+        inverse = _precision(variance, *shared)
+        own = jnp.diagonal(inverse)
+        # A row that alone tells a constant says nothing of the model.
+        told = own * variance > _NOTHING
+        left = inverse @ miss / jnp.sqrt(jnp.where(told, own, 1.0))
+        left = jnp.where(told, left, jnp.nan)
+        observers = np.array(_row_observers(self.term.data))
+        names = dict.fromkeys(observers.tolist())
+        return {name: left[np.flatnonzero(observers == name)] for name in names}
 
 
 def _alike(one, other) -> bool:
@@ -1377,14 +1454,52 @@ class RowsTerm(AbstractLinearGaussianTerm):
         rows = [name for one in self.data for name in _row_names(one)]
         return (*dict.fromkeys(read), *rows)
 
-    def expand(self, problem, place, state, share) -> TermExpansion:
+    def _rows(self, model) -> tuple:
+        """Return the rows at a model, as :func:`_integrated` takes them."""
+        return _row_parts(self.data, *self._seen(model)[:2])[0]
+
+    def expand(self, problem, place, state, share) -> RowsExpansion:
         """Return the rows about a place of a climb, with their information."""
+        known = _information(lambda place: self._rows(problem.model_at(place)), place)
+        return RowsExpansion.of(self, problem, place, known)
 
-        def rows(place):
-            seen = self._seen(problem.model_at(place))
-            return _row_parts(self.data, *seen[:2])[0]
-
-        return TermExpansion.of(self, problem, place, _information(rows, place))
+    def remarks(self, problem, found, numbers, drawn=False) -> tuple[str, ...]:
+        """Say which noise grew, and what the errors of a climb hold fixed."""
+        stars, before, _ = self._seen(problem.model)
+        ends, after, _ = self._seen(found)
+        out = []
+        for target in dict.fromkeys(one.target for one in self.data):
+            law, end = _spot_law(stars[target]), _spot_law(ends[target])
+            if law is None or drawn:
+                continue
+            # A number that is held is the same to the last bit.
+            names = [one.name for one in fields(law)]
+            held = [eqx.tree_equal(getattr(law, n), getattr(end, n)) for n in names]
+            free = [name for name, same in zip(names, held, strict=True) if not same]
+            if free:
+                out.append(
+                    f"{free} of the spots of {target!r} are free, and the quoted "
+                    "errors hold them at their best values, so these are too small: "
+                    "quote percentiles of draws, or of a sampler that starts here, "
+                    "NUTS(start=end), where the draws are worth fewer than some "
+                    "hundreds (effective)"
+                )
+        for name in dict.fromkeys(_row_observers(self.data)):
+            for extra, quoted in (("extra_m_per_s", "sd_m_per_s"), ("extra", "sd")):
+                if not hasattr(after[name], extra):
+                    continue
+                told, grown = getattr(before[name], extra), getattr(after[name], extra)
+                mine = [getattr(e, quoted) for e in self.data if e.observer == name]
+                usual = jnp.concatenate([jnp.ravel(sd) for sd in mine])
+                usual = jnp.mean(usual**2, where=jnp.isfinite(usual))
+                if grown**2 > 2 * told**2 + usual:
+                    out.append(
+                        f"the extra noise of {name!r} grew to {float(grown):.3g}, from "
+                        f"{float(told):.3g} as stated, and is most of the scatter of "
+                        "its rows. A free noise takes up what the model lacks, and "
+                        "then no number of misfits shows it"
+                    )
+        return tuple(out)
 
     def __call__(self, model) -> Array:
         """Return the log density of the rows at ``model``.

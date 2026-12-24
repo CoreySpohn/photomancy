@@ -243,6 +243,11 @@ class AbstractBlock(eqx.Module):
         return None
 
     @property
+    def unit_names(self) -> tuple[str, ...]:
+        """What each coordinate of the unit cube sets, for a result to name it."""
+        return tuple(f"unit[{i}]" for i in range(self.unit_size))
+
+    @property
     def unit_circles(self) -> tuple[bool, ...]:
         """Whether each coordinate of the unit cube is an angle over a full turn.
 
