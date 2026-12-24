@@ -16,9 +16,10 @@ what the visit would have done with it, so a :class:`Visit` holds both::
 an object is reported, that it is missed, the density of its report and the number of
 false reports all follow from it.
 
-**A source beside a dot is no miss.** A search reports two sources as one dot if they
-are closer than about one lambda/D. So an object that would stand that close to a dot of
-the visit is hidden by it.
+**A source beside a brighter dot is no miss.** Of two sources closer than about one
+lambda/D a search reports the brighter one. So an object that would stand that close to
+a dot of the visit is hidden by it, unless it is brighter than the dot was measured. A
+list without brightness cannot tell, and there each dot hides what is beside it.
 
 **A brightness is a contrast**, the flux of the object over that of the star, in one or
 more bands. The rule looks at the first.
@@ -416,7 +417,7 @@ class Trial(eqx.Module):
 
     Attributes:
         log_shown: Log of the chance that the visit reports it.
-        log_missed: Log of the chance that it does not, zero beside another dot. With
+        log_missed: Log of the chance that it does not, zero beside a brighter dot. With
             the maps of the frames, the log likelihood ratio of the object over none
             instead: how these frames look with it, over how they look without.
         log_density: Log density of each report of the visit if this object made it, per
@@ -730,6 +731,7 @@ class _Table(eqx.Module):
             (V, n, 2 + B, 2 + B), zero for what was not measured.
         log_norm: Log of the largest density of the report of a dot, shape (V, n).
         shift: Change of the first contrast for one unit of the common error, (V, n).
+        error: Error of the first contrast of each dot, shape (V, n).
         variability: Scatter of the brightness of a source between visits, shape (V,).
     """
 
@@ -750,6 +752,7 @@ class _Table(eqx.Module):
     root: Array
     log_norm: Array
     shift: Array
+    error: Array
     variability: Array
 
     @classmethod
@@ -828,13 +831,21 @@ class _Table(eqx.Module):
         log_missed = jnp.where(some, jnp.logaddexp(log_missed, out), log_missed)
         log_missed = jnp.minimum(log_missed, 0.0)  # of roundoff
         # The number in the image, except in the light of a dot.
-        away = jnp.sum((place - self.place) ** 2, axis=-1)
-        away = jnp.sqrt(jnp.min(jnp.where(self.exists, away, jnp.inf)))
+        each = jnp.where(
+            self.exists, jnp.sum((place - self.place) ** 2, axis=-1), jnp.inf
+        )
+        away = jnp.sqrt(jnp.min(each))
         ratio = _log_ratio(fields, bright, self.floor)
         inside = (r <= outer) & (r >= inner) & (away > _LIGHT_OF_A_DOT * self.lod)
         said = jnp.where(self.imaged & inside, ratio, log_missed)
-        said = jnp.where(away < self.apart, 0.0, said)
-        return log_shown, said
+        # A dot hides what is beside it and fainter.
+        fainter = ndtr((self.contrast[:, self.band] - bright) / self.error)
+        fainter = jnp.where(self.bright, fainter, 1.0)
+        hidden = jnp.max(jnp.where(each < self.apart**2, fainter, 0.0))
+        alone = said + jnp.log1p(-jnp.minimum(hidden, 1 - 1e-16))
+        some = hidden > 0
+        both = jnp.logaddexp(jnp.log(jnp.where(some, hidden, 1.0)), alone)
+        return log_shown, jnp.where(some, both, said)
 
     def density(self, dot, place, contrast, common) -> Array:
         """Return the log density of one report of one visit."""
@@ -873,7 +884,7 @@ def _dots(visit, bands, number: int, size: int, variability, wander_arcsec) -> d
     exists = np.arange(number) < count
     place, contrast = np.zeros((number, 2)), np.zeros((number, len(bands)))
     root, log_norm = np.zeros((number, size, size)), np.zeros(number)
-    shift = np.zeros(number)
+    shift, error = np.zeros(number), np.ones(number)
     place[:count] = np.asarray(visit.offset_arcsec)
     used = [0, 1]
     if visit.contrast is not None:
@@ -890,6 +901,7 @@ def _dots(visit, bands, number: int, size: int, variability, wander_arcsec) -> d
             fields = _bilinear(depth._fields, visit.offset_arcsec[d], depth.step_arcsec)
             bright = visit.contrast[d, 0]
             shared = float(_snr(fields, bright, depth._floor)[1])
+            error[d] = math.sqrt(covariance[2, 2])
             shift[d] = math.sqrt(shared * covariance[2, 2])
             covariance[2, 2] *= 1 - shared
         lower = np.linalg.cholesky(covariance)
@@ -905,6 +917,7 @@ def _dots(visit, bands, number: int, size: int, variability, wander_arcsec) -> d
         "root": root,
         "log_norm": log_norm,
         "shift": shift,
+        "error": error,
     }
 
 

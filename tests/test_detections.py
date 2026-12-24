@@ -244,8 +244,8 @@ def test_a_miss_counts_for_what_the_image_says(quiet):
     with it.
 
     Fails if a miss is one bit although the image is at hand, if the light of a dot
-    counts for another object, if the dot is not where the planet is, or if light that
-    no list holds can be claimed by two objects.
+    counts for another object, if a dot hides a brighter one, if the dot is not where
+    the planet is, or if light that no list holds can be claimed by two objects.
     """
     setting, places = quiet
     frames = simulate(
@@ -270,8 +270,10 @@ def test_a_miss_counts_for_what_the_image_says(quiet):
     said = without.log_ratio(far, flux)
     np.testing.assert_allclose(found.log_missed, said, atol=0.05)
     assert abs(float(found.log_missed) - math.log(_phi(3.5 - 1.5))) > 0.2
+    # A dot hides what is beside it, but nothing that would outshine it.
     beside = seen.trial(setting.place + 0.3 * LOD, 0.5)
-    assert float(beside.log_missed) == 0.0
+    np.testing.assert_allclose(beside.log_missed, 0.0, atol=1e-3)
+    assert float(seen.trial(setting.place + 0.3 * LOD, 24.0).log_missed) < -5
     blind = eqx.tree_at(lambda v: v.depth.score, seen, None)
     np.testing.assert_allclose(
         blind.trial(far, flux).log_missed, np.log(_phi(3.5 - 1.5)), atol=1e-3

@@ -203,8 +203,8 @@ def _search(kind, sky, table, one, nodes, log_floor, key, size):
     where = jnp.arange(count) % (_POPULATIONS * size)
     group = where // size
     # A source that would be missed may be in a corner that no draw is in. Of what no
-    # draw in N does, the share is below 3 / N at 95 percent. So a set that such a corner
-    # could make larger than it was found has a bound and no evidence.
+    # draw in N does, the share is below 3 / N at 95 percent. So a set whose evidence is
+    # less than such a corner may hold has a bound and no evidence.
     corner = logsumexp(found.log_reports) - math.log(_POPULATIONS**2 * size / 3)
     whole = logsumexp(found.log_evidence) - math.log(_POPULATIONS)
     above = found.above | (whole < corner)
@@ -418,7 +418,8 @@ class Objects(eqx.Module):
             if pairs > 0.05:
                 out.append(
                     f"{self.dots.visits[v].identity}: two sources may be one dot here "
-                    f"({pairs:.0%}), whose place is then wrong; take the image"
+                    f"(such pairs expected: {pairs:.2f}), whose place is then wrong; "
+                    "take the image"
                 )
         for visit in self.dots.visits:
             ratios = visit.quoted_over_stated()
