@@ -447,6 +447,12 @@ def test_the_rows_say_what_the_spots_did():
     np.testing.assert_allclose(sd, np.sqrt(left), rtol=1e-6)
     # Between the dates the rows know more than the law does.
     assert sd[0] < 0.8 * np.sqrt(shared(2, t, t)[0, 0])
+    # On a world, where each entry names its star, beside rows of another star.
+    other = replace(data[0], target="a")
+    whole = RowsTerm((other, *data)).spots(
+        World({"a": scene(SPOTS), "b": sky}, OBSERVERS), ask, "b"
+    )
+    np.testing.assert_allclose(whole["velocity_m_per_s"], (mean, sd), rtol=1e-9)
     with pytest.raises(ValueError, match="no row here sees"):
         RowsTerm(data[:1], OBSERVERS).spots(scene(None), ask)
 
