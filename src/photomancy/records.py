@@ -431,6 +431,10 @@ class Brightness(eqx.Module):
     and what a planet adds is left out. The usual brightness of the star is one constant
     for each entry of this kind, integrated out with the width ``level_sd``.
 
+    The law knows no light of the bright regions around spots. On a star like the Sun
+    they give back what the spots take, and a fit that trusts the brightness then quotes
+    an error up to 1.8 times too small.
+
     The time of a fit grows as the cube of the number of its rows. Spots turn in days,
     so average a dense series over a few hours.
 
