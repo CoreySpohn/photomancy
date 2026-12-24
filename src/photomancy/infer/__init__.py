@@ -57,7 +57,7 @@ from photomancy.infer.eig import (
     eig_nested,
 )
 from photomancy.infer.evidence import importance_evidence, sigma_from_log_bayes_factor
-from photomancy.infer.expansion import AbstractExpansion, AbstractProblem, Asked
+from photomancy.infer.expansion import AbstractExpansion, AbstractProblem
 from photomancy.infer.fit import (
     AbstractLinearGaussianTerm,
     AbstractProposingTerm,
@@ -105,7 +105,6 @@ __all__ = [
     "AbstractProposingTerm",
     "AbstractTerm",
     "AdaptiveImportance",
-    "Asked",
     "ChainAgreement",
     "DefensiveProposal",
     "EIGEstimate",

@@ -64,7 +64,6 @@ from photomancy.frames import (
 )
 from photomancy.infer.expansion import (
     AGAINST,
-    Asked,
     TermExpansion,
     disagreement,
     in_sigmas,
@@ -1038,6 +1037,19 @@ class RowsExpansion(TermExpansion):
         rows = (miss + slopes @ step, *others)
         return _questions(rows, slopes, curvature, _row_observers(self.term.data))
 
+    def residuals(self):
+        """Return the rows of each observer against what all other rows say of them."""
+        miss, variance, *shared = self.term._rows(self.problem.model_at(self.place))
+        inverse = _precision(variance, *shared)
+        own = jnp.diagonal(inverse)
+        # A row that alone tells a constant says nothing of the model.
+        told = own * variance > _NOTHING
+        left = inverse @ miss / jnp.sqrt(jnp.where(told, own, 1.0))
+        left = jnp.where(told, left, jnp.nan)
+        observers = np.array(_row_observers(self.term.data))
+        names = dict.fromkeys(observers.tolist())
+        return {name: left[np.flatnonzero(observers == name)] for name in names}
+
 
 class RowsTerm(AbstractLinearGaussianTerm):
     """The likelihood of velocities, brightness and positions for a general fit.
@@ -1183,30 +1195,6 @@ class RowsTerm(AbstractLinearGaussianTerm):
                         "then no number of misfits shows it"
                     )
         return tuple(out)
-
-    def asked(self, model) -> dict[str, Asked]:
-        """Return the rows of each observer by its name.
-
-        Each is asked by itself, with what the spots do to its rows as part of their
-        noise. Of each row by itself all others say what they know, those of other
-        observers too. A step of a value that sets the noise is no change of a misfit.
-        """
-        (miss, *noise), _ = _row_parts(self.data, *self._seen(model)[:2])
-        variance, basis, spots = jax.lax.stop_gradient(noise)
-        inverse, out = _precision(variance, basis, spots), {}
-        own = jnp.diagonal(inverse)
-        # A row that alone tells a constant says nothing of the model.
-        told = own * variance > _NOTHING
-        each = jnp.where(
-            told, inverse @ miss / jnp.sqrt(jnp.where(told, own, 1.0)), jnp.nan
-        )
-        observers = np.array(_row_observers(self.data))
-        for name in dict.fromkeys(observers.tolist()):
-            at = np.flatnonzero(observers == name)
-            shared = None if spots is None else spots[np.ix_(at, at)]
-            z, _, q = _integrated(miss[at], variance[at], basis[at], shared)
-            out[name] = Asked(z[: at.size], jnp.sum(q**2), each[at])
-        return out
 
     def __call__(self, model) -> Array:
         """Return the log density of the rows at ``model``.

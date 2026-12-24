@@ -425,7 +425,6 @@ PUBLIC_NAMES = (
     "weighted_cov",
     "weighted_mean",
     "weighted_quantile",
-    "Asked",
     "held_by_prior",
     "misfits",
     "reach",

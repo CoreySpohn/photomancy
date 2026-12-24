@@ -2,16 +2,19 @@
 
 from dataclasses import replace
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from priorities import Normal
 from scipy.stats import chi2, norm
 from test_climb import SYSTEM, orbit_fit
 from test_visit_fit_rows import NOISE_ARCSEC, NOISE_M_PER_S, ORBIT, drawn
 
 from photomancy.infer import (
     Fit,
+    ForwardTerm,
     Laplace,
     held_by_prior,
     maximize,
@@ -22,6 +25,7 @@ from photomancy.infer import (
     run,
 )
 from photomancy.infer.expansion import in_sigmas
+from photomancy.infer.likelihoods import gaussian_loglike
 from photomancy.records import RowsTerm
 
 pytestmark = pytest.mark.float64_only(reason="orbits of years and errors of mas")
@@ -209,3 +213,60 @@ def test_a_wrong_row_is_found(ends):
     said = remarks(end)
     assert said[0].startswith("'harps' is ") and "anywhere" in said[0]
     assert any(one.startswith("'harps: worst row' is ") for one in said)
+
+
+class Three(eqx.Module):
+    """Three numbers."""
+
+    x: jax.Array
+
+
+class Straight(eqx.Module):
+    """Data that are straight lines of three numbers."""
+
+    slopes: jax.Array
+
+    def __call__(self, model):
+        """Return the data that the numbers predict."""
+        return self.slopes @ model.x
+
+
+@pytest.mark.medium(reason="two climbs of three numbers")
+def test_any_term_is_asked():
+    """Fails if a term of a user's own is asked another way than rows and frames.
+
+    Twelve and five data, straight in three numbers. So the shares that these take, and
+    what each set says against the other one, are matrices. In the second fit the sets
+    contradict each other, and each by itself fits well.
+    """
+    draw = np.random.default_rng(3)
+    slopes = [draw.normal(size=(12, 3)), draw.normal(size=(5, 3))]
+    noise = [draw.normal(size=12), draw.normal(size=5)]
+    for shift in (0.0, 2.0):
+        data = [noise[0], noise[1] + shift * slopes[1].sum(axis=1)]
+        terms = tuple(
+            ForwardTerm(Straight(jnp.array(a)), gaussian_loglike(jnp.array(d), 1.0))
+            for a, d in zip(slopes, data, strict=True)
+        )
+        end = maximize(
+            Fit(Three(jnp.zeros(3)), {"x": Normal(0.0, 10.0)}, terms), tol=1e-9
+        )
+        numbers = misfits(end)
+        both = np.concatenate(slopes)
+        known = np.linalg.inv(both.T @ both + np.eye(3) / 100)
+        best = known @ both.T @ np.concatenate(data)
+        for i, (a, d) in enumerate(zip(slopes, data, strict=True)):
+            left = d - a @ best
+            count = len(d) - np.trace(a @ known @ a.T)
+            expected, _ = in_sigmas(left @ left, count, 2 * count, True)
+            found = numbers[f"ForwardTerm (terms[{i}])"]
+            np.testing.assert_allclose(found, expected, atol=1e-3)
+            # What this set says by itself, and what the other one and the prior say.
+            b, e = slopes[1 - i], data[1 - i]
+            own, rest = np.linalg.inv(a.T @ a), np.linalg.inv(b.T @ b + np.eye(3) / 100)
+            apart = own @ a.T @ d - rest @ b.T @ e
+            chi = apart @ np.linalg.solve(own + rest, apart)
+            found = numbers[f"ForwardTerm: against the rest (terms[{i}])"]
+            expected, _ = in_sigmas(chi, 3.0, 6.0, True)
+            np.testing.assert_allclose(found, expected, atol=1e-3)
+        assert any("against" in one for one in remarks(end)) == (shift > 0)

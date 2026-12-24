@@ -82,7 +82,7 @@ from photomancy.infer.blocks import (
     check_ties,
     check_writers,
 )
-from photomancy.infer.expansion import AbstractExpansion, Asked, TermExpansion
+from photomancy.infer.expansion import AbstractExpansion, TermExpansion
 
 _DEFAULT_READ_REASON = "the term holds a build that cached it"
 
@@ -311,21 +311,6 @@ class AbstractTerm(eqx.Module):
             state: The state of the term at the end.
         """
         return self
-
-    def asked(self, model) -> dict[str, Asked]:
-        """Return the data that one asks of a fit whether they fit, by name.
-
-        By default all of them, with :meth:`residual`. Empty for a term without one. A
-        term whose data share noise, or come from several observers, overrides this.
-
-        Args:
-            model: The model.
-        """
-        try:
-            left = jnp.ravel(self._fit_residual(model))
-        except NotImplementedError:
-            return {}
-        return {type(self).__name__: Asked(left, jnp.zeros(()), left)}
 
     def written(self, model, integrated):
         """Return a model that states what the term integrated.

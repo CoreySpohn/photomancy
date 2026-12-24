@@ -23,7 +23,7 @@ import jax.numpy as jnp
 from hwoutils.linalg import eigh
 from jax import Array
 
-__all__ = ["AbstractExpansion", "AbstractProblem", "Asked", "Line", "TermExpansion"]
+__all__ = ["AbstractExpansion", "AbstractProblem", "Line", "TermExpansion"]
 
 _BATCH = 32  # directions that are pushed or solved for at a time
 
@@ -78,24 +78,6 @@ class Line(NamedTuple):
     slope: Array
     product: Callable[[Array], Array]
     follow: Callable[[Array], tuple[object, Array]]
-
-
-class Asked(NamedTuple):
-    """Some data of a term at a model, for the questions that one asks of a fit.
-
-    Attributes:
-        white: What the model leaves of the data, in units in which their noise is
-            standard normal, ``(m,)``. Its slope is that of the prediction alone. NaN
-            where there is no datum.
-        taken: How many of the ``m`` numbers the integrated constants took.
-        each: What each datum holds beyond the model and beyond what the others say of
-            it, over the scatter that this has, ``(m,)``. NaN for one of which nothing
-            is left to say.
-    """
-
-    white: Array
-    taken: Array
-    each: Array
 
 
 class AbstractExpansion(eqx.Module):
@@ -344,30 +326,31 @@ class TermExpansion(AbstractExpansion):
         """Return the matrix of a step, or the exact curvature."""
         return self.matrix if coarse else self.exact
 
-    def _asked(self, place) -> dict[str, Asked]:
-        return self.term.asked(self.problem.model_at(place))
-
     def misfits(self, curvature, step):
-        """Return the chi square of each set of data that the term names, and one more.
+        """Return the chi square of the data, and the term against the rest.
 
-        That one holds what the term says of the free values against what the rest says.
-        The degrees of freedom of a chi square are the data, less the share of them that
-        the integrated constants and the free values take.
+        The degrees of freedom of the chi square are the data, less the share of them
+        that the free values take. A term without a residual has no chi square.
         """
-        slopes = jax.jacfwd(
-            lambda place: {k: one.white for k, one in self._asked(place).items()}
-        )(self.place)
-        out = {}
-        for name, one in self._asked(self.place).items():
-            known = jnp.isfinite(one.white)
-            z = jnp.where(known, one.white, 0.0)
-            slope = jnp.where(known[:, None], slopes[name], 0.0)
-            taken = jnp.sum(slope.T * jnp.linalg.solve(curvature, slope.T))
-            left = jnp.sum(known) - one.taken - taken
-            out[name] = in_sigmas(z @ z, left, 2 * left, left > 0.1)
-        name = type(self.term).__name__ + AGAINST
-        return {**out, name: against_the_rest(self, curvature, step)}
+        name = type(self.term).__name__
+        out = {name + AGAINST: against_the_rest(self, curvature, step)}
+        for own, left in self.residuals().items():
+            known = jnp.isfinite(left)
+            slope = jax.jacfwd(self._left)(self.place)
+            slope = jnp.where(known[:, None], slope, 0.0)
+            z = jnp.where(known, left, 0.0)
+            count = jnp.sum(known) - jnp.sum(
+                slope.T * jnp.linalg.solve(curvature, slope.T)
+            )
+            out[own] = in_sigmas(z @ z, count, 2 * count, count > 0.1)
+        return out
+
+    def _left(self, place) -> Array:
+        return jnp.ravel(self.term._fit_residual(self.problem.model_at(place)))
 
     def residuals(self):
-        """Return what is left of each datum of the term."""
-        return {name: one.each for name, one in self._asked(self.place).items()}
+        """Return what is left of each datum, if the term has a residual."""
+        try:
+            return {type(self.term).__name__: self._left(self.place)}
+        except NotImplementedError:
+            return {}
