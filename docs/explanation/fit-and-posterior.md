@@ -384,6 +384,58 @@ how the draws are made and in whether an evidence comes with them.
 | `NestedSampling()` | jaxns nested sampling of the unit cube | nested-sampling estimate, NaN when cut by the sample cap |
 | `Grid(axes)` | a quadrature rule on a product grid | the quadrature sum, with no standard error |
 
+### Do the chains agree?
+
+All draws of a chain sampler weigh the same, also those of a chain that is stuck. So
+`run` compares the chains with each other and keeps the answer for each value in
+`posterior.info.agreement`:
+
+- `r_hat` is the spread of all draws over the spread within one chain. It is 1 where the
+  chains agree, and should be at most 1.01.
+- `bulk_draws` and `tail_draws` say how many independent draws the chains are worth, for
+  a median and for the 5 and 95 percent points. Each should be at least 400.
+
+These numbers and their limits are those of Vehtari et al. (2021), and they are made of
+ranks, so a long tail does not spoil them. Where a value misses a limit, the
+result is marked: `posterior.status` is not zero, `posterior.reason` names the values, and
+`run` warns. The mark stays with the draws when they are resampled or reweighted. Give it
+on to `photomancy.posterior.Draws` as `status`, and a survey refuses such a star.
+
+| Orbit fit, 20 runs of 4 chains each | Runs marked |
+|---|---|
+| Three positions over a sixth of the orbit, chains from the prior | 20, and 19 of them had a wrong semi-major axis |
+| Five positions and twenty velocities, chains from nested sampling | 0 |
+| The same five positions alone | 9, for the angles only |
+
+The last row is not a false alarm. Positions alone cannot tell an orbit from its reflection
+through the plane of the sky, which turns `W_rad` and the argument of periapsis by half a
+turn each. A chain stays with one of the two, and how many chains sit on each is chance.
+The semi-major axis, eccentricity and inclination are the same for both, and passed in all
+20 runs. In the other 11 runs all four chains sat on the same one, and nothing said that
+there is a second: **chains that agree can all have missed the same peak.**
+
+An angle is a point on a circle, so the sine and the cosine of its distance from the mean
+direction are compared, and the worse of the two counts.
+
+What you compute from the draws can be compared in the same way. Here two values of an
+orbit are asked alone, without its angles:
+
+```python notest
+from photomancy.infer import compare_chains
+
+orbits = jax.vmap(posterior.fit.model_at)(posterior.samples).orbits
+found = compare_chains({"a_AU": orbits.a_AU, "e": orbits.e}, n_chains=4)
+print(found.reason, found.r_hat)
+```
+
+If chains do not agree, take more draws if `r_hat` is close to its limit. If it is far
+above, some chains are stuck, and more draws of the same kind do not help. Start them at
+the draws of `NestedSampling`, or use a method that does not walk. For an orbit with few
+epochs that is `photomancy.orbit.any_epoch`, see
+[Orbital parameterizations](orbital-parameterizations).
+
+### Chains on several devices
+
 To spread independent chains across four devices, create
 `mesh = jax.make_mesh((4,), ("chain",))` and call `run` inside `with jax.set_mesh(mesh):`
 with `NUTS(n_chains=4, chain_axis="chain")` or `MCLMC(n_chains=4, chain_axis="chain")`.
@@ -401,13 +453,14 @@ The returned samples and log targets stay partitioned along the draw axis.
 Before indexing across chains with `sample`, `resample`, `model_at`, or using
 the posterior as `init`, replicate the posterior while the mesh is bound.
 This step communicates across devices and needs space for all draws on each
-device. Keep it outside the sampler's `no_collectives` context.
+device. Keep it outside the sampler's `no_collectives` context. `run` does not compare
+chains that lie on several devices, and marks the result until `check_chains` has.
 
 ```python notest
 import equinox as eqx
 import jax
 
-from photomancy.infer import NUTS, run
+from photomancy.infer import NUTS, check_chains, run
 
 mesh = jax.make_mesh((4,), ("chain",))
 with jax.set_mesh(mesh):
@@ -416,6 +469,7 @@ with jax.set_mesh(mesh):
     arrays = jax.sharding.reshard(arrays, jax.sharding.PartitionSpec())
     replicated = eqx.combine(arrays, static)
 
+replicated = check_chains(replicated)
 model = replicated.model_at(1)
 ```
 
