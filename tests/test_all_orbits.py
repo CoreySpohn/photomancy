@@ -485,7 +485,7 @@ def test_all_orbits_are_weighed_at_the_noise_of_one_light():
     ]
     fit = eqx.tree_at(lambda fit: fit.data[0].frames, fit, frames)
 
-    light = search._light(fit, x[:2], None, False)
+    light = search._light(fit, x[:2, None], None, False)
     without, about = search._explained(fit, dark, None, False, light)
     told = search._camera(fit, x, None, False, light) - without.log_prob
     noise = np.asarray(dark_law(noise_charge=light).pixels.noise.variance)

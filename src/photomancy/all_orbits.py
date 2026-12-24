@@ -73,7 +73,7 @@ _NO_SAY = (
     0.01  # tol: statistical, share of the evidence below which a half is not asked
 )
 _TURNS = 4  # searches until the noise is that of the light which they find
-_BRIGHTER = 0.1  # tol: physical, part by which this light may still grow in a pixel
+_LIT = 8  # draws of a group whose mean light is taken
 _ONE_COLOR = 1e-6  # tol: physical, difference of two spectra that are one
 _ROUGH = 0.2  # tol: statistical, error of an evidence that is told
 _GAP_D = 1.0  # tol: physical, days without an exposure that end a visit
@@ -337,14 +337,14 @@ def _light(fit: Fit, x, about, squares: bool) -> tuple[Array, ...]:
     the model lacks some: by half of what the chi square of a pixel is above one, for
     each electron over the variance.
 
-    It is the largest charge in each pixel among the best draws of the groups, and not
-    that of the best draw of all. Where an image holds two sources and each group takes
-    another one for the planet, the light of one group lacks a source. At its noise the
-    other group would win, because the source that this one leaves out has more noise.
+    It is the largest in each pixel of the mean charges of the groups, and not that of
+    the best orbit. Where an image holds two sources and each group takes another one
+    for the planet, the light of one group lacks a source. At its noise the other group
+    would win, because the source that this one leaves out has more noise.
 
     Args:
         fit: The fit.
-        x: The best draw of each group.
+        x: Some equal draws of each group, shape (groups, draws, n).
         about: Drift about which the light is a line.
         squares: As for :func:`all_orbits`.
     """
@@ -354,10 +354,20 @@ def _light(fit: Fit, x, about, squares: bool) -> tuple[Array, ...]:
         rules = _rules(fit, about, squares, images.image)
         return law(*fit._model(x), images.exposures, images.state, **rules).charge
 
-    charges = jax.lax.map(one, x)
+    charges = jax.lax.map(one, x.reshape(-1, x.shape[-1]))
     if not isinstance(charges, tuple):
         charges = tuple(jnp.moveaxis(charges, 1, 0))
-    return tuple(jnp.max(each, axis=0) for each in charges)
+    each = (one.reshape(*x.shape[:2], *one.shape[1:]) for one in charges)
+    return tuple(jnp.max(jnp.mean(one, axis=1), axis=0) for one in each)
+
+
+def _beyond(light, known) -> float:
+    """Return the significance of the light in some frames beyond a known one."""
+    more = (
+        jnp.sum(jnp.maximum(new - old, 0.0) ** 2 / jnp.maximum(old, 1.0))
+        for new, old in zip(light, known, strict=True)
+    )
+    return math.sqrt(sum(map(float, more)))
 
 
 def _spectrum(scene, planet, ready) -> tuple[Array, Array, Array]:
@@ -1229,6 +1239,19 @@ def _equal(weights, count: int, rng) -> np.ndarray:
     return np.unique(np.minimum(at, len(weights) - 1))
 
 
+def _some_of_each(group, log_w) -> np.ndarray:
+    """Return places of equal draws of each group, shape (groups, draws).
+
+    Any number of groups up to the next 4 runs in one program.
+    """
+    rng, out = np.random.default_rng(0), []
+    for k in range(group.max() + 1):
+        mine = np.where(group == k, log_w, -np.inf)
+        some = _equal(np.exp(mine - mine.max()), _LIT, rng)
+        out.append(np.resize(some, _LIT))
+    return np.stack(out + out[:1] * (-len(out) % 4))
+
+
 def _nearest(points, known) -> np.ndarray:
     """Return the place of the nearest known point of each point."""
     parts = np.array_split(points, max(1, len(points) // 2048))
@@ -1699,18 +1722,11 @@ def all_orbits(
         group = _groups(fit, x, log_w, own, dates_d, valley, keys[1])
         if not visits:
             break
-        mine = group == np.arange(group.max() + 1)[:, None]
-        tops = np.argmax(np.where(mine, height, -np.inf), axis=1)
-        best = tops[np.argmax(height[tops])]
+        best = np.argmax(height)
         scored, about = _explained(fit, fit._model(x[best])[0], about, squares)
-        # Any number of groups up to the next 8 runs in one program.
-        full = np.concatenate((tops, np.repeat(tops[:1], -len(tops) % 8)))
-        seen = _light(fit, x[full], about, squares)
+        seen = _light(fit, x[_some_of_each(group, log_w)], about, squares)
         # The search has to have the noise of the light that it finds.
-        settled = turn > 0 and all(
-            bool(jnp.all(new <= (1 + _BRIGHTER) * old))
-            for new, old in zip(seen, light, strict=True)
-        )
+        settled = turn > 0 and _beyond(seen, light) < _SEEN
         if settled or turn == _TURNS - 1:
             break
         light = tuple(map(jnp.maximum, seen, light)) if light else seen
