@@ -1438,12 +1438,13 @@ class Fit(eqx.Module):
     def entries_at(self, model: eqx.Module) -> dict:
         """Return the entries of one draw that ``model`` holds; inverts ``model_at``.
 
-        A leaf law reads its leaf and a block its coordinates (``block.inverse``), in
-        the stored coordinates at float64. ``fit.model_at(fit.entries_at(m))`` is
-        ``m`` on every free path wherever the blocks can represent ``m``, and
-        ``entries_at`` of another fit's model carries values between fits that free
-        different sets of paths of one model (a held fit's estimate into the fit
-        before :meth:`hold`).
+        A leaf law reads its leaf and a block its coordinates
+        (``block.coordinates_of``), in the stored coordinates at float64.
+        ``fit.model_at(fit.entries_at(m))`` is ``m`` on every free path wherever the
+        blocks can represent ``m``, and ``entries_at`` of another fit's model carries
+        values between fits that free different sets of paths of one model (a held
+        fit's estimate into the fit before :meth:`hold`). An orbit that ``m`` states at
+        another epoch than the fit is the same orbit, and is read at that of the fit.
 
         Args:
             model: A model with the structure of ``fit.model``.
@@ -1454,7 +1455,7 @@ class Fit(eqx.Module):
         x = {}
         for key, entry in self.free.items():
             if isinstance(entry, AbstractBlock):
-                x[key] = _wide_coordinates(entry.inverse(model))
+                x[key] = _wide_coordinates(entry.coordinates_of(model, self.model))
             else:
                 x[key] = _as_wide(resolve(model, key))
         return x

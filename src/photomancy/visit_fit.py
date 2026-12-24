@@ -97,6 +97,7 @@ from skyscapes.population import AbstractOrbitLaw, IsotropicInclination
 from skyscapes.scene import Scene
 
 from photomancy.infer._cg import _cg
+from photomancy.orbit.blocks import at_epoch
 from photomancy.posterior import Posterior, Validity
 from photomancy.records import (
     Astrometer,
@@ -318,11 +319,7 @@ class FreeOrbit(eqx.Module):
         orbit = jax.tree.map(lambda x: x[j], sky[self.target].dynamics.orbits)
         if self.epoch_d is None:
             return orbit
-        return FrameOrbit.from_cartesian(
-            *orbit.at_each(self.epoch_d),
-            mu_AU3_per_d2=orbit.mu_AU3_per_d2,
-            epoch_d=self.epoch_d,
-        )
+        return at_epoch(orbit, self.epoch_d)
 
     def start(self, sky: Mapping[str, Scene]) -> tuple[Array, Array]:
         """Return the unit coordinates and ``x`` of the orbit that stands in the sky.
@@ -1415,11 +1412,14 @@ class Draws(eqx.Module):
         log_weight: Log of the density of the frames, the drift and the values over
             that of the proposal they were drawn from, ``(count,)``. Its mean as a
             density is the probability of the frames.
+        noise_charge: Charge at which the noise of the frames was formed, one for all
+            draws, as :attr:`Fitted.noise_charge` has it.
     """
 
     names: tuple[str, ...] = eqx.field(static=True)
     values: Array
     log_weight: Array
+    noise_charge: Array | tuple[Array, ...]
 
     @property
     def weights(self) -> Array:
@@ -1457,14 +1457,46 @@ class Draws(eqx.Module):
     def evidence(self) -> Array:
         """Log probability of the frames, with the free values integrated out.
 
-        That of a fit with one more planet, less that of the fit without it to the same
-        frames, says how much better the planet explains them. **This is how a planet
-        is found**, and not by its flux over the error of its flux. Near a mask a
-        brighter planet closer in gives the same light, so the flux is poorly known
-        where the planet is certain.
+        It is that at the noise of :attr:`noise_charge`. Two of them can be compared
+        at one charge only: see :meth:`gain_over`.
         """
         count = self.log_weight.size
         return jax.scipy.special.logsumexp(self.log_weight) - jnp.log(count)
+
+    def gain_over(self, other: "Draws") -> Array:
+        """Return how much better these frames fit than under another model, as a log.
+
+        It is the evidence less that of the other fit. That of a fit with one more
+        planet over the fit without it says how much better the planet explains the
+        frames. **This is how a planet is found**, and not by its flux over the error of
+        its flux. Near a mask a brighter planet closer in gives the same light, so the
+        flux is poorly known where the planet is certain.
+
+        **Both have to form the noise at one light.** The probability of a frame holds
+        the size of its noise, so of two fits that miss the frames alike the one with
+        more light would win. Take that of the fit with more in its sky for both::
+
+            one = without_planet.draws(noise_charge=with_planet.noise_charge)
+            with_planet.draws().gain_over(one)
+
+        Args:
+            other: Draws of another fit to the same frames.
+
+        Raises:
+            RuntimeError: If the two have their noise at different light.
+        """
+        mine, theirs = (jax.tree.leaves(x.noise_charge) for x in (self, other))
+        same = [a.shape for a in mine] == [a.shape for a in theirs]
+        if same:
+            same = jnp.all(
+                jnp.array([jnp.all(a == b) for a, b in zip(mine, theirs, strict=True)])
+            )
+        return eqx.error_if(
+            self.evidence - other.evidence,
+            jnp.logical_not(same),
+            "the noise of these two was formed at different light, so their evidences "
+            "do not compare. Give draws of both the noise_charge of one of the fits",
+        )
 
 
 # A second orbit with less of the probability than this is not worth a word.
@@ -1537,6 +1569,17 @@ class Fitted(eqx.Module):
     def _model(self) -> tuple[Mapping[str, Scene], Observatory]:
         """The sky, and the observatory of the images, at the end."""
         return self.linear.fit._model(self.linear.at.x)
+
+    @property
+    def noise_charge(self) -> Array | tuple[Array, ...]:
+        """Charge of each exposure at which the noise of the fit is formed.
+
+        It is the light of the model where the fit ended, with what the frames show of
+        a star image. The errors, the draws, the evidence, the maps and what is handed
+        on all have their noise at this light, and none at the light of a value that
+        is tried. Empty for a fit without images.
+        """
+        return self.linear.fresh.charge
 
     @property
     def belief(self) -> Gaussian:
@@ -1820,16 +1863,28 @@ class Fitted(eqx.Module):
         both = jnp.concatenate((along.T, -along.T)) * out_to
         return out_to * jnp.min(jax.lax.map(one, both).reshape(2, -1), axis=0)
 
-    def draws(self, count: int = 1000, key: Array | None = None) -> Draws:
+    def draws(
+        self,
+        count: int = 1000,
+        key: Array | None = None,
+        *,
+        noise_charge: Array | tuple[Array, ...] | None = None,
+    ) -> Draws:
         """Draw the free values from their density given the frames.
 
         The free values and the drift are drawn together from a wide Student law about
-        the end, and each draw is weighted with the density there: the camera is asked,
-        and the noise is that of the charge of the draw. So the weighted draws have the
-        shape that the frames give, curved or not, and their widths are the ones to
-        quote. The light that the scatter of the drift adds, and the star image, are
-        those of the end. It costs one camera for each draw. Where the other sign of
-        the whole drift gives the same light, half of the draws are taken about it.
+        the end, and each draw is weighted with the density there, for which the camera
+        is asked. So the weighted draws have the shape that the frames give, curved or
+        not, and their widths are the ones to quote. The light that the scatter of the
+        drift adds, and the star image, are those of the end. It costs one camera for
+        each draw. Where the other sign of the whole drift gives the same light, half of
+        the draws are taken about it.
+
+        **The noise is held at the light of the end** (:attr:`noise_charge`), as it was
+        in the steps that led there. With the noise of the light of each draw, a draw
+        with more light would make a misfit look smaller. That adds
+        ``(chi square - 1) / 2`` electrons in each pixel to broad light: 4 quoted errors
+        at 30 electrons a pixel and a chi square of 3.4 a pixel.
 
         Where neighbors couple or lines share an offset, as in a frame of NIRCam, every
         draw is scored with all pixels together, as the fit was. That took 0.4 s a draw
@@ -1844,6 +1899,9 @@ class Fitted(eqx.Module):
         Args:
             count: Number of draws.
             key: PRNG key, or None for one that is always the same.
+            noise_charge: Charge at which the noise is formed, or None for that of the
+                end. That of another fit to the same frames makes the evidences of the
+                two comparable: see :meth:`Draws.gain_over`.
 
         Returns:
             The draws. Look at :attr:`Draws.effective` first: with hundreds of unknowns
@@ -1856,8 +1914,8 @@ class Fitted(eqx.Module):
             raise ValueError(f"nothing to draw about: {self.reason}")
         key = jax.random.key(0) if key is None else key
         if _cameras_overlap(self.linear.fit):
-            return _draw(self.linear, key, count)
-        return _compiled_draw(self.linear, key, count)
+            return _draw(self.linear, key, count, noise_charge)
+        return _compiled_draw(self.linear, key, count, noise_charge)
 
     def posterior(
         self,
@@ -1877,7 +1935,7 @@ class Fitted(eqx.Module):
 
         It is a normal law with the mean and covariance that :meth:`draws` give. With
         ``count`` zero it is that of :attr:`belief`, which costs no draws and is off as
-        said there.
+        said there. Its constant is the evidence at the noise of :attr:`noise_charge`.
 
         Args:
             names: Names of free values with a normal prior, or None for all of those.
@@ -2048,14 +2106,22 @@ def _row_draw(linear: Linear, key: Array, count: int) -> Draws:
     logs = jax.lax.map(fit._row_log_prob, points, batch_size=min(256, count))
     logs = jnp.where(jnp.isfinite(logs), logs, -jnp.inf)
     logs = logs + _standard(points) - _student(points, x0, lower)
-    return Draws(fit.names, fit.values(points), logs)
+    return Draws(fit.names, fit.values(points), logs, linear.fresh.charge)
 
 
-def _draw(linear: Linear, key: Array, count: int) -> Draws:
+def _at_light(linear: Linear, noise_charge) -> Linear:
+    """Return the law about the same point with its noise formed at another charge."""
+    held = replace(linear.fresh, charge=noise_charge)
+    return linear.fit._linearize(linear.at, held)
+
+
+def _draw(linear: Linear, key: Array, count: int, noise_charge=None) -> Draws:
     """Run :meth:`Fitted.draws`."""
     if linear.fit.images is None:
         return _row_draw(linear, key, count)
-    fit, pixels, groups = linear.fit, linear.pixels, linear.groups
+    if noise_charge is not None:
+        linear = _at_light(linear, noise_charge)
+    fit, pixels = linear.fit, linear.pixels
     data, status = (_each(pixels, x) for x in linear.data)
     belief, x0 = pixels.belief, linear.at.x
     n, rank, at = x0.size, belief.root.shape[1], linear._windows
@@ -2069,31 +2135,7 @@ def _draw(linear: Linear, key: Array, count: int) -> Draws:
 
     record, _, charge = linear._camera(linear.at)
     record, slopes = _each(pixels, record), _each(pixels, linear.slopes())
-    prepared = prepare_all(*fit._model(x0), fit.exposures)
-
-    def variances(charge) -> list[tuple[Array, Array]]:
-        """Return the variances before and after the coupling, for each group."""
-        out = []
-        for places in groups:
-            each = []
-            for i in places:
-                one = prepared[i]
-                if one.noise is None:
-                    noise = one.detector.noise(charge[i], one.plan)
-                else:
-                    noise = one.noise(one.detector, charge[i], one.plan)
-                # A noise of its own comes with an axis for the exposure.
-                pair = noise.before, noise.after
-                each.append([x.reshape(x.shape[-2:]) for x in pair])
-            out.append(tuple(map(jnp.stack, zip(*each, strict=True))))
-        return out
-
     still = _still(linear, charge)
-    held_charge = jax.tree.map(jnp.add, charge, linear.scatter)
-    base = variances(charge)
-    of_spread = jax.tree.map(
-        jnp.subtract, variances(held_charge), variances(still.charge)
-    )
     size = n + rank
     standard = Gaussian(
         tuple(map(str, range(size))), jnp.zeros(size, x0.dtype), jnp.eye(size)
@@ -2136,36 +2178,22 @@ def _draw(linear: Linear, key: Array, count: int) -> Draws:
         x, z = point[:n], point[n:]
         unknowns = belief.mean + belief.root @ z
         place = Point(x, unknowns[at])
-        light, said, charge = linear._camera(place)
+        light, said, _ = linear._camera(place)
         light, said = _each(pixels, light), _each(pixels, said)
         # Light is even in a wavefront: on the other side its slope changes sign.
         across = jnp.vdot(unknowns[seen], there[seen]) < 0
         side = jnp.where(both & across, -1.0, 1.0)
         rest = (side * unknowns - there).at[at].set(0.0)
         refused, laws = False, []
-        new, least = variances(charge), variances(_least(charge))
         for g, each in enumerate(_laws(pixels)):
             reads = np.asarray(each.reads, dtype=int)
             mean = centers[g] + light[g] - record[g]
             mean += jnp.einsum("eyxk,ek->eyx", each.response, rest[reads])
-            # The noise of the draw's own charge, with what the star image changes.
-            before, after = (
-                jnp.maximum(held - spread + own - old, floor)
-                for held, spread, own, old, floor in zip(
-                    (each.noise.before, each.noise.after),
-                    of_spread[g],
-                    new[g],
-                    base[g],
-                    least[g],
-                    strict=True,
-                )
-            )
             nothing = jnp.zeros((*mean.shape, 0))
             laws.append(
                 replace(
                     each,
                     mean=mean,
-                    noise=replace(each.noise, before=before, after=after),
                     response=nothing,
                     belief=certain,
                     reads=((),) * len(reads),
@@ -2211,7 +2239,7 @@ def _draw(linear: Linear, key: Array, count: int) -> Draws:
         batch_size=1 if linked else min(16, count),
     )
     values = fit.values(points[:, :n])
-    return Draws(fit.names, values, logs + prior - proposal)
+    return Draws(fit.names, values, logs + prior - proposal, linear.fresh.charge)
 
 
 _compiled_draw = eqx.filter_jit(_draw)
@@ -2671,10 +2699,29 @@ def _climb(fit: Fit, x: Array, settings: dict) -> Fitted:
 _NODES = 12
 
 
-def _weight(end: Fitted) -> Array:
+def _weight(value: Array, curvature: Array) -> Array:
     """Return the log of the probability about one maximum, up to a constant."""
-    root = jnp.linalg.cholesky(end._curvature)
-    return end.linear.value - jnp.sum(jnp.log(jnp.diagonal(root)))
+    root = jnp.linalg.cholesky(curvature)
+    return value - jnp.sum(jnp.log(jnp.diagonal(root)))
+
+
+def _odds(one: Fitted, other: Fitted) -> Array:
+    """Return the log of how much more probable one maximum is than another.
+
+    Each climb ends with the noise at its own light. Both are compared at that of the
+    ``other``, or a misfit would count for the one with more light.
+    """
+
+    def weight(linear, noise_charge):
+        linear = _at_light(linear, noise_charge)
+        return _weight(linear.value, linear.curvature())
+
+    linear, charge = one.linear, other.noise_charge
+    if _cameras_overlap(linear.fit):
+        first = eqx.filter_jit(lambda charge: weight(linear, charge))(charge)
+    else:
+        first = eqx.filter_jit(weight)(linear, charge)
+    return first - _weight(other.linear.value, other._curvature)
 
 
 def _other_tilt(end: Fitted, one: FreeOrbit, span: slice, settings: dict) -> Fitted:
@@ -2715,7 +2762,7 @@ def _other_tilt(end: Fitted, one: FreeOrbit, span: slice, settings: dict) -> Fit
     width = jnp.linalg.norm(end.belief.root[place])
     if not bool(jnp.abs(there - here) > 3 * width) or here * there > 0:
         return end
-    odds = _weight(other) - _weight(end)
+    odds = _odds(other, end)
     share = jax.nn.sigmoid(-jnp.abs(odds))
     best = other if bool(odds > 0) else end
     return replace(best, second=jnp.maximum(best.second, share))
