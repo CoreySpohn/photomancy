@@ -418,7 +418,7 @@ An angle is a point on a circle, so the sine and the cosine of its distance from
 direction are compared, and the worse of the two counts.
 
 What you compute from the draws can be compared in the same way. Here two values of an
-orbit are asked alone, without its angles:
+orbit are asked alone, without its angles. The block needs a result of `NUTS` for an orbit:
 
 ```python notest
 from photomancy.infer import compare_chains

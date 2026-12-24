@@ -342,6 +342,8 @@ the whole prior and gives the evidence. NUTS and MCLMC then start their chains a
 of that result, which they take with its weights.
 
 ```{code-cell} ipython3
+:tags: [remove-stderr]
+
 from photomancy.infer import MCLMC, NUTS, NestedSampling
 
 nested = run(orbit_fit, NestedSampling(), jax.random.key(41))
