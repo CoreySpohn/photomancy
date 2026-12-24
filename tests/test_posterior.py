@@ -481,6 +481,119 @@ def test_an_object_whose_draws_miss_the_population_is_refused(edge):
     assert found.effective_draws[0, 0] > 50 > found.effective_draws[1, 0]
 
 
+def test_an_object_with_only_an_upper_bound_enters_the_error():
+    """Hand on a pair of reports that few objects can have made, with wider errors.
+
+    The likelihood ``L**b`` times its peak to the power ``1 - b`` is nowhere below
+    ``L``. Its integral is that of the same reports with errors ``b**-0.5`` as large,
+    here on the nodes of a grid. The reports are ten errors apart.
+
+    Fails if the bound is taken for the evidence, if it does not count in the error, or
+    if a star is refused although the pair cannot matter.
+    """
+    visits = ((-0.7,), (0.8,))
+    exact = star(visits, "exact")
+    pair = next(k for k in range(3) if np.asarray(exact.made)[k].all())
+    likelihood = exact.rows.log_weight[pair] - np.log(REFERENCE)
+    misfit = jnp.sum(exact.factor.rhs[pair] ** 2, axis=1) / 2
+
+    def bounded(b, max_left_out):
+        """Give the pair errors b**-0.5 as large, and no other change."""
+        scale = jnp.where(jnp.arange(3) == pair, math.sqrt(b), 1.0)
+        rows = exact.factor.rows * scale[:, None, None, None]
+        rhs = exact.factor.rhs * scale[:, None, None]
+        one = eqx.tree_at(lambda p: (p.factor.rows, p.factor.rhs), exact, (rows, rhs))
+        above = jnp.arange(3) == pair
+        one = eqx.tree_at(lambda p: p.above, one, above)
+        return one.evidence(
+            population(CENTER),
+            {"offset": 0.0},
+            rate=RATE,
+            max_left_out=max_left_out,
+            **GRID,
+        )
+
+    assert jnp.all(jnp.isfinite(likelihood)) and jnp.min(misfit) > 5
+    full = exact.evidence(population(CENTER), {"offset": 0.0}, rate=RATE, **GRID)
+    lost = []
+    for b in (0.3, 0.1):
+        found = bounded(b, 9.0)
+        assert int(found.status) == 0
+        # What is missing is less than what the bound could add.
+        assert 0 < full.log_prob - found.log_prob < found.left_out
+        assert found.object_error >= found.left_out
+        lost.append(float(found.left_out))
+    assert lost[0] < lost[1]
+    refused = bounded(0.1, lost[1] / 2)
+    assert int(refused.status) == OBJECT_UNRESOLVED and jnp.isnan(refused.log_prob)
+
+
+@pytest.mark.parametrize("matters", [False, True])
+def test_a_rare_object_that_a_population_lacks_draws_of_is_bounded(matters):
+    """Ask about a population that ends before the few draws of one object of two.
+
+    The evidence of that object is below that under the reference times the largest
+    ratio of the two densities. Its reports are also explained by noise, a million
+    times better, or not.
+
+    Fails if a star is refused because of an object that cannot matter, or if one that
+    can is dropped without a word.
+    """
+    n = 400
+    u = (np.arange(n) + 0.5) / n
+    flat = np.zeros(n)
+    rows = Draws(
+        {"u": np.stack([0.5 * u, 0.9 + 0.1 * u])},
+        np.full((2, n), -math.log(n)),
+        np.zeros((2, n)),
+    )
+    result = Posterior(
+        rows,
+        reach=Reach(Draws({"u": u}, flat - math.log(n), flat), np.full(n, 0.5)),
+        validity=STATED,
+        parents=["a"],
+        made=np.eye(2),
+        others=np.eye(2),
+        log_others=[0.0, -3.0 if matters else math.log(1e6)],
+    )
+
+    def density(draw):
+        return jnp.where(draw["u"] < 0.8, -math.log(0.8), -jnp.inf)
+
+    found = result.evidence(density, rate=1.0, min_draws=50, max_khat=jnp.inf)
+    if matters:
+        assert int(found.status) == OBJECT_UNRESOLVED
+        return
+    assert int(found.status) == 0
+    # The first object, or noise, times the noise of the second report.
+    exact = math.log((1 / 0.8 + 1) * 1e6) - 0.5
+    np.testing.assert_allclose(found.log_prob, exact, rtol=1e-6)
+    np.testing.assert_allclose(found.left_out, 1.25e-6, rtol=0.01)
+
+
+def test_the_error_of_draws_that_hang_together_is_that_of_their_batches():
+    """Average draws that come in eight batches of one value each.
+
+    Fails if eight values that are each repeated 50 times count as 400.
+    """
+    rng = np.random.default_rng(0)
+    pulls = []
+    for _ in range(200):
+        value = np.repeat(rng.uniform(size=8), 50)
+        rows = Draws(
+            {"u": value[None]},
+            np.full((1, 400), -math.log(400)),
+            np.zeros((1, 400)),
+            batch=np.repeat(np.arange(8), 50),
+        )
+        one = Posterior(rows, parents=["a"])
+        found = one.evidence(
+            lambda d: jnp.log(2 * d["u"]), min_draws=1, max_khat=np.inf
+        )
+        pulls.append(float(found.log_prob / found.object_error))
+    assert 0.8 < np.sqrt(np.mean(np.square(pulls))) < 1.4
+
+
 def test_marked_draws_are_refused_where_they_are_used():
     """Fails if the draws of chains that do not agree come back as a likelihood.
 
