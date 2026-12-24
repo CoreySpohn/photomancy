@@ -1076,9 +1076,9 @@ class Fitted(eqx.Module):
     def misfits(self) -> dict[str, Array]:
         """Return how much worse the frames fit than expected, asked in several ways.
 
-        Each number is a chi square less its mean, over its scatter, the skew of photon
-        counts included. ``sum`` is that of all frames. ``differences`` is that of what
-        differs between the exposures, after the part that grows with their time alone.
+        Each number says how rare a chi square is, in standard deviations of a normal
+        number, the skew of photon counts allowed for. ``sum`` is that of all frames.
+        ``differences`` is that of what differs between the exposures, after the part that grows with their time alone.
         ``planet <target>.<i>`` is that of the pixels within 1.5 wavelengths over the
         diameter of a planet with a free value. ``sum`` is asked under the whole law.
         In the other two, what neighbors couple and lines share counts as noise of each
@@ -1135,10 +1135,8 @@ class Fitted(eqx.Module):
         itself. A real one is a few patterns, which leave most pixels below their error
         together, so frames scatter less than the law allows where all is stated right.
         That was so in most fits to two toys with an unknown static error and a star
-        image of its true size. In 18 fits to one of them the real errors of the
-        planet's light were 1.1 times the quoted ones. In 18 to the other they were 2.4
-        times, most of it from one fit that was off by 7.5 quoted errors. With a third
-        of the true size stated, those 2.4 became 3.5.
+        image of its true size, and the real errors were not below the quoted ones. With
+        a third of the true size stated they were larger on the same frames.
 
         Returns:
             One sentence for each number beyond 5 on either side, or none.

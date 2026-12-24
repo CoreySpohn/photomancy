@@ -186,7 +186,7 @@ class AbstractExpansion(eqx.Module):
             curvature: Curvature of minus the log density at the end of a climb.
 
         Returns:
-            By name a chi square less its mean, over its scatter, and whether that can
+            By name the number of :func:`in_sigmas`, and whether that can
             be asked. Empty for an entry that knows no such number.
         """
         return {}
@@ -201,6 +201,29 @@ class AbstractExpansion(eqx.Module):
         ``AbstractTerm.refusal`` puts them into words.
         """
         return None
+
+
+def in_sigmas(chi, mean, variance, asked) -> tuple[Array, Array]:
+    """Return how rare a chi square is, said in standard deviations of a normal number.
+
+    The cube root of a chi square is close to a normal number (Wilson and Hilferty
+    1931). Its degrees of freedom are read from its mean and variance. So a 5 has about
+    the same small chance for 5 data as for 50,000, where a chi square less its mean
+    over its scatter is above 5 much more often when the data are few.
+
+    Args:
+        chi: The chi square.
+        mean: What it is expected to be.
+        variance: Its variance.
+        asked: Whether anything is left to ask about. Where not, the number is zero.
+
+    Returns:
+        The number, and ``asked``.
+    """
+    mean = jnp.where(asked, mean, 1.0)
+    part = jnp.where(asked, variance, 1.0) / (3 * mean) ** 2
+    value = (jnp.cbrt(chi / mean) - 1 + part) / jnp.sqrt(part)
+    return jnp.where(asked, value, 0.0), asked
 
 
 def columns(push, size: int) -> Array:
@@ -292,9 +315,7 @@ class TermExpansion(AbstractExpansion):
             slope = jnp.where(known[:, None], slopes[name], 0.0)
             taken = jnp.sum(slope.T * jnp.linalg.solve(curvature, slope.T))
             left = jnp.sum(known) - one.taken - taken
-            can = left > 0.1
-            left = jnp.where(can, left, 1.0)
-            out[name] = jnp.where(can, (z @ z - left) / jnp.sqrt(2 * left), 0.0), can
+            out[name] = in_sigmas(z @ z, left, 2 * left, left > 0.1)
         return out
 
     def residuals(self):

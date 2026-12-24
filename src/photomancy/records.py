@@ -35,7 +35,7 @@ from coronagraphoto.visit import FrameLaw, Shared, StarImage, State, law, settle
 from hwoutils.constants import arcsec2rad, d2s, mas2arcsec, pc2m, yr2d, yr2s
 from hwoutils.leaves import as_float_leaf, is_concrete
 from hwoutils.linalg import eigh
-from hwoutils.model_paths import assign, assign_many, resolve
+from hwoutils.model_paths import assign, resolve
 from hwoutils.precision import require_float64
 from jax import Array
 from jax.scipy.linalg import solve_triangular
@@ -393,7 +393,7 @@ def law_at(peak, observer: str | None = None) -> FrameLaw:
         names = [one.observer for one in fit.terms if isinstance(one, Images)]
         raise ValueError(f"name one observer with images: the fit has those of {names}")
     [(images, state)] = found
-    name, shared, middle = images.observer, [], {}
+    name, shared, center = images.observer, [], fit.model
 
     def pick(path, sky, observatory):
         return resolve(World(sky, {name: observatory}), path)
@@ -403,11 +403,9 @@ def law_at(peak, observer: str | None = None) -> FrameLaw:
         if isinstance(prior, Normal) and seen:
             shared.append(Shared(path, partial(pick, path), prior.scale))
             value = resolve(fit.model, path)
-            middle[path] = jnp.broadcast_to(prior.loc, value.shape).astype(value.dtype)
-    ends = [
-        (world.sky, world.observers[name])
-        for world in (peak.model, assign_many(fit.model, middle))
-    ]
+            middle = jnp.broadcast_to(prior.loc, value.shape).astype(value.dtype)
+            center = assign(center, path, middle)
+    ends = [(world.sky, world.observers[name]) for world in (peak.model, center)]
     return law_with(images, *ends, state, tuple(shared))
 
 

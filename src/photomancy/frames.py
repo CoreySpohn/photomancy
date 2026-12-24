@@ -60,6 +60,7 @@ from photomancy.infer.expansion import (
     AbstractProblem,
     Line,
     columns,
+    in_sigmas,
 )
 
 _FAINT_E = 1.0  # tol: physical, electrons, least light that forms the noise of a pixel
@@ -861,7 +862,7 @@ def radius_pix(observatory, exposure) -> Array:
 
 
 def _number(u, columns, maps, mask, even, counts, whole=None) -> tuple[Array, Array]:
-    """Return a chi square less its mean over its scatter, and whether it can be asked.
+    """Return how rare the chi square of some pixels is, and whether it can be asked.
 
     The whitened residual is ``Q (1 - G G') B e`` of raw noise ``e`` with unit
     variance in each pixel of each exposure, plus what is normal in any case. ``Q``
@@ -903,8 +904,7 @@ def _number(u, columns, maps, mask, even, counts, whole=None) -> tuple[Array, Ar
     # Below this, less than a tenth of one pixel is left free of what was fitted. A
     # NaN is a fault, and stays.
     asked = ~(spread <= 0.02)
-    value = (chi - size + trace) / jnp.sqrt(jnp.where(asked, spread, 1.0))
-    return jnp.where(asked, value, 0.0), asked
+    return in_sigmas(chi, size - trace, spread, asked)
 
 
 def _recorded(charge: Array | None, record: Array) -> Array | None:

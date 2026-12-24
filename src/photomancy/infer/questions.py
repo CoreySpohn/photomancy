@@ -100,15 +100,16 @@ def _settled(problem, state):
 def misfits(end: Peak | Posterior) -> dict[str, Array]:
     """Return how much worse the data fit than expected, asked in several ways.
 
-    Each number is a chi square less its mean, over its scatter, so it is about zero
-    with a scatter of one where all is right. Each observer has one under its own name,
-    of all that it measured. Frames have two more, with the skew of photon counts in the
-    scatter: ``<observer> differences`` is what differs between the exposures, after the
-    part that grows with their time alone, and ``<observer> planet <target>.<i>`` is
-    that of the pixels within 1.5 wavelengths over the diameter of a planet that a free
-    value moves. These two count what neighbors couple and lines share as noise of each
-    pixel by itself. Where lines share most of the noise they see little, and can be
-    beyond 5 on either side where all is right. A term that is neither frames nor rows
+    Each number says how rare the chi square of some data is, in standard deviations of
+    a normal number: about zero with a scatter of one where all is right, for a few data
+    as for many. Each observer has one under its own name, of all that it measured.
+    Frames have two more: ``<observer> differences`` is what differs between the
+    exposures, after the part that grows with their time alone, and ``<observer> planet
+    <target>.<i>`` is that of the pixels within 1.5 wavelengths over the diameter of a
+    planet that a free value moves. The skew of photon counts is allowed for. These two
+    count what neighbors couple and lines share as noise of each pixel by itself. Where
+    lines share most of the noise they see little, and can be beyond 5 on either side
+    where all is right. A term that is neither frames nor rows
     is asked if it has a residual (``AbstractTerm.residual``), under the name of its
     type. A name that several terms use gets the place of its term behind it.
 

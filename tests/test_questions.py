@@ -6,6 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from scipy.stats import chi2, norm
 from test_climb import SYSTEM, orbit_fit
 from test_visit_fit_rows import NOISE_ARCSEC, NOISE_M_PER_S, ORBIT, drawn
 
@@ -20,6 +21,7 @@ from photomancy.infer import (
     residuals,
     run,
 )
+from photomancy.infer.expansion import in_sigmas
 from photomancy.records import RowsTerm
 
 pytestmark = pytest.mark.float64_only(reason="orbits of years and errors of mas")
@@ -70,6 +72,23 @@ class ByHand:
         return -0.5 * (miss @ self.inverse @ miss + np.sum(place[np.array(lines)] ** 2))
 
 
+def test_a_five_means_the_same_for_few_data_and_for_many():
+    """Fails if a number of misfits says more or less than its chance.
+
+    The same chances for 5, 40 and 50,000 data. A chi square less its mean over its
+    scatter reads 10.6 for five data where the chance is that of a 5.
+    """
+    count = np.array([[5.0], [40.0], [50_000.0]])
+    true = np.array([-2.0, 0.0, 2.0, 4.0, 5.0])
+    chi = chi2.isf(norm.sf(true), count)
+    found, _ = in_sigmas(chi, count, 2 * count, True)
+    np.testing.assert_allclose(found, np.broadcast_to(true, chi.shape), atol=0.2)
+    # Twice the chi square in the same unit, as where a count has a skew.
+    scaled, _ = in_sigmas(2 * chi, 2 * count, 8 * count, True)
+    np.testing.assert_allclose(scaled, found, atol=1e-6)
+    assert in_sigmas(chi[0, 0], 0.0, 0.0, False)[0] == 0
+
+
 @pytest.fixture(scope="module")
 def ends():
     """The end of an orbit fit, and its rows with matrices written out."""
@@ -101,8 +120,8 @@ def test_an_orbit_is_asked_what_frames_are_asked(ends):
         chi = np.sum((scale @ hand.miss[at]) ** 2)
         slopes = scale @ hand.slopes[at]
         dof = np.trace(scale * hand.sd[at]) - np.trace(slopes @ known @ slopes.T)
-        expected = (chi - dof) / np.sqrt(2 * dof)
-        np.testing.assert_allclose(numbers[name], expected, atol=1e-3)
+        expected = norm.isf(chi2.sf(chi, dof))
+        np.testing.assert_allclose(numbers[name], expected, atol=0.02)
     assert not remarks(peak)
 
     # The size of the orbit, moved as the normal law has it.
