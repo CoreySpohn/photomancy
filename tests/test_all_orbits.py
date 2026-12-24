@@ -120,6 +120,9 @@ def _written(date_d, *planets, noise=1.0, mask_lod=0.0, reach=REACH):
         (f"visit at {date_d}",),
         (),
         float(reach),
+        moved=jnp.zeros((1, *shape)),
+        misfit=jnp.zeros(()),
+        parted_arcsec=0.0,
     )
     # What two planets share of their information, with images of this width.
     step = LOD / 10

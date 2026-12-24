@@ -39,11 +39,11 @@ import jax.numpy as jnp
 import numpy as np
 from coronagraphoto.exposure import prepare_all
 from coronagraphoto.observation import place_responses
-from coronagraphoto.visit import StarImage, law
+from coronagraphoto.visit import FrameScore, StarImage, law
 from hwoutils.constants import d2s, mas2arcsec
 from hwoutils.leaves import as_array_leaf, as_float_leaf
 from hwoutils.precision import require_float64
-from hwoutils.status import is_unknown, status_names
+from hwoutils.status import MISFIT_LEFT_OUT, is_unknown, status_names
 from jax import Array
 from jax.scipy.special import logsumexp, ndtr, ndtri
 from optixstuff import PixelGrid
@@ -280,21 +280,37 @@ def _overlap(table: Responses) -> tuple[Array, Array]:
     return alike.at[-1].set(0.0), jnp.asarray(step)
 
 
-def _about(fit: Fit, sky, about=None) -> tuple[Array, Gaussian | None]:
+def _rules(fit: Fit, about, squares: bool, image) -> dict:
+    """Return how every law of a search is made.
+
+    A law that holds the squares of the drift needs no other point to be right about.
+    """
+    rules = dict(image=image, time_bins=fit.time_bins, squares=squares)
+    known = squares or about is None or not about.names
+    return rules if known else {**rules, "about": about}
+
+
+def _explained(fit: Fit, sky, about, squares: bool) -> tuple[FrameScore, Gaussian]:
     """Score all frames together, and return the drift that they show.
 
     Args:
         fit: The fit.
         sky: The sky that the frames are of.
         about: Drift about which the light is a line, or None for the predicted one.
+        squares: As for :func:`all_orbits`.
     """
     images = fit.images
-    rules = dict(image=images.image, time_bins=images.time_bins, about=about)
-    call = sky, fit.observatory, images.exposures, images.state
-    scored, _ = law(*call, **rules).given(images.frames)
+    joint = law(
+        sky,
+        fit.observatory,
+        images.exposures,
+        images.state,
+        **_rules(fit, about, squares, images.image),
+    )
+    scored, _ = joint.given(images.frames)
     if is_unknown(scored.status):
         raise ValueError(f"the law refuses the frames: {status_names(scored.status)}")
-    return scored.log_prob, scored.belief.select(fit.windows) if fit.modes else None
+    return scored, scored.belief.select(fit.windows)
 
 
 def _spectrum(scene, planet, ready) -> tuple[Array, Array, Array]:
@@ -330,7 +346,7 @@ def _corner(ready, spectrum) -> float:
     return float(far / ready.magnified(1.0))
 
 
-def _visits(fit: Fit, reach_arcsec, gap_d, tables, about) -> tuple:
+def _visits(fit: Fit, reach_arcsec, gap_d, tables, about, squares) -> tuple:
     """Return the maps of each visit, and all tables of images that they were read of.
 
     Args:
@@ -338,7 +354,8 @@ def _visits(fit: Fit, reach_arcsec, gap_d, tables, about) -> tuple:
         reach_arcsec: As for :func:`all_orbits`.
         gap_d: As there.
         tables: Tables that the caller has.
-        about: Drift that the frames show, or None without a drift.
+        about: Drift that the frames show.
+        squares: As for :func:`all_orbits`.
     """
     images, orbits, tables = fit.images, fit._orbits, list(tables)
     dark = _without(fit.sky, orbits)
@@ -358,9 +375,12 @@ def _visits(fit: Fit, reach_arcsec, gap_d, tables, about) -> tuple:
             fit.observatory,
             exposures,
             images.state,
-            image=_part_of(images.image, names) or None,
-            about=None if about is None else about.select(windows),
-            time_bins=images.time_bins,
+            **_rules(
+                fit,
+                about.select(windows),
+                squares,
+                _part_of(images.image, names) or None,
+            ),
         )
         seen = {
             name: ready[i]
@@ -815,7 +835,7 @@ def _hills(points, neighbors: int, valley: float) -> np.ndarray:
 
 
 @eqx.filter_jit
-def _camera(fit: Fit, x, about) -> Array:
+def _camera(fit: Fit, x, about, squares: bool) -> Array:
     """Return the log density of all data at some draws, from the law of the camera.
 
     The noise is that of the light of each draw. All are expanded about one drift. The
@@ -828,9 +848,7 @@ def _camera(fit: Fit, x, about) -> Array:
             *fit._model(x),
             images.exposures,
             images.state,
-            image=images.image,
-            about=about,
-            time_bins=images.time_bins,
+            **_rules(fit, about, squares, images.image),
         )
         score = joint.given(images.frames)[0].log_prob
         return score + fit._row_log_prob(x)
@@ -863,12 +881,18 @@ class CameraCheck(eqx.Module):
         difference: Log likelihood of the camera less that of the maps, each over that
             without the planets.
         shares_of_maps: Share of each group before.
+        misfit: How much worse all frames fit than expected, with the best draw in the
+            sky, as ``coronagraphoto.visit.FrameScore`` has it.
+        reason: What that score holds against the quoted errors, in words, or nothing.
+            Static.
     """
 
     draws: Draws
     group: Array = eqx.field(converter=as_array_leaf)
     difference: Array = eqx.field(converter=as_float_leaf)
     shares_of_maps: Array = eqx.field(converter=as_float_leaf)
+    misfit: Array = eqx.field(converter=as_float_leaf)
+    reason: str = eqx.field(static=True)
 
     @property
     def scatter(self) -> Array:
@@ -1171,7 +1195,9 @@ def _parts(log_w, group, own, populations) -> tuple[np.ndarray, np.ndarray]:
     return shares, errors / whole.sum()
 
 
-def _weighed(fit, x, log_w, log_ratio, group, parts, count, about, key) -> tuple:
+def _weighed(
+    fit, x, log_w, log_ratio, group, parts, count, about, squares, key
+) -> tuple:
     """Weigh some draws of each group with the camera, and correct the shares.
 
     Returns:
@@ -1183,11 +1209,12 @@ def _weighed(fit, x, log_w, log_ratio, group, parts, count, about, key) -> tuple
     at = np.concatenate(picked)
     # The light of the best draw is in the frames that show the drift.
     best = at[np.argmax(np.asarray(log_ratio)[at])]
-    _, about = _about(fit, fit._model(x[best])[0], about)
-    zero, _ = _about(fit, _without(fit.sky, fit._orbits), about)
+    scored, about = _explained(fit, fit._model(x[best])[0], about, squares)
+    dark, _ = _explained(fit, _without(fit.sky, fit._orbits), about, squares)
     # Any number of draws up to the next 32 runs in one program.
     full = np.concatenate((at, np.repeat(at[:1], -len(at) % 32)))
-    difference = np.asarray(_camera(fit, x[full], about) - zero - log_ratio[full])
+    scores = _camera(fit, x[full], about, squares) - dark.log_prob
+    difference = np.asarray(scores - log_ratio[full])
     difference = difference[: len(at)]
     known = np.isfinite(difference)
     difference = np.where(known, difference, 0.0)
@@ -1223,6 +1250,8 @@ def _weighed(fit, x, log_w, log_ratio, group, parts, count, about, key) -> tuple
         jnp.asarray(group[at]),
         jnp.asarray(np.where(known, difference, np.nan)),
         jnp.asarray(shares),
+        scored.misfit,
+        "" if int(scored.status) == 0 else scored.reason,
     )
     with np.errstate(divide="ignore"):
         log_factor = common + np.log(factor)
@@ -1362,6 +1391,24 @@ def _sources(groups, k, v, apart_arcsec) -> list[tuple[np.ndarray, list[int]]]:
     return out
 
 
+def _marked(result: Orbits, visits) -> np.ndarray:
+    """Return the share of the orbits at whose places each map marks its own errors."""
+    sights = _sightings(result.fit, visits, result._x)[0]
+    weights = np.asarray(result.draws.weights)
+    out = np.zeros(len(visits))
+    for v, visit in enumerate(visits):
+        spoiled = np.zeros(len(weights), dtype=bool)
+        for k, maps in enumerate(visit.exact):
+            words = jax.lax.map(
+                lambda place, maps=maps: maps.at(place[None])[2][0],
+                sights[:, k, v],
+                batch_size=1024,
+            )
+            spoiled |= (np.asarray(words) & MISFIT_LEFT_OUT) != 0
+        out[v] = weights @ spoiled
+    return out
+
+
 def _remarked(result: Orbits, visits, size: int) -> tuple[str, ...]:
     """Say what a reader has to know before the numbers of a result are used."""
     out, populations = [], int(result.population[-1]) + 1
@@ -1396,7 +1443,15 @@ def _remarked(result: Orbits, visits, size: int) -> tuple[str, ...]:
             "no draw was weighed with the camera. The maps take the visits as "
             "independent, and planets as standing still in each"
         )
+        marked = _marked(result, visits)
+        for v in np.flatnonzero(marked > 0.01):
+            out.append(
+                f"at visit {v + 1}, {marked[v]:.0%} of the orbits stand where the "
+                "errors of the maps do not hold. PointEvidence.at says when that is"
+            )
     if result.camera is not None:
+        if result.camera.reason:
+            out.append(f"with the best orbit in the sky, {result.camera.reason}")
         lost = int(jnp.sum(jnp.isnan(result.camera.difference)))
         if lost:
             out.append(
@@ -1460,6 +1515,7 @@ def all_orbits(
     reach_arcsec: float | None = None,
     gap_d: float = _GAP_D,
     valley: float = 0.25,
+    squares: bool = False,
     tables: Iterable[Responses] = (),
 ) -> Orbits:
     """Return all orbits of the free planets that the data allow, in groups.
@@ -1484,6 +1540,9 @@ def all_orbits(
             still in a visit, and the drift to forget between two.
         valley: Two groups are one if the density of draws between them stays above
             this part of that at the lower of their tops.
+        squares: Whether every law holds the squares of the drift, as for
+            ``coronagraphoto.visit.law``. Take it where a remark says that the starlight
+            is no line in the drift.
         tables: ``Orbits.tables`` of an earlier search with the same instrument.
 
     Returns:
@@ -1503,8 +1562,9 @@ def all_orbits(
     keys = jax.random.split(key, 3)
     visits, about = (), None
     if fit.images is not None:
-        _, about = _about(fit, _without(fit.sky, fit._orbits))
-        visits, tables = _visits(fit, reach_arcsec, gap_d, tables, about)
+        dark = _without(fit.sky, fit._orbits)
+        _, about = _explained(fit, dark, None, squares)
+        visits, tables = _visits(fit, reach_arcsec, gap_d, tables, about, squares)
     lights = tuple(_own_light(fit, one) for one in fit._orbits)
     exchanges = _exchanges(fit)
     found = _search(fit, visits, keys[0], populations, size, lights, exchanges)
@@ -1528,7 +1588,7 @@ def all_orbits(
     shares, errors, checked = parts[0], parts[1], None
     if camera and visits:
         checked, shares, errors, log_w = _weighed(
-            fit, x, log_w, log_ratio, group, parts, camera, about, keys[2]
+            fit, x, log_w, log_ratio, group, parts, camera, about, squares, keys[2]
         )
         # The camera may have changed which group is the most probable.
         order = np.argsort(-shares)
