@@ -179,7 +179,7 @@ fit, with frames or without.
 | Ask | It answers | What to do |
 |---|---|---|
 | 1. `peak.reason` | Did the climb end where nothing changes any more? | If it ran out of steps, go on: `maximize(fit, peak, max_steps=200)` |
-| 2. `misfits(peak)` | Do the data fit? One number for each observer and some more, about 0 +- 1 where all is right | Above 5 the values can be anywhere. Go to 3 before you quote one |
+| 2. `misfits(peak)` | Do the data fit? One number for each observer and some more, about 0 +- 1 where all is right | If `remarks(peak)` names one, the values can be anywhere. Go to 3 before you quote one |
 | 3. `residuals(peak)` | Where do they not fit? Each pixel and each row, in standard deviations | Mark a bad pixel, add what the sky lacks, fit again |
 | 4. `held_by_prior(peak)` | Which combinations of values do the data say less about than the priors? | Their errors come from you, not from the data |
 | 5. `reach(peak)` | How many quoted errors away does the normal law hold? | Below 2, quote draws (last section) |
@@ -204,13 +204,16 @@ plt.show()
 ```
 
 `misfits` asks the frames in three ways: all of them, what differs between the exposures, and
-the pixels around the planet. What is left of the frames looks like noise, and no number is
-above 5. `remarks` puts each number beyond 5 on either side into words. A number below -5
-means that the data scatter less than the stated errors allow. It does not say whether the
+the pixels around the planet. Each number says how rare such a chi square is, in standard
+deviations, so a 5 means the same for a few data as for many. What is left of the frames looks
+like noise, and no number stands out. `remarks` puts those that do into words: above 5 for
+frames, and above 3 for velocities, positions and brightness. With several sets of data each is
+also held `against the rest`: two instruments that contradict each other can each fit well by
+themselves. A number below -5 means that the data scatter less than the stated errors allow. It does not say whether the
 errors of the free values are right, and it is no reason to state a smaller error of the star:
 real speckles are a few patterns and often scatter less than an error stated for each pixel.
 
-**No number above 5 does not say that nothing is missing.** That is the question of the next
+**That no number stands out does not say that nothing is missing.** That is the question of the next
 section.
 
 ## Ask for one more planet

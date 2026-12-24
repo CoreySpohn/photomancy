@@ -108,20 +108,28 @@ def misfits(end: Peak | Posterior) -> dict[str, Array]:
     planet that a free value moves. The skew of photon counts is allowed for. These two
     count what neighbors couple and lines share as noise of each pixel by itself. Where
     lines share most of the noise they see little, and can be beyond 5 on either side
-    where all is right. A term that is neither frames nor rows
-    is asked if it has a residual (``AbstractTerm.residual``), under the name of its
-    type. A name that several terms use gets the place of its term behind it.
+    where all is right. An observer of rows has ``<observer>: worst row`` too: the row
+    that is farthest from what all other data predict for it, for the number of its
+    rows. A term that is neither frames nor rows is asked if it has a residual
+    (``AbstractTerm.residual``), under the name of its type.
 
-    **A number above 5** says that the climb sits on a wrong top, or that the data hold
-    something that the model lacks, or less noise than they are said to: then the free
-    values can be anywhere. **None above 5 does not say that nothing is missing.** A
+    **Where several sets of data meet,** each has ``<name>: against the rest``. It holds
+    what the set says of the free values against what all else says of them, the prior
+    included. Two instruments that contradict each other can each fit well by itself.
+
+    **A number above 5, or above 3 for rows and for one set against the rest,** says
+    that the climb sits on a wrong top, or that the data hold something that the model
+    lacks, or less noise than they are said to: then the free values can be anywhere.
+    :func:`remarks` knows the limits. **No such number does not mean that nothing is
+    missing.** A
     planet that the sky lacks can pass unseen in frames, and a companion with a period
     longer than the velocities span can spoil a mass and stay unseen. A second top that
     fits as well passes too. A number below -5 says that the data scatter less than
     their law allows, and nothing about the errors of the free values.
 
     A question that cannot be asked is not in the result, such as ``differences`` of one
-    exposure. Inside a compiled function all are there, and such a one is zero.
+    exposure. Inside a compiled function all are there, and such a one is zero. A name
+    that several terms use gets the place of its term behind it.
 
     Args:
         end: The end of a climb, or the draws of a sampler.
