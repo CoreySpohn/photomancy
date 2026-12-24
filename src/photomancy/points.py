@@ -904,15 +904,15 @@ def shared_light(
         row[kept] = np.arange(len(kept))
         sides.append((columns, jnp.asarray(row.reshape(axis.size, axis.size))))
     (left, rows), (right, columns) = sides[0], sides[-1]
-    # At least one column of zeros, and batches of one size.
-    more = _BATCH - right[0].shape[-1] % _BATCH
-    right = [jnp.pad(one, ((0, 0), (0, 0), (0, more))) for one in right]
-    values = [
-        _pairs(law, scored, left, [one[..., k : k + _BATCH] for one in right])
-        for k in range(0, right[0].shape[-1], _BATCH)
-    ]
-    values = jnp.concatenate(values, axis=1)
-    values = jnp.pad(values[:, : values.shape[1] - more + 1], ((0, 1), (0, 0)))
+    # It is put together off the accelerator, where it would lie more than once.
+    sizes = left[0].shape[-1], right[0].shape[-1]
+    values = np.zeros([size + 1 for size in sizes], np.float32)
+    for k in range(0, sizes[1], _BATCH):
+        some = [one[..., k : k + _BATCH] for one in right]
+        size = some[0].shape[-1]
+        if size < _BATCH:  # batches of one size, for one program
+            some = [jnp.pad(one, ((0, 0), (0, 0), (0, _BATCH - size))) for one in some]
+        values[:-1, k : k + size] = _pairs(law, scored, left, some)[:, :size]
     return SharedLight(
         canonical(values, precision="float32"),
         rows,
