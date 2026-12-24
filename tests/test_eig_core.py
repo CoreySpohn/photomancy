@@ -570,6 +570,25 @@ def test_ep_probit_update_flat_site_is_identity():
     assert jnp.allclose(cov_new, cov, rtol=1.0e-3)
 
 
+@pytest.mark.parametrize("z", [-39.0, -41.0, -1e3, -1e5])
+def test_ep_probit_update_far_in_the_tail(z):
+    """A site far below zero cuts the width as its limit does.
+
+    One prior width and a slope of 3 give ``t^2 = 10`` and a variance of
+    ``1 - 0.9 (1 - 1 / z^2 + 6 / z^4 - ...)``, by hand from the series of the
+    hazard. The next term is ``45 / z^6``, 1.3e-8 at the nearest point. Fails if the
+    hazard and the offset are subtracted where they agree to all digits.
+    """
+    _, mean, cov = _ep_probit_update(
+        jnp.zeros(1), jnp.eye(1), z * jnp.sqrt(10.0), jnp.array([3.0])
+    )
+    q = 1.0 / z**2
+    np.testing.assert_allclose(cov[0, 0], 0.1 + 0.9 * (q - 6 * q**2), atol=2e-8)
+    np.testing.assert_allclose(
+        mean[0], -3.0 * z / np.sqrt(10.0) * (1 + q - 2 * q**2), rtol=1e-8
+    )
+
+
 def test_null_update_kills_the_detectable_mode():
     """After an observed null, the solidly detectable mode loses its weight.
 

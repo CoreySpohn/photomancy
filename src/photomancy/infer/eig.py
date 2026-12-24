@@ -385,6 +385,26 @@ def _probit_gaussian_mass(mean, cov, a, b):
     return norm.cdf((a + b @ mean) / jnp.sqrt(1.0 + b @ cov @ b))
 
 
+def _mills(z):
+    """Hazard ``lam = phi(z) / Phi(z)`` and ``lam (lam + z)``, right in both tails.
+
+    Far below zero ``lam`` is close to ``-z`` and their sum loses every digit, so
+    there both come from the series of the normal tail in ``q = 1 / z^2`` (Abramowitz
+    and Stegun 26.2.12): ``lam = -z (1 + q s)`` and ``lam (lam + z) = s (1 + q s)`` with
+    ``s = 1 - 2 q + 10 q^2 - 74 q^3 + ...``. At ``z = -40`` the first term left out
+    and the rounding of the direct form are both below ``1e-9``.
+    """
+    far = z < -40.0
+    q = 1.0 / jnp.where(far, z, -40.0) ** 2
+    s = 1.0 + q * (-2.0 + q * (10.0 - 74.0 * q))
+    near = jnp.where(far, -40.0, z)
+    lam = jnp.exp(norm.logpdf(near) - norm.logcdf(near))
+    return (
+        jnp.where(far, -z * (1.0 + q * s), lam),
+        jnp.where(far, s * (1.0 + q * s), lam * (lam + near)),
+    )
+
+
 def _ep_probit_update(mean, cov, a, b):
     """Mass and moments of the tilted density ``N(theta; mean, cov) Phi(a + b theta)``.
 
@@ -414,9 +434,9 @@ def _ep_probit_update(mean, cov, a, b):
     t = jnp.sqrt(t2)
     z = (a + b @ mean) / t
     log_mass = norm.logcdf(z)
-    lam = jnp.exp(norm.logpdf(z) - log_mass)
+    lam, shrink = _mills(z)
     mean_new = mean + cov_b * (lam / t)
-    cov_new = cov - jnp.outer(cov_b, cov_b) * (lam * (lam + z) / t2)
+    cov_new = cov - jnp.outer(cov_b, cov_b) * (shrink / t2)
     return log_mass, mean_new, cov_new
 
 
