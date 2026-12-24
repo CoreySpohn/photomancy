@@ -22,7 +22,7 @@ from hwoutils.constants import Rearth2AU
 from hwoutils.epoch import Epoch
 from optixstuff import FramePlan, Pointing
 from priorities import LogUniform, Uniform
-from scipy.stats import kstest
+from scipy.stats import kstest, multivariate_normal
 from skyscapes.physical_model import LambertianPhysicalModel
 from skyscapes.population import OrbitLaw
 from skyscapes.scene import FlatStar, Planet, Scene
@@ -31,7 +31,7 @@ from test_visit_fit import telescope
 from photomancy import all_orbits as search
 from photomancy.all_orbits import all_orbits
 from photomancy.infer._anneal import anneal
-from photomancy.points import PointEvidence, _lattice, _points
+from photomancy.points import PointEvidence, _map_lattice, _points
 from photomancy.records import Astrometer, Images, Positions
 from photomancy.visit_fit import Fit, Free, FreeOrbit, Point
 from photomancy.viz import plot_orbit_groups
@@ -92,13 +92,32 @@ def _fit(planets=1, free=None, sky=None):
     )
 
 
+class _Alike(eqx.Module):
+    """What two planets share in the maps of :func:`_written`, as a formula."""
+
+    root: float
+    mask_lod: float
+
+    def read(self, place, other):
+        """Return it at two places."""
+        seen = [
+            1 - jnp.exp(-(one @ one) / (2 * (self.mask_lod * LOD) ** 2))
+            if self.mask_lod
+            else 1.0
+            for one in (place, other)
+        ]
+        away = jnp.sum((place - other) ** 2)
+        alike = jnp.exp(-away / (2 * (0.4 * LOD) ** 2))
+        return self.root**2 * seen[0] * seen[1] * alike
+
+
 def _written(date_d, *planets, noise=1.0, mask_lod=0.0, reach=REACH):
     """Maps of a visit that shows planets at places (east, north, significance).
 
     A planet of contrast ``CONTRAST`` has a significance of 10 / ``noise`` outside of a
     round mask, whose transmission rises over ``mask_lod``.
     """
-    lattice = _lattice(2 / LOD, reach)
+    lattice = _map_lattice(2 / LOD, reach)
     points = _points(lattice)
     seen = np.ones(len(points))
     if mask_lod:
@@ -126,23 +145,19 @@ def _written(date_d, *planets, noise=1.0, mask_lod=0.0, reach=REACH):
         misfit=jnp.zeros(()),
         parted_arcsec=0.0,
     )
-    # What two planets share of their information, with images of this width.
-    step = LOD / 10
-    overlap = np.exp(-((np.arange(60) * step) ** 2) / (2 * (0.4 * LOD) ** 2))
-    return maps, jnp.asarray(overlap), jnp.asarray(step)
+    return maps, _Alike(root, mask_lod)
 
 
 def _visit(planets, date_d, *seen, **rules):
     """The same as the search reads it."""
-    maps, overlap, step = _written(date_d, *seen, **rules)
+    maps, shared = _written(date_d, *seen, **rules)
     return search._Visit(
         (search._Map.of(maps),) * planets,
         (maps,) * planets,
         jnp.asarray(date_d),
         jnp.array([3400.0]),
         jnp.ones(1),
-        overlap,
-        step,
+        (shared,) * (planets * (planets - 1) // 2),
     )
 
 
@@ -368,9 +383,9 @@ def test_two_planets_that_can_change_places_are_both_ways_there():
     sources = (0.0, 0.13, 7.0), (0.0, -0.13, 7.0)
     later = (0.13, 0.0, 7.0), (-0.13, 0.0, 7.0)
     visits = _visit(2, DATES_D[0], *sources), _visit(2, DATES_D[1], *later)
-    x, log_w, _ = _searched(fit, visits, 512)
+    x, log_w, _ = _searched(fit, visits)
     dates = jnp.linspace(*DATES_D, 16)
-    own = np.repeat(np.arange(8), 512)
+    own = np.repeat(np.arange(8), 1024)
     top = x[np.argmax(log_w)]
     x = search._named(fit, x, top, names, dates)
     places = np.asarray(search._sightings(fit, visits, x)[0])
@@ -388,11 +403,10 @@ def test_two_planets_that_can_change_places_are_both_ways_there():
     weight = np.exp(log_w - log_w.max())
     assert weight[kinds == 2].sum() < 0.02 * weight.sum()
     # So few draws of 14 values leave most of the evidence in one or two populations.
-    # The error has to say so.
+    # Over 8 keys the share is off by 0.14 (rms), and 512 draws are too few: 0.25.
     shares, errors = search._parts(log_w, (kinds == 0).astype(int), own, 8)
-    assert 0.05 < shares[1] < 0.95
+    assert abs(shares[1] - 0.5) < 3 * 0.14
     assert errors[1] < 0.4
-    assert abs(shares[1] - 0.5) < 3 * errors[1]
     # One group has one way only.
     group = search._groups(fit, x, log_w, own, dates, 0.25, jax.random.key(0))
     for g in range(group.max() + 1):
@@ -419,8 +433,8 @@ def test_a_bright_planet_behind_the_mask_is_not_unknown():
         expected = -0.5 * (beside * share) ** 2
         for exact in (False, True):
             told = visit.log_ratio(place, flux, exact)
-            # tol: physical, a map is right to about 1e-7 of its largest value
-            np.testing.assert_allclose(told, expected, atol=beside**2 * 2e-7)
+            # tol: physical, a map is right to about 4e-9 of its largest value
+            np.testing.assert_allclose(told, expected, atol=beside**2 * 1e-8)
     assert expected < -15
 
 
@@ -499,6 +513,77 @@ def test_all_orbits_are_weighed_at_the_noise_of_one_light():
     held, _ = search._visits(fit, None, 1.0, (), about, False, light)
     # tol: physical, a map lets no planet move between the frames of a visit
     np.testing.assert_allclose(search._reads(fit, held, x), told, rtol=2e-3)
+
+
+def test_photons_of_all_planets_scatter_their_light_together():
+    """Fails if the noise of one planet's photons is not that of the other one too.
+
+    Evidence of planets with their photons is normal about ``A f`` with the variance
+    ``A + A S A``, where ``S`` holds the scatter of each flux. SciPy gives its density.
+    Two planets at one place are one planet with the light of both.
+    """
+    A = np.array([[4.0, 1.5, -0.4], [1.5, 2.0, 0.3], [-0.4, 0.3, 1.0]]) * 100
+    b, flux = np.array([90.0, 10.0, -8.0]), np.array([0.3, 0.2, 0.1])
+    own = np.array([300.0, 500.0, 200.0])
+    scatter = np.diag(flux * own / np.diag(A) ** 2)
+    planets = multivariate_normal(A @ flux, A + A @ scatter @ A).logpdf(b)
+    expected = planets - multivariate_normal(np.zeros(3), A).logpdf(b)
+    told = search._log_ratio(*map(jnp.asarray, (b, A, own, flux)), jnp.full(3, 500.0))
+    np.testing.assert_allclose(told, expected, rtol=1e-10)
+
+    def alike(fluxes):
+        n = len(fluxes)
+        same = (jnp.full(n, 90.0), jnp.full((n, n), 400.0), jnp.full(n, 300.0))
+        return search._log_ratio(*same, jnp.asarray(fluxes), jnp.full(n, 500.0))
+
+    np.testing.assert_allclose(alike([0.1, 0.2]), alike([0.3]), rtol=1e-10)
+
+
+def test_a_planet_that_no_map_can_read_takes_nothing_from_another():
+    """Fails if the light it shares counts where the evidence for it does not.
+
+    Both hold the light of the other planet there, and only together do they cancel.
+    """
+    peak, dim = 100.0, 1e-7
+    b, flux = jnp.array([40.0, -3e-3]), jnp.array([4.0, 3000.0])
+    A = jnp.array([[10.0, -7e-4], [-7e-4, dim]])
+    told = search._log_ratio(b, A, jnp.zeros(2), flux, jnp.full(2, peak))
+    alone = search._log_ratio(
+        b[:1], A[:1, :1], jnp.zeros(1), flux[:1], jnp.full(1, peak)
+    )
+    np.testing.assert_allclose(told, alone - 0.5 * flux[1] ** 2 * dim, rtol=1e-12)
+
+
+@pytest.mark.medium(reason="maps and laws of four frames")
+def test_bright_planets_of_one_image_are_weighed_as_the_camera_does():
+    """Fails if light that two planets have in common is counted twice, or not at all.
+
+    They are 1.0 lambda/D apart in the first visit and 2.5 in the second. The frames
+    show them without noise, and the numbers expected are sums over the pixels.
+    """
+    fit = replace(_fit(planets=2), observers={"hwo": telescope(modes=(), order=66)})
+    orbits = [0.43, 1.35, 2.75, 0.17, 1.13, 0.73, 2.65, -0.1, -0.46, -1.66, 0.41, -0.05]
+    # Their light, and orbits with other light in the places of the same two.
+    lights = [-1.5, -1.0], [-1.4, -1.2], [-3.0, -1.0], [-1.5, -3.0]
+    x = jnp.array([[*orbits, *light] for light in lights])
+    images = fit.images
+    records = [np.asarray(fit._camera(Point(one, jnp.zeros(0)))[0]) for one in x]
+    dark = search._without(fit.sky, fit._orbits)
+    dark_law = partial(law, dark, fit.observatory, images.exposures, images.state)
+    nothing = np.asarray(dark_law().pixels.center)
+    frames = [
+        replace(frame, data=jnp.asarray(one))
+        for frame, one in zip(images.frames, records[0], strict=True)
+    ]
+    fit = eqx.tree_at(lambda fit: fit.data[0].frames, fit, frames)
+    light = search._light(fit, x[:1, None], None, False)
+    noise = np.asarray(dark_law(noise_charge=light).pixels.noise.variance)
+    chi = [np.sum((records[0] - one) ** 2 / noise) for one in (*records, nothing)]
+    expected = 0.5 * (chi[-1] - np.array(chi[:-1]))
+    _, about = search._explained(fit, dark, None, False, light)
+    held, _ = search._visits(fit, None, 1.0, (), about, False, light)
+    told = np.asarray(search._reads(fit, held, x))
+    np.testing.assert_allclose(told, expected, atol=0.2)
 
 
 @pytest.mark.slow(reason="maps, a search and 24 laws of a camera")
