@@ -57,7 +57,7 @@ from photomancy.infer.eig import (
     eig_nested,
 )
 from photomancy.infer.evidence import importance_evidence, sigma_from_log_bayes_factor
-from photomancy.infer.expansion import AbstractExpansion, AbstractProblem
+from photomancy.infer.expansion import AbstractExpansion, AbstractProblem, Asked
 from photomancy.infer.fit import (
     AbstractLinearGaussianTerm,
     AbstractProposingTerm,
@@ -81,6 +81,13 @@ from photomancy.infer.proposals import (
     MixtureProposal,
     PriorProposal,
 )
+from photomancy.infer.questions import (
+    held_by_prior,
+    misfits,
+    reach,
+    remarks,
+    residuals,
+)
 from photomancy.infer.run import run
 from photomancy.infer.terms import ForwardTerm
 from photomancy.infer.update import update
@@ -98,6 +105,7 @@ __all__ = [
     "AbstractProposingTerm",
     "AbstractTerm",
     "AdaptiveImportance",
+    "Asked",
     "ChainAgreement",
     "DefensiveProposal",
     "EIGEstimate",
@@ -136,6 +144,7 @@ __all__ = [
     "eig_linearized",
     "eig_nested",
     "gauss_legendre_rule",
+    "held_by_prior",
     "importance_evidence",
     "khat_threshold",
     "kish_ess",
@@ -143,8 +152,12 @@ __all__ = [
     "maximize",
     "mc_se",
     "midpoint_rule",
+    "misfits",
     "pareto_khat",
     "ravel_samples",
+    "reach",
+    "remarks",
+    "residuals",
     "run",
     "sigma_from_log_bayes_factor",
     "update",

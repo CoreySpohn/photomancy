@@ -23,7 +23,7 @@ import jax.numpy as jnp
 from hwoutils.linalg import eigh
 from jax import Array
 
-__all__ = ["AbstractExpansion", "AbstractProblem", "Line", "TermExpansion"]
+__all__ = ["AbstractExpansion", "AbstractProblem", "Asked", "Line", "TermExpansion"]
 
 _BATCH = 32  # directions that are pushed or solved for at a time
 
@@ -72,6 +72,24 @@ class Line(NamedTuple):
     slope: Array
     product: Callable[[Array], Array]
     follow: Callable[[Array], tuple[object, Array]]
+
+
+class Asked(NamedTuple):
+    """Some data of a term at a model, for the questions that one asks of a fit.
+
+    Attributes:
+        white: What the model leaves of the data, in units in which their noise is
+            standard normal, ``(m,)``. Its slope is that of the prediction alone. NaN
+            where there is no datum.
+        taken: How many of the ``m`` numbers the integrated constants took.
+        each: What each datum holds beyond the model and beyond what the others say of
+            it, over the scatter that this has, ``(m,)``. NaN for one of which nothing
+            is left to say.
+    """
+
+    white: Array
+    taken: Array
+    each: Array
 
 
 class AbstractExpansion(eqx.Module):
@@ -161,6 +179,22 @@ class AbstractExpansion(eqx.Module):
         """
         return None
 
+    def misfits(self, curvature: Array) -> dict[str, tuple[Array, Array]]:
+        """Return how much worse the data fit than expected, asked in several ways.
+
+        Args:
+            curvature: Curvature of minus the log density at the end of a climb.
+
+        Returns:
+            By name a chi square less its mean, over its scatter, and whether that can
+            be asked. Empty for an entry that knows no such number.
+        """
+        return {}
+
+    def residuals(self) -> dict[str, Array]:
+        """Return what is left of each datum over its scatter, by the name of a set."""
+        return {}
+
     def faults(self) -> object:
         """Return arrays from which the term says why it has no density here.
 
@@ -238,3 +272,31 @@ class TermExpansion(AbstractExpansion):
     def form(self, coarse):
         """Return the matrix of a step, or the exact curvature."""
         return self.matrix if coarse else self.exact
+
+    def _asked(self, place) -> dict[str, Asked]:
+        return self.term.asked(self.problem.model_at(place))
+
+    def misfits(self, curvature):
+        """Return the chi square of each set of data that the term names.
+
+        Its degrees of freedom are the data, less the share of them that the integrated
+        constants and the free values take.
+        """
+        slopes = jax.jacfwd(
+            lambda place: {k: one.white for k, one in self._asked(place).items()}
+        )(self.place)
+        out = {}
+        for name, one in self._asked(self.place).items():
+            known = jnp.isfinite(one.white)
+            z = jnp.where(known, one.white, 0.0)
+            slope = jnp.where(known[:, None], slopes[name], 0.0)
+            taken = jnp.sum(slope.T * jnp.linalg.solve(curvature, slope.T))
+            left = jnp.sum(known) - one.taken - taken
+            can = left > 0.1
+            left = jnp.where(can, left, 1.0)
+            out[name] = jnp.where(can, (z @ z - left) / jnp.sqrt(2 * left), 0.0), can
+        return out
+
+    def residuals(self):
+        """Return what is left of each datum of the term."""
+        return {name: one.each for name, one in self._asked(self.place).items()}

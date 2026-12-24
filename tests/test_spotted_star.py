@@ -16,6 +16,7 @@ from skyscapes.scene import FlatStar, Planet, Scene, SpotLaw
 
 from photomancy.infer import Fit as GeneralFit
 from photomancy.infer import maximize as climb
+from photomancy.infer import misfits
 from photomancy.orbit import OrbitBlock
 from photomancy.records import (
     Astrometer,
@@ -276,12 +277,9 @@ def test_the_error_of_a_mass_holds_for_drawn_spots():
     assert found[0, 2, 1] / found[0, 1, 1] < 0.72
 
 
-@pytest.mark.medium(reason="two climbs with an orbit and the law of the spots free")
-def test_a_fit_finds_the_mass_and_the_rotation_of_a_spotted_star():
-    """Fails if the numbers of the law cannot be free, or do not reach the fit.
-
-    The general climb, on laws at paths, has to end at the same values and errors.
-    """
+@pytest.fixture(scope="module")
+def spotted():
+    """The end of a fit with an orbit, a mass and two numbers of the spots free."""
     dates = np.sort(np.concatenate([runs(np.random.default_rng(s)) for s in range(2)]))
     sky = scene(SPOTS, mass=1.5e-4)
     drawn = RowsTerm(
@@ -303,7 +301,13 @@ def test_a_fit_finds_the_mass_and_the_rotation_of_a_spotted_star():
         Free("strength", lambda sky, _: sky["a"].star.spots.strength,
              LogNormal(np.log(2e-3), 1.0)),
     ]  # fmt: skip
-    end = maximize(Fit({"a": sky}, OBSERVERS, [*drawn.data, positions], free))
+    return maximize(Fit({"a": sky}, OBSERVERS, [*drawn.data, positions], free))
+
+
+@pytest.mark.medium(reason="a climb with an orbit and the law of the spots free")
+def test_a_fit_finds_the_mass_and_the_rotation_of_a_spotted_star(spotted):
+    """Fails if the numbers of the law cannot be free, or do not reach the fit."""
+    end = spotted
     assert end.converged and end.fits, (end.reason, end.misfits())
     names = end.linear.fit.names
     belief = end.belief
@@ -315,26 +319,34 @@ def test_a_fit_finds_the_mass_and_the_rotation_of_a_spotted_star():
         assert width < 0.4 * value
     assert {"harps", "ground", "ccd"} <= set(end.misfits())
 
+
+@pytest.mark.medium(reason="a climb with an orbit and the law of the spots free")
+def test_the_general_climb_ends_there_too(spotted):
+    """Fails if rows that spots tie together lose that on the way to a general fit.
+
+    On laws at paths, with the same values, errors and misfits.
+    """
+    old, belief = spotted.linear.fit, spotted.belief
     path = "sky[a].dynamics"
+    free = old.free
     laws = {
         "mass[0]": (f"{path}.planets.mass_Msun", free[1].prior),
         "rotation": ("sky[a].star.spots.rotation_d", free[2].prior),
         "strength": ("sky[a].star.spots.strength", free[3].prior),
     }
     block = OrbitBlock(EccentricityVectorChart(), free[0].law, (0,), path)
-    rows = RowsTerm([*drawn.data, positions])
-    general = GeneralFit(
-        World({"a": sky}, OBSERVERS),
-        {block.owns: block, **dict(laws.values())},
-        (rows,),
-    )
-    peak = climb(general)
+    free = {block.owns: block, **dict(laws.values())}
+    world = World(old.sky, OBSERVERS)
+    peak = climb(GeneralFit(world, free, (RowsTerm(old.data),)))
     assert peak.reason == "converged"
     for name, (where, _) in laws.items():
-        i = names.index(name)
+        i = old.names.index(name)
         width = jnp.linalg.norm(belief.root[i])
         assert jnp.abs(jnp.squeeze(peak.mean[where]) - belief.mean[i]) < 0.05 * width
         np.testing.assert_allclose(jnp.squeeze(peak.sd[where]), width, rtol=0.01)
+    numbers = spotted.misfits()
+    for name, value in misfits(peak).items():
+        np.testing.assert_allclose(value, numbers[name], atol=0.02)
 
 
 def test_a_term_draws_light_and_velocity_of_one_star():

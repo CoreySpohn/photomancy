@@ -427,6 +427,15 @@ class OrbitBlock(_SystemRowsBlock):
         return len(self.rows) * (per_row + self.chart.gauge_unit_size)
 
     @property
+    def unit_names(self) -> tuple[str, ...]:
+        """The elements of the law, and the gauge of the chart, for each row."""
+        gauge = [f"gauge[{i}]" for i in range(self.chart.gauge_unit_size)]
+        names = (*self.law.unit_names, *gauge)
+        if len(self.rows) == 1:
+            return names
+        return tuple(f"{name}[{row}]" for row in self.rows for name in names)
+
+    @property
     def unit_circles(self) -> tuple[bool, ...]:
         """The angles of the law, for each row."""
         gauge = (False,) * self.chart.gauge_unit_size
@@ -746,6 +755,11 @@ class ThieleInnesBlock(_SystemRowsBlock):
         if per_row is None or not self.star_mass_Msun.has_icdf:
             return None
         return 1 + per_row
+
+    @property
+    def unit_names(self) -> tuple[str, ...]:
+        """The mass of the star, and the elements of the law of the orbit."""
+        return ("star_mass_Msun", *self.law.unit_names)
 
     @property
     def unit_circles(self) -> tuple[bool, ...]:

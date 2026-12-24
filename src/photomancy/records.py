@@ -31,15 +31,16 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from coronagraphoto.exposure import Exposure, Frame, prepare_all
-from coronagraphoto.visit import StarImage, State, law, settled
+from coronagraphoto.visit import FrameLaw, Shared, StarImage, State, law, settled
 from hwoutils.constants import arcsec2rad, d2s, mas2arcsec, pc2m, yr2d, yr2s
 from hwoutils.leaves import as_float_leaf, is_concrete
 from hwoutils.linalg import eigh
-from hwoutils.model_paths import assign, resolve
+from hwoutils.model_paths import assign, assign_many, resolve
 from hwoutils.precision import require_float64
 from jax import Array
 from jax.scipy.linalg import solve_triangular
 from orbix.system import System, sky_design
+from priorities import Normal
 from skyscapes.scene import Scene, SpotLaw
 
 from photomancy.drift import DriftBlock, history_during
@@ -48,9 +49,10 @@ from photomancy.frames import (
     Frames,
     FrameState,
     cameras_overlap,
+    law_with,
     said_of,
 )
-from photomancy.infer.expansion import TermExpansion
+from photomancy.infer.expansion import Asked, TermExpansion
 from photomancy.infer.fit import (
     AbstractLinearGaussianTerm,
     AbstractTerm,
@@ -67,6 +69,7 @@ __all__ = [
     "Velocimeter",
     "Velocities",
     "World",
+    "law_at",
     "sky_positions",
 ]
 
@@ -359,6 +362,55 @@ class Images(AbstractTerm):
         return replace(self, exposures=exposures, state=state), model, block
 
 
+def law_at(peak, observer: str | None = None) -> FrameLaw:
+    """Return the law of some frames at the end of a climb, to ask it for more.
+
+    A map for one more planet is ``photomancy.point_evidence`` of it. A free value with
+    a normal law, given by its path, is in it as an unknown: its prior stays where it
+    was, the frames are expanded about the end, and a map integrates it out. A value
+    with another law, and an orbit, are held at the end.
+
+    Over 68 draws of noise and drift on a camera of 9 by 9 pixels, such a map scattered
+    by 0.98 +- 0.03 of its quoted errors where no planet was, and read a planet of S/N 5
+    right. **A second fit is needed for a planet above a significance of 10**: the noise
+    of this law lacks its photons, so the quoted error is too small, by up to 1.6 times
+    at 20 and 2.7 at 80 in one trial.
+
+    Args:
+        peak: The end of a climb, from ``photomancy.infer.maximize``.
+        observer: Name of the observatory, or None if the fit has images of one.
+
+    Raises:
+        ValueError: If the fit has no such images, or those of several observatories.
+    """
+    fit = peak.climbed
+    found = [
+        (term, state)
+        for term, state in zip(fit.terms, peak.state.entries, strict=True)
+        if isinstance(term, Images) and observer in (None, term.observer)
+    ]
+    if len(found) != 1:
+        names = [one.observer for one in fit.terms if isinstance(one, Images)]
+        raise ValueError(f"name one observer with images: the fit has those of {names}")
+    [(images, state)] = found
+    name, shared, middle = images.observer, [], {}
+
+    def pick(path, sky, observatory):
+        return resolve(World(sky, {name: observatory}), path)
+
+    for path, prior in fit.leaf_laws.items():
+        seen = path.startswith(("sky[", f"observers[{name}]"))
+        if isinstance(prior, Normal) and seen:
+            shared.append(Shared(path, partial(pick, path), prior.scale))
+            value = resolve(fit.model, path)
+            middle[path] = jnp.broadcast_to(prior.loc, value.shape).astype(value.dtype)
+    ends = [
+        (world.sky, world.observers[name])
+        for world in (peak.model, assign_many(fit.model, middle))
+    ]
+    return law_with(images, *ends, state, tuple(shared))
+
+
 def _one_images(data: Iterable) -> Images | None:
     """Return the images among the data, or None."""
     images = [entry for entry in data if isinstance(entry, Images)]
@@ -632,6 +684,7 @@ def _camera_columns(entry: Positions, observers: Mapping) -> Array:
     return entry._whiten(jnp.stack((turned, p * camera.scale_sd), axis=-1))
 
 
+_NOTHING = 1e-6  # tol: algorithm, share of a row that counts as none
 _MEASURED_BY = {Velocities: Velocimeter, Positions: Astrometer, Brightness: Photometer}
 
 
@@ -824,6 +877,14 @@ def _integrated(
     return b - q @ (q.T @ b), logdet, q[: miss.size]
 
 
+def _inverse(variance: Array, basis: Array, spots: Array | None) -> Array:
+    """Return the inverse covariance of rows, with all that they share, ``(m, m)``."""
+    white, _ = _whitener(variance, spots)
+    root = white(jnp.eye(variance.size))
+    q = _integrated(variance, variance, basis, spots)[2]
+    return root.T @ (root - q @ (q.T @ root))
+
+
 def _information(rows, x: Array) -> Array:
     """Return the information of rows about some values, ``(n, n)``.
 
@@ -837,10 +898,7 @@ def _information(rows, x: Array) -> Array:
     """
     _, variance, basis, spots = rows(x)
     slopes = jax.jacfwd(lambda x: _integrated(rows(x)[0], variance, basis, spots)[0])(x)
-    white, _ = _whitener(variance, spots)
-    root = white(jnp.eye(variance.size))
-    q = _integrated(*rows(x))[2]
-    inverse = root.T @ (root - q @ (q.T @ root))
+    inverse = _inverse(variance, basis, spots)
 
     def covariance(x):
         _, variance, _, spots = rows(x)
@@ -975,6 +1033,30 @@ class RowsTerm(AbstractLinearGaussianTerm):
             return _row_parts(self.data, *seen[:2])[0]
 
         return TermExpansion.of(self, problem, place, _information(rows, place))
+
+    def asked(self, model) -> dict[str, Asked]:
+        """Return the rows of each observer by its name.
+
+        Each is asked by itself, with what the spots do to its rows as part of their
+        noise. Of each row by itself all others say what they know, those of other
+        observers too. A step of a value that sets the noise is no change of a misfit.
+        """
+        (miss, *noise), _ = _row_parts(self.data, *self._seen(model)[:2])
+        variance, basis, spots = jax.lax.stop_gradient(noise)
+        inverse, out = _inverse(variance, basis, spots), {}
+        own = jnp.diagonal(inverse)
+        # A row that alone tells a constant says nothing of the model.
+        told = own * variance > _NOTHING
+        each = jnp.where(
+            told, inverse @ miss / jnp.sqrt(jnp.where(told, own, 1.0)), jnp.nan
+        )
+        observers = np.array(_row_observers(self.data))
+        for name in dict.fromkeys(observers.tolist()):
+            at = np.flatnonzero(observers == name)
+            shared = None if spots is None else spots[np.ix_(at, at)]
+            z, _, q = _integrated(miss[at], variance[at], basis[at], shared)
+            out[name] = Asked(z[: at.size], jnp.sum(q**2), each[at])
+        return out
 
     def __call__(self, model) -> Array:
         """Return the log density of the rows at ``model``.
