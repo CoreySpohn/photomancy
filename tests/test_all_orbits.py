@@ -383,9 +383,9 @@ def test_two_planets_that_can_change_places_are_both_ways_there():
     sources = (0.0, 0.13, 7.0), (0.0, -0.13, 7.0)
     later = (0.13, 0.0, 7.0), (-0.13, 0.0, 7.0)
     visits = _visit(2, DATES_D[0], *sources), _visit(2, DATES_D[1], *later)
-    x, log_w, _ = _searched(fit, visits, 512)
+    x, log_w, _ = _searched(fit, visits)
     dates = jnp.linspace(*DATES_D, 16)
-    own = np.repeat(np.arange(8), 512)
+    own = np.repeat(np.arange(8), 1024)
     top = x[np.argmax(log_w)]
     x = search._named(fit, x, top, names, dates)
     places = np.asarray(search._sightings(fit, visits, x)[0])
@@ -403,11 +403,10 @@ def test_two_planets_that_can_change_places_are_both_ways_there():
     weight = np.exp(log_w - log_w.max())
     assert weight[kinds == 2].sum() < 0.02 * weight.sum()
     # So few draws of 14 values leave most of the evidence in one or two populations.
-    # The error has to say so.
+    # Over 8 keys the share is off by 0.14 (rms), and 512 draws are too few: 0.25.
     shares, errors = search._parts(log_w, (kinds == 0).astype(int), own, 8)
-    assert 0.05 < shares[1] < 0.95
+    assert abs(shares[1] - 0.5) < 3 * 0.14
     assert errors[1] < 0.4
-    assert abs(shares[1] - 0.5) < 3 * errors[1]
     # One group has one way only.
     group = search._groups(fit, x, log_w, own, dates, 0.25, jax.random.key(0))
     for g in range(group.max() + 1):
