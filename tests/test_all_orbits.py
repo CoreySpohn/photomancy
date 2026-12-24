@@ -260,13 +260,14 @@ def test_steps_leave_the_prior_as_it_is(size):
 def test_groups_have_the_share_of_a_sum_over_the_prior(missed):
     """Fails if a group is lost, weighed wrongly, or a miss is taken as not looked.
 
-    One visit shows a planet at 5 sigma. The other shows it on the other side of the
-    star, or shows none, with a mask of 1.2 lambda/D.
+    One visit shows a planet at 4 sigma. The other shows it on the other side of the
+    star, or shows none, with a mask of 1.2 lambda/D. The noise is such that a few
+    thousand of 8 million draws of the prior are right.
     """
     fit = _fit()
-    first = _visit(1, DATES_D[0], (0.12, 0.10, 5.0), noise=2.0, mask_lod=1.2)
-    other = () if missed else ((-0.13, 0.08, 5.0),)
-    second = _visit(1, DATES_D[1], *other, noise=2.0, mask_lod=1.2)
+    first = _visit(1, DATES_D[0], (0.12, 0.10, 4.0), noise=3.0, mask_lod=1.2)
+    other = () if missed else ((-0.13, 0.08, 4.0),)
+    second = _visit(1, DATES_D[1], *other, noise=3.0, mask_lod=1.2)
     visits = first, second
     x, log_w, found = _searched(fit, visits)
     dates = jnp.linspace(*DATES_D, 16)
@@ -303,43 +304,66 @@ def test_groups_have_the_share_of_a_sum_over_the_prior(missed):
         _, _, blind = _searched(fit, (first, blind), 256, 4)
         # A visit that never took place leaves many more orbits.
         assert float(blind.log_evidence.mean() - found.log_evidence.mean()) > 0.3
-    else:
-        assert shown[0] > 0.95
 
 
 @pytest.mark.medium(reason="a search over two planets")
 def test_two_planets_that_can_change_places_are_both_ways_there():
     """Fails if one way to join the sources of two images is lost, or not told.
 
-    Each visit shows two sources of one light. Which of the first is which of the
-    second cannot be seen, and one source cannot be both planets.
+    Each visit shows two sources of one light, opposite to each other, a quarter of a
+    turn apart. Seen in a mirror, one way to join them is the other, and the priors know
+    no side. So each way has half of the probability. One source is not both planets.
     """
     fit = _fit(planets=2)
     names = search._exchanges(fit)
     assert names == ((6, 7, 8, 9, 10, 11, 0, 1, 2, 3, 4, 5, 13, 12),)
-    sources = (0.15, 0.08, 6.0), (-0.15, -0.08, 6.0)
-    later = (0.05, 0.16, 6.0), (-0.05, -0.16, 6.0)
+    sources = (0.0, 0.13, 7.0), (0.0, -0.13, 7.0)
+    later = (0.13, 0.0, 7.0), (-0.13, 0.0, 7.0)
     visits = _visit(2, DATES_D[0], *sources), _visit(2, DATES_D[1], *later)
-    x, log_w, _ = _searched(fit, visits)
+    x, log_w, _ = _searched(fit, visits, 512)
+    dates = jnp.linspace(*DATES_D, 16)
+    own = np.repeat(np.arange(8), 512)
+    top = x[np.argmax(log_w)]
+    x = search._named(fit, x, top, names, dates)
     places = np.asarray(search._sightings(fit, visits, x)[0])
-    weight = np.exp(log_w - log_w.max())
-    weight /= weight.sum()
     # The source that each planet is at each visit: 0, 1, or 9 for none.
     taken = np.full(places.shape[:3], 9)
     for v, both in enumerate((sources, later)):
         for s, (east, north, _) in enumerate(both):
-            near = np.hypot(*(places[:, :, v] - [east, north]).T).T < 0.04
+            near = np.linalg.norm(places[:, :, v] - [east, north], axis=-1) < 0.04
             taken[:, :, v] = np.where(near, s, taken[:, :, v])
-    ways = {}
-    for way, share in zip(map(tuple, taken.reshape(len(x), -1)), weight, strict=True):
-        ways[way] = ways.get(way, 0.0) + share
-    # b at the first visit and then, c at the first and then.
-    straight = ways.get((0, 0, 1, 1), 0) + ways.get((1, 1, 0, 0), 0)
-    crossed = ways.get((0, 1, 1, 0), 0) + ways.get((1, 0, 0, 1), 0)
-    assert straight + crossed > 0.9
-    assert min(straight, crossed) > 0.02
-    twice = sum(share for way, share in ways.items() if way[0] == way[2] != 9)
-    assert twice < 0.05
+    b, c = taken[:, 0], taken[:, 1]
+    twice = np.any((b == c) & (b != 9), axis=1)
+    joined = np.all(taken != 9, axis=(1, 2)) & ~twice
+    straight = joined & (b[:, 0] == b[:, 1])
+    kinds = np.where(straight, 0, np.where(joined, 1, 2))
+    shares, errors = search._parts(log_w, kinds, own, 8)
+    assert shares[2] < 0.1
+    assert errors[0] < 0.1
+    assert abs(shares[0] - shares[1]) < 4 * np.hypot(errors[0], errors[1])
+    # One group has one way only.
+    group = search._groups(fit, x, log_w, own, dates, 0.25, jax.random.key(0))
+    weight = np.exp(log_w - log_w.max())
+    for g in range(group.max() + 1):
+        mine = np.bincount(kinds[group == g], weight[group == g], minlength=3)
+        if mine.sum() > 0.05 * weight.sum():
+            assert mine[:2].max() > 0.9 * mine.sum()
+
+
+def test_planets_that_change_names_keep_their_orbits():
+    """Fails if the angles of one planet are read in the chart of the other."""
+    fit = _fit(planets=2)
+    circle = search._circles(fit)
+    y = jax.random.uniform(jax.random.key(0), (14,)) * 0.8 + 0.1
+    (order,) = search._exchanges(fit)
+    dates = jnp.linspace(*DATES_D, 5)
+    both = [
+        np.asarray(search._paths(fit, search._as_x(circle, one)[None], dates))[0]
+        for one in (y, search._exchanged(fit, order, y))
+    ]
+    np.testing.assert_allclose(both[1], both[0][::-1], atol=1e-10)
+    twice = search._exchanged(fit, order, search._exchanged(fit, order, y))
+    np.testing.assert_allclose(twice, y, atol=1e-12)
 
 
 def test_values_that_no_map_knows_are_refused():

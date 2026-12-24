@@ -45,7 +45,7 @@ from hwoutils.leaves import as_array_leaf, as_float_leaf
 from hwoutils.precision import require_float64
 from hwoutils.status import is_unknown, status_names
 from jax import Array
-from jax.scipy.special import logsumexp, ndtri
+from jax.scipy.special import logsumexp, ndtr, ndtri
 from optixstuff import PixelGrid
 from optixstuff.light import Lattice
 from orbix.system import FrameOrbit
@@ -61,6 +61,7 @@ __all__ = ["OrbitGroup", "Orbits", "all_orbits"]
 
 _FINER = 4  # points of a map that the search reads, for each that it was made on
 _SIDE = 3  # points on each side of a place that such a read takes
+_BLIND = 1e-6  # tol: physical, of the largest A, below which b is error of reads
 _SEEN = 3.0  # tol: statistical, expected significance from which a planet would show
 _COMPARED = 16  # dates on which the paths of orbits are compared
 _FEW = 3000  # draws among which hills are looked for
@@ -130,7 +131,7 @@ class _Map(eqx.Module):
         return jnp.where(near, values.at[1].max(0.0), 0.0)
 
 
-def _log_ratio(b, A, own, flux, floor) -> Array:
+def _log_ratio(b, A, own, flux, largest) -> Array:
     """Return the log likelihood of a planet of this flux over that of none.
 
     It is ``f b - f**2 A / 2`` for a planet whose own photons do not count. They add
@@ -139,11 +140,13 @@ def _log_ratio(b, A, own, flux, floor) -> Array:
 
     There is no smallest ``A`` below which nothing counts. A planet behind the mask that
     would have a significance of 3000 beside it loses 45 in log likelihood where ``A``
-    is 1e-5 of its largest value. Only its own photons need an ``A`` that is known well.
+    is 1e-5 of its largest value. But a map is right to 1e-7 of that value only, so
+    close to it ``b`` says nothing, or the error of a read would pass for light.
     """
-    some = A > floor
+    some = A > _FLOOR * largest
     safe = jnp.where(some, A, 1.0)
     more = jnp.where(some, jnp.maximum(flux * own, 0.0) / safe, 0.0)
+    b = jnp.where(A > _BLIND * largest, b, 0.0)
     ratio = flux * b - 0.5 * flux**2 * A + 0.5 * more * b**2 / safe
     return ratio / (1 + more) - 0.5 * jnp.log1p(more)
 
@@ -183,7 +186,7 @@ class _Visit(eqx.Module):
         else:
             reads = [m.read(p) for m, p in zip(self.maps, places, strict=True)]
         total = sum(
-            _log_ratio(*read, flux, _FLOOR * jnp.max(one.values[1]))
+            _log_ratio(*read, flux, jnp.max(one.values[1]))
             for read, flux, one in zip(reads, fluxes, self.maps, strict=True)
         )
         # Two planets at one place are one light, and must not be counted twice.
@@ -528,6 +531,21 @@ def _exchanges(fit: Fit) -> tuple[tuple[int, ...], ...]:
     return tuple(orders)
 
 
+def _exchanged(fit: Fit, order, y) -> Array:
+    """Return the values of a draw, or of many, after two planets change names.
+
+    An angle is counted from that of the orbit in the sky, which is another one for each
+    planet. So the values of two angles are exchanged with what lies between these.
+    """
+    order, middle = np.array(order), jnp.zeros(len(order))
+    for one, at in zip(fit._entries, fit._places, strict=True):
+        if isinstance(one, FreeOrbit):
+            start = one.start(fit.sky)[0]
+            around = np.array(one.law.unit_circles)
+            middle = middle.at[at].set(jnp.where(around, start, 0.0))
+    return y[..., order] + middle[order] - middle
+
+
 def _places_in(scene, value, one, other, sky) -> tuple[int, int] | None:
     """Return the entries of two planets in an array of the scene, or None."""
     if value is scene.dynamics.planets.mass_Msun:
@@ -685,7 +703,7 @@ def _steps(
             light = lights[planet] if visits else None
             steps.append(partial(around_the_place, one, span, planet, light))
     steps += [
-        lambda key, y, order=order: (y[np.array(order)], jnp.zeros(()))
+        lambda key, y, order=order: (_exchanged(fit, order, y), jnp.zeros(()))
         for order in exchanges
     ]
     return steps
@@ -1075,10 +1093,11 @@ def _named(fit, x, pivot, exchanges, dates_d) -> Array:
     Else each group would be there once for each way to name them. The first dates count
     for more, or two halves of a path could ask for two ways.
     """
-    weight = 0.9 ** jnp.arange(dates_d.size)[:, None]
+    weight, circle = 0.9 ** jnp.arange(dates_d.size)[:, None], _circles(fit)
     target = _paths(fit, pivot[None], dates_d)
     for order in exchanges:
-        other = x[:, np.array(order)]
+        y = jnp.where(circle, ndtr(x), x)
+        other = _as_x(circle, _exchanged(fit, order, y))
         far, near = (
             jnp.sum((_paths(fit, one, dates_d) - target) ** 2 * weight, axis=(1, 2, 3))
             for one in (x, other)
