@@ -166,7 +166,7 @@ def _log_ratio(b, A, own, flux, largest) -> Array:
 
     There is no smallest ``A`` below which nothing counts. A planet behind the mask that
     would have a significance of 3000 beside it loses 45 in log likelihood where ``A``
-    is 1e-5 of its largest value. But a map is right to 1e-7 of that value only, so
+    is 1e-5 of its largest value. But a map is right to 4e-9 of that value only, so
     close to it ``b`` says nothing, or the error of a read would pass for light.
 
     Args:

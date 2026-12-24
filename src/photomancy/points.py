@@ -22,9 +22,12 @@ place by place.
 **What the maps leave out.** They hold one planet that stands still. Its own photons
 are not in the noise, and neither is the scatter that a drift gives to its light, which
 the law of a sky with the planet would hold. Both are small beside the noise of the
-star. Its motion within an exposure is left out too. Two planets closer than about two
-wavelengths over the diameter in some visit are not covered, nor is a planet that
-moves by more than 0.3 of that within the exposures of one law.
+star. Its motion within an exposure is left out too. A planet that moves by more than
+0.3 wavelengths over the diameter within the exposures of one law is not covered.
+
+**Two planets in one visit.** The sum of their log ratios counts twice what the images
+of both share. :func:`shared_light` makes a table of that for any two places, and
+:class:`SharedLight` says how it enters.
 """
 
 import math
@@ -66,23 +69,33 @@ __all__ = [
     "shared_light",
 ]
 
-_STEP = 0.375  # of the shortest wave in what a lattice holds
-_HALF = 16  # points on each side of a place that a read uses
+_STEP = 0.375  # of the shortest wave, between the places of a table of images
+_HALF = 16  # points on each side of a place that a read of an image uses
+_MAP_STEP = 0.3  # of the shortest wave, between the points of a map
+_MAP_HALF = 14  # points on each side of a place that a read of a map uses
 _FLOOR = 1e-5  # tol: physical, of the largest A, below which nothing is known
 _BATCH = 64  # places whose images are solved for together
 _PARTED = 0.5  # tol: statistical, lambda/D that a roll has to move a planet by
-_BLIND = 1e-6  # tol: physical, of the largest A, below which b is error of reads
+_BLIND = 1e-8  # tol: physical, of the largest A, below which b is error of reads
 _TAPS = 6  # points along each axis from which the light that two planets share is read
 _FILTER = 12  # points on each side that the values of such a read are filtered over
 _PIXELS = 512  # pixels whose images are filtered together
 
 
-def _lattice(cutoff, reach_arcsec) -> Lattice:
+def _lattice(cutoff, reach_arcsec, step=_STEP, half=_HALF) -> Lattice:
     """Lay points for places up to ``reach_arcsec`` along each axis."""
-    step = _STEP / cutoff
-    count = 2 * (math.ceil(reach_arcsec / step) + _HALF - 1) + 1
+    step = step / cutoff
+    count = 2 * (math.ceil(reach_arcsec / step) + half - 1) + 1
     grid = PixelGrid.regular((count, count), step, "arcsec")
-    return Lattice(grid, cutoff, half=_HALF)
+    return Lattice(grid, cutoff, half=half)
+
+
+def _map_lattice(cutoff, reach_arcsec) -> Lattice:
+    """Lay the points of a map, which a read gives to 4e-9 of its largest value.
+
+    A planet that is bright enough counts where the mask lets 1e-7 of that through.
+    """
+    return _lattice(cutoff, reach_arcsec, _MAP_STEP, _MAP_HALF)
 
 
 def _step(lattice) -> float:
@@ -171,7 +184,7 @@ class Responses(eqx.Module):
                 star here, the number is a contrast.
             reach_arcsec: The ``reach_arcsec`` of the maps that the table serves,
                 plus the largest distance by which an exposure points away from the
-                star. The table goes on beyond it by what the reads take, about 10
+                star. The table goes on beyond it by what the reads take, about 9
                 lambda/D, and the optic has to place sources that far out.
             flux: Name of the number.
 
@@ -187,7 +200,7 @@ class Responses(eqx.Module):
             raise ValueError("this optic states no finest detail, so it has no table")
         # A map of the given reach is made out to the corners of its own reads, and
         # its points are read here again.
-        margin = _HALF * math.sqrt(2) * _STEP / (2 * cutoff)
+        margin = _MAP_HALF * math.sqrt(2) * _MAP_STEP / (2 * cutoff)
         lattice = _lattice(cutoff, ready.magnified(1.0) * reach_arcsec + margin)
         images, _ = place_responses(
             ready, _points(lattice), spectrum, batch_size=_BATCH
@@ -268,8 +281,8 @@ class PointEvidence(eqx.Module):
         """Return ``b`` and ``A`` at places, and where nothing is known.
 
         Nothing is known beyond ``reach_arcsec``, and where ``A`` is below 1e-5 of its
-        largest value, such as deep under a mask: a read is right to about 1e-7 of the
-        largest ``A``, which there is much of ``A`` itself. Both are then zero.
+        largest value, such as deep under a mask. Both are then zero. A read is right to
+        about 4e-9 of the largest ``A``.
 
         **Where the errors do not hold** a place carries ``MISFIT_LEFT_OUT``, and keeps
         its numbers. Any of three things does it:
@@ -625,10 +638,10 @@ def point_evidence(
         chosen[name].lattice.cutoff * float(ready.magnified(1.0))
         for name, ready in prepared.items()
     )
-    lattice = _lattice(cutoff, reach_arcsec)
+    lattice = _map_lattice(cutoff, reach_arcsec)
     points = _points(lattice)
-    step = _STEP / cutoff
-    inside = np.hypot(*points.T) <= reach_arcsec + _HALF * step * math.sqrt(2)
+    margin = _MAP_HALF * _step(lattice) * math.sqrt(2)
+    inside = np.hypot(*points.T) <= reach_arcsec + margin
     places = points[inside]
     number = len(places)
     places = np.concatenate((places, np.repeat(places[:1], -number % _BATCH, axis=0)))
@@ -850,7 +863,7 @@ def shared_light(
     by_name = {frame.exposure: frame for frame in frames}
     frames = [by_name[name] for name in law.exposures]
     scored, _ = law.given(frames)
-    step = 2 * min(_step(maps.lattice) for _, maps in planets)
+    step = 2 * _STEP / max(maps.lattice.cutoff for _, maps in planets)
     reach = max(maps.reach_arcsec for _, maps in planets)
     # The filter near the last points is one-sided, and worse.
     side = math.ceil(reach / step) + _TAPS // 2 + _FILTER // 2
