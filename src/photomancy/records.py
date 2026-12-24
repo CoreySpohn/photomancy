@@ -646,7 +646,8 @@ _MEASURED_BY = {Velocities: Velocimeter, Positions: Astrometer, Brightness: Phot
 def _row_places(entries: tuple) -> list[np.ndarray]:
     """Return the rows of each entry, in the order of :func:`_row_terms`."""
     sizes = [e.time_d.size * (2 if isinstance(e, Positions) else 1) for e in entries]
-    return np.split(np.arange(sum(sizes)), np.cumsum(sizes)[:-1])
+    ends = np.cumsum(sizes, dtype=int)
+    return [np.arange(end - size, end) for size, end in zip(sizes, ends, strict=True)]
 
 
 def _row_observers(entries: tuple) -> tuple[str, ...]:
