@@ -260,14 +260,18 @@ class PointEvidence(eqx.Module):
         its numbers. Any of three things does it:
 
         - The light that the law leaves out moves ``b / sqrt(A)`` there by more than
-          one. Take the law that a fit ends with (``Fitted.law``), or make it again
-          about the drift that was found (``about=``).
+          one. Make the law with ``squares=True``, or take the one that a fit ends with
+          (``Fitted.law``).
         - ``misfit`` is above 5: the frames hold more than one planet and starlight on a
           line. Then no place is safe.
         - The rolls move a planet there by less than half a lambda/D, and the law has a
           star image, which takes speckles for smaller than they are.
 
-        Before there are frames only the last one can be seen. Four exposures behind a
+        **A star image that stands for an error of a few shapes** spoils the errors with
+        any rolls, by a factor of 2 to 3, and no mark says so. State such an error as
+        modes of the drift (:class:`~coronagraphoto.visit.StarImage`).
+
+        Before there are frames only the third one can be seen. Four exposures behind a
         live vortex with three drifting modes, 200 places between 2 and 6 lambda/D and
         100 visits for each size of the drift gave:
 
