@@ -1561,8 +1561,13 @@ def _matched(
     # come of less.
     noise = 3 * jnp.sqrt(2 / drawn.effective)
     rows, rhs = _rows_of(precision - jnp.eye(at.size), pull, sd, noise)
-    _, volume = jnp.linalg.slogdet(covariance)
-    constant = drawn.evidence + 0.5 * (rhs @ rhs - pull @ covariance @ pull - volume)
+    # With the priors, what was kept has to give the evidence of the draws.
+    seen = rows * sd
+    kept = jnp.eye(at.size) + seen.T @ seen
+    toward = seen.T @ rhs
+    _, volume = jnp.linalg.slogdet(kept)
+    gain = rhs @ rhs - toward @ jnp.linalg.solve(kept, toward)
+    constant = drawn.evidence + 0.5 * (gain + volume)
     return Factor(names, center, rows, rhs, constant), mean
 
 
