@@ -30,9 +30,10 @@ between the images or two. :func:`~photomancy.visit_fit.maximize` climbs to one 
 **What it cannot notice.** A group that no population ever had a draw in leaves no sign.
 A group that only some of the populations hold is reported: then take a larger ``size``.
 
-**Two bright planets in one image are not solved.** The maps know the light that two
-planets share by their distance only. An error of 2 percent there is 12 in log
-likelihood for two planets of 40 and 15 sigma. The camera sees it, and a remark tells.
+**Two planets in one image.** What their light has in common depends on both places,
+and not on their distance alone. A table for all pairs of places holds it
+(:class:`~photomancy.points.SharedLight`). For two planets of S/N 50 each, anywhere in
+the image, the maps are then within 0.5 of the camera in log likelihood.
 """
 
 import math

@@ -359,8 +359,8 @@ def test_two_rolls_at_places_between_the_points(drifting, drifting_maps):
         peak = np.asarray(maps.A).max()
         seen = A0 > 5e-4 * peak
         assert seen.sum() > 10 and not np.asarray(status)[seen].any()
-        # tol: physical, a read is right to about 1e-7 of the largest A
-        np.testing.assert_allclose(A[seen], A0[seen], rtol=0, atol=3e-7 * peak)
+        # tol: physical, what the reads of the images and of the maps are right to
+        np.testing.assert_allclose(A[seen], A0[seen], rtol=4e-7, atol=1e-8 * peak)
         z, z0 = b[seen] / np.sqrt(A[seen]), b0[seen] / np.sqrt(A0[seen])
         np.testing.assert_allclose(z, z0, rtol=0, atol=2e-4)
         shared = shared_light(

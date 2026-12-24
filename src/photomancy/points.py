@@ -283,7 +283,7 @@ class PointEvidence(eqx.Module):
 
         Nothing is known beyond ``reach_arcsec``, and where ``A`` is below 1e-5 of its
         largest value, such as deep under a mask. Both are then zero. A read is right to
-        about 4e-9 of the largest ``A``.
+        about 4e-9 of the largest ``A`` and 2e-7 of its own value.
 
         **Where the errors do not hold** a place carries ``MISFIT_LEFT_OUT``, and keeps
         its numbers. Any of three things does it:
