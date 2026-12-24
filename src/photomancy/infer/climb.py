@@ -409,7 +409,6 @@ def _put_off(nears, state, stop) -> tuple[Array, Array, tuple]:
     return jnp.where(flat, jnp.where(leave, 0, 6), stop), leave, beside
 
 
-@eqx.filter_jit
 def _run(problem, state, until, tol, formed, max_products) -> ClimbState:
     """Take steps until the climb ends, or until so many have been taken."""
     return jax.lax.while_loop(
@@ -419,7 +418,6 @@ def _run(problem, state, until, tol, formed, max_products) -> ClimbState:
     )
 
 
-@eqx.filter_jit
 def _curvature(problem, state) -> Array:
     """Return the curvature of minus the log density at the end, ``(n, n)``."""
     nears = expand(problem, state)
@@ -436,16 +434,27 @@ def unsettled(state: ClimbState) -> Array:
     return jnp.where(state.stop == 0, short, state.stop)
 
 
+@eqx.filter_jit
+def _compiled(function, problem: AbstractProblem, *args):
+    return function(problem, *args)
+
+
 def compiled(function, problem: AbstractProblem, *args):
-    """Call a compiled function of a problem.
+    """Compile a function of a problem, and call it.
 
     One program serves every problem of the same shapes. An entry that has to know its
     numbers while a program is made (``AbstractTerm.needs_numbers``) is built into it,
     and then each call compiles.
+
+    Args:
+        function: A function of a module, not compiled itself: that would trace the
+            numbers that are built in.
+        problem: The problem.
+        *args: What else the function takes.
     """
     if any(term.needs_numbers(problem.model) for term in problem.terms):
         return eqx.filter_jit(lambda *args: function(problem, *args))(*args)
-    return function(problem, *args)
+    return _compiled(function, problem, *args)
 
 
 def climb(
@@ -671,13 +680,11 @@ def placed(fit: Fit, model_at, point: Array, root: Array) -> tuple[Array, Array]
     return middle, root
 
 
-@eqx.filter_jit
 def _shown(problem, state) -> tuple:
     """Return what each entry found of what it integrates."""
     return tuple(near.shown() for near in expand(problem, state))
 
 
-@eqx.filter_jit
 def _faults(problem, state) -> tuple:
     """Return whether each entry has a density and a slope, and what is against it."""
     nears, none = expand(problem, state), jnp.zeros(())

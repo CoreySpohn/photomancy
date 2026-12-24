@@ -11,6 +11,7 @@ from coronagraphoto.exposure import prepare_all
 from coronagraphoto.frames import simulate
 from coronagraphoto.observation import collect
 from hwoutils.files import difference, load
+from hwoutils.leaves import is_concrete
 from hwoutils.model_paths import resolve
 from hwoutils.status import is_unknown
 from orbix.system import FrameOrbit
@@ -33,7 +34,9 @@ from test_visit_fit_rows import (
 )
 
 from photomancy.infer import Fit, ForwardTerm, Laplace, maximize, run
+from photomancy.infer.climb import compiled
 from photomancy.infer.likelihoods import gaussian_loglike
+from photomancy.infer.place import at_model
 from photomancy.orbit import OrbitBlock, SheetSum, ThieleInnesBlock
 from photomancy.records import Images, Positions, RowsTerm, World
 
@@ -222,6 +225,27 @@ def test_a_circular_orbit_has_a_slope_in_a_chart_that_has_none():
     root = ForwardTerm(Bent(), gaussian_loglike(jnp.zeros(1), 1.0))
     lost = maximize(Fit(fit.model, fit.free, (*fit.terms, root)))
     assert lost.reason == "the score is refused: ForwardTerm has no slope there"
+
+
+class Timed(ForwardTerm):
+    """An entry that has to know its numbers while a program is made."""
+
+    def needs_numbers(self, model):
+        """Say so, as frames of two cameras that expose at the same time do."""
+        return True
+
+
+@pytest.mark.parametrize("kind", [ForwardTerm, Timed])
+def test_an_entry_that_needs_its_numbers_has_them(kind):
+    """Fails if a problem that is built into a program is traced inside of it."""
+    entry = kind(Bent(), gaussian_loglike(jnp.zeros(1), 1.0))
+    model = World(sky(), OBSERVERS)
+    problem, _ = at_model(Fit(model, {STAR: Normal(1.0, 1.0)}, (entry,)), model)
+
+    def known(problem):
+        return is_concrete(problem)
+
+    assert compiled(known, problem) == (kind is Timed)
 
 
 def test_a_start_without_density_is_named():
