@@ -40,7 +40,7 @@ from priorities import AbstractDistribution, Mixture, MultivariateNormal
 
 from photomancy.infer._precision import _as_wide
 from photomancy.infer.blocks import AbstractBlock
-from photomancy.infer.diagnostics import kish_ess, mc_se, pareto_khat, weighted_mean
+from photomancy.infer.diagnostics import kish_ess, pareto_khat
 from photomancy.infer.evidence import importance_evidence
 from photomancy.infer.fit import Fit, _check_draws, _wide_coordinates, _write_block
 from photomancy.infer.particles import (
@@ -139,13 +139,18 @@ def _reweight_slice(log_weights, log_ratio, min_n_eff, max_khat):
     """Reweight one slice by ``log_ratio`` and gate on the combined weights.
 
     Returns the new normalized log weights (all NaN on refusal), the log evidence
-    increment and the standard error of that increment (both NaN on refusal), and the
-    :class:`ReweightInfo` of the gate, whose ``log_mass_ratio`` is the increment
-    before the decision. The increment is the self-normalized mean of the ratio under
-    the old weights, so its error is the delta-method error of that mean; it is zero for
-    a ratio of one. A draw with zero old weight (dead, with NaN coordinates after a
-    support swap) cannot refuse the slice: the gate counts NaN and ``+inf`` at live
-    draws only.
+    increment (NaN on refusal), the change of the variance of the log evidence with
+    the least that this variance can be, and the :class:`ReweightInfo` of the gate,
+    whose ``log_mass_ratio`` is the increment before the decision.
+
+    The evidence and its increment come from the same draws, so their errors go
+    together. With normalized weights ``u`` before and ``v`` after, the delta-method
+    variance of the log evidence is ``sum (u - 1/n)^2`` before and ``sum (v - 1/n)^2``
+    after. The change is ``sum (v - u)(v + u)``: zero for a ratio of one, and that of an
+    independent factor where ``u`` is uniform, as after a resampling.
+
+    A draw with zero old weight (dead, with NaN coordinates after a support swap) cannot
+    refuse the slice: the gate counts NaN and ``+inf`` at live draws only.
     """
     lw = _as_wide(log_weights)
     ratio = _as_wide(log_ratio)
@@ -158,9 +163,10 @@ def _reweight_slice(log_weights, log_ratio, min_n_eff, max_khat):
     log_total = log_z_new + jnp.log(lw.shape[-1])
     no_support = ~jnp.isfinite(log_total)
     new = jnp.where(bad | no_support, -jnp.inf, combined - log_total)
-    top = jnp.max(jnp.where(live, ratio, -jnp.inf))
-    scaled = jnp.exp(ratio - jnp.where(jnp.isfinite(top), top, 0.0))
-    increment_se = mc_se(lw, scaled) / weighted_mean(lw, scaled)
+    n_draws = lw.shape[-1]
+    before, after = jnp.exp(lw - log_z_old - jnp.log(n_draws)), jnp.exp(new)
+    change = jnp.sum((after - before) * (after + before))
+    least = jnp.sum((after - 1 / n_draws) ** 2)
     n_eff = kish_ess(new)
     khat = pareto_khat(new)
     khat_fails = jnp.isfinite(max_khat) & ~(khat <= max_khat)
@@ -169,7 +175,7 @@ def _reweight_slice(log_weights, log_ratio, min_n_eff, max_khat):
     return (
         jnp.where(refuse, nan, new),
         jnp.where(refuse, nan, log_z_new - log_z_old),
-        jnp.where(refuse, nan, increment_se),
+        (jnp.where(refuse, nan, change), least),
         ReweightInfo(n_eff, khat, refuse, jnp.asarray(True), log_z_new - log_z_old),
     )
 
@@ -573,7 +579,7 @@ class Posterior(eqx.Module):
         quadrature = self.kind == "quadrature"
         lo = 0.0 if quadrature else min_n_eff
         hi = jnp.inf if quadrature else max_khat
-        new_lw, increment, increment_se, info = _reweight_slice(
+        new_lw, increment, (change, least), info = _reweight_slice(
             self.log_weights, log_ratio, lo, hi
         )
         if support_covered is not None:
@@ -581,7 +587,7 @@ class Posterior(eqx.Module):
             nan = _as_wide(jnp.nan)
             new_lw = jnp.where(covered, new_lw, nan)
             increment = jnp.where(covered, increment, nan)
-            increment_se = jnp.where(covered, increment_se, nan)
+            change = jnp.where(covered, change, nan)
             info = ReweightInfo(
                 info.n_eff,
                 info.khat,
@@ -591,7 +597,7 @@ class Posterior(eqx.Module):
             )
         if quadrature:
             refused = jnp.any(jnp.isnan(new_lw))
-            increment_se = jnp.where(refused, jnp.nan, 0.0)
+            change, least = jnp.where(refused, jnp.nan, 0.0), 0.0
             nan = _as_wide(jnp.nan)
             info = ReweightInfo(
                 nan, nan, refused, info.support_covered, info.log_mass_ratio
@@ -602,7 +608,9 @@ class Posterior(eqx.Module):
             log_weights=new_lw,
             log_target=_as_wide(self.log_target) + target_ratio,
             log_evidence=self.log_evidence + increment,
-            log_evidence_se=jnp.sqrt(self.log_evidence_se**2 + increment_se**2),
+            log_evidence_se=jnp.sqrt(
+                jnp.maximum(self.log_evidence_se**2 + change, least)
+            ),
             fit=new_fit,
             info=info,
             kind=self.kind,
@@ -615,10 +623,11 @@ class Posterior(eqx.Module):
         The new ``Fit`` comes from ``fit.with_priors(priors)`` (which refuses a
         changed free set and a block with another map). Weights become
         ``log_weights + log pi_new - log pi_old`` and ``log_target`` follows; the
-        evidence gains ``log sum w pi_new / pi_old``. Its standard error is the old
-        error and the delta-method error of that self-normalized mean under the old
-        weights, added in quadrature, so an identity swap leaves both unchanged. Exact
-        in expectation only for normalized priors.
+        evidence gains ``log sum w pi_new / pi_old``. Its standard error is that of
+        the new weights: the errors of the old evidence and of the gain come from the
+        same draws and are not independent, so the new error can be the smaller one. An
+        identity swap leaves both unchanged. Exact in expectation only for normalized
+        priors.
 
         The gate runs on the combined reweighted weights (``log_weights`` plus the
         log ratio), never the ratio alone, so it also re-gates the input cloud's own
