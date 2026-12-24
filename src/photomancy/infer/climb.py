@@ -39,7 +39,7 @@ import numpy as np
 from hwoutils.files import difference, load, save
 from hwoutils.leaves import is_concrete
 from hwoutils.linalg import eigh, svd
-from hwoutils.model_paths import assign_many, resolve
+from hwoutils.model_paths import assign, resolve
 from hwoutils.numerics import roundoff
 from hwoutils.precision import require_float64
 from jax import Array
@@ -795,11 +795,10 @@ def _begun(fit: Fit, start, flat: bool) -> Peak:
         def alike(new, old):
             return jnp.broadcast_to(jnp.asarray(new, old.dtype), old.shape)
 
-        start = {
-            path: jax.tree.map(alike, value, resolve(model, path))
-            for path, value in start.items()
-        }
-        model = assign_many(model, start)
+        for path, value in start.items():
+            model = assign(
+                model, path, jax.tree.map(alike, value, resolve(model, path))
+            )
     elif start is not None:
         model = start
     problem, place = at_model(fit, model, flat)
