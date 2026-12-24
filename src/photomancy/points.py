@@ -448,12 +448,8 @@ def _bend(ready, charge) -> Array:
     detector that counts photons bends, so a pixel full of starlight takes less of a
     planet's. It is one for a record that is linear.
     """
-
-    def slope(q):
-        read = partial(ready.detector.read_out, plan=ready.plan)
-        return jax.jvp(read, (q,), (jnp.ones_like(q),))[1]
-
-    ratio = slope(charge) / slope(jnp.zeros_like(charge))
+    push = partial(ready.detector.push_forward, jnp.ones_like(charge), plan=ready.plan)
+    ratio = push(charge) / push(jnp.zeros_like(charge))
     return jnp.where(jnp.isfinite(ratio), ratio, 0.0)
 
 
