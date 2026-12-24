@@ -377,7 +377,7 @@ how the draws are made and in whether an evidence comes with them.
 | Backend | How it draws | Evidence |
 |---|---|---|
 | `Importance(proposal)` | independent draws from one proposal, weighted to the fit | importance mean, refused under the contract above |
-| `AdaptiveImportance(proposal)` | rounds of Gaussian mixtures refitted to the weighted cloud, tempered when the proposal is the prior | importance mean of the last round, refused under the contract above |  XXhat limit |
+| `AdaptiveImportance(proposal)` | rounds of Gaussian mixtures refitted to the weighted cloud, tempered when the proposal is the prior | importance mean of the last round, refused under the contract above |
 | `Laplace()` | a Gaussian at each mode, weighted to the fit | importance mean, refused under the contract above |
 | `Pathfinder()` | Pathfinder Gaussians along the optimizer path, weighted to the fit | importance mean, refused under the contract above |
 | `NUTS()`, `MCLMC()` | Markov chains with equal weights | none (NaN) |
