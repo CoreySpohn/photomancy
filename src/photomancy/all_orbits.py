@@ -1249,15 +1249,19 @@ def _parts(log_w, group, own, populations) -> tuple[np.ndarray, np.ndarray]:
     """Return the share of each group and its error, from what the populations say.
 
     A share is a ratio of two sums over the populations, whose evidences differ too.
+    The error is told from the shares without one population after the other. So it is
+    large where most of the evidence is in one of them, and nothing confirms its share.
     """
     weights = np.exp(log_w - log_w.max())
     table = np.zeros((group.max() + 1, populations))
     np.add.at(table, (group, own), weights)
     whole = table.sum(axis=0)
     shares = table.sum(axis=1) / whole.sum()
-    off = table - shares[:, None] * whole
-    errors = np.sqrt(np.sum(off**2, axis=1) * populations / (populations - 1))
-    return shares, errors / whole.sum()
+    rest = np.maximum(whole.sum() - whole, np.finfo(float).tiny)
+    without = np.clip((table.sum(axis=1)[:, None] - table) / rest, 0.0, 1.0)
+    away = without - without.mean(axis=1, keepdims=True)
+    errors = np.sqrt(np.sum(away**2, axis=1) * (populations - 1) / populations)
+    return shares, errors
 
 
 def _weighed(
