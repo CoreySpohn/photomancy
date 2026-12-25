@@ -781,7 +781,11 @@ def maximize(
             save(file, before)
     problem, state = before.problem, before.state
     if before.curvature is not None and is_concrete(state):
-        if int(state.stop) or int(state.steps) >= max_steps:
+        if int(state.stop) == 1 and float(state.left) > tol:
+            # It has ended for a larger ``tol`` than this one.
+            on = jnp.zeros_like(state.stop), jnp.zeros_like(state.quiet)
+            state = replace(state, stop=on[0], quiet=on[1])
+        elif int(state.stop) or int(state.steps) >= max_steps:
             return before
     while True:
         until = max_steps

@@ -145,6 +145,10 @@ def test_a_climb_goes_on_from_its_file_to_the_last_bit(tmp_path):
     assert difference(maximize(fit, start, file=file, save_every=3), whole) is None
     assert difference(load(file), whole) is None
     assert difference(maximize(fit, cut), whole) is None
+    # One that has ended goes on if less is asked to be left than it left.
+    rough = maximize(fit, start, tol=1.0)
+    fine = maximize(fit, rough, tol=1e-7)
+    assert rough.converged and fine.converged and fine.state.left < 1e-7
 
     wider = Fit(fit.model, {**fit.free, MASS: LogUniform(1e-6, 1e-1)}, fit.terms)
     with pytest.raises(ValueError, match=r"another fit: \.free\[.*mass_Msun"):
