@@ -500,6 +500,11 @@ class FrameExpansion(AbstractExpansion):
         return replace(out, value=out.density(here, place, state.drift_nm))
 
     @property
+    def log_prob(self) -> Array:
+        """Log density of the frames, with the drift integrated out."""
+        return self.scored.log_prob
+
+    @property
     def lags(self) -> bool:
         """Whether there is a drift, whose volume gives a tilt."""
         return bool(self.frames.windows)

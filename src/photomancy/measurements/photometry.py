@@ -796,8 +796,8 @@ class PhotometryTerm(AbstractTerm):
 class DMagTerm(AbstractTerm):
     """Score single-planet Gaussian dMag measurements and contrast-curve nulls.
 
-    This term scores catalog-level measurements, not pixels (a fit of pixels is
-    :class:`photomancy.visit_fit.Fit` with ``Images``). The prediction is a pair of
+    This term scores catalog-level measurements, not pixels, which are those of
+    :class:`photomancy.records.Images`. The prediction is a pair of
     vectors (separation in arcsec, dMag), zero on padded rows. Measured dMag is a
     Gaussian observable at detected epochs; null epochs use the censored flux likelihood
     of the supplied contrast curve. A data set of nulls alone is an all-False

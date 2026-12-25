@@ -273,7 +273,19 @@ class Images(AbstractTerm):
     # ----- what a climb asks ------------------------------------------------------
 
     def begin(self, problem, place) -> FrameState:
-        """Return the drift that is predicted, and the light of the model."""
+        """Return the drift that is predicted, and the light of the model.
+
+        Raises:
+            ValueError: If the law of the drift is free, such as its size.
+        """
+        drift = f"{self._telescope}.drift."
+        paths = (path for path in problem.fit.free if isinstance(path, str))
+        law = [path for path in paths if path.startswith(drift)]
+        if law:
+            raise ValueError(
+                f"{law} belong to the law of the drift. The covariance is held during "
+                "a step, so no step can judge them. Compare whole fits or use a sampler"
+            )
         return Frames(self, problem).begin(place)
 
     def expand(self, problem, place, state, share) -> FrameExpansion:
@@ -286,6 +298,18 @@ class Images(AbstractTerm):
         The law then has to know their times as numbers.
         """
         return cameras_overlap(model.sky, self._observatory(model), self.exposures)
+
+    def with_numbers(self, model, known):
+        """Return a model whose detectors read out as long as those of another.
+
+        An exposure ends with its last read, so these numbers go into its times.
+        """
+
+        def times(model):
+            detectors = self._observatory(model).detectors.values()
+            return [one.hardware.read_time_s for one in detectors]
+
+        return eqx.tree_at(times, model, times(known))
 
     def nodes_of(self, observatory) -> int | None:
         """Return the nodes of the coarse matrix, or None where all are needed."""
@@ -305,9 +329,13 @@ class Images(AbstractTerm):
 
     misfit_limit: ClassVar[float] = MISFIT_LIMIT
 
+    def counts(self, numbers) -> bool:
+        """Say whether a pixel counts: then the frames have a misfit of their own."""
+        return any(name.split(" (terms[")[0] == self.observer for name in numbers)
+
     def remarks(self, problem, found, numbers, sampled=False) -> tuple[str, ...]:
         """Say that no pixel counts, where that is so."""
-        if any(name.split(" (terms[")[0] == self.observer for name in numbers):
+        if self.counts(numbers):
             return ()
         return (
             "no pixel of the frames counts in this fit: see their status. What it says "
@@ -928,6 +956,18 @@ def _check_spots(entry, system) -> None:
             )
 
 
+def _check_perspective(entry, system) -> None:
+    """Refuse velocities that hold a change which the star has no motion for."""
+    if not isinstance(entry, Velocities) or entry.perspective_removed:
+        return
+    dynamics = system if isinstance(system, System) else system.dynamics
+    if dynamics.frame.pm_east_mas_per_yr is None:
+        raise ValueError(
+            f"the velocities of {entry.observer!r} hold the change that proper motion "
+            f"makes, and {entry.target!r} has none"
+        )
+
+
 def _spot_rows(entries: tuple, target: str, system, observers: Mapping) -> tuple | None:
     """Return the rows that see the spots of a star, their dates, and what they see.
 
@@ -1391,10 +1431,12 @@ class RowsTerm(AbstractLinearGaussianTerm):
             self._check_observers(model.observers)
         sky, observers, _ = self._seen(model)
         for one in self.data:
+            system = sky[one.target]
             if isinstance(one, Positions):
-                _check_places(one, sky[one.target], observers)
+                _check_places(one, system, observers)
             else:
-                _check_spots(one, sky[one.target])
+                _check_spots(one, system)
+                _check_perspective(one, system)
 
     def integrates(self, model) -> dict[str, object]:
         """Return what several terms could share: spots, a trend, the north of a camera.
@@ -1496,6 +1538,26 @@ class RowsTerm(AbstractLinearGaussianTerm):
         """Return the rows about a place of a climb, with their information."""
         known = _information(lambda place: self._rows(problem.model_at(place)), place)
         return RowsExpansion.of(self, problem, place, known)
+
+    def dates_at(self, model, system: str) -> tuple[Array, Array]:
+        """Return when a star and its planets were measured, without its brightness.
+
+        Args:
+            model: The model.
+            system: Path of the orbits' ``System``.
+
+        Returns:
+            The date of each velocity and position, and whether it says something.
+        """
+        paths = self._seen(model)[2]
+        mine = [
+            row
+            for row in self.data
+            if not isinstance(row, Brightness) and system.startswith(paths[row.target])
+        ]
+        dates = jnp.concatenate([jnp.zeros(0), *(_dates(row) for row in mine)])
+        said = jnp.concatenate([jnp.zeros(0, bool), *(_said(row) for row in mine)])
+        return dates, said
 
     def remarks(self, problem, found, numbers, sampled=False) -> tuple[str, ...]:
         """Say which noise grew, and what the errors of a climb hold fixed."""

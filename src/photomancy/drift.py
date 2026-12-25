@@ -58,6 +58,7 @@ class DriftBlock(AbstractBlock):
         telescope: Path of the telescope in the model.
         names: The modes: those that drift, and those of the known history.
         windows_s: Start and stop of each exposure in the order of time, ``(E, 2)``.
+            Cameras that expose in the same seconds count as one.
         mean_nm: Mean of each mode in each exposure before the data, ``(E, M)``: what
             slews are known to do, and the known history of the telescope.
         root_nm: Root of the covariance of all of these means, ``(E * M, r)``.
@@ -97,7 +98,7 @@ class DriftBlock(AbstractBlock):
 
         Raises:
             ValueError: If the telescope has no drift, if the times are traced, or if
-                two exposures overlap.
+                two exposures overlap and are not of the same seconds.
         """
         ready = prepare_all(sky, observatory, tuple(exposures))
         drift = observatory.telescope.drift
@@ -106,13 +107,13 @@ class DriftBlock(AbstractBlock):
         windows_s = jnp.stack([jnp.stack((one.start_s, one.stop_s)) for one in ready])
         if not is_concrete((windows_s, drift)):
             raise ValueError("a drift is made free outside of compiled code")
-        order = np.argsort(np.asarray(windows_s[:, 0]))
+        order = _in_time(windows_s)
         ready, windows_s = [ready[i] for i in order], windows_s[order]
         early_s = windows_s[:-1, 1] - windows_s[1:, 0]
         if np.any(early_s > _OVERLAP * (windows_s[1:, 1] - windows_s[1:, 0])):
             raise ValueError(
-                "two exposures overlap, and a drift is free as one mean for each. "
-                "Score cameras that expose together with the drift integrated"
+                "two exposures overlap in part, and a drift is free as one mean for "
+                "each. Score them with the drift integrated"
             )
 
         states, modes = drift.states, len(drift.names)
@@ -218,6 +219,17 @@ class DriftBlock(AbstractBlock):
         """Draw what the wavefront did from the law of the drift."""
         return {"x": jax.random.normal(key, self.root_nm.shape[1:])}
 
+    def twin(self, x) -> dict[str, Array]:
+        """Return the drift of the other sign, which optics without errors do not tell.
+
+        A mode that only the known history has keeps its sign.
+
+        Args:
+            x: Coordinates, ``{"x": (r,)}``.
+        """
+        middle = pinv(self.root_nm) @ self.mean_nm.ravel()
+        return {"x": -jnp.asarray(x["x"]) - 2 * middle}
+
     @property
     def unit_size(self) -> int:
         """Number of coordinates."""
@@ -242,6 +254,19 @@ class DriftBlock(AbstractBlock):
         return (
             self.same_layout(other) and concrete and bool(eqx.tree_equal(self, other))
         )
+
+
+def _in_time(windows_s) -> np.ndarray:
+    """Return where the windows are in the order of time, each of them once.
+
+    Cameras that expose together see one wavefront, which has one mean.
+    """
+    windows_s = np.asarray(windows_s)
+    order = np.argsort(windows_s[:, 0], kind="stable")
+    first, then = windows_s[order[:-1]], windows_s[order[1:]]
+    room_s = _OVERLAP * (then[:, 1] - then[:, 0])
+    again = np.all(np.abs(then - first) <= room_s[:, None], axis=1)
+    return order[np.concatenate(([True], ~again))]
 
 
 def _with_known(telescope: Telescope, windows_s, mean_nm, inside=None) -> tuple:
@@ -315,7 +340,10 @@ def history_during(telescope: Telescope, windows_s, drift_nm) -> WavefrontHistor
     Args:
         telescope: The telescope, with its drift.
         windows_s: Start and stop of each exposure in the order of time, ``(E, 2)``.
+            Of cameras that expose together the first is taken.
         drift_nm: Mean of each drifting mode in each exposure, ``(E, m)``.
     """
+    order = _in_time(windows_s)
+    windows_s, drift_nm = windows_s[order], drift_nm[order]
     names, mean_nm, scatter_nm = _with_known(telescope, windows_s, drift_nm)
     return _history(names, mean_nm, *_table(windows_s, scatter_nm))

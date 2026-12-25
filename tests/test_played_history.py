@@ -14,12 +14,22 @@ from optixstuff.delivered_star import DeliveredStar
 from optixstuff.grids import Frame, PixelGrid
 from optixstuff.history import WavefrontHistory
 from optixstuff.light import Wavefront
-from test_visit_fit import BAND, SKY, TWO_ROLLS, optic, system, telescope, visit
+from test_frames_climb import (
+    BAND,
+    FLUX,
+    SKY,
+    TWO_ROLLS,
+    about,
+    optic,
+    system,
+    telescope,
+    visit,
+)
 
 from photomancy import Responses, point_evidence
+from photomancy.infer import Fit, maximize
 from photomancy.points import _key
-from photomancy.records import Images
-from photomancy.visit_fit import Fit, Free, maximize
+from photomancy.records import Images, World
 
 pytestmark = pytest.mark.float64_only(reason="log densities of millions of electrons")
 MODES = ("defocus", "astigmatism")
@@ -87,25 +97,18 @@ def test_a_fit_finds_what_is_wrong_with_a_history():
     sky = {"a": system(3e5, 1e-6)}
     frames = simulate(sky, played(**true), FOUR, jax.random.key(3), windows=4)
 
-    def of_history(name):
-        return lambda _, o: getattr(o["hwo"].telescope.history, name)
-
-    free = [
-        Free("scale", of_history("scale"), 0.3),
-        Free("offset", of_history("offset_nm"), 3.0),
-        Free("shift", of_history("shift_s"), 500.0),
-        Free("planet", lambda sky, _: sky["a"].planets[0].flux_scale, 1.0),
-    ]
-    images = Images("hwo", FOUR, frames)
-    best = maximize(Fit(sky, {"hwo": played()}, [images], free))
+    past = "observers[hwo].telescope.history"
+    widths = {"scale": 0.3, "offset_nm": 3.0, "shift_s": 500.0}
+    widths = {FLUX: 1.0, **{f"{past}.{name}": sd for name, sd in widths.items()}}
+    world, images = World(sky, {"hwo": played()}), Images("hwo", FOUR, frames)
+    best = maximize(Fit(world, about(world, widths), (images,)))
     assert best.reason == "converged"
-    names = ("scale", "offset[0]", "offset[1]", "shift", "planet[0]")
-    belief = best.belief.select(names)
-    width = np.sqrt(np.sum(np.asarray(belief.root) ** 2, axis=1))
-    pulls = (np.asarray(belief.mean) - [1.1, 1.5, 0.0, 200.0, 1.0]) / width
-    assert np.all(np.abs(pulls) < 3.5), dict(zip(names, pulls, strict=True))
+    truth = {f"{past}.{name}": value for name, value in true.items()} | {FLUX: 1.0}
+    pulls = {p: (best.mean[p] - v) / best.sd[p] for p, v in truth.items()}
+    assert all(np.all(np.abs(pull) < 3.5) for pull in pulls.values()), pulls
     # The start is far away, so nothing here holds by doing nothing.
-    assert 0.1 / width[0] > 10 and 200.0 / width[3] > 5
+    assert 0.1 / best.sd[f"{past}.scale"] > 10
+    assert 200.0 / best.sd[f"{past}.shift_s"] > 5
 
 
 @pytest.mark.medium(reason="tables of a planet at every place, and two maps")

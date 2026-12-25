@@ -361,7 +361,7 @@ class PointEvidence(eqx.Module):
 
         - The law takes starlight as a line in the drift, and what that leaves out moves
           ``b / sqrt(A)`` there by more than one. Make the law with ``squares=True``, or
-          take the one that a fit ends with (``Fitted.law``).
+          take the one that a fit ends with (``records.law_at``).
         - ``misfit`` is above 5: the frames hold more than one planet and starlight on a
           line. Then no place is safe. One very bright planet does it too. Its own
           photons are in no error here, which was 2.5 times too small at a significance

@@ -26,10 +26,12 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import is_concrete
 from hwoutils.linalg import eigh
+from hwoutils.status import is_unknown
 from jax import Array
 from jax.flatten_util import ravel_pytree
 from jax.scipy.linalg import solve_triangular
 
+from photomancy.infer.backends.importance import ImportanceInfo
 from photomancy.infer.backends.laplace import LaplaceInfo
 from photomancy.infer.climb import (
     Peak,
@@ -46,6 +48,7 @@ from photomancy.infer.place import at_model
 from photomancy.infer.posterior import Posterior
 
 __all__ = [
+    "fits",
     "held_by_prior",
     "misfits",
     "reach",
@@ -151,6 +154,26 @@ def misfits(end: Peak | Posterior) -> dict[str, Array]:
         end: The end of a climb, or the draws of a sampler.
     """
     return {name: value for name, (value, _) in _numbers(end)[0].items()}
+
+
+def fits(end: Peak | Posterior) -> Array:
+    """Return whether nothing of :func:`misfits` stands out, and the search has ended.
+
+    A number stands out above 5 for frames, and above 3 for all else, which comes by
+    chance once in 700. Then the data hold something that the model does not have, and
+    the values can be anywhere. A climb has to have converged, and chains to agree.
+    Frames of which no pixel counts do not fit either.
+
+    **It does not say that nothing is missing**: see :func:`misfits`.
+
+    Args:
+        end: The end of a climb, or the draws of a sampler.
+    """
+    numbers, problem, _ = _numbers(end)
+    good = [value < limit for value, limit in numbers.values()]
+    good += [term.counts(numbers) for term in problem.terms]
+    ended = end.converged if isinstance(end, Peak) else ~is_unknown(end.status)
+    return ended & jnp.all(jnp.array(good))
 
 
 def _numbers(end) -> tuple[dict, object, object]:
@@ -390,7 +413,9 @@ def remarks(end: Peak | Posterior) -> tuple[str, ...]:
     """
     numbers, problem, place = _numbers(end)
     found = problem.model_at(place)
-    sampled = isinstance(end, Posterior) and not isinstance(end.info, LaplaceInfo)
+    # Weighted draws miss a tail that their law does not reach.
+    weighted = LaplaceInfo, ImportanceInfo
+    sampled = isinstance(end, Posterior) and not isinstance(end.info, weighted)
     more = [term.remarks(problem, found, numbers, sampled) for term in problem.terms]
     return in_words(numbers) + sum(more, ())
 

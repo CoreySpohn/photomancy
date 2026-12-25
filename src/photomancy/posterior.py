@@ -44,6 +44,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import as_array_leaf, as_float_leaf, is_concrete
+from hwoutils.linalg import eigh
+from hwoutils.model_paths import resolve
+from hwoutils.numerics import roundoff
 from hwoutils.precision import float_dtype, require_float64
 from hwoutils.status import (
     INVALID_INPUT,
@@ -57,13 +60,16 @@ from hwoutils.status import (
 )
 from jax import Array
 from jax.lax import stop_gradient
-from priorities import Factor
+from priorities import Factor, Gaussian
 
-from photomancy.infer.diagnostics import kish_ess, pareto_khat
+from photomancy.infer.climb import _top, compiled
+from photomancy.infer.diagnostics import kish_ess, pareto_khat, weighted_cov
 from photomancy.infer.divisions import Divisions
+from photomancy.infer.questions import fits, reach
 
 _SIGMAS = 5.0  # tol: statistical, standard errors that an integral may be off
 _FEW = 1.0  # tol: statistical, effective draws of an integral that only bounds another
+_DRAWN = 100  # tol: statistical, independent draws that a result is made from, least
 
 
 def _map_draws(function, ndim, *trees):
@@ -771,3 +777,144 @@ class Posterior(eqx.Module):
         )
         error = jnp.sum(jnp.exp(stop_gradient(terms)) * jnp.abs(seen)) * error
         return expected, seen_draws, mass, error, uncovered | poor
+
+
+def handed_on(
+    peak,
+    names: Sequence[str] | None = None,
+    *,
+    draws=None,
+    parents: Sequence[str] | None = None,
+) -> Posterior:
+    """Return what the data of a fit say about some values, for a later analysis.
+
+    ::
+
+        told = handed_on(peak, ["sky[a].star.flux_scale"])
+
+    The prior of these values is not in it, and all others are integrated out with
+    theirs. It is no claim that an object is there. Only a value with a normal law for
+    its prior is handed on: any other one is read from draws.
+
+    Args:
+        peak: The end of a climb.
+        names: Names of values, as ``peak.belief`` has them, or None for all with a
+            normal prior.
+        draws: Weighted draws of ``peak.fit`` with an evidence, or of that fit with
+            something free that the climb integrated. Their mean and covariance are
+            then handed on, and right where the normal law of the end is not. None for
+            that law.
+        parents: Names of the data behind it, or None for those of all entries.
+
+    Raises:
+        ValueError: If the climb has not converged, if the draws have no evidence or
+            are worth fewer than 100, or for a value without a normal prior.
+    """
+    if is_concrete(peak.state.stop) and not bool(peak.converged):
+        raise ValueError(f"nothing to hand on: {peak.reason}")
+    known, center, sd, places = _normal_values(peak, names)
+    names, root, trusted = known.names, known.root, True
+    if draws is None:
+        log_evidence, way = compiled(_top, peak.problem, peak.state, peak.root)
+        mean, covariance, noise = known.mean + root @ way, root @ root.T, 0.0
+    else:
+        worth = kish_ess(draws.log_weights)
+        trusted, log_evidence = worth >= _DRAWN, draws.log_evidence
+        if is_concrete(worth) and not bool(trusted):
+            raise ValueError(
+                f"these draws are worth {float(worth):.0f}. Take more, or none for the "
+                "normal law of the end"
+            )
+        if is_concrete(log_evidence) and not np.isfinite(float(log_evidence)):
+            raise ValueError("these draws have no evidence, which goes with the factor")
+        count = draws.log_weights.size
+        values = [draws.samples[p].reshape(count, -1)[:, i] for p, i in places]
+        values = jnp.stack(values, axis=1)
+        mean = jnp.exp(draws.log_weights) @ values
+        covariance = weighted_cov(draws.log_weights, values)
+        # The draws know a precision to their scatter, and a phantom peak far away
+        # would come of less.
+        noise = 3 * jnp.sqrt(2 / worth)
+    covariance = covariance / jnp.outer(sd, sd)
+    factor = _matched(names, center, sd, mean, covariance, log_evidence, noise)
+
+    def asked(model):
+        return jnp.stack([jnp.ravel(resolve(model, path))[i] for path, i in places])
+
+    width = jnp.linalg.norm(root, axis=1) * reach(peak, asked)
+    low, high = mean - width, mean + width
+    ranges = {name: (low[i], high[i]) for i, name in enumerate(names)}
+    explained = fits(peak) & trusted
+    validity = Validity(ranges, seen_fixed=True, misfit_included=explained)
+    if parents is None:
+        parents = [name for term in peak.climbed.terms for name in term.parents]
+        parents = tuple(dict.fromkeys(parents))
+    return Posterior(parents=parents, factor=factor, validity=validity)
+
+
+def _normal_values(peak, names) -> tuple:
+    """Return the belief of a climb about some values, and their normal priors.
+
+    Returns:
+        The belief with the columns of the whole one in its root, the centers and widths
+        of the priors, and the path of each value with its place in the array there.
+    """
+    problem, every = peak.problem, {}
+    for path, at in problem.spans.items():
+        unit = problem.units[path]
+        if unit.kind == "normal":
+            for i, name in enumerate(problem.names[at]):
+                every[name] = unit.center[i], unit.width[i], (path, i)
+    names = tuple(every) if names is None else tuple(names)
+    if not names or len(set(names)) < len(names):
+        raise ValueError(f"ask for names, each once: {names}")
+    if lost := [name for name in names if name not in problem.names]:
+        raise ValueError(f"no free value is called {lost}: {problem.names}")
+    if others := [name for name in names if name not in every]:
+        raise ValueError(f"only a value with a normal prior is handed on, not {others}")
+    center, sd, places = zip(*(every[name] for name in names), strict=True)
+    at = np.array([problem.names.index(name) for name in names])
+    belief = peak.belief
+    known = Gaussian(names, belief.mean[at], belief.root[at])
+    return known, jnp.stack(center), jnp.stack(sd), places
+
+
+def _matched(names, center, sd, mean, covariance, log_evidence, noise) -> Factor:
+    """Return what data say of some values, from the belief about them after the data.
+
+    Args:
+        names: Names of the values.
+        center: Centers of their normal priors.
+        sd: Widths of these.
+        mean: Mean after the data.
+        covariance: Covariance after the data, in prior widths.
+        log_evidence: Log evidence of the data under the priors.
+        noise: A precision of the data below this is left out, in prior widths.
+    """
+    precision = jnp.linalg.inv(covariance)
+    pull = precision @ ((mean - center) / sd)
+    rows, rhs = _rows_of(precision - jnp.eye(len(names)), pull, sd, noise)
+    # With the priors, what was kept has to give the evidence.
+    seen = rows * sd
+    kept = jnp.eye(len(names)) + seen.T @ seen
+    toward = seen.T @ rhs
+    _, volume = jnp.linalg.slogdet(kept)
+    gain = rhs @ rhs - toward @ jnp.linalg.solve(kept, toward)
+    return Factor(names, center, rows, rhs, log_evidence + 0.5 * (gain + volume))
+
+
+def _rows_of(precision, pull, sd, noise) -> tuple[Array, Array]:
+    """Return rows and right side of what data say, from their precision and pull.
+
+    Args:
+        precision: In prior widths, the prior not in it.
+        pull: Slope of their log density at the center of the prior.
+        sd: Prior widths.
+        noise: A precision below this is none.
+    """
+    values, vectors = eigh(precision)
+    floor = roundoff(jnp.max(jnp.abs(values)), n_ops=len(values))
+    seen = values > jnp.maximum(floor, noise)
+    root = jnp.sqrt(jnp.where(seen, values, 1.0))
+    rhs = jnp.where(seen, vectors.T @ pull / root, 0.0)
+    return jnp.where(seen, root, 0.0)[:, None] * vectors.T / sd, rhs

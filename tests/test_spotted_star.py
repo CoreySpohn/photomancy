@@ -9,15 +9,24 @@ import numpy as np
 import pytest
 from hwoutils.conversions import angular_diameter_arcsec
 from orbix.system.charts import EccentricityVectorChart
-from priorities import LogNormal, LogUniform, Uniform
+from priorities import LogNormal, LogUniform, Normal, Uniform
 from skyscapes.physical_model import LambertianPhysicalModel
 from skyscapes.population import OrbitLaw
 from skyscapes.scene import FlatStar, Planet, Scene, SpotLaw
 from system_helpers import with_empty_rows
 
-from photomancy.infer import Fit as GeneralFit
-from photomancy.infer import Laplace, misfits, remarks, run
-from photomancy.infer import maximize as climb
+from photomancy.infer import (
+    Fit,
+    Importance,
+    Laplace,
+    StudentProposal,
+    fits,
+    maximize,
+    misfits,
+    remarks,
+    run,
+)
+from photomancy.infer.place import at_model
 from photomancy.orbit import OrbitBlock
 from photomancy.records import (
     Astrometer,
@@ -33,7 +42,6 @@ from photomancy.records import (
     _row_observers,
     _row_parts,
 )
-from photomancy.visit_fit import Fit, Free, FreeOrbit, maximize
 
 pytestmark = pytest.mark.float64_only(reason="dates of years and errors of mm/s")
 
@@ -60,6 +68,10 @@ OBSERVERS = {
     "ground": Photometer(),
     "ccd": Astrometer(north_sd_deg=0.2, scale_sd=1e-3),
 }
+
+
+MASS = "sky[a].dynamics.planets.mass_Msun"
+ROTATION, STRENGTH = "sky[a].star.spots.rotation_d", "sky[a].star.spots.strength"
 
 
 def scene(spots, diameter=1.0, mass=PLANET):
@@ -151,8 +163,6 @@ def test_the_rows_of_two_spotted_stars_are_one_normal_law():
         Brightness("a", "ground", dates["a"], 1 + rng.normal(0, 1e-3, 7), 2e-4,
                    level_sd=0.1),
     ]  # fmt: skip
-    free = [Free("strength", lambda sky, _: sky["a"].star.spots.strength, 1e-3)]
-    fit = Fit(sky, OBSERVERS, data, free)
     size, place = [7, 6, 6, 2, 7], np.cumsum([0, 7, 6, 6, 2, 7])
     at = [np.arange(place[i], place[i + 1]) for i in range(5)]
     cov, miss = np.zeros((28, 28)), np.zeros(28)
@@ -190,7 +200,8 @@ def test_the_rows_of_two_spotted_stars_are_one_normal_law():
     _, logdet = np.linalg.slogdet(cov / np.outer(unit, unit))
     expected = -0.5 * (white @ white + logdet + 28 * np.log(2 * np.pi))
     expected -= np.log(unit).sum()
-    np.testing.assert_allclose(fit._row_log_prob(fit.x0), expected, atol=1e-6)
+    found = RowsTerm(data)(World(sky, OBSERVERS))
+    np.testing.assert_allclose(found, expected, atol=1e-6)
 
 
 def test_the_information_of_a_free_law_is_that_of_its_covariance():
@@ -226,16 +237,19 @@ def test_the_information_of_a_free_law_is_that_of_its_covariance():
     root = jnp.linalg.cholesky(jnp.linalg.inv(precision))
     data = usual + np.sqrt(2 * count) * root.T
     bends = jax.vmap(lambda one: -jax.hessian(density)(still, one))(data)
-    free = [
-        Free(name, lambda sky, _, name=name: getattr(sky["a"].star.spots, name), width)
+    free = {
+        f"sky[a].star.spots.{name}": Normal(getattr(SPOTS, name), width)
         for name, width in widths.items()
-    ]
-    fit = Fit({"a": sky}, OBSERVERS, rows(usual), free)
-    problem = fit._problem()
-    [term] = problem.terms
+    }
+    [term] = terms = (RowsTerm(rows(usual)),)
+    fit = Fit(World({"a": sky}, OBSERVERS), free, terms)
+    problem, still = at_model(fit, fit.model)
+    # The place has the values in the order of their paths.
+    order = np.argsort([f"sky[a].star.spots.{name}" for name in widths])
     # What a step uses, and what the widths at the end are made of.
     near = term.expand(problem, still, None, 1.0)
-    np.testing.assert_allclose(near.matrix, bends.mean(0), rtol=1e-6)
+    expected = bends.mean(0)[np.ix_(order, order)]
+    np.testing.assert_allclose(near.matrix, expected, rtol=1e-6)
 
 
 def test_the_error_of_a_mass_holds_for_drawn_spots():
@@ -300,69 +314,36 @@ def spotted():
     places = np.array([0.0, 300.0, 700.0])
     offsets = np.asarray(sky.positions(jnp.asarray(places)))[:, 0].T
     positions = Positions("a", "ccd", places, 0, offsets, 1e-6 * np.eye(2))
-    masses = lambda sky, _: sky["a"].dynamics.planets.mass_Msun  # noqa: E731
-    free = [
-        FreeOrbit("b", "a", 0, OrbitLaw(Uniform(0.0, 0.4), a_AU=LogUniform(1.0, 2.0))),
-        Free("mass", masses, LogUniform(1e-6, 1e-2)),
-        Free("rotation", lambda sky, _: sky["a"].star.spots.rotation_d,
-             LogNormal(np.log(22.0), 0.2)),
-        Free("strength", lambda sky, _: sky["a"].star.spots.strength,
-             LogNormal(np.log(2e-3), 1.0)),
-    ]  # fmt: skip
-    fit = Fit({"a": sky}, OBSERVERS, [*drawn.data, positions], free)
-    return maximize(fit, tol=1e-6)
+    law = OrbitLaw(Uniform(0.0, 0.4), a_AU=LogUniform(1.0, 2.0))
+    block = OrbitBlock(EccentricityVectorChart(), law, (0,), "sky[a].dynamics")
+    free = {
+        block.owns: block,
+        MASS: LogUniform(1e-6, 1e-2),
+        ROTATION: LogNormal(np.log(22.0), 0.2),
+        STRENGTH: LogNormal(np.log(2e-3), 1.0),
+    }
+    world = World({"a": sky}, OBSERVERS)
+    return maximize(Fit(world, free, (RowsTerm([*drawn.data, positions]),)), tol=1e-6)
 
 
 @pytest.mark.medium(reason="a climb with an orbit and the law of the spots free")
 def test_a_fit_finds_the_mass_and_the_rotation_of_a_spotted_star(spotted):
     """Fails if the numbers of the law cannot be free, or do not reach the fit."""
     end = spotted
-    assert end.converged and end.fits, (end.reason, end.misfits())
-    names = end.linear.fit.names
-    belief = end.belief
-    truth = {"mass[0]": 1.5e-4, "rotation": 25.0, "strength": 3e-3}
-    for name, value in truth.items():
-        i = [n.startswith(name.split("[")[0]) for n in names].index(True)
-        width = jnp.linalg.norm(belief.root[i])
-        assert abs(belief.mean[i] - value) < 3 * width, (name, belief.mean[i], width)
+    assert end.converged and fits(end), (end.reason, misfits(end))
+    for path, value in {MASS: 1.5e-4, ROTATION: 25.0, STRENGTH: 3e-3}.items():
+        found, width = (jnp.squeeze(one[path]) for one in (end.mean, end.sd))
+        assert abs(found - value) < 3 * width, (path, found, width)
         assert width < 0.4 * value
-    assert {"harps", "ground", "ccd: against the rest"} <= set(end.misfits())
+    assert {"harps", "ground", "ccd: against the rest"} <= set(misfits(end))
     # What is quoted holds the spots at their best numbers, and the end says so.
-    [said] = [one for one in end.remarks() if "of the spots of 'a' are free" in one]
+    [said] = [one for one in remarks(end) if "of the spots of 'a' are free" in one]
     assert said.startswith("['strength', 'rotation_d']")
-
-
-@pytest.mark.medium(reason="a climb with an orbit and the law of the spots free")
-def test_the_general_climb_ends_there_too(spotted):
-    """Fails if rows that spots tie together lose that on the way to a general fit.
-
-    On laws at paths, with the same values, errors and misfits.
-    """
-    old, belief = spotted.linear.fit, spotted.belief
-    path = "sky[a].dynamics"
-    free = old.free
-    laws = {
-        "mass[0]": (f"{path}.planets.mass_Msun", free[1].prior),
-        "rotation": ("sky[a].star.spots.rotation_d", free[2].prior),
-        "strength": ("sky[a].star.spots.strength", free[3].prior),
-    }
-    block = OrbitBlock(EccentricityVectorChart(), free[0].law, (0,), path)
-    free = {block.owns: block, **dict(laws.values())}
-    world = World(old.sky, OBSERVERS)
-    peak = climb(GeneralFit(world, free, (RowsTerm(old.data),)), tol=1e-6)
-    assert peak.reason == "converged"
-    for name, (where, _) in laws.items():
-        i = old.names.index(name)
-        width = jnp.linalg.norm(belief.root[i])
-        assert jnp.abs(jnp.squeeze(peak.mean[where]) - belief.mean[i]) < 0.05 * width
-        np.testing.assert_allclose(jnp.squeeze(peak.sd[where]), width, rtol=0.01)
-    numbers = spotted.misfits()
-    for name, value in misfits(peak).items():
-        np.testing.assert_allclose(value, numbers[name], atol=0.02)
-    assert remarks(peak) == spotted.remarks()
     # Weighted draws about the end miss the same tails. Those of a sampler do not.
-    draws = run(peak.fit, Laplace(n_draws=200, init=peak), jax.random.key(0))
-    assert any("of the spots" in one for one in remarks(draws))
+    about = Importance(StudentProposal.about(end, end.fit), 200)
+    for way in (Laplace(n_draws=200, init=end), about):
+        draws = run(end.fit, way, jax.random.key(0))
+        assert any("of the spots" in one for one in remarks(draws))
     assert not any("of the spots" in one for one in remarks(replace(draws, info=None)))
 
 
@@ -481,22 +462,22 @@ def test_spots_that_cannot_be_told_are_refused():
     dates = np.array([0.0, 1.0])
     light = Brightness("a", "ground", dates, dates, 1e-4)
     speed = Velocities("a", "harps", dates, dates, 1.0, perspective_removed=True)
-    free = [Free("mass", lambda s, _: s["a"].star.flux_scale, 1.0)]
     who = {"harps": OBSERVERS["harps"], "ground": OBSERVERS["ground"]}
     for sky, entry, word in (
         (scene(None), light, "no law of them"),
         (scene(SPOTS, diameter=0.0), speed, "no diameter"),
     ):
         with pytest.raises(ValueError, match=word):
-            Fit({"a": sky}, OBSERVERS, [entry], free)
+            Fit(World({"a": sky}, OBSERVERS), {}, (RowsTerm((entry,)),))
         with pytest.raises(ValueError, match=word):
-            GeneralFit(sky, {}, (RowsTerm((entry,), who),))
-    with pytest.raises(ValueError, match="need a Photometer"):
-        Fit({"a": scene(SPOTS)}, {"ground": Velocimeter()}, [light], free)
+            Fit(sky, {}, (RowsTerm((entry,), who),))
+    lost = World({"a": scene(SPOTS)}, {"ground": Velocimeter()})
+    with pytest.raises(TypeError, match="must be a Photometer"):
+        Fit(lost, {}, (RowsTerm((light,)),))
     apart = tuple(RowsTerm((entry,), who) for entry in (light, speed))
     with pytest.raises(ValueError, match="both marginalize 'spots:'"):
-        GeneralFit(scene(SPOTS), {}, apart)
+        Fit(scene(SPOTS), {}, apart)
     law = {"star.spots.rotation_d": LogNormal(np.log(25.0), 0.2)}
-    fit = GeneralFit(scene(SPOTS), law, (RowsTerm((light, speed), who),))
+    fit = Fit(scene(SPOTS), law, (RowsTerm((light, speed), who),))
     slope = jax.grad(lambda t: fit.log_density({"star.spots.rotation_d": t}))(25.0)
     assert jnp.isfinite(slope) and slope != 0

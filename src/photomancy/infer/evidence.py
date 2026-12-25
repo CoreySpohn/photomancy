@@ -1,11 +1,61 @@
-"""Evidence estimates from importance weights, and a Bayes factor as a significance."""
+"""Evidence from importance weights, two of them compared, and a significance."""
 
 import jax
 import jax.numpy as jnp
+from hwoutils.leaves import is_concrete
 from hwoutils.precision import float_dtype, require_float64
 from jax.scipy.special import logsumexp, ndtri_exp
 
-__all__ = ["importance_evidence", "sigma_from_log_bayes_factor"]
+__all__ = ["gain_over", "importance_evidence", "sigma_from_log_bayes_factor"]
+
+
+def gain_over(one, other) -> jax.Array:
+    """Return how much better the same data fit one model than another, as a log.
+
+    It is the difference of two evidences. That of a fit with one more planet over the
+    fit without it says how much better the planet explains the data. **This is how a
+    planet is found** in frames, and not by its flux over the error of its flux: near a
+    mask a brighter planet closer in gives the same light, so the flux is poorly known
+    where the planet is certain.
+
+    **Both have to form the noise at one light.** The probability of a frame holds the
+    size of its noise, so of two fits that miss the frames alike the one with more
+    light would win. State that of the fit with more in its sky for both::
+
+        images = two.fit.terms[0]  # they state the light where that climb ended
+        without = one.fit.replace_term(0, images)
+        gain_over(run(two.fit, Laplace(init=two), key),
+                  run(without, Laplace(init=one), key))
+
+    Args:
+        one: The draws of a sampler with an evidence, or the end of a climb.
+        other: The same of another fit to the same data.
+
+    Returns:
+        The gain. It is NaN where one of the two has no evidence, and inside a compiled
+        function where the light differs.
+
+    Raises:
+        ValueError: If the two hold other data, or form their noise at another light.
+    """
+    names = [{n for t in end.fit.terms for n in t.parents} for end in (one, other)]
+    if names[0] != names[1]:
+        apart = sorted(names[0] ^ names[1])[:4]
+        raise ValueError(f"these are fits to other data: only one of them has {apart}")
+    mine, theirs = (
+        jax.tree.leaves([term.noise_at for term in end.fit.terms])
+        for end in (one, other)
+    )
+    alike = [a.shape for a in mine] == [b.shape for b in theirs]
+    same = jnp.asarray(alike)
+    for a, b in zip(mine, theirs, strict=True) if alike else ():
+        same = same & jnp.all(a == b)
+    if is_concrete(same) and not bool(same):
+        raise ValueError(
+            "the noise of these two was formed at different light, so their evidences "
+            "do not compare. State the light of one of them in both"
+        )
+    return jnp.where(same, one.log_evidence - other.log_evidence, jnp.nan)
 
 
 def importance_evidence(log_weights):

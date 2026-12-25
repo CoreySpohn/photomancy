@@ -452,6 +452,11 @@ class OrbitBlock(_SystemRowsBlock):
             return names
         return tuple(f"{name}[{row}]" for row in self.rows for name in names)
 
+    def unit_values(self, c) -> Array:
+        """Return the elements of the law, and the gauge of the chart, for each row."""
+        c, size = _unit_rows(self, c), self.law.unit_size
+        return jnp.concatenate((self.law.elements(c[:, :size]), c[:, size:]), 1).ravel()
+
     @property
     def unit_circles(self) -> tuple[bool, ...]:
         """The angles of the law, for each row."""
@@ -777,6 +782,12 @@ class ThieleInnesBlock(_SystemRowsBlock):
     def unit_names(self) -> tuple[str, ...]:
         """The mass of the star, and the elements of the law of the orbit."""
         return ("star_mass_Msun", *self.law.unit_names)
+
+    def unit_values(self, c) -> Array:
+        """Return the mass of the star, and the elements of the law of the orbit."""
+        c = jnp.asarray(c)
+        mass = jnp.reshape(self.star_mass_Msun.icdf(c[0]), (1,))
+        return jnp.concatenate((mass, jnp.ravel(self.law.elements(c[None, 1:]))))
 
     @property
     def unit_circles(self) -> tuple[bool, ...]:
