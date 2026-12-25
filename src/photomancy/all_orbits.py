@@ -1375,9 +1375,10 @@ def _weighed(
     usual = np.median(difference[known]) if known.any() else 0.0
     difference = np.where(known, difference, usual)
     split = np.split(difference, np.cumsum([len(one) for one in picked])[:-1])
-    # Far from the noise of the maps the difference is hundreds, the same for all.
-    common = difference.max()
-    ratios = [np.exp(one - common) for one in split]
+    # Each group can have a very different correction. Keep its scale
+    # in logs until it has been combined with the weight from the maps.
+    common = np.array([one.max() for one in split])
+    ratios = [np.exp(one - offset) for one, offset in zip(split, common, strict=True)]
     factor = np.array([np.mean(one) for one in ratios])
     # One draw says nothing of its own error, which is then taken as large as it is.
     spread = [

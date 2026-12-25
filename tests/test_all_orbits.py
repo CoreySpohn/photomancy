@@ -296,6 +296,16 @@ def test_a_camera_that_agrees_changes_no_share(monkeypatch):
         evidence = told[0].draws.evidence
         np.testing.assert_allclose(evidence, np.log(np.mean(np.exp(log_w))) - 5)
 
+    # A group down by 700 nats on the maps gains 750 with the camera.
+    # The other group still has a finite weight to describe its orbits.
+    monkeypatch.setattr(search, "_camera", lambda fit, x, *_: 750.0 * x[:, 0])
+    samples = jnp.zeros((len(group), 7)).at[:, 0].set(group)
+    _, corrected, _, weights = search._weighed(
+        _fit(), samples, -700.0 * group, zero, group, own, *rest
+    )
+    np.testing.assert_allclose(corrected[0], np.exp(-50.0), rtol=1e-12, atol=0.0)
+    np.testing.assert_array_equal(weights[group == 0], 0.0)
+
 
 @pytest.mark.parametrize("dimensions", [2, 4])
 def test_two_hills_are_one_above_the_stated_valley(dimensions):
