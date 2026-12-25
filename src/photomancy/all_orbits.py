@@ -53,7 +53,7 @@ from coronagraphoto.leftover import Leftover
 from coronagraphoto.observation import place_responses
 from coronagraphoto.visit import FrameScore, law
 from hwoutils.constants import d2s, mas2arcsec
-from hwoutils.leaves import as_array_leaf, as_float_leaf
+from hwoutils.leaves import as_array_leaf, as_float_leaf, require_index
 from hwoutils.model_paths import assign, resolve
 from hwoutils.precision import require_float64
 from hwoutils.status import MISFIT_LEFT_OUT, is_unknown, status_names
@@ -1336,7 +1336,9 @@ class Orbits(eqx.Module):
             One turn of each planet around the star, (east, north) in arcsec, shape
             ``(count, K, 181, 2)``, and its places at the visits, ``(count, K, V, 2)``.
         """
-        weight = np.asarray(self.draws.weights) * (np.asarray(self.group) == group)
+        require_index("group", group, len(self.groups))
+        ours = np.asarray(self.group) == group % len(self.groups)
+        weight = np.asarray(self.draws.weights) * ours
         edges = np.cumsum(weight) / weight.sum()
         at = np.searchsorted(edges, (np.arange(count) + 0.5) / count)
         some = self._x[np.minimum(at, len(edges) - 1)]
