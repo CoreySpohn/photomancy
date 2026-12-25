@@ -238,20 +238,14 @@ support; on a posterior it is the evidence increment the swap would have applied
 ## Keeping a posterior on disk
 
 `hwoutils.files` writes a posterior to one file and reads it back, with its fit and its
-diagnostics:
+diagnostics. A class is stored by its import name, so the model and the terms have to come
+from a module. The two classes that this page defines are refused by name.
 
-```python continuation
-import tempfile
-from pathlib import Path
-
+```python notest
 from hwoutils.files import load, save
 
-with tempfile.TemporaryDirectory() as folder:
-    path = Path(folder) / "posterior"
-    save(path, posterior)
-    restored = load(path)
-
-assert restored.log_evidence == posterior.log_evidence
+save("posterior.hwo", posterior)
+restored = load("posterior.hwo")
 ```
 
 ## A refused reweighting falls back to a refit
