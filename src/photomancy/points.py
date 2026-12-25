@@ -25,6 +25,10 @@ the law of a sky with the planet would hold. Both are small beside the noise of 
 star. Its motion within an exposure is left out too. A planet that moves by more than
 0.3 wavelengths over the diameter within the exposures of one law is not covered.
 
+**How sure a planet is** no significance says by itself. Where a few electrons make the
+noise, 5 of its standard deviations are passed far more often than a normal law says.
+:meth:`PointEvidence.report` gives the chance from the counts.
+
 **Two planets in one visit.** The sum of their log ratios counts twice what the images
 of both share. :func:`shared_light` makes a table of that for any two places, and
 :class:`SharedLight` says how it enters.
@@ -34,7 +38,7 @@ import math
 from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from functools import partial
-from typing import Self
+from typing import NamedTuple, Self
 
 import equinox as eqx
 import jax
@@ -53,15 +57,16 @@ from hwoutils.status import (
     status_names,
 )
 from jax import Array
-from jax.scipy.special import ndtr
+from jax.scipy.special import ndtri_exp
 from optixstuff import PixelGrid
 from optixstuff.light import Lattice
-from priorities import GroupedLaw
+from priorities import GroupedLaw, WeightedCounts
 from sinchole.kernel import bump
 from sinchole.prefilter import design_axis
 
 __all__ = [
     "PointEvidence",
+    "Report",
     "Responses",
     "SharedLight",
     "log_ratio_of_visits",
@@ -81,6 +86,9 @@ _TAPS = 6  # points along each axis from which the light that two planets share 
 _FILTER = 12  # points on each side that the values of such a read are filtered over
 _PIXELS = 512  # pixels whose images are filtered together
 _PLACES = 1024  # places at which they are read together
+_KINDS = 4  # tol: algorithm, kinds of counts that stand for those of all pixels
+_READ = 0.05  # tol: statistical, least normal noise of b, over its error
+_ASKED = 512  # places whose chances are found together
 
 
 def _lattice(cutoff, reach_arcsec, step=_STEP, half=_HALF) -> Lattice:
@@ -224,6 +232,23 @@ def _safe_sqrt(x):
     return jnp.where(some, jnp.sqrt(jnp.where(some, x, 1.0)), 0.0)
 
 
+class Report(NamedTuple):
+    """How often noise alone gives as much light as the frames show.
+
+    Attributes:
+        chance: Chance that noise alone gives as much or more at this place, one value
+            for each place. It is 1 where nothing is known.
+        anywhere: Chance that noise alone gives something as rare at one or more of all
+            the places that were asked, for each place.
+        sd: ``chance`` as standard deviations: a normal number passes so many of its own
+            as often. It keeps its digits where the chance is too small for a number.
+    """
+
+    chance: Array
+    anywhere: Array
+    sd: Array
+
+
 class PointEvidence(eqx.Module):
     """The two maps of one law: what it says about a planet at any place.
 
@@ -262,6 +287,9 @@ class PointEvidence(eqx.Module):
         parted_arcsec: Distance from the star from which on the rolls of a visit move a
             planet by half a lambda/D over leftover light, 0 without any or with
             a reference star, and infinite for a single roll.
+        noise: Law of ``b / sqrt(A)`` without a planet at each point, a batch of shape
+            (F, y, x). A few kinds of counts stand for those of all pixels. None takes
+            all noise for normal.
     """
 
     lattice: Lattice
@@ -277,6 +305,7 @@ class PointEvidence(eqx.Module):
     moved: Array | None
     misfit: Array | None
     parted_arcsec: Array = eqx.field(converter=as_float_leaf)
+    noise: WeightedCounts | None = None
 
     def at(self, offset_arcsec) -> tuple[Array | None, Array, Array]:
         """Return ``b`` and ``A`` at places, and where nothing is known.
@@ -368,29 +397,165 @@ class PointEvidence(eqx.Module):
         f = self._numbers(flux)
         return jnp.sum(f * b, axis=-1) - 0.5 * jnp.einsum("...f,...fg,...g", f, A, f)
 
-    def report(self, offset_arcsec, flux, threshold) -> Array:
-        """Return the chance that this planet is seen above the threshold.
+    def report(self, offset_arcsec, ratios=1.0) -> Report:
+        """Return the chance that noise alone gives as much light as was seen.
 
-        The statistic is the significance of a flux at this place, ``b / sqrt(A)``,
-        and with several fluxes that of their ratios as given here. It is normal with
-        unit width about ``f sqrt(A)``, before there are frames and after. Where
-        nothing is known it is the chance of a false alarm at one place.
+        A planet is as sure as this chance is small. It is that of the electrons
+        themselves and not of a normal law: the light, the dark and the read noise of
+        every pixel, each with its weight in ``b``. With few electrons a significance
+        ``b / sqrt(A)`` of 5 is far more common than a normal law says.
+
+        **For all places** ask all the places among which a planet was looked for.
+        ``anywhere`` is the chance as if no two of them shared noise. Near places do, so
+        it is an upper bound: at 5 standard deviations 1.2 times too high for places
+        half a lambda/D apart, 3 times for a quarter and 7 times for a seventh. Places a
+        lambda/D apart miss the noise that lies between them.
+
+        **It holds for the noise that the law knows,** as the errors do: photons, dark
+        and read noise, and a drift and leftover light as normal as the law takes them.
+        Speckles that nobody predicts follow no law, and then this chance is too small.
+        It does not replace trials at empty places, which :meth:`scatter` makes, nor the
+        marks of :meth:`at`.
+
+        **How exact it is.** At 5 standard deviations and with 64 electrons under the
+        image it was within 1 percent of draws at one place, and up to 6 percent off
+        near the mask, where the noise changes between the points of the map. A detector
+        that counts photons has no read noise in its record. It gets a little here, and
+        the chance was 1.05 times too high at 0.04 electrons in a frame, and 1.4 times
+        at 0.4.
 
         Args:
             offset_arcsec: Places (east, north), shape (..., 2).
-            flux: Flux at each place.
+            ratios: Ratios of several fluxes to each other, shape (..., F), such as the
+                colors of the planet that is looked for. With one flux they say nothing.
+
+        Returns:
+            The chances, one of each kind per place.
+
+        Raises:
+            ValueError: Before there are frames.
+        """
+        if self.b is None:
+            raise ValueError("there are no frames yet, so nothing was seen")
+        b, A, status = self.at(offset_arcsec)
+        ratios = jnp.broadcast_to(self._numbers(ratios), b.shape)
+        width = _safe_sqrt(jnp.einsum("...f,...fg,...g", ratios, A, ratios))
+        known = ~is_unknown(status) & (width > 0)
+        seen = jnp.sum(ratios * b, axis=-1) / jnp.where(known, width, 1.0)
+        nothing = jnp.zeros_like(seen)
+        found = self._chance_above(
+            offset_arcsec, known, ratios, A, seen, nothing, nothing
+        )
+        found = jnp.where(known, found, 0.0)
+        chance, count = jnp.exp(found), jnp.maximum(jnp.sum(known), 1)
+        anywhere = -jnp.expm1(count * jnp.log1p(-chance))
+        return Report(chance, anywhere, -ndtri_exp(found))
+
+    def detection_chance(self, offset_arcsec, flux, threshold) -> Array:
+        """Return the chance that a planet is seen above a threshold.
+
+        What is compared with the threshold is the significance of a flux at this place,
+        ``b / sqrt(A)``, and with several fluxes that of their ratios as given here. Its
+        mean is ``flux * sqrt(A)``, before there are frames and after. Its scatter is
+        that of the noise, as for :meth:`report`, and of the planet's own photons. For a
+        flux of zero it is the chance of a false alarm at one place.
+
+        Args:
+            offset_arcsec: Places (east, north), shape (..., 2).
+            flux: Flux at each place, zero or more.
             threshold: Significance above which a planet is reported.
 
         Returns:
-            One chance per place.
+            One chance per place, and zero where nothing is known.
         """
-        _, A, _ = self.at(offset_arcsec)
-        f = self._numbers(flux)
-        if len(self.fluxes) == 1:
-            snr = f[..., 0] * _safe_sqrt(A[..., 0, 0])
-        else:
-            snr = _safe_sqrt(jnp.einsum("...f,...fg,...g", f, A, f))
-        return ndtr(snr - threshold)
+        _, A, status = self.at(offset_arcsec)
+        flux = jnp.broadcast_to(self._numbers(flux), A.shape[:-1])
+        # Without a planet any ratio will do.
+        some = jnp.any(flux != 0, axis=-1, keepdims=True)
+        ratios = jnp.where(some, flux, 1.0)
+        width = _safe_sqrt(jnp.einsum("...f,...fg,...g", ratios, A, ratios))
+        known = ~is_unknown(status) & (width > 0)
+        width = jnp.where(known, width, 1.0)
+        own = self.lattice.read(self.own, jnp.reshape(offset_arcsec, (-1, 2)))[0]
+        own = jnp.clip(jnp.moveaxis(own, -1, 0).reshape(flux.shape), 0)
+        mean = jnp.einsum("...f,...fg,...g", ratios, A, flux) / width
+        variance = jnp.sum(own * flux**3, axis=-1) / width**2
+        limit = jnp.broadcast_to(threshold, mean.shape)
+        found = self._chance_above(
+            offset_arcsec, known, ratios, A, limit, mean, variance
+        )
+        return jnp.where(known, jnp.exp(found), 0.0)
+
+    def _chance_above(
+        self, offset_arcsec, known, ratios, A, value, mean, variance
+    ) -> Array:
+        """Return the log of the chance that the significance lies above some values.
+
+        Args:
+            offset_arcsec: Places, shape (..., 2).
+            known: Where something is known. The answer elsewhere means nothing.
+            ratios: Ratios of the fluxes, shape (..., F).
+            A: Information there.
+            value: One value for each place.
+            mean: What a planet adds to the significance.
+            variance: What its own photons add to the variance.
+        """
+        # One kind of counts has the mean and the variance of the photons of a planet.
+        some = variance > 0
+        step = jnp.where(some, variance / jnp.where(mean > 0, mean, 1.0), 0.0)
+        photons = jnp.where(some, mean**2 / jnp.where(some, variance, 1.0), 0.0)
+        shift = jnp.where(some, 0.0, mean)
+        # The star is a place that every map has, so an unknown one spoils no slope.
+        places = jnp.where(known[..., None], jnp.asarray(offset_arcsec), 0.0)
+        places = places.reshape(-1, 2)
+        count = len(places)
+
+        def one(entry):
+            place, ratios, power, value, step, photons, shift = entry
+            law = self._noise_near(place, ratios, power)
+            law = WeightedCounts(
+                jnp.append(law.weights, step),
+                jnp.append(law.mean_e, photons),
+                jnp.append(law.read_e, 0.0),
+                law.offset + shift,
+            )
+            return law.log_chance_above(value)
+
+        power = jnp.diagonal(A, axis1=-2, axis2=-1)
+        entries = [x.reshape(count, -1) for x in (ratios, power)]
+        entries += [x.reshape(count) for x in (value, step, photons, shift)]
+        found = jax.lax.map(one, (places, *entries), batch_size=_ASKED)
+        return found.reshape(jnp.shape(value))
+
+    def _noise_near(self, place, ratios, power) -> WeightedCounts:
+        """Return the law of the significance at one place, without a planet.
+
+        Its kinds of counts are those at the four points around the place, as often as
+        the place is near to each. So the law between the points is one too. With
+        several fluxes the counts of each are taken for themselves: what two of them
+        share is in the width and not in the shape.
+        """
+        if self.noise is None:
+            return WeightedCounts([1.0], [0.0], [1.0])
+        # The star is at the middle of a square lattice.
+        last = self.lattice.grid.shape[0] - 1
+        at = place / _step(self.lattice) + last / 2
+        low = jnp.clip(jnp.floor(at), 0, last - 1).astype(int)
+        part = jnp.clip(at - low, 0.0, 1.0)
+        x, y = low[:, None] + np.array([0, 1])
+        near = jnp.stack((1 - part, part), axis=1)
+        share = jnp.outer(near[1], near[0])  # (y, x) of the four points
+        law = jax.tree.map(lambda leaf: leaf[:, y[:, None], x], self.noise)
+        size = ratios * _safe_sqrt(power)
+        size = jnp.where(size.any(), size, 1.0)
+        size = (size / jnp.linalg.norm(size))[:, None, None]
+        whole = WeightedCounts(
+            (law.weights * size[..., None]).ravel(),
+            (law.mean_e * share[..., None]).ravel(),
+            (law.read_e * jnp.sqrt(share)[..., None]).ravel(),
+            jnp.sum(law.offset * share * size),
+        )
+        return whole.condensed(_KINDS)
 
     def scatter(self, offset_arcsec) -> Array:
         """Return how far the light at empty places is from none, in quoted errors.
@@ -524,25 +689,100 @@ def _images(table: Responses, places, live_s) -> Array:
     return values * live_s
 
 
+def _counts(law: FrameLaw, prepared, gains) -> list[tuple[Array, Array]]:
+    """Return what is counted in each group of pixels, on the grid of its charge.
+
+    Returns:
+        Of each group what one count adds to the record, and the variance that the
+        counts make, both of shape (E, ny, nx).
+    """
+    pixels = law.pixels
+    groups = pixels.groups if isinstance(pixels, GroupedLaw) else (pixels,)
+    found = []
+    for group, places, each in zip(groups, law.groups, law.camera.gain, strict=True):
+        noise, steps, made = group.noise, [], []
+        for k, i in enumerate(places):
+            ready = prepared.get(law.exposures[i])
+            # Of a star that no planet is looked for around, the mean of all pixels.
+            step = jnp.full(gains[i].shape, each[k]) if ready is None else gains[i]
+            if noise.kernel is not None:
+                # The gain of a pixel is over what its neighbors get of an electron.
+                step = step * jnp.sum(noise.kernel) / jnp.sum(noise.kernel**2)
+                rows, columns = (size // 2 for size in noise.kernel.shape)
+                if noise.before.shape[1:] != step.shape:
+                    rim = ((rows, rows), (columns, columns))
+                    step = jnp.pad(step, rim, mode="edge")
+            # A detector that counts photons has the variance of its counts in the read.
+            counting = ready is not None and not ready.detector.gaussian_reads
+            steps.append(step)
+            made.append(noise.after[k] if counting else noise.before[k])
+        found.append((jnp.stack(steps), jnp.stack(made)))
+    return found
+
+
+def _noise_law(law: FrameLaw, solved, counted, A, shape) -> WeightedCounts:
+    """Return the law of ``b / sqrt(A)`` without a planet, for a batch of columns.
+
+    Every electron adds its weight in ``b``. All other noise of ``b`` is normal: that of
+    the reads, and the values that the law integrates out.
+
+    Args:
+        law: The law of the records.
+        solved: The weights, as the pixels of the law are stacked.
+        counted: What :func:`_counts` returns.
+        A: Information, shape (F, F, N).
+        shape: (F, N).
+    """
+    pixels = law.pixels
+    several = isinstance(pixels, GroupedLaw)
+    groups, stacks = (pixels.groups, solved) if several else ((pixels,), (solved,))
+    weights, means = [], []
+    for group, stack, (step, made) in zip(groups, stacks, counted, strict=True):
+        used = (step != 0) & (made > 0)
+        rate = jnp.where(used, made / jnp.where(used, step, 1.0) ** 2, 0.0)
+        # Charge that reaches no record has no weight, and its noise may be anything.
+        on_charge = group.noise.charge_weights(stack) * step[..., None]
+        weights.append(jnp.where(used[..., None], on_charge, 0.0).reshape(-1, *shape))
+        means.append(rate.ravel())
+    power = jnp.diagonal(A, axis1=0, axis2=1).T
+    unit = jnp.where(power > 0, 1 / _safe_sqrt(jnp.where(power > 0, power, 1.0)), 0.0)
+    weights = jnp.moveaxis(jnp.concatenate(weights), 0, -1) * unit[..., None]
+    means = jnp.concatenate(means)
+    rest = 1 - jnp.sum(means * weights**2, axis=-1, keepdims=True)
+    rest = jnp.sqrt(jnp.maximum(rest, _READ**2))
+    nothing = jnp.zeros_like(weights)
+    whole = WeightedCounts(
+        jnp.concatenate((weights, rest), axis=-1),
+        jnp.append(means, 0.0),
+        jnp.concatenate((nothing, jnp.ones_like(rest)), axis=-1),
+        -jnp.sum(means * weights, axis=-1),
+    )
+    return whole.condensed(_KINDS)
+
+
 @eqx.filter_jit
-def _sums(law: FrameLaw, scored, images, weighted, gains) -> tuple[Array, ...]:
+def _sums(law: FrameLaw, scored, images, weighted, gains, counted) -> tuple:
     """Return b, A, the own noise and the moved part of b of one batch of columns.
 
     ``images`` holds one array (ny, nx, F, N) per exposure of the law, and ``weighted``
-    one (ny, nx, 2): the residual and the light that the law leaves out.
+    one (ny, nx, 2): the residual and the light that the law leaves out. Last comes the
+    law of the noise of b.
     """
     flat = [h.reshape(*h.shape[:2], -1) for h in images]
-    solved = law.by_exposure(scored.solve(law.arrange(flat)))
+    stacked = scored.solve(law.arrange(flat))
+    solved = law.by_exposure(stacked)
     b = A = own = 0.0
     for h, s, w, gain in zip(images, solved, weighted, gains, strict=True):
         s = s.reshape(h.shape)
         A = A + jnp.einsum("yxfs,yxgs->fgs", h, s)
         b = b + jnp.einsum("yxfs,yxn->nfs", h, w)
         own = own + jnp.einsum("yxfs,yxfs,yx->fs", s * s, h, gain)
-    return b[0], (A + jnp.swapaxes(A, 0, 1)) / 2, own, b[1]
+    A = (A + jnp.swapaxes(A, 0, 1)) / 2
+    noise = _noise_law(law, stacked, counted, A, images[0].shape[2:])
+    return (b[0], A, own, b[1]), noise
 
 
-def _b_and_A(law: FrameLaw, frames, batches, gains) -> tuple:
+def _b_and_A(law: FrameLaw, frames, batches, gains, counted) -> tuple:
     """Return b and A of every column of a table of responses, under one law.
 
     A column is anything that would add to the records in proportion to a number: this
@@ -556,11 +796,13 @@ def _b_and_A(law: FrameLaw, frames, batches, gains) -> tuple:
             whatever the table is over. Pixels without a record are left out here.
         gains: Variance that one unit of light in a record brings, (ny, nx) per
             exposure.
+        counted: What :func:`_counts` returns.
 
     Returns:
         The score of the frames, and a tuple: ``b`` of shape (F, total), ``A`` of shape
         (F, F, total), what the light of a column adds to the variance of its ``b``,
-        and what the light that the law leaves out adds to ``b``, both (F, total).
+        and what the light that the law leaves out adds to ``b``, both (F, total). Last
+        the law of the noise of ``b / sqrt(A)``, a batch (F, total).
 
     Raises:
         ValueError: If the law refuses the frames.
@@ -584,9 +826,10 @@ def _b_and_A(law: FrameLaw, frames, batches, gains) -> tuple:
             jnp.where(good[..., None, None], column, 0.0)
             for good, column in zip(recorded, batch, strict=True)
         ]
-        parts.append(_sums(law, scored, images, weighted, gains))
-    sums = tuple(jnp.concatenate(x, axis=-1) for x in zip(*parts, strict=True))
-    return scored, sums
+        parts.append(_sums(law, scored, images, weighted, gains, counted))
+    sums, noise = zip(*parts, strict=True)
+    sums = tuple(jnp.concatenate(x, axis=-1) for x in zip(*sums, strict=True))
+    return scored, sums, jax.tree.map(lambda *x: jnp.concatenate(x, axis=1), *noise)
 
 
 def _best_gain(b, A) -> Array:
@@ -713,7 +956,8 @@ def point_evidence(
                 images.append(empty)
             yield images
 
-    scored, sums = _b_and_A(law, frames, batches(), gains)
+    counted = _counts(law, prepared, gains)
+    scored, sums, noise = _b_and_A(law, frames, batches(), gains, counted)
     b, A, own, moved = (x[..., :number] for x in sums)
     # Leftover light has to tell a speckle from a planet, and those are as wide.
     parted = 0.0
@@ -730,6 +974,10 @@ def point_evidence(
         full = full.at[..., np.flatnonzero(inside)].set(values)
         return full.reshape(*values.shape[:-1], *lattice.grid.shape)
 
+    def law_on_lattice(values):
+        parts = jnp.moveaxis(values[:, :number], 1, -1)
+        return jnp.moveaxis(on_lattice(parts), (-2, -1), (1, 2))
+
     ready = [prepared[name] for name in law.exposures if name in prepared]
     return PointEvidence(
         lattice,
@@ -745,6 +993,7 @@ def point_evidence(
         on_lattice(moved) if seen else None,
         misfit,
         parted,
+        jax.tree.map(law_on_lattice, noise),
     )
 
 

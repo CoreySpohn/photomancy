@@ -5,6 +5,7 @@ planet, a reference star, a drifting wavefront and a star image that nobody know
 """
 
 import dataclasses
+from functools import partial
 
 import equinox as eqx
 import ineedvalidation as vv
@@ -30,6 +31,7 @@ from optixstuff.spectral import Band, Transmission
 from optixstuff.toy_optics import ToyCoronagraph
 from orbix.system import Body, ClassicalChart, SkyFrame, System
 from priorities import Process
+from scipy.optimize import brentq
 from skyscapes.light import sources
 from skyscapes.physical_model import LambertianPhysicalModel
 from skyscapes.scene import FlatStar, Planet, Scene
@@ -510,12 +512,17 @@ def test_slopes_in_place_and_flux(drifting_maps):
 
 
 @pytest.mark.medium(reason="maps without frames and 4000 draws")
-def test_report_is_the_share_of_visits_above_the_threshold(drifting):
-    """Fails if the chance that is promised is not the chance that visits give."""
+def test_a_detection_chance_is_the_share_of_visits_above_the_threshold(drifting):
+    """Fails if the chance that is promised is not the chance that visits give.
+
+    The visits hold a drift, a star image that nobody knows and the photons of the
+    planet, all as the law of a sky with the planet has them.
+    """
     maps = drifting.maps(frames=False)
     assert maps.b is None
-    with pytest.raises(ValueError, match="no frames"):
-        maps.log_ratio(drifting.place, 1.0)
+    for ask in (partial(maps.log_ratio, flux=1.0), maps.report):
+        with pytest.raises(ValueError, match="no frames"):
+            ask(drifting.place)
     threshold, draws = 3.0, 4000
     h = jnp.stack(
         [
@@ -535,20 +542,147 @@ def test_report_is_the_share_of_visits_above_the_threshold(drifting):
     information = jnp.vdot(h, weighted)
     # A planet a little above the threshold, so that some visits miss it.
     flux = float((threshold + 0.3) / jnp.sqrt(information))
-    said = float(maps.report(drifting.place, flux, threshold))
+    said = float(maps.detection_chance(drifting.place, flux, threshold))
+    visit = drifting.law(flux)
 
     def z(key):
-        frames, _ = drifting.null.sample(key)
+        frames, _ = visit.sample(key)
         data = jnp.stack([f.data for f in frames]) - drifting.null.pixels.center
-        return jnp.vdot(data + flux * h, weighted) / jnp.sqrt(information)
+        return jnp.vdot(data, weighted) / jnp.sqrt(information)
 
     values = jax.lax.map(z, jax.random.split(jax.random.key(0), draws), batch_size=200)
     share = float(jnp.mean(values > threshold))
     assert 0.2 < said < 0.8
-    assert said == pytest.approx(
-        float(norm.cdf(flux * jnp.sqrt(information) - threshold)), abs=1e-4
-    )
     assert abs(share - said) < 4 * np.sqrt(said * (1 - said) / draws)
+
+
+class Faint:
+    """Two rolls with 2 to 8 electrons in a pixel, and what a planet adds to them."""
+
+    def __init__(self):
+        """Make the table and the law, and the weights of each place by hand."""
+        observatory = _observatory(0.0)
+        hardware = lambda o: o.detectors["array"].hardware  # noqa: E731
+        noise = lambda o: (  # noqa: E731
+            hardware(o).dark_current_e_per_pixel_s,
+            hardware(o).read_noise_e_rms,
+        )
+        self.read_e = 0.4
+        dark = jnp.array(2e-3), jnp.array(self.read_e)
+        observatory = eqx.tree_at(noise, observatory, dark)
+        sky = {"a": _sky(0.0, star=300.0, a_AU=60.0)}
+        ready = prepare_all(sky, observatory, EXPOSURES[:2])
+        self.prepared = dict(zip(ROLLS, ready, strict=True))
+        planet = _sky(1.0)
+        self.spectrum = 0.05 * sources(planet, ready[0].passband, 0.0, 1.0).flux[1]
+        self.table = Responses.tabulate(ready[0], self.spectrum, REACH)
+        self.null = law(sky, observatory, EXPOSURES[:2])
+        self.electrons = np.asarray(self.null.pixels.center).ravel() - 3.0
+
+    def images(self, places):
+        """Electrons that a planet of flux 1 adds at some places, (pixels, places)."""
+        images = [
+            _images(self.table, detector_places(ready, places), SECONDS)
+            for ready in self.prepared.values()
+        ]
+        return np.stack(images).reshape(-1, len(places))
+
+    def maps(self, electrons=None):
+        """Return the maps of a record with these electrons, or of none."""
+        frames = None
+        if electrons is not None:
+            stack = jnp.asarray(electrons).reshape(2, 15, 15) + 3.0
+            frames = [
+                Frame(name, one, jnp.zeros((15, 15), int))
+                for name, one in zip(ROLLS, stack, strict=True)
+            ]
+        return point_evidence(
+            self.null, self.table, self.prepared, frames, reach_arcsec=REACH
+        )
+
+
+@pytest.fixture(scope="module")
+def faint():
+    """Electrons that one can count."""
+    return Faint()
+
+
+@pytest.mark.medium(reason="a table and maps, and draws of 450 pixels")
+def test_the_chance_of_a_planet_is_that_of_its_electrons(faint):
+    """Fails if noise is taken for normal, or if a place gets the counts of another.
+
+    A bump of 5 standard deviations at a place between the points, against whole
+    electrons and read noise that are drawn here, near the bump and weighted back. A
+    normal law says a seventh of the chance. 4 errors of the draws of 0.8 percent, and
+    1 percent for what the read between the points leaves (tol: spike).
+    """
+    place = np.array([0.013, 0.217])
+    h = faint.images(place[None])[:, 0]
+    weights = h / (faint.electrons + faint.read_e**2)
+    root = np.sqrt(np.sum(h * weights))
+    maps = faint.maps(faint.electrons + 5 * h / root)
+    report = maps.report(place)
+
+    a, read = weights / root, faint.read_e * np.sqrt(np.sum(weights**2)) / root
+
+    def excess(s):
+        return np.sum(faint.electrons * a * np.expm1(a * s)) + read**2 * s - 5
+
+    s = brentq(excess, 0, 50)
+    scale = np.sum(faint.electrons * (np.expm1(a * s) - a * s)) + (read * s) ** 2 / 2
+    rng, draws = np.random.default_rng(0), 100_000
+    drawn = rng.poisson(faint.electrons * np.exp(a * s), (draws, a.size)) @ a
+    drawn += read * rng.standard_normal(draws) + read**2 * s - faint.electrons @ a
+    back = np.where(drawn > 5, np.exp(scale - s * drawn), 0.0)
+    known, error = back.mean(), back.std() / np.sqrt(draws)
+    assert error < 0.01 * known
+    assert abs(report.chance - known) < 4 * error + 0.01 * known
+    assert norm.sf(5) < 0.2 * known
+    np.testing.assert_allclose(norm.sf(report.sd), report.chance, rtol=1e-9)
+    # A place that was asked alone, and one that nothing is known about.
+    np.testing.assert_allclose(report.anywhere, report.chance, rtol=1e-12)
+    np.testing.assert_array_equal(maps.report(np.array([3.0, 0.0])).chance, 1.0)
+
+
+@pytest.mark.medium(reason="maps, and draws of 450 pixels")
+def test_a_chance_of_one_percent_comes_up_once_in_a_hundred_visits(faint):
+    """Fails if the chances for one place, or for all of them, are not as often.
+
+    20,000 visits without a planet and with one, of whole electrons, with their
+    significance at places half a lambda/D apart. Taking all places for independent may
+    say up to 2.5 times too much (tol: spike, 1.7 at 3 standard deviations), and never
+    too little. 4 errors of the draws.
+    """
+    maps, visits = faint.maps(), 20_000
+    axis = np.arange(-4, 5) * 0.5 * LOD
+    places = np.stack(np.meshgrid(axis, axis), axis=-1).reshape(-1, 2)
+    places = places[maps.at(places)[2] == 0]
+    images = faint.images(places)
+    weights = images / (faint.electrons + faint.read_e**2)[:, None]
+    weights = weights / np.sqrt(np.sum(images * weights, axis=0))
+    rng = np.random.default_rng(0)
+
+    def significance(electrons):
+        noise = faint.read_e * rng.standard_normal((visits, electrons.size))
+        return (rng.poisson(electrons, noise.shape) + noise - faint.electrons) @ weights
+
+    empty = significance(faint.electrons)
+    # The chance at each place falls with the threshold: find where it is 1 percent.
+    limits = np.linspace(2.0, 3.2, 25)
+    false = [maps.detection_chance(places, 0.0, limit) for limit in limits]
+    limit = [np.interp(-0.01, -one, limits) for one in np.stack(false, axis=1)]
+    passed = empty > limit
+    assert abs(passed.mean(axis=0) - 0.01).max() < 4 * np.sqrt(0.01 / visits)
+    everywhere = 1 - 0.99 ** len(places)
+    share = passed.any(axis=1).mean()
+    assert share < everywhere < 2.5 * share
+
+    # A planet of 20 electrons whose photons widen the significance by a third.
+    best = int(np.argmax(np.sum(images * weights, axis=0)))
+    flux = 20 / images[:, best].sum()
+    seen = significance(faint.electrons + flux * images[:, best])[:, best]
+    said = float(maps.detection_chance(places[best], flux, 5.0))
+    assert abs(np.mean(seen > 5.0) - said) < 4 * np.sqrt(said * (1 - said) / visits)
 
 
 @pytest.mark.slow(reason="2000 visits, each searched for its planet")
