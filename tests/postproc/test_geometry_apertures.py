@@ -18,7 +18,9 @@ class TestNReferenceApertures:
     """Traceable aperture-count formula."""
 
     def test_matches_the_ring_packing(self):
-        """Traceable count equals the packing of apertures on the ring."""
+        """Fails if a hexagon loses a vertex or a wide ring hits an angular cap."""
+        assert int(n_reference_apertures(2.0, 2.0)) == 4
+        assert int(n_reference_apertures(256.0, 2.0)) == _packed(256.0, 2.0)
         for radius in (6.0, 10.0, 17.3, 30.0, 50.0):
             for fwhm in (3.0, 4.5, 5.0, 8.0):
                 traced = int(n_reference_apertures(radius, fwhm))

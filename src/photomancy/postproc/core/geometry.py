@@ -5,6 +5,7 @@ aperture positions with static array shapes for JAX compatibility.
 """
 
 import jax.numpy as jnp
+from hwoutils.numerics import roundoff
 
 
 def n_reference_apertures(
@@ -30,7 +31,10 @@ def n_reference_apertures(
     """
     half_angle = jnp.arcsin(jnp.minimum(fwhm / 2.0 / jnp.maximum(radius, 0.1), 1.0))
     d_theta = 2.0 * half_angle
-    n_theoretical = jnp.floor(2 * jnp.pi / jnp.maximum(d_theta, 0.01))
+    # Six diameters fit exactly at one FWHM. asin can put the ratio
+    # one rounding below six. The sampler owns the buffer limit.
+    places = 2 * jnp.pi / d_theta
+    n_theoretical = jnp.floor(places + roundoff(places, n_ops=3))
     return jnp.maximum((n_theoretical - 1 - 2 * exclusion_buffer).astype(int), 1)
 
 

@@ -7,6 +7,7 @@ the test in jax.experimental.checkify.checkify to retrieve the reason.
 from typing import ClassVar
 
 import jax.numpy as jnp
+from hwoutils.numerics import roundoff
 from jax.experimental import checkify
 
 from photomancy.postproc.core.detection.base import AbstractTest
@@ -21,9 +22,10 @@ from photomancy.postproc.core.statistics import (
 )
 
 
-def _standardize(residual, scale, sufficient=True):
+def _standardize(residual, scale, mean, sufficient=True):
     """Divide by the measured scale only when the test is defined."""
-    zero = scale == 0
+    # The mean of equal numbers can round to a neighbor of them.
+    zero = scale <= roundoff(jnp.abs(mean), n_ops=4)
     checkify.debug_check(~(sufficient & zero), "zero reference scale")
     statistic = residual / jnp.where(zero, jnp.ones_like(scale), scale)
     return jnp.where(sufficient & ~zero, statistic, jnp.full_like(statistic, jnp.nan))
@@ -66,7 +68,8 @@ class TwoSampleTTest(AbstractTest):
         bg_std = masked_std(samples, mask, mean=bg_mean)
         n_float = jnp.asarray(n_valid, dtype=jnp.result_type(signal, bg_std))
         penalty = small_sample_penalty(n_float)
-        statistic = _standardize(signal - bg_mean, bg_std * penalty, n_valid >= 3)
+        scale = bg_std * penalty
+        statistic = _standardize(signal - bg_mean, scale, bg_mean, n_valid >= 3)
         dof = n_float - 1.0
         fpf = student_t_sf(statistic, dof)
         return statistic, fpf, dof
@@ -106,7 +109,7 @@ class AnnulusSigmaTest(AbstractTest):
         """
         bg_mean = nanmasked_mean(samples, mask)
         bg_std = nanmasked_population_std(samples, mask, mean=bg_mean)
-        statistic = _standardize(signal - bg_mean, bg_std)
+        statistic = _standardize(signal - bg_mean, bg_std, bg_mean)
         fpf = normal_sf(statistic)
         dof = jnp.full_like(statistic, jnp.inf)
         return statistic, fpf, dof

@@ -113,7 +113,8 @@ class AnnulusSampler(AbstractSampler):
     prepared (filtered) image whose radius lies in [inner, outer], excluding
     a 1.5 fwhm disk around the candidate. Negative bounds select the
     automatic annulus: candidate radius plus/minus one fwhm, as far as it lies
-    on the detector.
+    on the detector and no closer to the star than one fwhm, whose core says
+    nothing about the noise beside a planet.
 
     The samples are the prepared image's own pixels, which matches filters
     whose evaluate() point-samples the prepared map.

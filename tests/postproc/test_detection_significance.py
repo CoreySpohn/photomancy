@@ -42,6 +42,10 @@ def test_significance_is_independent_of_response_units(test_class):
     )
     assert jnp.isnan(statistic) and jnp.isnan(fpf)
     assert "zero reference scale" in error.get()
+    # Seven copies of a decimal can average to a neighboring float.
+    refs, used = _samples([0.1] * 7, n_pad=7)
+    statistic, fpf, _ = test(2 * refs[0], refs, used)
+    assert jnp.isnan(statistic) and jnp.isnan(fpf)
 
 
 class TestTwoSampleTTest:
