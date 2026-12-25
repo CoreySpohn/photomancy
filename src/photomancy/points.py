@@ -83,6 +83,7 @@ _PIXELS = 512  # pixels whose images are filtered together
 _PLACES = 1024  # places at which they are read together
 _KINDS = 4  # tol: algorithm, kinds of counts that stand for those of all pixels
 _READ = 0.05  # tol: statistical, least normal noise of b, over its error
+_REACH_RTOL = 1e-9  # tol: algorithm, relative slack at the edge of a response table
 _ASKED = 512  # places whose chances are found together
 _STEPS = 64  # tol: algorithm, steps of the integral of a chance
 _FINE = 16  # tol: algorithm, times as many where a chance needs more
@@ -918,7 +919,7 @@ def _chosen(law: FrameLaw, responses, prepared) -> dict[str, Responses]:
 def _check_reach(table, places, name) -> None:
     """Refuse places on the detector that a table does not reach."""
     needed = float(jnp.hypot(places[..., 0], places[..., 1]).max())
-    if needed > table.reach_arcsec * (1 + 1e-9):
+    if needed > table.reach_arcsec * (1 + _REACH_RTOL):
         raise ValueError(
             f"the exposure {name!r} reads its table {needed:.4g} arcsec from the axis, "
             f"and it reaches {table.reach_arcsec:.4g}: tabulate it farther out, or ask "
@@ -1019,7 +1020,9 @@ def point_evidence(
         parted = _PARTED * lod_arcsec / max(float(law.turned), 1e-300)
     misfit = None
     if seen:
-        gain = _best_gain(b, A)
+        # The margin supports interpolation but cannot contain the fitted planet.
+        inside = np.hypot(*places[:number].T) <= reach_arcsec
+        gain = _best_gain(b[:, inside], A[:, :, inside])
         misfit = chi_square_sd(
             scored.chi_square - gain,
             scored.chi_square_mean,

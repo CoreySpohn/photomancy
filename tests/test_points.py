@@ -32,7 +32,7 @@ from optixstuff.light import BandRule
 from optixstuff.spectral import Band, Transmission
 from optixstuff.toy_optics import ToyCoronagraph
 from orbix.system import Body, ClassicalChart, SkyFrame, System
-from priorities import Process, WeightedCounts
+from priorities import Process, WeightedCounts, chi_square_sd
 from scipy.ndimage import convolve
 from scipy.optimize import brentq
 from scipy.stats import chi2, poisson
@@ -781,6 +781,23 @@ def test_a_chance_comes_up_as_often_as_it_says(faint):
     seen = significance(faint.electrons + flux * images[:, best])[:, best]
     said = float(empty.detection_chance(places[best], flux, 5.0))
     assert abs(np.mean(seen > 5.0) - said) < 4 * np.sqrt(said * (1 - said) / visits)
+
+
+@pytest.mark.medium(reason="one visit and its maps")
+def test_a_planet_beyond_the_search_cannot_clear_a_misfit(steady):
+    """Fails if a planet in the interpolation margin is fitted to the data."""
+    maps = steady.maps(reach=1.1 * LOD)
+    x, y = maps.lattice.grid.coordinates()
+    power = maps.A[0, 0]
+    inside = (jnp.hypot(x, y) <= maps.reach_arcsec) & (power > 1e-5 * power.max())
+    gain = jnp.max(
+        jnp.where(inside, maps.b[0] ** 2 / jnp.where(inside, power, 1.0), 0.0)
+    )
+    score = steady.scored
+    expected = chi_square_sd(
+        score.chi_square - gain, score.chi_square_mean, score.chi_square_variance
+    )
+    np.testing.assert_allclose(maps.misfit, expected, rtol=1e-10)
 
 
 def test_the_best_gain_does_not_know_the_unit_of_a_flux():
