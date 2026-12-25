@@ -411,8 +411,8 @@ def test_two_planets_that_can_change_places_are_both_ways_there():
     x, log_w, _ = _searched(fit, visits)
     dates = jnp.linspace(*DATES_D, 16)
     own = np.repeat(np.arange(8), 1024)
-    top = x[np.argmax(log_w)]
-    x = search._named(fit, x, top, names, dates)
+    top, told = x[np.argmax(log_w)], search._reads(fit, visits, x)
+    x = search._named(fit, visits, x, told, top, names, dates)
     places = np.asarray(search._sightings(fit, visits, x)[0])
     # The source that each planet is at each visit: 0, 1, or 9 for none.
     taken = np.full(places.shape[:3], 9)
@@ -477,6 +477,51 @@ def test_planets_that_change_names_keep_their_orbits():
     np.testing.assert_allclose(both[1], both[0][::-1], atol=1e-10)
     twice = search._exchanged(fit, order, search._exchanged(fit, order, y))
     np.testing.assert_allclose(twice, y, atol=1e-12)
+
+
+@pytest.mark.parametrize("known", ["nothing", "radius", "positions"])
+def test_a_planet_keeps_its_name_where_the_data_know_it(known):
+    """Fails if a draw changes its likelihood with the names of its planets.
+
+    Two planets have the same priors. The data tell them apart if their radii differ,
+    or if positions were measured of one of them.
+    """
+    scene = _scene(2)
+    if known == "radius":
+        scene = eqx.tree_at(
+            lambda s: s.planets[0].Rp_Rearth,
+            scene,
+            replace_fn=lambda r: r / np.array([1.0, 2.0]),
+        )
+    fit = _fit(planets=2, sky={"star": scene})
+    if known == "positions":
+        dates = np.array(DATES_D)
+        offsets = jnp.stack(scene.ephemeris(dates).offset_arcsec(1, 0), axis=-1)
+        measured = Positions("star", "camera", dates, 0, offsets, 9e-4 * np.eye(2))
+        observers = {**fit.observers, "camera": Astrometer()}
+        fit = replace(fit, observers=observers, data=(*fit.data, measured))
+    both = (0.0, 0.13, 7.0), (0.0, -0.13, 7.0)
+    visits = tuple(_visit(2, date, *both) for date in DATES_D)
+    x = jax.random.normal(jax.random.key(0), (64, 14))
+    told, names = search._reads(fit, visits, x), search._exchanges(fit)
+    dates = jnp.linspace(*DATES_D, 5)
+    named = search._named(fit, visits, x, told, x[0], names, dates)
+    np.testing.assert_allclose(search._reads(fit, visits, named), told, atol=1e-3)
+    changed = np.any(np.asarray(named != x), axis=1)
+    assert 10 < changed.sum() < 54 if known == "nothing" else not changed.any()
+
+
+def test_the_light_of_a_planet_in_another_group_changes_no_names():
+    """Fails if a planet is looked for in a group of planets that it is not in."""
+    scene = _scene(2)
+    alone = [
+        jax.tree.map(lambda leaf, i=i: leaf[i : i + 1], scene.planets[0])
+        for i in (0, 1)
+    ]
+    scene = eqx.tree_at(lambda s: s.planets, scene, tuple(alone))
+    light = Free("light", lambda sky, _: sky["star"].planets[1].flux_scale, LIGHT)
+    free = [*(FreeOrbit(name, "star", i, LAW) for i, name in enumerate("bc")), light]
+    assert search._exchanges(_fit(planets=2, free=free, sky={"star": scene})) == ()
 
 
 def test_values_that_no_map_knows_are_refused():

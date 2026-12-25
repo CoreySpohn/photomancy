@@ -97,6 +97,7 @@ _LOST = (
 )
 _ROUGH = 0.2  # tol: statistical, error of an evidence that is told
 _GAP_D = 1.0  # tol: physical, days without an exposure that end a visit
+_ALIKE = 1e-3  # tol: statistical, change of a log likelihood that tells nothing
 
 
 # -- what the frames say about a planet at any place ----------------------------------
@@ -599,8 +600,9 @@ def _unit_of(fit: Fit, which: int, value) -> Array:
 def _exchanges(fit: Fit) -> tuple[tuple[int, ...], ...]:
     """Return how the free values move when two planets change names.
 
-    One order of the values for each pair of planets whose priors are the same. Then
-    the data cannot say which of the two is which.
+    One order of the values for each pair of planets whose priors are the same. The data
+    can still tell them apart, by what is held: a radius, a color, or positions that
+    were measured of one of them.
     """
     entries = list(zip(fit._entries, fit._places, strict=True))
     orbits = [(one, at) for one, at in entries if isinstance(one, FreeOrbit)]
@@ -620,7 +622,7 @@ def _exchanges(fit: Fit) -> tuple[tuple[int, ...], ...]:
                 p, q = pair
                 law = isinstance(leaf.prior, AbstractDistribution)
                 even = jnp.ndim(leaf.prior) == 0 if not law else True
-                if max(p, q) >= value.size or not even:
+                if min(p, q) < 0 or max(p, q) >= value.size or not even:
                     alike = False
                     continue
                 alike = alike and (law or bool(value[p] == value[q]))
@@ -1231,11 +1233,13 @@ def _span(fit: Fit, visits) -> Array:
     return jnp.linspace(dates.min(), dates.max(), _COMPARED)
 
 
-def _named(fit, x, pivot, exchanges, dates_d) -> Array:
+def _named(fit, visits, x, log_ratio, pivot, exchanges, dates_d) -> Array:
     """Give planets that can change names the names that they have in one orbit.
 
     Else each group would be there once for each way to name them. The first dates count
-    for more, or two halves of a path could ask for two ways.
+    for more, or two halves of a path could ask for two ways. A draw keeps its names
+    where the data tell the two planets apart: the other way is then another draw, with
+    another likelihood than ``log_ratio``.
     """
     weight, circle = 0.9 ** jnp.arange(dates_d.size)[:, None], _circles(fit)
     target = _paths(fit, pivot[None], dates_d)
@@ -1246,7 +1250,8 @@ def _named(fit, x, pivot, exchanges, dates_d) -> Array:
             jnp.sum((_paths(fit, one, dates_d) - target) ** 2 * weight, axis=(1, 2, 3))
             for one in (x, other)
         )
-        x = jnp.where((near < far)[:, None], other, x)
+        alike = jnp.abs(_reads(fit, visits, other) - log_ratio) < _ALIKE
+        x = jnp.where((alike & (near < far))[:, None], other, x)
     return x
 
 
@@ -1763,7 +1768,8 @@ def all_orbits(
             exchanges,
         )
         x, log_w, log_ratio, height = _read_again(fit, maps, found)
-        x = _named(fit, x, x[np.argmax(height)], exchanges, dates_d)
+        pivot = x[np.argmax(height)]
+        x = _named(fit, maps, x, log_ratio, pivot, exchanges, dates_d)
         group = _groups(fit, x, log_w, own, dates_d, valley, keys[1])
         if not visits:
             break
