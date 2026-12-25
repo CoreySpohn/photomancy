@@ -205,7 +205,8 @@ plt.show()
 
 `misfits` asks the frames in three ways: all of them, what differs between the exposures, and
 the pixels around the planet. Each number says how rare such a chi square is, in standard
-deviations, so a 5 means the same for a few data as for many. What is left of the frames looks
+deviations, so a 5 means the same for a few data as for many. Noise alone brings one number in
+740 above 3, and about one in a million above 5. What is left of the frames looks
 like noise, and no number stands out. `remarks` puts those that do into words: above 5 for
 frames, and above 3 for velocities, positions and brightness. With several sets of data each is
 also held `against the rest`: two instruments that contradict each other can each fit well by
@@ -219,7 +220,8 @@ section.
 ## Ask for one more planet
 
 A planet that the sky lacks can hide from `misfits`. The free values take up a part of its
-light, and the rest is spread over a sum of all pixels. So ask for it at each place:
+light, and the rest is spread over a sum of all pixels: in 10,000 of them it reads 5 only when
+its S/N is 27. So ask for it at each place:
 `law_at(peak)` is the law of the frames at the end of the climb, with the free values still
 uncertain, and a [likelihood-ratio map](likelihood-ratio-map) of it says how much better one
 more planet would explain the frames.

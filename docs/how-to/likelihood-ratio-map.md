@@ -157,8 +157,9 @@ nothing is known, such as under the mask.
 ## Does that width hold?
 
 It is the width that the law expects, so ask whether the frames agree with the law. `misfit`
-is their chi square less its mean, in units of its scatter, with the best planet taken out.
-Above 5 every place of the map carries the mark `MISFIT_LEFT_OUT`:
+says how rare their chi square is with the best planet taken out, in standard deviations: 0 is
+what the law expects, noise alone moves it by about 1, and a 5 comes about once in a million
+visits. Above 5 every place of the map carries the mark `MISFIT_LEFT_OUT`:
 
 ```{code-cell} ipython3
 print(f"misfit {float(maps.misfit):.1f}")

@@ -7,7 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from priorities import Normal
+from priorities import Normal, chi_square_sd
 from scipy.stats import chi2, norm
 from system_helpers import with_empty_rows
 from test_climb import SYSTEM, orbit_fit
@@ -25,7 +25,7 @@ from photomancy.infer import (
     residuals,
     run,
 )
-from photomancy.infer.expansion import disagreement, in_sigmas
+from photomancy.infer.expansion import disagreement
 from photomancy.infer.likelihoods import gaussian_loglike
 from photomancy.records import RowsTerm
 
@@ -75,23 +75,6 @@ class ByHand:
         # An angle has a uniform law, and no slope before the data.
         lines = [not name.endswith("_rad") for name in self.peak.problem.names]
         return -0.5 * (miss @ self.inverse @ miss + np.sum(place[np.array(lines)] ** 2))
-
-
-def test_a_five_means_the_same_for_few_data_and_for_many():
-    """Fails if a number of misfits says more or less than its chance.
-
-    The same chances for 5, 40 and 50,000 data. A chi square less its mean over its
-    scatter reads 10.6 for five data where the chance is that of a 5.
-    """
-    count = np.array([[5.0], [40.0], [50_000.0]])
-    true = np.array([-2.0, 0.0, 2.0, 4.0, 5.0])
-    chi = chi2.isf(norm.sf(true), count)
-    found, _ = in_sigmas(chi, count, 2 * count, True)
-    np.testing.assert_allclose(found, np.broadcast_to(true, chi.shape), atol=0.2)
-    # Twice the chi square in the same unit, as where a count has a skew.
-    scaled, _ = in_sigmas(2 * chi, 2 * count, 8 * count, True)
-    np.testing.assert_allclose(scaled, found, atol=1e-6)
-    assert in_sigmas(chi[0, 0], 0.0, 0.0, False)[0] == 0
 
 
 def test_what_rounding_leaves_is_no_datum():
@@ -271,7 +254,7 @@ def test_any_term_is_asked():
         for i, (a, d) in enumerate(zip(slopes, data, strict=True)):
             left = d - a @ best
             count = len(d) - np.trace(a @ known @ a.T)
-            expected, _ = in_sigmas(left @ left, count, 2 * count, True)
+            expected = chi_square_sd(left @ left, count, 2 * count)
             found = numbers[f"ForwardTerm (terms[{i}])"]
             np.testing.assert_allclose(found, expected, atol=1e-3)
             # What this set says by itself, and what the other one and the prior say.
@@ -280,6 +263,6 @@ def test_any_term_is_asked():
             apart = own @ a.T @ d - rest @ b.T @ e
             chi = apart @ np.linalg.solve(own + rest, apart)
             found = numbers[f"ForwardTerm: against the rest (terms[{i}])"]
-            expected, _ = in_sigmas(chi, 3.0, 6.0, True)
+            expected = chi_square_sd(chi, 3.0, 6.0)
             np.testing.assert_allclose(found, expected, atol=1e-3)
         assert any("against" in one for one in remarks(end)) == (shift > 0)

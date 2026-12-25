@@ -56,7 +56,7 @@ from jax import Array
 from jax.scipy.special import ndtr
 from optixstuff import PixelGrid
 from optixstuff.light import Lattice
-from priorities import GroupedLaw
+from priorities import GroupedLaw, chi_square_sd
 
 __all__ = [
     "PointEvidence",
@@ -278,8 +278,9 @@ class PointEvidence(eqx.Module):
             are zero where no read up to there takes a point.
         moved: What the starlight that the line of the law leaves out adds to ``b``,
             in the shape of ``b``, or None before there are frames.
-        misfit: Chi square of the frames less its mean, over its scatter, with the one
-            planet that fits best taken out. None before there are frames.
+        misfit: How rare the chi square of the frames is with the one planet that fits
+            best taken out, in standard deviations (``priorities.chi_square_sd``). None
+            before there are frames.
         parted_arcsec: Distance from the star from which on the rolls of a visit move a
             planet by half a lambda/D over leftover light, 0 without any or with
             a reference star, and infinite for a single roll.
@@ -762,7 +763,11 @@ def point_evidence(
     misfit = None
     if seen:
         gain = _best_gain(b, A)
-        misfit = scored.misfit - gain / scored.scatter
+        misfit = chi_square_sd(
+            scored.chi_square - gain,
+            scored.chi_square_mean,
+            scored.chi_square_variance,
+        )
 
     ready = [prepared[name] for name in law.exposures if name in prepared]
     return PointEvidence(

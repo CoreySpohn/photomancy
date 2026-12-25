@@ -55,7 +55,7 @@ from jax.scipy.linalg import solve_triangular
 from jax.scipy.special import ndtr, ndtri
 from orbix.observatory import AbstractObserver
 from orbix.system import System, sky_design
-from priorities import Normal
+from priorities import Normal, chi_square_sd
 from skyscapes.scene import Scene, SpotLaw
 
 from photomancy.drift import DriftBlock, history_during
@@ -71,7 +71,6 @@ from photomancy.infer.expansion import (
     AGAINST,
     TermExpansion,
     disagreement,
-    in_sigmas,
 )
 from photomancy.infer.fit import (
     AbstractLinearGaussianTerm,
@@ -1190,7 +1189,9 @@ def _questions(rows: tuple, slopes: Array, curvature: Array, observers) -> dict:
         # The covariance that ``z`` should have, and the chi square of its size.
         spread = jnp.diag(1.0 * said[mine]) - q @ q.T - turned @ known @ turned.T
         square = jnp.sum(spread**2)
-        out[name] = in_sigmas(z @ z, jnp.trace(spread), 2 * square, square > 0.1)
+        asked = square > 0.1
+        wide = jnp.where(asked, 2 * square, 0.0)
+        out[name] = chi_square_sd(z @ z, jnp.trace(spread), wide), asked
 
         one = 2 * ndtr(-jnp.max(each[mine]))
         # That any of them is as far off.

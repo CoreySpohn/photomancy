@@ -107,13 +107,14 @@ def misfits(end: Peak | Posterior) -> dict[str, Array]:
     Frames have two more: ``<observer> differences`` is what differs between the
     exposures, after the part that grows with their time alone, and ``<observer> planet
     <target>.<i>`` is that of the pixels within 1.5 wavelengths over the diameter of a
-    planet that a free value moves. The skew of photon counts is allowed for. These two
-    count what neighbors couple, lines share and the grain of leftover light makes alike
-    as noise of each pixel by itself. Where lines share most of the noise they see
-    little, and can be beyond 5 on either side where all is right. An observer of rows
-    has ``<observer>: worst row`` too: the row that is farthest from what all other data
-    predict for it, for the number of its rows. A term that is neither frames nor rows
-    has one if it has a residual (``ForwardTerm.residual``), under the name of its type.
+    planet that a free value moves. The skew of photon counts is allowed for, and so is
+    that the grain of leftover light makes near pixels alike. These two count what
+    neighbors couple and lines share as noise of each pixel by itself. Where lines share
+    most of the noise they see little, and can be beyond 5 on either side where all is
+    right. An observer of rows has ``<observer>: worst row`` too: the row that is
+    farthest from what all other data predict for it, for the number of its rows. A term
+    that is neither frames nor rows has one if it has a residual
+    (``ForwardTerm.residual``), under the name of its type.
 
     **Where several sets of data meet,** each has ``<name>: against the rest``. It holds
     what the set says of the free values against what all else says of them, the prior
@@ -125,8 +126,10 @@ def misfits(end: Peak | Posterior) -> dict[str, Array]:
     **A number above 5, or above 3 for rows and for one set against the rest,** says
     that the climb sits on a wrong top, or that the data hold something that the model
     lacks, or less noise than they are said to: then the free values can be anywhere.
-    :func:`remarks` knows the limits. **No such number does not mean that nothing is
-    missing.** A planet that the sky lacks can pass unseen in frames, and a companion
+    :func:`remarks` knows the limits. Noise alone brings one number in 740 above 3, and
+    about one in a million above 5. **No such number does not mean that nothing is
+    missing.** In a sum of 10,000 pixels a planet that the sky lacks reads 5 only when
+    its own S/N is 27, less what the free values take up of its light. A companion
     with a period longer than the velocities span can spoil a mass and stay unseen. A
     second top that fits as well passes too. A number below -5 says that the data
     scatter less than their law allows, and nothing about the errors of the free values.

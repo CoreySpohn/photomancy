@@ -36,6 +36,7 @@ one group and a tuple for several. So they are read and written as trees.
 
 from dataclasses import replace
 from functools import partial
+from typing import NamedTuple
 
 import equinox as eqx
 import jax
@@ -55,11 +56,13 @@ from jax.scipy.linalg import block_diag, solve_triangular
 from optixstuff.light import Wavefront
 from priorities import (
     Gaussian,
+    Grain,
     GridNoise,
     GroupedLaw,
     Patterns,
     Scored,
     SetLaw,
+    chi_square_sd,
     pixel_root,
 )
 
@@ -70,7 +73,6 @@ from photomancy.infer.expansion import (
     Line,
     against_the_rest,
     columns,
-    in_sigmas,
 )
 
 _FAINT_E = 1.0  # tol: physical, electrons, least light that forms the noise of a pixel
@@ -886,50 +888,151 @@ def radius_pix(observatory, exposure) -> Array:
     return radius / detector.hardware.pixel_scale_arcsec
 
 
-def _number(u, columns, maps, mask, even, counts, whole=None) -> tuple[Array, Array]:
-    """Return how rare the chi square of some pixels is, and whether it can be asked.
+class _Ties(eqx.Module):
+    """How the whitened pixels of a group go together by the grain of leftover light.
 
-    The whitened residual is ``Q (1 - G G') B e`` of raw noise ``e`` with unit
-    variance in each pixel of each exposure, plus what is normal in any case. ``Q``
-    takes out of each pixel what lies along ``even``. A photon count adds its fourth
-    moment times the square of ``M_ee``, the diagonal of the form in ``e``.
+    Within a pixel the root has taken that light out. Two pixels ``p`` and ``q`` have
+    the covariance ``alike[p, q] * light[p] @ light[q].T``, with ``alike`` the
+    correlation that the grain gives them.
+
+    Attributes:
+        grain: The grain.
+        rim: Shape of the frame that holds the charge, with the rim around the pixels.
+    """
+
+    grain: Grain
+    rim: tuple[int, int] = eqx.field(static=True)
+
+    def _alike(self, values):
+        """Apply the correlation between all pixels to images ``(..., ny, nx)``."""
+        ends = [
+            ((whole - own) // 2, whole - own - (whole - own) // 2)
+            for whole, own in zip(self.rim, values.shape[-2:], strict=True)
+        ]
+        spread = self.grain.on(self.rim)
+        padded = jnp.pad(values, [(0, 0)] * (values.ndim - 2) + ends)
+        return _recorded(spread.spread(spread.collect(padded)), values)
+
+    def apply(self, light, columns):
+        """Apply the covariance between pixels to columns ``(E, ny, nx, r)``."""
+
+        def one(column):
+            seen = jnp.einsum("eyxm,eyx->myx", light, column)
+            return jnp.einsum("eyxm,myx->eyx", light, self._alike(seen) - seen)
+
+        columns = jnp.moveaxis(columns, -1, 0)
+        size = max(1, min(_BATCH, len(columns)))
+        return jnp.moveaxis(jax.lax.map(one, columns, batch_size=size), 0, -1)
+
+    def squares(self, powers):
+        """Return the sum of the squares of the covariances between pixels.
+
+        Args:
+            powers: For each question ``light.T @ light`` of each pixel, of shape
+                ``(q, M, M, ny, nx)``.
+        """
+        frame, flat = powers.shape[-2:], powers.reshape(*powers.shape[:3], -1)
+
+        def row(at):
+            here = jnp.zeros(flat.shape[-1]).at[at].set(1.0).reshape(frame)
+            alike = self._alike(here).ravel().at[at].set(0.0)
+            return jnp.einsum("qmnp,p,qmn->q", flat, alike**2, flat[..., at])
+
+        rows = jnp.arange(flat.shape[-1])
+        return jnp.sum(jax.lax.map(row, rows, batch_size=_BATCH), axis=0)
+
+
+class _Question(NamedTuple):
+    """Whitened pixels whose chi square is asked, one entry for each group of pixels.
+
+    What is left of them has the covariance ``B @ B.T + ties - C @ middle @ C.T``. Here
+    ``B`` has the ``maps`` and the ``light`` of each pixel side by side.
+    """
+
+    left: list  # the residual, (E, ny, nx)
+    columns: list  # C: what was fitted, and what the ties make of a drift, (..., r)
+    maps: list  # what the raw noise of each exposure adds, (E, ny, nx, E)
+    light: list  # what each pattern of leftover light adds, (E, ny, nx, M)
+    mask: list  # the pixels asked about, (E, ny, nx)
+
+    def without(self, even: list) -> "_Question":
+        """Take out of each pixel what lies along a unit vector of its exposures."""
+
+        def rest(part):
+            return [
+                x - unit[..., None] * jnp.sum(unit[..., None] * x, axis=0)
+                for x, unit in zip(part, even, strict=True)
+            ]
+
+        left = [x[..., 0] for x in rest([x[..., None] for x in self.left])]
+        parts = map(rest, (self.columns, self.maps, self.light))
+        return _Question(left, *parts, self.mask)
+
+
+def _skew(question: _Question, kept: int, counts: list) -> Array:
+    """Return what the fourth moments of photon counts add to a variance.
+
+    They count by the square of ``M_ee``, the diagonal of the form that the chi square
+    is in the raw noise ``e``.
 
     Args:
-        u: The residual, ``Q`` applied, for each group ``(E, ny, nx)``.
-        columns: ``Q G``: what was fitted, ``(E, ny, nx, r)``.
-        maps: ``Q B`` of each pixel, ``(E, ny, nx, E)``.
-        mask: The pixels asked about.
-        even: Whether something was taken out along ``even``, for each pixel.
-        counts: Fourth moment of ``e`` less that of a normal one.
-        whole: Chi square under the whole law, with all that pixels share, and the
-            trace of ``G G'`` and of its square there, in place of those found here.
+        question: The question.
+        kept: Number of its columns that are what was fitted.
+        counts: Fourth moment of ``e`` less that of a normal one, ``(E, ny, nx)`` for
+            each group.
     """
-    masked = [
-        (c * m[..., None]).reshape(m.size, -1)
-        for c, m in zip(columns, mask, strict=True)
-    ]
-    masked = jnp.concatenate(masked)
-    inner = masked.T @ masked
-    trace, square = jnp.trace(inner), jnp.sum(inner**2)
-    size = sum(jnp.sum(m) for m in mask) - sum(
-        jnp.sum(jnp.any(m, axis=0) & out) for m, out in zip(mask, even, strict=True)
-    )
-    excess, chi = 0.0, 0.0
-    for x, m, own, b, kappa in zip(u, mask, columns, maps, counts, strict=True):
-        # The exposures of a pixel share the star image, so the diagonal sums them.
+    columns = [x[..., :kept] for x in question.columns]
+    masked = [x * m[..., None] for x, m in zip(columns, question.mask, strict=True)]
+    inner, total = _products(masked, masked), 0.0
+    groups = zip(columns, masked, question.maps, question.mask, counts, strict=True)
+    for own, some, b, m, kappa in groups:
+        # The exposures of a pixel share the leftover light, so the diagonal sums them.
         h = jnp.einsum("fyxe,fyxr->eyxr", b, own)
-        hm = jnp.einsum("fyxe,fyxr->eyxr", b, own * m[..., None])
+        hm = jnp.einsum("fyxe,fyxr->eyxr", b, some)
         diagonal = jnp.einsum("fyxe,fyx->eyx", b**2, m.astype(b.dtype))
         diagonal += jnp.sum((h @ inner - 2 * hm) * h, axis=-1)
-        excess = excess + jnp.sum(diagonal**2 * kappa)
-        chi = chi + jnp.sum((x * m) ** 2)
-    if whole is not None:
-        chi, trace, square = whole
-    spread = 2 * (size - 2 * trace + square) + excess
+        total = total + jnp.sum(diagonal**2 * kappa)
+    return total
+
+
+def _products(one: list, other: list) -> Array:
+    """Return the products of some columns with others, summed over all pixels."""
+    pairs = zip(one, other, strict=True)
+    return sum(jnp.einsum("eyxr,eyxs->rs", a, b) for a, b in pairs)
+
+
+def _moments(question: _Question, middle: Array, ties: list, squares: Array) -> tuple:
+    """Return the mean of a chi square, and its variance for normal noise.
+
+    Args:
+        question: The question.
+        middle: Matrix between its columns.
+        ties: The :class:`_Ties` of each group, or None.
+        squares: Sum of the squares of the covariances between two pixels.
+    """
+    columns, moved, size = [], [], 0.0
+    groups = zip(*question[1:], ties, strict=True)
+    for c, b, light, m, tie in groups:
+        c, b, light = (x * m[..., None] for x in (c, b, light))
+        own = jnp.concatenate((b, light), axis=-1)
+        gram = jnp.einsum("eyxk,eyxl->yxkl", own, own)
+        size = size + jnp.einsum("yxkk->", gram)
+        squares = squares + jnp.sum(gram**2)
+        seen = jnp.einsum("eyxk,eyxr->yxkr", own, c)
+        there = jnp.einsum("eyxk,yxkr->eyxr", own, seen)
+        columns.append(c)
+        moved.append(there if tie is None else there + tie.apply(light, c))
+    taken = middle @ _products(columns, columns)
+    half = squares - 2 * jnp.sum(middle * _products(columns, moved))
+    return size - jnp.trace(taken), 2 * (half + jnp.sum(taken * taken.T))
+
+
+def _asked(chi, mean, spread) -> tuple[Array, Array]:
+    """Return how rare a chi square is, and whether it can be asked."""
     # Below this, less than a tenth of one pixel is left free of what was fitted. A
     # NaN is a fault, and stays.
-    asked = ~(spread <= 0.02)
-    return in_sigmas(chi, size - trace, spread, asked)
+    can = ~(spread <= 0.02)
+    return chi_square_sd(chi, mean, jnp.where(can, spread, 0.0)), can
 
 
 def _recorded(charge: Array | None, record: Array) -> Array | None:
@@ -985,13 +1088,14 @@ def misfits_of(near: FrameExpansion, curvature: Array) -> dict:
     charge = near.camera(near.place, near.state.drift_nm)[2]
     size, rank = len(curvature), pixels.belief.root.shape[1]
 
-    # A root of the noise and the star image of each pixel. What couples pixels, and
-    # what lines share, counts here as noise of each pixel by itself. The sum below
-    # does without it. What a whole frame shares is a column, beside those of the drift.
+    # A root of the noise and the leftover light of each pixel. What couples pixels, and
+    # what lines share, counts here as noise of each pixel by itself, and the ties that
+    # a grain makes are in the moments below. The sum is asked under the law itself.
+    # What a whole frame shares is a column, beside those of the drift.
     split = [_frame_offsets(each.noise) for each in laws_of(pixels)]
     ends = np.cumsum([0, *(images.shape[-1] for _, images in split)])
     rank += int(ends[-1])
-    used, roots, whites = [], [], []
+    used, roots, whites, lights, ties = [], [], [], [], []
     for g, (each, places, gap, slope) in enumerate(
         zip(laws_of(pixels), groups, miss, slopes, strict=True)
     ):
@@ -1000,11 +1104,17 @@ def misfits_of(near: FrameExpansion, curvature: Array) -> dict:
         frames = jnp.pad(frames, ((0, 0),) * 3 + ((ends[g], ends[-1] - ends[g + 1]),))
         variance = noise.variance
         noise = GridNoise(jnp.zeros_like(variance), variance)
-        image = each.image
+        image, tie, light = each.image, None, []
         if image is not None:
-            light = _recorded(image.size, variance)
-            image = Patterns(light, image.loads, image.free)
+            if image.grain is not None:
+                tie = _Ties(image.grain, image.size.shape[1:])
+            one = _recorded(image.size, variance)
+            image = Patterns(one, image.loads, image.free)
+            light = image.columns()[1]
+        ties.append(tie)
         root = pixel_root(noise, image, ok)
+        light = jnp.stack([jnp.where(ok, x, 0.0) for x in light] or [0 * variance], -1)
+        lights.append(root.whiten(light))
         reads = np.asarray(each.reads, dtype=int)
         shared = jnp.einsum("eyxk,ekm->eyxm", each.response, pixels.belief.root[reads])
         slope = jnp.moveaxis(slope, 0, -1)
@@ -1030,6 +1140,18 @@ def misfits_of(near: FrameExpansion, curvature: Array) -> dict:
         jnp.concatenate((a, (w[..., 1 : size + 1] - a @ over) @ inverse), axis=-1)
         for a, w in zip(lower, whites, strict=True)
     ]
+    # With the ties ``K`` of a grain, ``K - L L' K - K L L' + L L' K L L'`` adds to it.
+    kept = rank + size
+    middle = jnp.eye(kept)
+    if rank and any(tie is not None for tie in ties):
+        moved = [
+            jnp.zeros_like(a) if tie is None else tie.apply(light, a)
+            for tie, light, a in zip(ties, lights, lower, strict=True)
+        ]
+        fitted = [jnp.concatenate(x, axis=-1) for x in zip(fitted, moved, strict=True)]
+        cross, none = jnp.eye(rank, kept), jnp.zeros((rank, rank))
+        middle = middle.at[:rank, :rank].add(-_products(lower, moved))
+        middle = jnp.block([[middle, cross.T], [cross, none]])
 
     counts, maps = [], []
     for each, (noise, _), places, ok, root in zip(
@@ -1041,42 +1163,20 @@ def misfits_of(near: FrameExpansion, curvature: Array) -> dict:
         counts.append(gains[:, None, None] ** 2 * before / own**2)
         unit = jnp.eye(len(places), dtype=own.dtype)[:, None, None]
         maps.append(root.whiten(unit * jnp.sqrt(own)[..., None]))
-    none = [False] * len(used)
-
-    def number(mask):
-        return _number(u, fitted, maps, mask, none, counts)
-
-    # The sum is asked under the whole law, with all that pixels share.
-    left = near.frames.misfit(groups, near.restate())
-    pull = solve(near.scored, left)
-    chi = sum(
-        jnp.sum(a * b)
-        for a, b in zip(*(each_of(pixels, x) for x in (left, pull)), strict=True)
-    )
-    taken = jnp.eye(size) - inverse @ inverse.T
-    whole = (chi, jnp.trace(taken), jnp.sum(taken**2))
+    whole = _Question(u, fitted, maps, lights, used)
     name = near.frames.images.observer
-    out = {name: _number(u, fitted, maps, used, none, counts, whole)}
+    questions, told = {}, {}
 
     # What differs between exposures: the part in proportion to their time is taken
     # out of each pixel.
-    rest_u, rest_g, rest_maps, out_of = [], [], [], []
-    for places, ok, root, x, out_g, b in zip(
-        groups, used, roots, u, fitted, maps, strict=True
-    ):
+    evens = []
+    for places, ok, root in zip(groups, used, roots, strict=True):
         time = jnp.stack([prepared[i].stop_s - prepared[i].start_s for i in places])
         time = jnp.broadcast_to(time[:, None, None], ok.shape)
         even = root.whiten(time[..., None])[..., 0]
         length = jnp.sqrt(jnp.sum(even**2, axis=0))
-        even = even / jnp.where(length > 0, length, 1.0)
-        rest_u.append(x - even * jnp.sum(even * x, axis=0))
-        over = jnp.sum(even[..., None] * out_g, axis=0)
-        rest_g.append(out_g - even[..., None] * over)
-        rest_maps.append(b - even[..., None] * jnp.sum(even[..., None] * b, axis=0))
-        out_of.append(length > 0)
-    out[f"{name} differences"] = _number(
-        rest_u, rest_g, rest_maps, used, out_of, counts
-    )
+        evens.append(even / jnp.where(length > 0, length, 1.0))
+    questions[f"{name} differences"] = whole.without(evens)
 
     sizes = [jnp.abs(jnp.nan_to_num(slope)) for slope in slopes]
     for target, scene in sky.items():
@@ -1094,13 +1194,38 @@ def misfits_of(near: FrameExpansion, curvature: Array) -> dict:
                     beside = beside <= radius_pix(observatory, exposures[e]) ** 2
                     mask.append(beside & (exposures[e].target == target))
                 masks.append(ok & jnp.stack(mask))
-            value, can = number(masks)
+            questions[f"{name} planet {target}.{i}"] = whole._replace(mask=masks)
             # Frames that know nothing of a planet do not say where it is.
-            told = jnp.max(jnp.where(own, jnp.diag(curvature), 0.0)) > 1.01
-            out[f"{name} planet {target}.{i}"] = (
-                jnp.where(told, value, 0.0),
-                can & told,
+            told[f"{name} planet {target}.{i}"] = (
+                jnp.max(jnp.where(own, jnp.diag(curvature), 0.0)) > 1.01
             )
+
+    # The sum is asked under the whole law, with all that pixels share.
+    left = near.frames.misfit(groups, near.restate())
+    pull = solve(near.scored, left)
+    chi = sum(
+        jnp.sum(a * b)
+        for a, b in zip(*(each_of(pixels, x) for x in (left, pull)), strict=True)
+    )
+    taken = jnp.eye(size) - inverse @ inverse.T
+    free = jnp.sum(near.scored.counts) - jnp.trace(taken)
+    spread = 2 * (free - jnp.trace(taken) + jnp.sum(taken**2))
+    out = {name: _asked(chi, free, spread + _skew(whole, kept, counts))}
+
+    # The pairs of pixels are gone through once for all questions.
+    squares = jnp.zeros(len(questions))
+    for g, tie in enumerate(ties):
+        if tie is not None:
+            some = [q.light[g] * q.mask[g][..., None] for q in questions.values()]
+            powers = [jnp.einsum("eyxm,eyxn->mnyx", x, x) for x in some]
+            squares = squares + tie.squares(jnp.stack(powers))
+    for (key, asked), tied in zip(questions.items(), squares, strict=True):
+        mean, spread = _moments(asked, middle, ties, tied)
+        pairs = zip(asked.left, asked.mask, strict=True)
+        chi = sum(jnp.sum((x * m) ** 2) for x, m in pairs)
+        value, can = _asked(chi, mean, spread + _skew(asked, kept, counts))
+        known = told.get(key, True)
+        out[key] = jnp.where(known, value, 0.0), can & known
     return out
 
 
