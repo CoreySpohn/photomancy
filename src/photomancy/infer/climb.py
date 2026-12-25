@@ -576,6 +576,17 @@ class Peak(eqx.Module):
         """
         return self._known(lambda place: function(self.problem.model_at(place)))
 
+    def _means_the_same(self, fit: Fit) -> bool:
+        """Say whether the values of this end write the same into another fit.
+
+        The angles of an orbit are those at an epoch, which the model of a fit states.
+        """
+        paths = [path for one in fit.blocks.values() for path in one.writes]
+        models = [one.model_at(self.mean) for one in (self.climbed, fit)]
+        mine, theirs = ([resolve(one, path) for path in paths] for one in models)
+        same = eqx.tree_equal(mine, theirs)
+        return not is_concrete(same) or bool(same)
+
     def place_in(self, fit: Fit) -> tuple[Array, Array]:
         """Return where this end is in another fit of the same values, and how wide.
 
@@ -603,7 +614,7 @@ class Peak(eqx.Module):
             raise ValueError(f"nothing to start from: {self.reason}")
         place, root = self.state.place, self.root
         same = eqx.tree_equal(self.climbed.free, fit.free)
-        if is_concrete(same) and bool(same):
+        if is_concrete(same) and bool(same) and self._means_the_same(fit):
             # No coordinate is lost, as some are on the way through a model.
             flat = lambda place: fit.to_flat(self.problem.walk(place)[0])  # noqa: E731
             middle, push = jax.linearize(flat, place)

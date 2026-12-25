@@ -12,7 +12,7 @@ from coronagraphoto.frames import simulate
 from coronagraphoto.observation import collect
 from hwoutils.files import difference, load
 from hwoutils.leaves import is_concrete
-from hwoutils.model_paths import resolve
+from hwoutils.model_paths import assign, resolve
 from hwoutils.status import is_unknown
 from orbix.system import FrameOrbit
 from orbix.system.charts import EccentricityVectorChart
@@ -38,6 +38,7 @@ from photomancy.infer.climb import compiled
 from photomancy.infer.likelihoods import gaussian_loglike
 from photomancy.infer.place import at_model
 from photomancy.orbit import OrbitBlock, SheetSum, ThieleInnesBlock
+from photomancy.orbit.blocks import at_epoch
 from photomancy.records import Images, Positions, RowsTerm, World
 
 pytestmark = pytest.mark.float64_only(reason="log densities of millions of electrons")
@@ -117,6 +118,15 @@ def test_the_usual_top_is_that_of_the_quantiles():
 
     size, error = usual.of(lambda world: world.sky["a"].dynamics.orbits.a_AU[0])
     assert abs(size - 2.2) < 4 * error and 0.005 < error < 0.03
+
+    # The same end in a fit whose model states the orbit at another epoch.
+    orbit = resolve(fit.model, ORBITS)
+    later = assign(fit.model, ORBITS, at_epoch(orbit, orbit.epoch_d + 200.0))
+    other = Fit(later, fit.free, fit.terms)
+    found = other.from_flat(usual.place_in(other)[0])[0]
+    np.testing.assert_allclose(
+        other.log_likelihood(found), fit.log_likelihood(usual.mean), rtol=1e-6
+    )
 
 
 @pytest.mark.medium(reason="three climbs of one program, and two of their files")
