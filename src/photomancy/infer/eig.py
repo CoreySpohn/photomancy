@@ -23,7 +23,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.leaves import as_float_leaf
+from hwoutils.leaves import as_float_leaf, is_concrete, require_range
 from hwoutils.linalg import eigvalsh
 from hwoutils.precision import require_float64
 from jax.scipy.linalg import solve_triangular
@@ -48,6 +48,19 @@ __all__ = [
     "eig_linearized",
     "eig_nested",
 ]
+
+
+_ADDS_UP = 1e-6  # tol: algorithm, sum of shares that were made in 32 bits, less one
+
+
+def _require_shares(**shares):
+    """Refuse known shares that do not add to one along their last axis."""
+    for name, value in shares.items():
+        if is_concrete(value):
+            require_range(name, value, 0.0)
+            total = np.sum(value, axis=-1)
+            if np.any(np.abs(total - 1) > _ADDS_UP):
+                raise ValueError(f"{name} must add to one, got a sum of {total}")
 
 
 def _information_inputs(what, *arrays):
@@ -97,6 +110,11 @@ def eig_geometric(cov_old, jacobian, obs_variance, qoi_projection=None):
     cov_old, jacobian, obs_variance, qoi_projection = _information_inputs(
         "eig_geometric", cov_old, jacobian, obs_variance, qoi_projection
     )
+    if jacobian.ndim != 2 or jacobian.shape[1] != cov_old.shape[0]:
+        raise ValueError(
+            f"jacobian must have shape (n_obs, {cov_old.shape[0]}), one row for each "
+            f"measurement, got {jacobian.shape}"
+        )
     obs_var = jnp.broadcast_to(
         jnp.atleast_1d(jnp.asarray(obs_variance)), (jacobian.shape[0],)
     )
@@ -192,6 +210,7 @@ def eig_alias_breaking_from_covariances(weights, y_preds, predictive_covariances
     weights, y_preds, predictive_covariances = _information_inputs(
         "eig_alias_breaking_from_covariances", weights, y_preds, predictive_covariances
     )
+    _require_shares(weights=weights)
     covs = predictive_covariances
     n_modes = weights.shape[0]
     if y_preds.ndim != 2 or y_preds.shape[0] != n_modes:
@@ -282,6 +301,7 @@ def eig_detectability(weights, det_weights):
     weights, det_weights = _information_inputs(
         "eig_detectability", weights, det_weights
     )
+    _require_shares(weights=weights)
     p_det = jnp.sum(weights * det_weights)
     # A softmax can sum to just over one when every mode reports.
     p_det = jnp.clip(p_det, 0.0, 1.0)
@@ -307,6 +327,7 @@ def eig_detection_class(weights, det_weights, class_probs):
     weights, det_weights, class_probs = _information_inputs(
         "eig_detection_class", weights, det_weights, class_probs
     )
+    _require_shares(weights=weights, class_probs=class_probs)
     p_det = jnp.sum(weights * det_weights)
     tiny = jnp.finfo(jnp.result_type(p_det)).tiny
     q_prior = weights @ class_probs
@@ -351,6 +372,7 @@ def eig_class(weights, class_probs, y_preds, obs_variance, *, key, n_samples=64)
     weights, class_probs, y_preds, obs_variance = _information_inputs(
         "eig_class", weights, class_probs, y_preds, obs_variance
     )
+    _require_shares(weights=weights, class_probs=class_probs)
     pred_var = jnp.broadcast_to(obs_variance, y_preds.shape)
     pred_sd = jnp.sqrt(pred_var)
     log_w = jnp.where(
@@ -536,6 +558,7 @@ def eig_detection_channel(weights, means, covs, a, b, n_nodes=32):
     weights, means, covs, a, b = _information_inputs(
         "eig_detection_channel", weights, means, covs, a, b
     )
+    _require_shares(weights=weights)
     a_arr = jnp.broadcast_to(jnp.asarray(a), weights.shape)
     b_arr = jnp.broadcast_to(jnp.asarray(b), means.shape)
     m_u = a_arr + jnp.einsum("kd,kd->k", b_arr, means)
