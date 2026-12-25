@@ -6,6 +6,7 @@ planet, a reference star, a drifting wavefront and a star image that nobody know
 
 import dataclasses
 from functools import partial
+from types import SimpleNamespace
 
 import equinox as eqx
 import ineedvalidation as vv
@@ -25,14 +26,21 @@ from coronagraphoto.observatory import Instrument, Observatory, Telescope
 from coronagraphoto.visit import law
 from hwoutils.constants import Rearth2AU
 from hwoutils.epoch import Epoch
-from hwoutils.status import MISFIT_LEFT_OUT
+from hwoutils.status import MISFIT_LEFT_OUT, SOURCE_LEFT_OUT, SOURCE_UNKNOWN
 from jax.scipy.stats import norm
 from optixstuff import FramePlan, PixelGrid, Pointing
 from optixstuff.light import BandRule
 from optixstuff.spectral import Band, Transmission
 from optixstuff.toy_optics import ToyCoronagraph
 from orbix.system import Body, ClassicalChart, SkyFrame, System
-from priorities import GridNoise, Process, WeightedCounts, chi_square_sd
+from priorities import (
+    Gaussian,
+    GridNoise,
+    GroupedLaw,
+    Process,
+    WeightedCounts,
+    chi_square_sd,
+)
 from scipy.ndimage import convolve
 from scipy.optimize import brentq
 from scipy.stats import chi2, poisson
@@ -45,12 +53,16 @@ from photomancy import (
     Responses,
     log_ratio_of_visits,
     point_evidence,
+    points,
 )
 from photomancy.infer import Fit
 from photomancy.points import (
+    PointEvidence,
     _bend,
     _best_gain,
     _images,
+    _lattice,
+    _unknowns,
     shared_light,
 )
 
@@ -323,6 +335,109 @@ def _errors(width, pixels, samples):
     return 1 / np.sqrt(np.asarray(A)[:, 0, 0])
 
 
+# -- by hand --------------------------------------------------------------------------
+
+
+def _two_fluxes(moved=0.0):
+    """Maps of a flux g of S/N 3 everywhere, and of z with 4 and other units.
+
+    The information on z falls with the distance, to 1e-5 of its best at 0.24 arcsec.
+    ``moved`` is what starlight moves z by, in its errors.
+    """
+    lattice = _lattice(20.0, 0.3, 0.25)
+    r = jnp.hypot(*lattice.grid.coordinates())
+    even, root = jnp.ones_like(r), 0.01 * jnp.exp(-((r / 0.1) ** 2))
+    b, own = jnp.stack((3 * even, 4 * root)), jnp.zeros((2, *r.shape))
+    A = jnp.eye(2)[..., None, None] * jnp.stack((even, root**2))
+    moved = jnp.stack((0.1 * even, moved * root))
+    law = ("g", "z"), jnp.array([[0.0, 1000.0]]), Epoch(), ("one",), ()
+    return PointEvidence(lattice, b, A, own, *law, 0.3, moved, jnp.zeros(()), 0.0)
+
+
+def test_a_place_with_two_fluxes_needs_both():
+    """Fails if one flux of two speaks for the other.
+
+    That is where only one is known, where starlight that is left out moves only one,
+    or in the scatter of both. Also if a flux with a fiftieth of its best S/N is taken
+    for unknown, or if places of which nothing is known are trials.
+    """
+    ring = np.array([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]])
+    maps = _two_fluxes()
+    for r, word in ((0.1, 0), (0.2, 0), (0.27, SOURCE_UNKNOWN)):
+        np.testing.assert_array_equal(maps.at(r * ring)[2], word)
+    np.testing.assert_allclose(maps.scatter(0.1 * ring), np.sqrt(12.5), rtol=1e-5)
+    marked = _two_fluxes(moved=2.0).at(0.1 * ring)[2]
+    np.testing.assert_array_equal(marked, MISFIT_LEFT_OUT)
+    places = np.concatenate((0.1 * ring, 0.9 * ring))
+    report = maps.report(places, jnp.array([1.0, 0.0]))
+    chance = np.repeat([norm.sf(3), 1.0], 3)
+    np.testing.assert_allclose(report.chance, chance, rtol=1e-4)
+    anywhere = 1 - (1 - norm.sf(3)) ** 3
+    np.testing.assert_allclose(report.anywhere[:3], anywhere, rtol=1e-4)
+
+
+def test_a_table_needs_an_image_at_each_of_its_places(monkeypatch):
+    """Fails if a table is made where the optic cannot draw a source at one place."""
+
+    def drawn(ready, places, spectrum, **_):
+        status = np.zeros((len(places), 1, 1), int)
+        status[-1] = SOURCE_LEFT_OUT * (len(places) > 1)
+        data = jnp.zeros((len(places), 1, 1))
+        return SimpleNamespace(data=data, status=status), 20.0
+
+    monkeypatch.setattr(points, "place_responses", drawn)
+    ready = SimpleNamespace(magnified=lambda x: x)
+    with pytest.raises(ValueError, match="cannot place all sources"):
+        Responses.tabulate(ready, jnp.ones(1), 0.1)
+
+
+class _Asked(Exception):
+    """Ends a call where the answer is known."""
+
+
+def test_maps_are_as_fine_as_the_finest_camera_sees(monkeypatch):
+    """Two cameras, whose finest details are 10 and 20 cycles in an arcsecond.
+
+    A map holds squares of an image, which vary twice as fast. Fails if the points of
+    the map follow the coarser camera.
+    """
+    cutoffs = {"one": 10.0, "two": 20.0}
+    tables = {
+        name: SimpleNamespace(flux="contrast", lattice=SimpleNamespace(cutoff=cutoff))
+        for name, cutoff in cutoffs.items()
+    }
+    blank = SimpleNamespace(
+        center=jnp.zeros((2, 3, 3)), status=np.zeros((2, 3, 3), int)
+    )
+    law = SimpleNamespace(exposures=tuple(cutoffs), pixels=blank, by_exposure=list)
+    ready = SimpleNamespace(magnified=lambda x: x)
+
+    def lattice(cutoff, *_):
+        raise _Asked(cutoff)
+
+    monkeypatch.setattr(points, "_chosen", lambda *_: tables)
+    monkeypatch.setattr(points, "_lattice", lattice)
+    with pytest.raises(_Asked) as told:
+        point_evidence(law, None, dict.fromkeys(cutoffs, ready), reach_arcsec=0.1)
+    assert told.value.args[0] == 40.0
+
+
+def test_leftover_light_of_one_camera_is_an_unknown_of_the_law():
+    """Fails if only leftover light in every camera of a law is told."""
+    drift = SimpleNamespace(names=("defocus",))
+    before = SimpleNamespace(shared=(SimpleNamespace(name="gain"),), drift=drift)
+
+    class Two(GroupedLaw):
+        def __init__(self):
+            self.belief = Gaussian((), jnp.zeros(0), jnp.zeros((0, 0)))
+            self.groups = [
+                SimpleNamespace(image=x, belief=self.belief) for x in (None, 1)
+            ]
+
+    told = _unknowns(SimpleNamespace(before=before, pixels=Two()))
+    assert told == ("gain", "drift", "leftover")
+
+
 # -- against the law and the camera ---------------------------------------------------
 
 
@@ -440,6 +555,11 @@ def test_what_is_not_known_is_said(drifting, drifting_maps):
             {EXPOSURES[0].identity: other},
             reach_arcsec=REACH,
         )
+    twice = (drifting.table, dataclasses.replace(drifting.table, flux="other"))
+    with pytest.raises(ValueError, match="2 tables were made"):
+        point_evidence(drifting.null, twice, drifting.prepared, reach_arcsec=REACH)
+    with pytest.raises(ValueError, match="name the exposures"):
+        point_evidence(drifting.null, drifting.table, {}, reach_arcsec=REACH)
     with pytest.raises(ValueError, match="tabulate it farther out"):
         drifting.maps(reach=2 * REACH)
 
