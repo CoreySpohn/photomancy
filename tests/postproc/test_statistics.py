@@ -4,6 +4,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from scipy import stats
 
 from photomancy.postproc.core.statistics import (
     masked_mean,
@@ -61,14 +62,24 @@ def test_student_t_sf_propagates_nan_statistic():
     assert bool(jnp.isnan(student_t_sf(jnp.asarray(jnp.nan), jnp.asarray(5.0))))
 
 
-def test_student_t_sf_jit_and_grad():
-    """Test that student_t_sf is jitable and differentiable."""
-    f = jax.jit(student_t_sf)
-    val = f(jnp.asarray(2.0), jnp.asarray(10.0))
-    assert jnp.isfinite(val)
-    g = jax.grad(lambda t: student_t_sf(t, jnp.asarray(10.0)))(2.0)
-    assert jnp.isfinite(g)
-    assert g < 0.0  # survival function decreases in t
+@pytest.mark.parametrize("df", [3.0, 200.0])
+def test_the_slope_of_a_chance_is_the_density(df, precision):
+    """Fails if the slope is lost where a planet has next to no signal.
+
+    The slope of an incomplete beta function is infinity times nothing at t = 0. It was
+    NaN there, and wrong by 2 percent at 1e-7 in 64 bits. The second slope is
+    ``(df + 1) t / (df + t^2)`` times the density.
+    """
+    at = np.array([0.0, 1e-9, 1e-7, 0.01, 2.0, -5.0])
+    first = jax.grad(student_t_sf)
+    density = stats.t.pdf(at, df)
+    rtol = 1000 * np.finfo(precision).eps
+    t = jnp.asarray(at, precision)
+    got = jax.jit(jax.vmap(first, (0, None)))(t, jnp.asarray(df, precision))
+    np.testing.assert_allclose(got, -density, rtol=rtol)
+    got = jax.vmap(jax.grad(first), (0, None))(t, jnp.asarray(df, precision))
+    bend = density * (df + 1) * at / (df + at**2)
+    np.testing.assert_allclose(got, bend, rtol=rtol, atol=rtol)
 
 
 @pytest.mark.parametrize("masked", [100.0, jnp.nan])

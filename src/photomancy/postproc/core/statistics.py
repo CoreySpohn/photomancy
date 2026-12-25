@@ -5,7 +5,9 @@ small-sample penalty for high-contrast imaging SNR calculations.
 """
 
 import jax.numpy as jnp
+from jax.lax import stop_gradient
 from jax.scipy.special import betainc, erfc
+from jax.scipy.stats import t as student_t
 
 
 def masked_mean(values: jnp.ndarray, mask: jnp.ndarray) -> float:
@@ -90,9 +92,14 @@ def student_t_sf(t: jnp.ndarray, df: jnp.ndarray) -> jnp.ndarray:
     dtype = jnp.result_type(t, df, 0.0)
     t, df = t.astype(dtype), df.astype(dtype)
     safe_df = jnp.maximum(df, 1e-6)
-    x = safe_df / (safe_df + t**2)
+    held = stop_gradient(t)
+    x = safe_df / (safe_df + held**2)
     tail = 0.5 * betainc(safe_df / 2.0, 0.5, x)
-    sf = jnp.where(t >= 0, tail, 1.0 - tail)
+    sf = jnp.where(held >= 0, tail, 1.0 - tail)
+    # The slope of betainc is infinity times nothing around t = 0. That of the chance is
+    # the density, here at the middle of a step of zero, for a right second slope too.
+    step = jnp.where(jnp.isinf(held), 0.0, t - held)
+    sf = sf - step * student_t.pdf(held + step / 2, safe_df)
     return jnp.where(df > 0, sf, jnp.asarray(jnp.nan, dtype=dtype))
 
 
