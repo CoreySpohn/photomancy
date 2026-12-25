@@ -695,7 +695,10 @@ class ReportTerm(AbstractProposingTerm):
         )
         log_pi = jnp.where(
             has & on_region,
-            log_norm - 0.5 * chi2 + 0.5 * jnp.log(2.0 * jnp.pi) + jnp.log(sd),
+            log_norm
+            - 0.5 * chi2
+            + 0.5 * jnp.log(2.0 * jnp.pi)
+            + jnp.log(sd / self.leaf_exponent),
             -jnp.inf,
         )
         return LeafProposal(

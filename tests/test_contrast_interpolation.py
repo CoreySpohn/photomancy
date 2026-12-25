@@ -45,7 +45,9 @@ def test_blind_points_of_a_contrast_curve_stay_where_they_are():
 
     sep = tile([0.5, 1.0, 3.0, 5.0, 0.0])
     first = tile([blind, 10.0, 14.0, 18.0, blind])
-    got = interpolate_contrast_curve(alpha, sep, first)
+    # Fails if a blind first knot borrows the noise of the far edge.
+    got, noise = interpolate_contrast_curve(alpha, sep, first, 2 * sep)
+    np.testing.assert_allclose(noise, 2 * alpha, rtol=8 * np.finfo(float).eps)
     np.testing.assert_allclose(got, [-1e8, 10, 12, 16], rtol=8 * np.finfo(float).eps)
     sep = tile([1.0, 1.5, 3.0, 5.0, 0.0])
     inside = tile([10.0, blind, 14.0, 18.0, blind])

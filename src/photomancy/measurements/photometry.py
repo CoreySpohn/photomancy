@@ -449,7 +449,8 @@ def interpolate_contrast_curve(alpha_pred, sep_grid, dmag0_grid, limit_grid=None
     real_sep = jnp.where(is_pad, -jnp.inf, sep_grid)
     last = jnp.argmax(real_sep, axis=1)[:, None]
     edge_limit = jnp.take_along_axis(limit_grid, last, axis=1)
-    fp_limit = jnp.where(is_pad, edge_limit, limit_grid)
+    # A blind knot inside the tabulated grid still has its own noise.
+    fp_limit = jnp.where(is_tail, edge_limit, limit_grid)
     limit = jax.vmap(interp_linear)(alpha_pred, xp, fp_limit)
     return dmag0, limit
 

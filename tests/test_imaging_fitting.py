@@ -115,4 +115,20 @@ def test_dmag_data_pad_produces_max_sized_valid_container():
     assert padded.time_d.shape == (max_n,)
     assert padded.dmag_obs.shape == (max_n,)
     assert int(padded.valid.sum()) == 2
+
+    # Fails if integer knots make padded limits look finite. Halfway
+    # between 20 and 22 the planet is at the limit, so either outcome
+    # has probability one half. Allow 64 roundings of the log CDF.
+    null = DMagData.pad(
+        time_d=[0.0],
+        sep_grid=[[0.1, 0.2, 0.3]],
+        dmag0_grid=[[20, 22, 24]],
+        is_detected=[False],
+        dmag_obs=[0.0],
+        dmag_err=[1.0],
+        max_n=1,
+        max_pts=4,
+    )
+    value = loglike_dmag(jnp.array([0.15]), jnp.array([21.0]), null)
+    assert abs(value + jnp.log(2.0)) < 64 * jnp.finfo(value.dtype).eps
     assert bool(padded.is_detected[0]) and not bool(padded.is_detected[1])

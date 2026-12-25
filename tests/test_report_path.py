@@ -367,7 +367,10 @@ def test_report_term_matches_the_stored_golden(fit, name):
     np.testing.assert_allclose(sheets, expected_sheets, rtol=1e-10)
     np.testing.assert_allclose(mean, want["mean"], rtol=1e-10)
     np.testing.assert_allclose(sd, want["sd"], rtol=1e-10)
-    np.testing.assert_allclose(log_pi, want["log_pi"], rtol=1e-10)
+    # The stored integral used log counts. Here d log radius = d log counts / 2.
+    np.testing.assert_allclose(
+        log_pi, np.asarray(want["log_pi"]) - np.log(2), rtol=1e-10
+    )
     if name == "positions":
         astro = RowsTerm((one.data.astrometry("s", "ccd"),), WHO)
         joint = _scores(fit, both, one, z, astro)[1]
@@ -395,6 +398,20 @@ def test_report_term_matches_the_stored_golden(fit, name):
     # a peak only where every detection is above the threshold
     peaks = np.isfinite(np.asarray(log_pi))
     assert np.any(peaks) if name in ("fixture", "positions") else not np.any(peaks)
+
+
+def test_radius_proposal_integrates_over_log_radius():
+    """Fails if the Gaussian mass is in log counts instead of log radius.
+
+    One detection at y has density peak 1/(sigma sqrt(2 pi)) and
+    local log-radius width sigma/(2 y), so its area is 1/(2 y).
+    Allow 64 roundings including the weighted sum of squares.
+    """
+    y = 1000.0
+    one = report_term(rows(counts=[y], detected=[True], valid=[True], epochs=[0.0]))
+    log_mass = one.leaf_proposal(scene()).log_pi
+    expected = -np.log(2 * y)
+    np.testing.assert_allclose(log_mass, expected, rtol=0, atol=ulps(64, abs(expected)))
 
 
 def test_report_planet_and_sheet_sum_planet_outside_the_model_are_refused():
