@@ -194,6 +194,22 @@ def test_a_good_fit_leaves_nothing_over(drawn):
     assert 0.3 < jnp.mean(end.noise_charge < camera) < 0.7
 
 
+@pytest.mark.medium(reason="one climb")
+def test_frames_of_which_no_pixel_counts_do_not_pass_in_silence(drawn):
+    """Fails if a fit calls itself good that has read nothing.
+
+    Its values are then those of the prior, and no misfit can be asked.
+    """
+    fit, frames = drawn
+    lost = tuple(
+        replace(one, status=jnp.full_like(one.status, PIXEL_UNKNOWN)) for one in frames
+    )
+    end = maximize(eqx.tree_at(lambda f: f.data[0].frames, fit, lost))
+    assert bool(end.converged) and not bool(end.fits)
+    assert end.misfits() == {}
+    assert any("no pixel of the frames counts" in one for one in end.remarks())
+
+
 @pytest.mark.medium(reason="two fits of frames with one pixel spoiled")
 def test_one_bad_pixel_does_not_pass_in_silence(drawn):
     """Fails if neither the misfits nor the residuals name a pixel nobody marked."""

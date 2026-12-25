@@ -10,7 +10,6 @@ from infer.test_fit import (
     _block,
     _coords,
     _photometry,
-    _pma,
     _relative,
     _rv,
     _scene,
@@ -76,7 +75,7 @@ def systems():
         "g2",
         _scene(planet_mass_Msun=0.1),
         _g2_entry,
-        (_stellar(), _rv(), _pma()),
+        (_stellar(), _rv()),
     )
     yield (
         "g3",

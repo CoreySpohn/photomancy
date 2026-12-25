@@ -7,14 +7,18 @@ what the sky predicts for it, and its noise. Some rows share a constant that no 
 predicts, such as the zero of an instrument or its north. Such a constant has a normal
 prior of a stated width and is integrated out, so it is no free value of the fit.
 
+**A row with an infinite error says nothing.** It changes neither a density nor a slope,
+and its value and date are not read. So a table of fixed length, as compiled code needs,
+marks its empty rows that way, and nobody else has to think of it.
+
 **A star with spots** (``skyscapes.scene.SpotLaw``) changes its velocity and its light
 together. Its spots are one unknown of all rows of that star, integrated out too: they
 make its velocities and its brightness have something in common, near dates more than
 far ones. The numbers of the law, such as the period of the rotation, can be free. Then
-quote the widths of draws and not those about the top of the density, which hold the
-law at its best numbers: over 100 drawn stars the real errors of a mass were 1.3 to 1.6
-times these. Look at how many draws they are worth, too. Where those of a climb are
-worth only some tens they fall short as well, by 1.2 times, and a sampler has to go on.
+quote percentiles of a sampler, ``NUTS(start=peak)``, and not the errors about the top
+of the density, which hold the law at its best numbers: over 100 drawn stars the real
+errors of a mass were 1.3 to 1.6 times these. Weighted draws about the top (``Laplace``)
+fell as short, and what they are worth did not show it.
 
 All of them also go to any sampler of ``photomancy.infer``. :class:`Images` is an entry
 of ``photomancy.infer.Fit`` as it stands, on a model that holds the sky and the
@@ -23,7 +27,7 @@ observers by name (:class:`World`), and :class:`RowsTerm` is the likelihood of r
 
 import math
 from collections.abc import Iterable, Mapping
-from dataclasses import replace
+from dataclasses import fields, replace
 from functools import partial
 from typing import ClassVar
 
@@ -49,6 +53,7 @@ from hwoutils.precision import require_float64
 from jax import Array
 from jax.scipy.linalg import solve_triangular
 from jax.scipy.special import ndtr, ndtri
+from orbix.observatory import AbstractObserver
 from orbix.system import System, sky_design
 from priorities import Normal
 from skyscapes.scene import Scene, SpotLaw
@@ -74,7 +79,6 @@ from photomancy.infer.fit import (
     LinearGaussian,
 )
 
-_SAID = 1e-9  # tol: algorithm, share of the largest variance that says something
 _ALONE = 1e-14  # tol: algorithm, share of the precision of a row that no other predicts
 
 __all__ = [
@@ -287,7 +291,7 @@ class Images(AbstractTerm):
 
     misfit_limit: ClassVar[float] = MISFIT_LIMIT
 
-    def remarks(self, problem, found, numbers) -> tuple[str, ...]:
+    def remarks(self, problem, found, numbers, sampled=False) -> tuple[str, ...]:
         """Say that no pixel counts, where that is so."""
         if any(name.split(" (terms[")[0] == self.observer for name in numbers):
             return ()
@@ -461,6 +465,16 @@ def sky_positions(system, time_d) -> Array:
     return system.positions(time_d=time_d)
 
 
+def star_positions(system, time_d) -> Array:
+    """Return east and north of the star from the center of mass, ``(2, T)`` in arcsec.
+
+    The motion of the whole system over the sky is left out.
+    """
+    if isinstance(system, System):
+        return jnp.stack(system.solve(time_d).offset_arcsec(0, "barycenter"))
+    return system.star_reflex(time_d=time_d)
+
+
 class Velocimeter(eqx.Module):
     """An instrument that measures the velocity of a star.
 
@@ -482,10 +496,22 @@ class Astrometer(eqx.Module):
     Attributes:
         north_sd_deg: Standard deviation of the direction of north.
         scale_sd: Standard deviation of the scale, as a share of it.
+        observer: Where the camera is in the solar system at any date, as
+            ``Observatory.observer`` says it. Only positions of sources in the field
+            need it: the star moves against them as the camera goes around the Sun.
     """
 
     north_sd_deg: Array = eqx.field(converter=as_float_leaf, default=0.0)
     scale_sd: Array = eqx.field(converter=as_float_leaf, default=0.0)
+    observer: AbstractObserver | None = eqx.field(default=None, kw_only=True)
+
+    def __check_init__(self):
+        """Refuse a place that is no path in the solar system."""
+        if not isinstance(self.observer, AbstractObserver | None):
+            raise TypeError(
+                "observer takes an orbix.observatory.AbstractObserver, got "
+                f"{type(self.observer).__name__}"
+            )
 
 
 def _optional(x):
@@ -609,18 +635,45 @@ class Brightness(eqx.Module):
             raise ValueError("brightness needs one error, or one for each date")
 
 
+def _said(entry) -> Array:
+    """Say of each row whether it says something: its error is finite, ``(n,)``."""
+    if isinstance(entry, Positions):
+        finite = jnp.all(jnp.isfinite(entry.covariance_arcsec2), axis=(-2, -1))
+    else:
+        errors = entry.sd_m_per_s if isinstance(entry, Velocities) else entry.sd
+        finite = jnp.isfinite(errors)
+    return jnp.broadcast_to(finite, jnp.shape(entry.time_d))
+
+
+def _dates(entry) -> Array:
+    """Return the date of each row, and for a row that says nothing that of another."""
+    said = _said(entry)
+    return jnp.where(said, entry.time_d, entry.time_d[jnp.argmax(said)])
+
+
+def _what(entry) -> str:
+    """Name what the rows of an entry are."""
+    if isinstance(entry, Brightness):
+        return "brightness"
+    if isinstance(entry, Velocities):
+        return "velocity"
+    if entry.source is not None:
+        return f"position of source {entry.source} in the field"
+    return "position" if entry.planet is None else f"position of planet {entry.planet}"
+
+
 def _row_names(entry) -> tuple[str, ...]:
     """Name each row by who measured what and when.
 
-    Two rows of one name are one datum. Dates that are traced give no names.
+    Two rows of one name are one datum. Dates that are traced give no names, and
+    neither does a row that says nothing.
     """
-    if not is_concrete(entry.time_d):
+    said = _said(entry)
+    if not is_concrete(entry.time_d, said):
         return ()
-    what = "brightness" if isinstance(entry, Brightness) else "velocity"
-    if isinstance(entry, Positions):
-        what = f"position of planet {entry.planet}"
-    who = f"{entry.observer}: {what} of {entry.target}"
-    return tuple(f"{who} at {date} d" for date in np.asarray(entry.time_d).tolist())
+    who = f"{entry.observer}: {_what(entry)} of {entry.target}"
+    dates = np.asarray(entry.time_d)[np.asarray(said)]
+    return tuple(f"{who} at {date} d" for date in dates.tolist())
 
 
 def _velocity_rows(
@@ -633,44 +686,51 @@ def _velocity_rows(
         sky: The scene of each target.
         observers: The observers.
     """
-    scene = sky[entry.target]
+    scene, time_d = sky[entry.target], _dates(entry)
     bare = isinstance(scene, System)
     ephemeris = scene.solve if bare else scene.ephemeris
-    predicted = ephemeris(entry.time_d).radial_velocity_m_per_s(0)
+    predicted = ephemeris(time_d).radial_velocity_m_per_s(0)
     if not entry.perspective_removed:
         frame = scene.frame if bare else scene.dynamics.frame
         turn = jnp.hypot(frame.pm_east_mas_per_yr, frame.pm_north_mas_per_yr)
         turn = turn * mas2arcsec * arcsec2rad / yr2s
         # A star that passes by gains speed away from us.
         rate = turn**2 * frame.dist_pc * pc2m * d2s
-        predicted = predicted + rate * entry.time_d
+        predicted = predicted + rate * time_d
     extra = observers[entry.observer].extra_m_per_s
-    variance = jnp.broadcast_to(entry.sd_m_per_s**2 + extra**2, entry.time_d.shape)
-    return entry.velocity_m_per_s - predicted, variance
+    variance = jnp.broadcast_to(entry.sd_m_per_s**2 + extra**2, time_d.shape)
+    return jnp.where(_said(entry), entry.velocity_m_per_s, 0.0) - predicted, variance
 
 
 class Positions(eqx.Module):
-    """Positions of a planet on the sky relative to its star, east and north.
+    """Positions on the sky, east and north.
+
+    They are those of a planet from its star. With ``planet=None`` they are those of the
+    star itself from the center of mass of its system. With ``source`` they are those of
+    a star or galaxy in the field behind, from the star: it moves by its own proper
+    motion and parallax, and that is how it is told from a planet.
 
     Attributes:
         target: The star's scene, by name.
         observer: Name of the :class:`Astrometer` among the observers.
         time_d: Dates in days from the scene's epoch, ``(n,)``.
-        planet: Index of the planet in the scene.
+        planet: Index of the planet in the scene, or None.
         offset_arcsec: East and north of each, ``(n, 2)``.
         covariance_arcsec2: Covariance of east and north, ``(2, 2)`` for all or
-            ``(n, 2, 2)``.
+            ``(n, 2, 2)``. A position with an infinite entry in it says nothing.
         parents: Identities of the exposures that these positions were read from. A fit
             refuses positions whose frames are among its images.
+        source: Index among the scene's ``field_sources``, or None.
     """
 
     target: str = eqx.field(static=True)
     observer: str = eqx.field(static=True)
     time_d: Array = eqx.field(converter=as_float_leaf)
-    planet: int = eqx.field(static=True)
+    planet: int | None = eqx.field(static=True)
     offset_arcsec: Array = eqx.field(converter=as_float_leaf)
     covariance_arcsec2: Array = eqx.field(converter=as_float_leaf)
     parents: tuple[str, ...] = eqx.field(static=True, converter=tuple, default=())
+    source: int | None = eqx.field(static=True, default=None, kw_only=True)
 
     def __check_init__(self):
         """Refuse rows that do not fit each other."""
@@ -679,17 +739,115 @@ class Positions(eqx.Module):
             raise ValueError("positions need east and north for each of their dates")
         if jnp.shape(self.covariance_arcsec2) not in ((2, 2), (*shape, 2, 2)):
             raise ValueError("positions need one 2 x 2 covariance, or one for each")
+        if self.planet is not None and self.source is not None:
+            raise ValueError("a position is that of a planet or that of a source")
+
+    @classmethod
+    def from_separation_pa(
+        cls,
+        target: str,
+        observer: str,
+        time_d: Array,
+        planet: int | None,
+        separation_arcsec: Array,
+        separation_sd_arcsec: Array,
+        pa_deg: Array,
+        pa_sd_deg: Array,
+        **more,
+    ) -> "Positions":
+        """Return positions that were measured as a distance and an angle.
+
+        The two errors are independent, and are taken to first order.
+
+        Args:
+            target: The star's scene, by name.
+            observer: Name of the :class:`Astrometer`.
+            time_d: Dates in days from the scene's epoch, ``(n,)``.
+            planet: Index of the planet, or None.
+            separation_arcsec: Distance from the star, ``(n,)`` or one for all, and so
+                for the others.
+            separation_sd_arcsec: Its error.
+            pa_deg: Angle from north towards east.
+            pa_sd_deg: Its error.
+            **more: ``parents`` and ``source``.
+        """
+        time_d = jnp.asarray(time_d)
+        far, far_sd, angle, angle_sd = (
+            jnp.broadcast_to(jnp.asarray(x), time_d.shape)
+            for x in (separation_arcsec, separation_sd_arcsec, pa_deg, pa_sd_deg)
+        )
+        angle = jnp.deg2rad(angle)
+        out = jnp.stack((jnp.sin(angle), jnp.cos(angle)), axis=-1)
+        across = jnp.stack((out[..., 1], -out[..., 0]), axis=-1)
+        covariance = sum(
+            jnp.einsum("n,ni,nj->nij", sd**2, one, one)
+            for one, sd in ((out, far_sd), (across, far * jnp.deg2rad(angle_sd)))
+        )
+        return cls(
+            target, observer, time_d, planet, far[..., None] * out, covariance, **more
+        )
+
+    @property
+    def known(self) -> Array:
+        """Whether each position says something: its error is finite, ``(n,)``."""
+        return _said(self)
 
     @property
     def _root(self) -> Array:
-        """Cholesky factor of each covariance, ``(n, 2, 2)``."""
-        shape = (len(self.time_d), 2, 2)
-        return jnp.linalg.cholesky(jnp.broadcast_to(self.covariance_arcsec2, shape))
+        """Cholesky factor of each covariance, or one where that is infinite."""
+        said = _said(self)[:, None, None]
+        covariance = jnp.where(said, self.covariance_arcsec2, jnp.eye(2))
+        return jnp.linalg.cholesky(covariance)
+
+    @property
+    def _offsets(self) -> Array:
+        """The offsets, zero where they say nothing."""
+        return jnp.where(_said(self)[:, None], self.offset_arcsec, 0.0)
 
     def _whiten(self, values: Array) -> Array:
         """Return ``(n, 2, k)`` in units of the noise, as ``(2 n, k)``."""
         lower = partial(solve_triangular, lower=True)
         return jax.vmap(lower)(self._root, values).reshape(-1, values.shape[-1])
+
+
+def _places(entry: Positions, system, observers: Mapping) -> Array:
+    """Return where the system has what an entry of positions is of, ``(n, 2)``."""
+    time_d = _dates(entry)
+    if entry.source is not None:
+        seen_from = observers[entry.observer].observer
+        return system.field_offsets(time_d, seen_from)[:, entry.source].T
+    if entry.planet is None:
+        return star_positions(system, time_d).T
+    return sky_positions(system, time_d)[:, entry.planet].T
+
+
+def _check_places(entry: Positions, system, observers: Mapping) -> None:
+    """Refuse positions of something that the system does not have."""
+    if entry.source is None:
+        if entry.planet is None:
+            return
+        bare = isinstance(system, System)
+        count = system.orbits.a_AU.size if bare else len(system.body_index)
+        if not 0 <= entry.planet < count:
+            raise ValueError(f"{entry.target!r} has no planet {entry.planet}")
+        return
+    field = getattr(system, "field_sources", None)
+    if field is None:
+        raise ValueError(f"{entry.target!r} has no sources in its field")
+    known = field.valid
+    if not 0 <= entry.source < field.capacity or (
+        is_concrete(known) and not np.asarray(known)[entry.source]
+    ):
+        raise ValueError(f"{entry.target!r} has no source {entry.source} in its field")
+    seen_from, said = observers[entry.observer].observer, _said(entry)
+    if seen_from is None:
+        raise ValueError(
+            f"where a source in the field stands depends on where the camera is: give "
+            f"{entry.observer!r} an observer, Astrometer(observer=...)"
+        )
+    if is_concrete(entry.time_d, said, seen_from):
+        dates = np.asarray(entry.time_d)[np.asarray(said)]
+        seen_from.require_covers(system.epoch, dates, f"positions of {entry.observer}")
 
 
 def _position_rows(
@@ -701,15 +859,13 @@ def _position_rows(
     those of the astrometer's north and scale. They are formed from the measured
     offsets, so that they do not move with the fit.
     """
-    places = sky_positions(sky[entry.target], entry.time_d)
-    predicted = places[:, entry.planet].T
-    miss = entry._whiten((entry.offset_arcsec - predicted)[..., None])[:, 0]
-    return miss, _camera_columns(entry, observers)
+    miss = entry._offsets - _places(entry, sky[entry.target], observers)
+    return entry._whiten(miss[..., None])[:, 0], _camera_columns(entry, observers)
 
 
 def _camera_columns(entry: Positions, observers: Mapping) -> Array:
     """Return the columns of the north and scale of a camera, in units of the noise."""
-    camera, p = observers[entry.observer], entry.offset_arcsec
+    camera, p = observers[entry.observer], entry._offsets
     turned = jnp.stack((p[:, 1], -p[:, 0]), axis=-1)
     turned = turned * jnp.deg2rad(camera.north_sd_deg)
     return entry._whiten(jnp.stack((turned, p * camera.scale_sd), axis=-1))
@@ -773,12 +929,13 @@ def _spot_rows(entries: tuple, target: str, system, observers: Mapping) -> tuple
     for entry, at in zip(entries, _row_places(entries), strict=True):
         if law is None or entry.target != target or isinstance(entry, Positions):
             continue
+        time_d = _dates(entry)
         if isinstance(entry, Velocities):
-            seen.append(law.velocity_m_per_s(entry.time_d, system.star_radius_m))
+            seen.append(law.velocity_m_per_s(time_d, system.star_radius_m))
         else:
             band = observers[entry.observer]
-            seen.append(-law.light(entry.time_d, band.darkness, band.faculae))
-        dates.append(entry.time_d)
+            seen.append(-law.light(time_d, band.darkness, band.faculae))
+        dates.append(time_d)
         mine.append(at)
     if not mine:
         return None
@@ -823,9 +980,10 @@ def _row_terms(
         observers: The observers.
 
     Returns:
-        What the sky does not predict ``(m,)``, its variance ``(m,)``, the columns of
-        what is integrated out, each times the width of its prior, ``(m, k)``, and half
-        the log determinant that the units of the positions take out.
+        What the sky does not predict ``(m,)``, its variance ``(m,)``, infinite for a
+        row that says nothing, the columns of what is integrated out, each times the
+        width of its prior, ``(m, k)``, and half the log determinant that the units of
+        the positions take out.
     """
     widths = {}
     for entry in entries:
@@ -839,7 +997,7 @@ def _row_terms(
     for i, entry in enumerate(entries):
         if isinstance(entry, Velocities):
             miss, variance = _velocity_rows(entry, sky, observers)
-            years = entry.time_d / yr2d
+            years = _dates(entry) / yr2d
             columns = {("zero", i): jnp.ones_like(years) * entry.zero_sd_m_per_s}
             slope, bend = widths[entry.target]
             if slope is not None:
@@ -847,13 +1005,13 @@ def _row_terms(
             if bend is not None:
                 columns["bend", entry.target] = years**2 * bend
         elif isinstance(entry, Brightness):
-            miss = entry.value - 1
+            miss = jnp.where(_said(entry), entry.value, 1.0) - 1
             extra = observers[entry.observer].extra
             variance = jnp.broadcast_to(entry.sd**2 + extra**2, miss.shape)
             columns = {("level", i): jnp.ones_like(miss) * entry.level_sd}
         else:
             miss, both = _position_rows(entry, sky, observers)
-            variance = jnp.ones_like(miss)
+            variance = jnp.where(jnp.repeat(_said(entry), 2), 1.0, jnp.inf)
             columns = {
                 ("north", entry.observer): both[:, 0],
                 ("scale", entry.observer): both[:, 1],
@@ -888,16 +1046,23 @@ def _row_parts(entries: tuple, sky: Mapping, observers: Mapping) -> tuple:
 def _whitener(variance: Array, spots: Array | None) -> tuple:
     """Return a function that puts rows in units of their noise, and its log volume.
 
+    A row of infinite variance becomes zero, and is not in the volume.
+
     Args:
         variance: Variance of the noise of each row, ``(m,)``.
         spots: What the spots of the stars add to the covariance, ``(m, m)``, or None.
     """
+    said = jnp.isfinite(variance)
+    variance = jnp.where(said, variance, 1.0)
     if spots is None:
-        scale = 1 / jnp.sqrt(variance)
+        scale = said / jnp.sqrt(variance)
         return lambda rows: scale[:, None] * rows, 0.5 * jnp.sum(jnp.log(variance))
-    root = jnp.linalg.cholesky(jnp.diag(variance) + spots)
+    root = jnp.linalg.cholesky(jnp.diag(variance) + spots * jnp.outer(said, said))
     half = jnp.sum(jnp.log(jnp.diagonal(root)))
-    return lambda rows: solve_triangular(root, rows, lower=True), half
+    return (
+        lambda rows: solve_triangular(root, said[:, None] * rows, lower=True),
+        half,
+    )
 
 
 def _integrated(
@@ -925,6 +1090,18 @@ def _integrated(
     b = jnp.concatenate((white(miss[:, None])[:, 0], jnp.zeros(size)))
     logdet = jnp.sum(jnp.log(jnp.abs(jnp.diagonal(r)))) + half
     return b - q @ (q.T @ b), logdet, q[: miss.size]
+
+
+def _log_density(rows: tuple, units: Array) -> Array:
+    """Return the log density of rows.
+
+    Args:
+        rows: As :func:`_integrated` takes them.
+        units: The log determinant that the units of the positions took out.
+    """
+    z, half, _ = _integrated(*rows)
+    count = jnp.sum(jnp.isfinite(rows[1]))
+    return -0.5 * (z @ z + count * math.log(2 * math.pi)) - half - units
 
 
 def _precision(variance: Array, basis: Array, spots: Array | None = None) -> Array:
@@ -989,7 +1166,7 @@ def _questions(rows: tuple, slopes: Array, curvature: Array, observers) -> dict:
         By name the number, and whether it can be asked.
     """
     miss, variance, basis, spots = rows
-    observers = np.array(observers)
+    said, observers = jnp.isfinite(variance), np.array(observers)
     known = jnp.linalg.inv(curvature)
     inverse = _precision(variance, basis, spots)
     # With the free values and their prior integrated out too, ``left`` is the precision
@@ -997,7 +1174,7 @@ def _questions(rows: tuple, slopes: Array, curvature: Array, observers) -> dict:
     pull, against = inverse @ miss, inverse @ slopes
     left = inverse - against @ known @ against.T
     alone = jnp.maximum(jnp.diagonal(left), _ALONE * jnp.diagonal(inverse))
-    each = jnp.abs(pull) / jnp.sqrt(alone)
+    each = jnp.abs(pull) / jnp.sqrt(jnp.where(said, alone, 1.0))
     out = {}
     for name in dict.fromkeys(observers.tolist()):
         mine = np.flatnonzero(observers == name)
@@ -1011,15 +1188,18 @@ def _questions(rows: tuple, slopes: Array, curvature: Array, observers) -> dict:
         z, q = white(miss[mine])
         turned = jax.vmap(lambda rows: white(rows)[0], 1, 1)(slopes[mine])
         # The covariance that ``z`` should have, and the chi square of its size.
-        spread = jnp.eye(mine.size) - q @ q.T - turned @ known @ turned.T
+        spread = jnp.diag(1.0 * said[mine]) - q @ q.T - turned @ known @ turned.T
         square = jnp.sum(spread**2)
         out[name] = in_sigmas(z @ z, jnp.trace(spread), 2 * square, square > 0.1)
 
         one = 2 * ndtr(-jnp.max(each[mine]))
         # That any of them is as far off.
-        chance = -jnp.expm1(mine.size * jnp.log1p(-jnp.minimum(one, 1 - 1e-16)))
-        out[f"{name}: worst row"] = _sigmas(chance), out[name][1]
-        says = jnp.linalg.solve(left[block], against[mine]).T
+        count, asked = jnp.sum(said[mine]), out[name][1]
+        chance = -jnp.expm1(count * jnp.log1p(-jnp.minimum(one, 1 - 1e-16)))
+        worst = jnp.where(asked, _sigmas(chance), 0.0)
+        out[f"{name}: worst row"] = worst, asked
+        held = left[block] + jnp.diag(1.0 * ~said[mine])
+        says = jnp.linalg.solve(held, against[mine]).T
         out[name + AGAINST] = disagreement(says @ pull[mine], says @ against[mine])
     return out
 
@@ -1050,6 +1230,53 @@ class RowsExpansion(TermExpansion):
         observers = np.array(_row_observers(self.term.data))
         names = dict.fromkeys(observers.tolist())
         return {name: left[np.flatnonzero(observers == name)] for name in names}
+
+
+def _alike(one, other) -> bool:
+    """Say whether two records hold the same values, as far as they can be read."""
+    if not is_concrete(one, other):
+        raise ValueError("rows are joined outside of compiled code")
+    return bool(eqx.tree_equal(one, other))
+
+
+# What each row has, and all else that the entry says is one for all of them.
+_EACH = {
+    Velocities: ("velocity_m_per_s", "sd_m_per_s"),
+    Brightness: ("value", "sd"),
+    Positions: ("offset_arcsec", "covariance_arcsec2"),
+}
+
+
+def _one_series(one, other) -> bool:
+    """Say whether two entries are rows of one kind, of one thing, by one observer."""
+    who = [(type(e), e.target, e.observer, _what(e)) for e in (one, other)]
+    return who[0] == who[1]
+
+
+def _joined(one, other):
+    """Return one entry with the rows of two."""
+    names = ("time_d", *_EACH[type(one)])
+
+    def rest(entry):
+        entry = replace(entry, parents=()) if isinstance(entry, Positions) else entry
+        return eqx.tree_at(lambda e: [getattr(e, n) for n in names], entry, [0.0] * 3)
+
+    if not _alike(rest(one), rest(other)):
+        raise ValueError(
+            f"the two sets of rows of {one.observer!r} state another width for what "
+            "they share, such as the zero of the instrument"
+        )
+    rows = {}
+    for name in names:
+        parts = []
+        for entry in (one, other):
+            value, size = getattr(entry, name), entry.time_d.size
+            inner = {"offset_arcsec": (2,), "covariance_arcsec2": (2, 2)}.get(name, ())
+            parts.append(jnp.broadcast_to(value, (size, *inner)))
+        rows[name] = jnp.concatenate(parts)
+    if isinstance(one, Positions):
+        rows["parents"] = tuple(dict.fromkeys((*one.parents, *other.parents)))
+    return replace(one, **rows)
 
 
 class RowsTerm(AbstractLinearGaussianTerm):
@@ -1134,8 +1361,12 @@ class RowsTerm(AbstractLinearGaussianTerm):
                     "say who measured the rows, and the path of the star"
                 )
             self._check_observers(model.observers)
+        sky, observers, _ = self._seen(model)
         for one in self.data:
-            _check_spots(one, self._seen(model)[0][one.target])
+            if isinstance(one, Positions):
+                _check_places(one, sky[one.target], observers)
+            else:
+                _check_spots(one, sky[one.target])
 
     def integrates(self, model) -> dict[str, object]:
         """Return what several terms could share: spots, a trend, the north of a camera.
@@ -1163,6 +1394,61 @@ class RowsTerm(AbstractLinearGaussianTerm):
         return dict.fromkeys(name for name, sd in widths.items() if _wide(sd))
 
     @property
+    def marginalizes(self) -> tuple[str, ...]:
+        """What later rows would share with these: a star's activity, a camera's north.
+
+        The north and scale of a camera are among them unless they are stated as known.
+        ``photomancy.infer.update`` joins a new term with the held one that shares it.
+        """
+        names = {}
+        for one in self.data:
+            if not isinstance(one, Positions):
+                star = self.system_path or one.target
+                names[f"spots, zeros and drift of {star}"] = None
+                continue
+            camera = None if self.observers is None else self.observers[one.observer]
+            if camera is None or _wide(camera.north_sd_deg) or _wide(camera.scale_sd):
+                names[f"north and scale of {one.observer}"] = None
+        return tuple(names)
+
+    def merged(self, other) -> "RowsTerm":
+        """Return one term with the rows of both.
+
+        Rows of one instrument and one star go into one entry, so that they share the
+        zero of the instrument. A term of two entries of one instrument, each with a
+        zero of its own, takes them into the first.
+
+        Args:
+            other: The term with the later rows.
+
+        Raises:
+            TypeError: If ``other`` is no term of rows.
+            ValueError: If the two do not agree on who measured, or on the width of a
+                constant that they share.
+        """
+        if not isinstance(other, RowsTerm):
+            raise TypeError(f"rows cannot be joined with a {type(other).__name__}")
+        if self.system_path != other.system_path:
+            raise ValueError("the two terms read their star at two places of the model")
+        observers = self.observers
+        if (observers is None) != (other.observers is None):
+            raise ValueError("only one of the two terms says who measured its rows")
+        if observers is not None:
+            both = observers.keys() & other.observers.keys()
+            unlike = [n for n in both if not _alike(observers[n], other.observers[n])]
+            if unlike:
+                raise ValueError(f"the two terms do not agree on {sorted(unlike)}")
+            observers = {**observers, **other.observers}
+        data = list(self.data)
+        for new in other.data:
+            same = [i for i, old in enumerate(data) if _one_series(old, new)]
+            if same:
+                data[same[0]] = _joined(data[same[0]], new)
+            else:
+                data.append(new)
+        return replace(self, data=tuple(data), observers=observers)
+
+    @property
     def parents(self) -> tuple[str, ...]:
         """Each row by name, and the exposures that positions were read from."""
         read = [name for one in self.data for name in getattr(one, "parents", ())]
@@ -1178,16 +1464,34 @@ class RowsTerm(AbstractLinearGaussianTerm):
         known = _information(lambda place: self._rows(problem.model_at(place)), place)
         return RowsExpansion.of(self, problem, place, known)
 
-    def remarks(self, problem, found, numbers) -> tuple[str, ...]:
-        """Say which free noise is found to be most of the scatter of its rows."""
-        out, before, after = [], self._seen(problem.model)[1], self._seen(found)[1]
+    def remarks(self, problem, found, numbers, sampled=False) -> tuple[str, ...]:
+        """Say which noise grew, and what the errors of a climb hold fixed."""
+        stars, before, _ = self._seen(problem.model)
+        ends, after, _ = self._seen(found)
+        out = []
+        for target in dict.fromkeys(one.target for one in self.data):
+            law, end = _spot_law(stars[target]), _spot_law(ends[target])
+            if law is None or sampled:
+                continue
+            # A number that is held is the same to the last bit.
+            names = [one.name for one in fields(law)]
+            held = [eqx.tree_equal(getattr(law, n), getattr(end, n)) for n in names]
+            free = [name for name, same in zip(names, held, strict=True) if not same]
+            if free:
+                out.append(
+                    f"{free} of the spots of {target!r} are free, and the quoted "
+                    "errors hold them at their best values, so these are too small: "
+                    "quote percentiles of a sampler that starts here, NUTS(start=end). "
+                    "Weighted draws about the end miss a long tail and do not show it"
+                )
         for name in dict.fromkeys(_row_observers(self.data)):
             for extra, quoted in (("extra_m_per_s", "sd_m_per_s"), ("extra", "sd")):
                 if not hasattr(after[name], extra):
                     continue
                 told, grown = getattr(before[name], extra), getattr(after[name], extra)
                 mine = [getattr(e, quoted) for e in self.data if e.observer == name]
-                usual = jnp.mean(jnp.concatenate([jnp.ravel(sd) for sd in mine]) ** 2)
+                usual = jnp.concatenate([jnp.ravel(sd) for sd in mine])
+                usual = jnp.mean(usual**2, where=jnp.isfinite(usual))
                 if grown**2 > 2 * told**2 + usual:
                     out.append(
                         f"the extra noise of {name!r} grew to {float(grown):.3g}, from "
@@ -1210,18 +1514,17 @@ class RowsTerm(AbstractLinearGaussianTerm):
             PrecisionError: If float64 is unavailable.
         """
         require_float64("RowsTerm log likelihood")
-        rows, units = _row_parts(self.data, *self._seen(model)[:2])
-        z, logdet, _ = _integrated(*rows)
-        constant = 0.5 * rows[0].size * math.log(2 * math.pi)
-        return -0.5 * z @ z - logdet - units - constant
+        return _log_density(*_row_parts(self.data, *self._seen(model)[:2]))
 
-    def spots(self, model, time_d: Array) -> dict[str, tuple[Array, Array]]:
+    def spots(
+        self, model, time_d: Array, target: str | None = None
+    ) -> dict[str, tuple[Array, Array]]:
         """Return what the rows say that the spots of the star did at some dates.
 
         Args:
-            model: The model holding the system at ``system_path``, such as that at the
-                end of a fit.
+            model: The model of the fit, such as that at its end.
             time_d: Dates in days from the scene's epoch, ``(T,)``.
+            target: Name of the star, or None for that of the first entry.
 
         Returns:
             ``"light"``, the change of the brightness as a share of the light, in the
@@ -1232,15 +1535,15 @@ class RowsTerm(AbstractLinearGaussianTerm):
         Raises:
             ValueError: If the star has no law of its spots, or no row sees them.
         """
-        system = resolve(model, self.system_path)
-        law, target = _spot_law(system), self.data[0].target
-        found = _spot_rows(self.data, target, system, self.observers)
+        sky, observers, _ = self._seen(model)
+        target = self.data[0].target if target is None else target
+        system = sky[target]
+        law = _spot_law(system)
+        found = _spot_rows(self.data, target, system, observers)
         if found is None:
             raise ValueError("no row here sees the spots of a star with a law of them")
         rows, dates, seen = found
-        miss, variance, basis, _ = _row_terms(
-            self.data, {target: system}, self.observers
-        )
+        miss, variance, basis, _ = _row_terms(self.data, sky, observers)
         time_d = jnp.asarray(time_d)
         ask = -law.light(time_d), law.velocity_m_per_s(time_d, system.star_radius_m)
         # The asked values and the rows are one normal law.
@@ -1264,11 +1567,8 @@ class RowsTerm(AbstractLinearGaussianTerm):
     @property
     def widest_arcsec(self) -> Array:
         """Largest offset from the star among the positions, zero with none."""
-        offsets = [
-            jnp.hypot(*one.offset_arcsec.T)
-            for one in self.data
-            if isinstance(one, Positions)
-        ]
+        places = [one for one in self.data if isinstance(one, Positions)]
+        offsets = [jnp.hypot(*one._offsets.T) for one in places]
         return jnp.max(jnp.concatenate([jnp.zeros(1), *offsets]))
 
     def linear_gaussian(self, model, planet: int = 0) -> LinearGaussian:
@@ -1282,7 +1582,7 @@ class RowsTerm(AbstractLinearGaussianTerm):
             planet: Index of the planet.
 
         Raises:
-            ValueError: If the term holds velocities or positions of another planet, or
+            ValueError: If the term holds velocities or positions of something else, or
                 the system has several planets, whose reflex moves the star.
         """
         if not all(isinstance(one, Positions) for one in self.data):
@@ -1292,7 +1592,7 @@ class RowsTerm(AbstractLinearGaussianTerm):
                 "SheetSum"
             )
         if any(one.planet != planet for one in self.data):
-            raise ValueError(f"a position belongs to another planet than {planet}")
+            raise ValueError(f"a position is not that of planet {planet}")
         sky, observers, _ = self._seen(model)
         if len(sky := {one.target: sky[one.target] for one in self.data}) > 1:
             raise ValueError("positions of two stars belong to two orbits")
@@ -1308,8 +1608,9 @@ class RowsTerm(AbstractLinearGaussianTerm):
         cameras = list(dict.fromkeys(one.observer for one in self.data))
         for one in self.data:
             # The design, the offsets, and one north and scale for each camera.
-            design = sky_design(shape, one.time_d) / dynamics.frame.dist_pc
-            both = jnp.concatenate((design, one.offset_arcsec[..., None]), axis=-1)
+            design = sky_design(shape, _dates(one)) / dynamics.frame.dist_pc
+            both = jnp.concatenate((design, one._offsets[..., None]), axis=-1)
+            both = jnp.where(_said(one)[:, None, None], both, 0.0)
             columns = _camera_columns(one, observers)
             shared = [
                 columns if name == one.observer else jnp.zeros_like(columns)
@@ -1319,24 +1620,26 @@ class RowsTerm(AbstractLinearGaussianTerm):
             diagonal = jnp.diagonal(one._root, axis1=-2, axis2=-1)
             logdet = logdet + jnp.sum(jnp.log(diagonal))
         rows = jnp.concatenate(rows)
-        size, shared = len(rows), rows[:, 5:]
-        root = jnp.linalg.cholesky(jnp.eye(size) + shared @ shared.T)
+        said = jnp.concatenate([_said(one) for one in self.data])
+        shared = rows[:, 5:]
+        root = jnp.linalg.cholesky(jnp.eye(len(rows)) + shared @ shared.T)
         logdet = logdet + jnp.sum(jnp.log(jnp.diagonal(root)))
         white = solve_triangular(root, rows[:, :5], lower=True)
         # One width for all records keeps the density that of the offsets.
-        width = jnp.exp(logdet / size)
+        width = jnp.exp(logdet / jnp.maximum(2 * jnp.sum(said), 1))
         turned = width * white.reshape(-1, 2, 5)
         return LinearGaussian(
             design=turned[..., :4],
             target=turned[..., 4],
-            precision=jnp.broadcast_to(jnp.eye(2) / width**2, (size // 2, 2, 2)),
+            precision=said[:, None, None] * jnp.eye(2) / width**2,
         )
 
     def draw(self, key, model) -> "RowsTerm":
         """Return a copy with rows drawn about what ``model`` predicts of them.
 
         Each row has its own noise, and the spots of the star are drawn for all of them
-        together. The constants that are integrated out are zero.
+        together. The constants that are integrated out are zero. A row that says
+        nothing stays as it is.
 
         Args:
             key: PRNG key.
@@ -1355,14 +1658,17 @@ class RowsTerm(AbstractLinearGaussianTerm):
         keys = jax.random.split(key, len(self.data))
         data = []
         for one, key, at in zip(self.data, keys, _row_places(self.data), strict=True):
-            if not isinstance(one, Positions):
-                noise = jax.random.normal(key, at.shape) * jnp.sqrt(variance[at])
-                name = "value" if isinstance(one, Brightness) else "velocity_m_per_s"
-                values = getattr(one, name) - miss[at] + shared[at] + noise
-                data.append(replace(one, **{name: values}))
-            else:
-                places = sky_positions(sky[one.target], one.time_d)[:, one.planet].T
+            said = _said(one)
+            if isinstance(one, Positions):
+                places = _places(one, sky[one.target], observers)
                 noise = jax.random.normal(key, places.shape)
                 noise = jnp.einsum("nij,nj->ni", one._root, noise)
-                data.append(replace(one, offset_arcsec=places + noise))
+                said, name, values = said[:, None], "offset_arcsec", places + noise
+            else:
+                sd = jnp.sqrt(jnp.where(said, variance[at], 0.0))
+                noise = jax.random.normal(key, at.shape) * sd
+                name = "value" if isinstance(one, Brightness) else "velocity_m_per_s"
+                values = getattr(one, name) - miss[at] + shared[at] + noise
+            values = jnp.where(said, values, getattr(one, name))
+            data.append(replace(one, **{name: values}))
         return replace(self, data=tuple(data))

@@ -66,9 +66,10 @@ The method `draw` returns a copy of the term holding a simulated data set at a g
 model, which is how a test or a survey simulation makes data from a known truth. The field
 `reads` lists the model paths of any cached build the term holds. This term caches
 nothing, so it reads nothing beyond the model it is handed. The library ships terms for the
-measurements of direct imaging in `photomancy.measurements`, each paired with a data class
-of the same stem: `RelativeAstrometryTerm` with `AstrometryData`, `RadialVelocityTerm`
-with `RadialVelocityData`, `DMagTerm` with `DMagData`, and `ReportTerm` with `ReportData`.
+measurements of direct imaging. `RowsTerm` in `photomancy.records` holds the velocities and
+the brightness of a star and the positions of its planets. `photomancy.measurements` has a
+term for each kind of photometry, each paired with a data class of the same stem, such as
+`DMagTerm` with `DMagData` and `ReportTerm` with `ReportData`.
 
 ## A fit names what is free
 
@@ -302,72 +303,63 @@ The `info` of the result is an `UpdateInfo`. Its `reweight` field holds the gate
 and filled with NaN, zero or false elsewhere, so `info.refit.proposal_valid` says whether
 the refit's proposal could vouch for its weights.
 
-## One offset per instrument
+## One zero per instrument
 
-A radial-velocity instrument has a constant offset that the likelihood integrates out
-analytically, so the offset is one latent for the whole fit. `RadialVelocityData` names
-its instruments, and `RadialVelocityTerm` lists one latent per instrument in
-`marginalizes`, as `rv_offset:<system_path>:<instrument>`. Two terms that integrate the
-same offset would be a product of two integrals, so `Fit` refuses them. New epochs of an
-instrument already in the fit therefore go through `update`, which merges the new rows
-into the held term (`RadialVelocityTerm.merged`) and reweights the cloud once for the
-whole set. A second calibration of the same spectrograph, with its own offset, takes a
-name of its own, and `update` then appends it as a separate term.
+A spectrograph has a constant offset, its zero, that the likelihood integrates out. It is one
+unknown for all nights of the instrument. The drift and the spots of the star are shared by
+the nights of all instruments. Two terms that integrate the same unknown would be a product
+of two integrals, and count its prior twice. New nights of a star that is already in the fit
+therefore go through `update`. It joins the new rows with those that are held
+(`RowsTerm.merged`) and reweights the cloud once for the whole set. Rows of one instrument
+become one entry with one zero. A second calibration of the same spectrograph, with a zero of
+its own, takes a name of its own.
 
 ```python
-import equinox as eqx
 import jax
 import jax.numpy as jnp
-from priorities import Uniform
+from orbix.system import Body, SkyFrame, System
 
-from photomancy.infer import AbstractTerm, Fit, Laplace, run, update
-from photomancy.measurements import RadialVelocityData, RadialVelocityTerm
+from photomancy.records import RowsTerm, Velocimeter, Velocities
 
 jax.config.update("jax_enable_x64", True)
 
 
-class Star(eqx.Module):
-    slope: jax.Array
-
-    def star_radial_velocity(self, time_d):
-        return self.slope * time_d / 100.0
-
-
-class Prior(AbstractTerm):
-    reads = ()
-
-    def __call__(self, model):
-        return -0.5 * (model.slope / 0.5) ** 2
-
-    def draw(self, key, model):
-        return self
-
-
-def epoch(time_d, rv, instrument="spectrograph"):
-    data = RadialVelocityData.pad(
-        time_d=[time_d],
-        rv=[rv],
-        rv_err=[1.0],
-        inst_ids=[0],
-        instruments=(instrument,),
-        max_n=4,
+def star(planet_mass_Msun):
+    """A star like the Sun with a planet at 1 AU, seen nearly from the side."""
+    return System.from_classical(
+        Body(jnp.asarray(1.0)),
+        Body(jnp.array([planet_mass_Msun])),
+        SkyFrame(jnp.asarray(10.0)),
+        a_AU=jnp.array([1.0]),
+        e=jnp.array([0.0]),
+        i_rad=jnp.array([1.5]),
+        W_rad=jnp.array([0.0]),
+        w_rad=jnp.array([0.0]),
+        M0_rad=jnp.array([0.0]),
     )
-    return RadialVelocityTerm(data)
 
 
-fit = Fit(Star(jnp.asarray(0.0)), {"slope": Uniform(-3.0, 3.0)}, (Prior(),))
-posterior = run(fit, Laplace(n_draws=2000), jax.random.key(0))
-gate = {"min_n_eff": 1, "max_khat": jnp.inf}
-for time_d, rv in [(100.0, 0.3), (200.0, 1.1), (300.0, -0.4)]:
-    posterior = update(
-        posterior, epoch(time_d, rv), Laplace(n_draws=2000), jax.random.key(1), **gate
-    )
-print(len(posterior.fit.terms), int(posterior.fit.terms[1].data.valid.sum()))
-assert len(posterior.fit.terms) == 2
+def night(time_d, speed, instrument="spectrograph"):
+    """One velocity in m/s, good to 5 m/s."""
+    rows = Velocities("star", instrument, [time_d], [speed], 5.0, perspective_removed=True)
+    return RowsTerm([rows], {instrument: Velocimeter()})
+
+
+def gain(term):
+    """How much better the velocities fit with a Jupiter than with next to nothing."""
+    return float(term(star(1e-3)) - term(star(1e-9)))
+
+
+nights = [night(0.0, -28.0), night(90.0, 1.0), night(180.0, 27.0)]
+joined = nights[0].merged(nights[1]).merged(nights[2])
+[rows] = joined.data
+print(f"{rows.time_d.size} velocities in one entry, gain {gain(joined):.1f}")
+print(f"the three apart: {sum(map(gain, nights)):.1f}")
+assert rows.time_d.size == 3 and gain(joined) > 10
 ```
 
-One term, three rows: each epoch alone carries no information, because its offset absorbs
-a single velocity, and the merge is what lets the three constrain the slope together.
+A night alone says nothing of the planet, because the zero takes up a single velocity. Joined,
+the three know it.
 
 ## The backends
 

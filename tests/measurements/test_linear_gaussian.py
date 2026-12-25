@@ -1,4 +1,4 @@
-"""``linear_gaussian`` of relative astrometry: a Gaussian in the sky constants."""
+"""``linear_gaussian`` of measured positions: a Gaussian in the sky constants."""
 
 import dataclasses
 
@@ -8,23 +8,13 @@ import numpy as np
 import priorities
 import pytest
 from golden_systems import model_at, systems
-from hwoutils.leaves import canonical
 from hwoutils.model_paths import assign
 from orbix.system import ClassicalChart, System, linear_gaussian_conditional
 from orbix.system.core import Body, SkyFrame
 from skyscapes.population import OrbitLaw
+from system_helpers import WHO, places, with_empty_rows
 
-from photomancy.infer import (
-    AbstractLinearGaussianTerm,
-    AbstractTerm,
-    Fit,
-    LinearGaussian,
-)
-from photomancy.measurements import (
-    AstrometryData,
-    RelativeAstrometryTerm,
-    StellarAstrometryTerm,
-)
+from photomancy.infer import AbstractLinearGaussianTerm, Fit, LinearGaussian
 from photomancy.orbit import OrbitBlock, ThieleInnesBlock
 from photomancy.records import (
     Astrometer,
@@ -56,17 +46,18 @@ def _system(k=1):
     )
 
 
-def _relative_data(planet):
-    return AstrometryData.pad(
-        time_d=TIMES,
-        east_arcsec=[0.10, -0.05, 0.12, 0.2, -0.1],
-        north_arcsec=[0.02, 0.11, -0.07, 0.15, 0.05],
-        east_err_arcsec=[0.004, 0.005, 0.003, 0.006, 0.004],
-        north_err_arcsec=[0.005, 0.004, 0.004, 0.003, 0.006],
-        corr=[0.2, -0.3, 0.0, 0.5, -0.1],
+def _relative(planet=0):
+    """Five positions with errors of their own, and three rows that say nothing."""
+    entry = places(
+        TIMES,
+        [0.10, -0.05, 0.12, 0.2, -0.1],
+        [0.02, 0.11, -0.07, 0.15, 0.05],
+        [0.004, 0.005, 0.003, 0.006, 0.004],
+        [0.005, 0.004, 0.004, 0.003, 0.006],
+        [0.2, -0.3, 0.0, 0.5, -0.1],
         planet=planet,
-        max_n=7,
     )
+    return RowsTerm((with_empty_rows(entry),), WHO)
 
 
 def _gaussian(form, constants):
@@ -132,15 +123,12 @@ def test_relative_form_is_the_term_on_the_golden_system():
     "7 s projected on CI"
 )
 def test_relative_form_on_a_bare_system_with_records_of_its_row():
-    """The form scores float32 astrometry in float64 and rejects another planet."""
+    """Fails if an empty row enters the form, or a position of another planet."""
     system = _system()
-    term = RelativeAstrometryTerm(
-        canonical(_relative_data([0] * 5), precision="float32")
-    )
-    _assert_pinned(term, system, "", 1.0)
-    mixed = RelativeAstrometryTerm(_relative_data([0, 1, 0, 0, 0]))
-    with pytest.raises(Exception, match="another planet"):
-        mixed.linear_gaussian(system, planet=0)
+    _assert_pinned(_relative(), system, "", 1.0)
+    for other in (1, None):
+        with pytest.raises(ValueError, match="not that of planet 0"):
+            _relative(other).linear_gaussian(system, planet=0)
 
 
 @pytest.mark.slow(
@@ -154,7 +142,7 @@ def test_a_fit_on_a_bare_system_joins_the_block_path():
     than ``.orbits``; the fit draws it and evaluates a finite density.
     """
     block = OrbitBlock(ClassicalChart(), OPEN_LAW, rows=(0,), system="")
-    term = RelativeAstrometryTerm(_relative_data([0] * 5))
+    term = _relative()
     fit = Fit(_system(), {"orbits": block}, (term,))
     x = fit.sample_prior(jax.random.key(0), (3,))
     assert x["orbits"][block.coordinate_names[0]].shape == (3, 1)
@@ -176,11 +164,11 @@ def test_the_form_of_measured_positions_is_their_density():
     }
     covariance = np.array([[9e-6, 2e-6], [2e-6, 4e-6]])
 
-    def places(camera, time_d, planet=0):
+    def seen_by(camera, time_d, planet=0):
         offsets = 0.1 + 0.05 * np.arange(2.0 * len(time_d)).reshape(-1, 2)
         return Positions("star", camera, time_d, planet, offsets, covariance)
 
-    data = places("a", TIMES[:2]), places("b", TIMES[2:4]), places("a", TIMES[4:])
+    data = seen_by("a", TIMES[:2]), seen_by("b", TIMES[2:4]), seen_by("a", TIMES[4:])
     term = RowsTerm(data, observers)
     _assert_pinned(term, system, "", 1.0)
     offsets = [np.hypot(*one.offset_arcsec.T).max() for one in data]
@@ -188,8 +176,8 @@ def test_the_form_of_measured_positions_is_their_density():
     speeds = Velocities("star", "rv", TIMES, TIMES, 1.0, perspective_removed=True)
     with pytest.raises(ValueError, match="SheetSum"):
         RowsTerm((*data, speeds), observers).linear_gaussian(system)
-    with pytest.raises(ValueError, match="another planet"):
-        RowsTerm((places("b", TIMES, 1),), observers).linear_gaussian(system)
+    with pytest.raises(ValueError, match="not that of planet 0"):
+        RowsTerm((seen_by("b", TIMES, 1),), observers).linear_gaussian(system)
 
 
 def test_relative_form_refuses_a_system_with_more_than_one_planet_row():
@@ -199,34 +187,15 @@ def test_relative_form_refuses_a_system_with_more_than_one_planet_row():
     with the constants under a block that writes the star mass, which a form at fixed
     values cannot follow.
     """
-    term = RelativeAstrometryTerm(_relative_data([1] * 5))
+    term = _relative(1)
     with pytest.raises(Exception, match="more than one planet row"):
         term.linear_gaussian(_system(k=2), planet=1)
 
 
-def test_the_linear_capability_is_a_type_and_the_stellar_term_does_not_have_it():
-    """Fails if a consumer must probe attributes, or the stellar term claims a form.
-
-    The stellar reflex depends on the star mass and on every row's mass, which move
-    with the constants under ``ThieleInnesBlock``, so its form is not linear in them.
-    """
-    relative = RelativeAstrometryTerm(_relative_data([0] * 5))
-    stellar = StellarAstrometryTerm(
-        AstrometryData.pad(
-            time_d=TIMES,
-            east_arcsec=[1e-4] * 5,
-            north_arcsec=[1e-4] * 5,
-            east_err_arcsec=[5e-5] * 5,
-            north_err_arcsec=[8e-5] * 5,
-            corr=[0.0] * 5,
-            max_n=7,
-        )
-    )
-    assert isinstance(relative, AbstractLinearGaussianTerm)
-    assert isinstance(stellar, AbstractTerm)
-    assert not isinstance(stellar, AbstractLinearGaussianTerm)
-    assert not hasattr(stellar, "linear_gaussian")
-    form = relative.linear_gaussian(_system(), planet=0)
+def test_the_linear_capability_is_a_type():
+    """Fails if a consumer must probe attributes for the form."""
+    assert isinstance(_relative(), AbstractLinearGaussianTerm)
+    form = _relative().linear_gaussian(_system(), planet=0)
     assert isinstance(form, LinearGaussian)
     assert {f.name for f in dataclasses.fields(form)} == {
         "design",
