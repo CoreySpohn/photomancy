@@ -16,7 +16,7 @@ from hwoutils.model_paths import assign, resolve
 from hwoutils.status import is_unknown
 from orbix.system import FrameOrbit
 from orbix.system.charts import EccentricityVectorChart
-from priorities import LogUniform, Normal, Uniform
+from priorities import LogNormal, LogUniform, Normal, Uniform
 from scipy.optimize import least_squares
 from skyscapes.population import OrbitLaw
 from test_frames_climb import TWO_ROLLS, Ring, system, telescope
@@ -305,6 +305,16 @@ def test_a_climb_that_rests_in_a_dip_does_not_call_it_a_top():
     assert not dip.converged and "start beside it" in dip.reason
     beside = maximize(fit, {FLUX: 1e-3})
     assert beside.converged and abs(abs(beside.mean[FLUX][0]) - 1) < 0.01
+
+
+def test_a_lognormal_value_grows_far_out():
+    """Fails if a value stops where the share below it rounds to one, at 8.2 widths."""
+    entry = ForwardTerm(Even(), gaussian_loglike(jnp.ones(1), 0.1))
+    fit = Fit(World(sky(), OBSERVERS), {FLUX: LogNormal(0.0, 0.5)}, (entry,))
+    problem, _ = at_model(fit, fit.model)
+    for place in (-9.0, 8.0, 9.0):
+        value = resolve(problem.model_at(jnp.array([place])), FLUX)
+        np.testing.assert_allclose(value, np.exp(0.5 * place), rtol=1e-13)
 
 
 @pytest.mark.medium(reason="two climbs of rows")

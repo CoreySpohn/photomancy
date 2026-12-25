@@ -35,7 +35,7 @@ from hwoutils.model_paths import resolve
 from jax import Array
 from jax.flatten_util import ravel_pytree
 from jax.scipy.special import ndtr, ndtri
-from priorities import Normal, from_real, to_real
+from priorities import LogNormal, Normal, from_real, to_real
 
 from photomancy.infer.expansion import AbstractProblem
 from photomancy.infer.fit import Fit, _sum_leaf, _wide_coordinates, _write_block
@@ -198,7 +198,11 @@ def _quantile(part: Array) -> Array:
 def _of_law(law, unit: Unit, part: Array, shape) -> tuple[Array, Array]:
     """Return the value of a leaf with a law, and its log density."""
     if unit.kind == "quantile":
-        value = law.icdf(_quantile(part.reshape(shape)))
+        if isinstance(law, LogNormal):
+            # Its quantile is exact without the share, which rounds to one far out.
+            value = jnp.exp(law.loc + law.scale * part.reshape(shape))
+        else:
+            value = law.icdf(_quantile(part.reshape(shape)))
         return _wide_coordinates(value), _standard(part)
     value = (unit.center + unit.width * part).reshape(shape)
     if unit.kind == "normal":
