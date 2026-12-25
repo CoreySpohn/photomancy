@@ -707,12 +707,20 @@ def _unknowns(law: FrameLaw) -> tuple[str, ...]:
     return tuple(names)
 
 
-def _noise_per_record(ready, charge) -> Array:
-    """Return the variance that one unit of light in the record brings with it."""
+def _noise_per_record(ready, charge, stated=False) -> Array:
+    """Return the variance that one unit of light in the record brings with it.
+
+    With ``stated`` it is that of the noise which the exposure states, if it does: the
+    slope of a ramp scatters by more than the electrons in it.
+    """
     even = jnp.ones_like(charge)
-    _, variance = jax.jvp(
-        lambda q: ready.detector.variance(q, ready.plan), (charge,), (even,)
-    )
+
+    def variance(charge):
+        if ready.noise is None or not stated:
+            return ready.detector.variance(charge, ready.plan)
+        return ready.noise(ready.detector, charge, ready.plan).variance[0]
+
+    _, variance = jax.jvp(variance, (charge,), (even,))
     ratio = variance / ready.detector.push_forward(even, charge, ready.plan)
     return jnp.where(jnp.isfinite(ratio), ratio, 0.0)
 
@@ -987,15 +995,17 @@ def point_evidence(
     number = len(places)
     places = np.concatenate((places, np.repeat(places[:1], -number % _BATCH, axis=0)))
 
-    on_detector, gains, bends = {}, [], {}
+    on_detector, gains, brings, bends = {}, [], [], {}
     for i, name in enumerate(law.exposures):
         ready = prepared.get(name)
         if ready is None:
             gains.append(jnp.zeros(shape))
+            brings.append(gains[i])
             continue
         on_detector[i] = detector_places(ready, places)
         _check_reach(chosen[name], on_detector[i], name)
         gains.append(_noise_per_record(ready, law.charge[i]))
+        brings.append(_noise_per_record(ready, law.charge[i], stated=True))
         bends[i] = _bend(ready, law.charge[i])
 
     def batches():
@@ -1017,7 +1027,7 @@ def point_evidence(
             yield images
 
     counted = _counts(law, prepared, gains)
-    scored, sums, noise = _b_and_A(law, frames, batches(), gains, counted)
+    scored, sums, noise = _b_and_A(law, frames, batches(), brings, counted)
     b, A, own, moved = (x[..., :number] for x in sums)
     # Leftover light has to tell a speckle from a planet, and those are as wide.
     parted = 0.0

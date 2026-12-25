@@ -765,6 +765,34 @@ def test_read_noise_that_couples_is_no_light():
     np.testing.assert_allclose(chances[0], norm.sf(5), rtol=0.02)
 
 
+@pytest.mark.medium(reason="a law of two exposures, and a table")
+def test_photons_of_a_planet_scatter_as_the_stated_noise_does():
+    """Fails if an exposure that states 1.2 for each electron adds 1 for a planet's."""
+    parts = dict(shape=(15, 15), pixel_scale_arcsec=0.05, qe=0.8)
+    parts |= dict(dark_current_e_per_pixel_s=0.0, read_noise_e_rms=0.0)
+    chip = IntegratingDetector(Hardware(**parts))
+    observatory = dataclasses.replace(_observatory(0.0), detectors={"array": chip})
+    sky = {"a": _sky(0.0, star=3e3, a_AU=60.0)}
+
+    def noise(detector, charge, plan):
+        return GridNoise(1.2 * charge[None], jnp.full(charge.shape, 100.0)[None])
+
+    exposures = [dataclasses.replace(e, noise=noise) for e in EXPOSURES[:2]]
+    ready = prepare_all(sky, observatory, exposures)
+    spectrum = sources(_sky(1.0), ready[0].passband, 0.0, 1.0).flux[1]
+    table = Responses.tabulate(ready[0], spectrum, REACH)
+    null, held = law(sky, observatory, exposures), dict(zip(ROLLS, ready, strict=True))
+    maps = point_evidence(null, table, held, None, reach_arcsec=REACH)
+    row, column = 45, 29  # near the planet
+    east, north = maps.lattice.grid.coordinates()
+    place = np.array([[east[row, column], north[row, column]]])
+    places = [detector_places(one, place) for one in ready]
+    images = jnp.stack([_images(table, at, SECONDS)[..., 0] for at in places])
+    weights = images / (1.2 * null.charge + 100.0)
+    own = jnp.sum(weights**2 * 1.2 * images)
+    np.testing.assert_allclose(maps.own[0, row, column], own, rtol=1e-5)
+
+
 @pytest.mark.medium(reason="maps, and draws of 450 pixels")
 def test_a_chance_comes_up_as_often_as_it_says(faint):
     """Fails if the chance at one place, or at all of them, is not how often it is.
