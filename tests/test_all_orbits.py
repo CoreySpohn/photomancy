@@ -244,6 +244,26 @@ def test_steps_keep_the_planet_where_they_say():
     assert kept == {0, 1} and solved > 3 and 2 < reflected < 10
 
 
+def test_the_error_of_a_share_is_not_small_by_chance():
+    """Fails if a share is far off while the population with most evidence hides it.
+
+    Eight populations each tell the evidence of two groups, of 0.5 each, with a scatter
+    of 2 in its logarithm. Without one population after the other alone, 13 percent of
+    the shares are more than 3 errors off; eight values of a normal law have 2 percent.
+    """
+    group, own = np.tile([0, 1], 8), np.repeat(np.arange(8), 2)
+    told = 2 * np.random.default_rng(0).normal(size=(4000, 16))
+    shares, errors = np.array([search._parts(one, group, own, 8) for one in told]).T[1]
+    off = shares - 0.5
+    assert np.mean(np.abs(off) > 3 * errors) < 0.03
+    assert np.sqrt(np.mean(errors**2)) < 1.2 * np.std(off)
+    # A population without any weight says nothing, and one alone is no confirmation.
+    told[0, 4:] = -np.inf
+    assert np.isfinite(search._parts(told[0], group, own, 8)[1]).all()
+    told[0, 2:] = -np.inf
+    assert search._parts(told[0], group, own, 8)[1][1] > 0.3 * 0.5
+
+
 @pytest.mark.medium(reason="a search over two positions")
 def test_an_orbit_and_its_reflection_have_equal_shares():
     """Fails if one side is lost, or a search only ever swaps the two sides.
