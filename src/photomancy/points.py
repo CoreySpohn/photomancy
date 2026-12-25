@@ -766,7 +766,12 @@ def _counts(law: FrameLaw, prepared, gains) -> list[tuple[Array, Array]]:
             # A detector that counts photons has the variance of its counts in the read.
             counting = ready is not None and not ready.detector.gaussian_reads
             steps.append(step)
-            made.append(noise.after[k] if counting else noise.before[k])
+            # An exposure's own GridNoise is drawn as normal, including the
+            # read noise placed before pixel coupling.
+            if ready is not None and ready.noise is not None:
+                made.append(jnp.zeros_like(noise.before[k]))
+            else:
+                made.append(noise.after[k] if counting else noise.before[k])
         found.append((jnp.stack(steps), jnp.stack(made)))
     return found
 

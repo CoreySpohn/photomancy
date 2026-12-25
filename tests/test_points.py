@@ -6,12 +6,14 @@ planet, a reference star, a drifting wavefront and a star image that nobody know
 
 import dataclasses
 from functools import partial
+from types import SimpleNamespace
 
 import equinox as eqx
 import ineedvalidation as vv
 import jax
 import jax.numpy as jnp
 import numpy as np
+import priorities
 import pytest
 from chargedup import IntegratingDetector as Hardware
 from chargedup.counting import CountingDetector
@@ -50,7 +52,9 @@ from photomancy.infer import Fit
 from photomancy.points import (
     _bend,
     _best_gain,
+    _counts,
     _images,
+    _noise_law,
     shared_light,
 )
 
@@ -77,6 +81,26 @@ def _sky(flux, star=3e4, a_AU=2.2, star_mass=1e-12):
     )
     scene = Scene(FlatStar(star, 0.001), (planet,), dynamics, dust_free=True)
     return eqx.tree_at(lambda s: s.planets[0].flux_scale, scene, flux * jnp.ones(1))
+
+
+def test_read_noise_before_coupling_is_not_a_photon():
+    """Fails if normal read noise alone adds a third cumulant to the score."""
+    noise = priorities.GridNoise(
+        jnp.full((1, 1, 1), 4.0), jnp.zeros((1, 1, 1)), jnp.ones((1, 1))
+    )
+    law = SimpleNamespace(
+        pixels=SimpleNamespace(noise=noise),
+        groups=((0,),),
+        exposures=("read",),
+        camera=SimpleNamespace(gain=(jnp.ones(1),)),
+    )
+    ready = SimpleNamespace(
+        detector=SimpleNamespace(gaussian_reads=True), noise=lambda *args: noise
+    )
+    counted = _counts(law, {"read": ready}, [jnp.ones((1, 1))])
+    power = jnp.full((1, 1, 1), 0.25)
+    result = _noise_law(law, power[..., None], counted, power, (1, 1))
+    assert jnp.sum(result.mean_e * result.weights**3) == 0.0
 
 
 def _skies(flux, **planet):
