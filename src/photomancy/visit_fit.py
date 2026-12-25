@@ -100,11 +100,13 @@ from photomancy.records import (
     World,
     _check_places,
     _check_spots,
+    _dates,
     _integrated,
     _log_density,
     _one_images,
     _row_names,
     _row_parts,
+    _said,
 )
 
 __all__ = [
@@ -421,18 +423,21 @@ class Fit(eqx.Module):
         """``free``, each orbit with the epoch of its angles.
 
         An orbit without one takes the mean date of the velocities and positions of its
-        star, and that of the orbit in the sky where there are none.
+        star, and that of the orbit in the sky where there are none. A row with an
+        infinite error has no say.
         """
         out = []
         for one in self.free:
             if isinstance(one, FreeOrbit) and one.epoch_d is None:
-                dates = [
-                    e.time_d
+                mine = [
+                    e
                     for e in self.rows
                     if e.target == one.target and not isinstance(e, Brightness)
                 ]
-                if dates:
-                    epoch = jnp.mean(jnp.concatenate(dates))
+                if mine:
+                    dates = jnp.concatenate([_dates(e) for e in mine])
+                    said = jnp.concatenate([_said(e) for e in mine])
+                    epoch = jnp.mean(dates, where=said)
                     one = replace(one, epoch_d=epoch)
             out.append(one)
         return tuple(out)

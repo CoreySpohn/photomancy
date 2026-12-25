@@ -26,6 +26,7 @@ from scipy.stats import kstest
 from skyscapes.physical_model import LambertianPhysicalModel
 from skyscapes.population import OrbitLaw
 from skyscapes.scene import FlatStar, Planet, Scene
+from system_helpers import with_empty_rows
 from test_visit_fit import telescope
 
 from photomancy import all_orbits as search
@@ -235,14 +236,18 @@ def test_an_orbit_and_its_reflection_have_equal_shares():
 
     Positions alone cannot tell on which side of the star a planet is. A step that is
     always taken gives each side the draws of the other, and their numbers stay as the
-    start had them: an error of 0.03 here in place of 0.007.
+    start had them: an error of 0.03 here in place of 0.007. Rows that say nothing stand
+    among the positions, and no step may go by their dates.
     """
     sky = {"star": _scene()}
     dates = np.array(DATES_D)
     offsets = jnp.stack(sky["star"].ephemeris(dates).offset_arcsec(1, 0), axis=-1)
     measured = Positions("star", "camera", dates, 0, offsets, 9e-6 * np.eye(2))
+    measured = with_empty_rows(measured)
     orbit = FreeOrbit("b", "star", 0, LAW)
     fit = Fit(sky, {"camera": Astrometer()}, [measured], [orbit])
+    span = search._span(fit, ())
+    np.testing.assert_allclose((span[0], span[-1]), (min(dates), max(dates)))
     x, log_w, _ = _searched(fit, (), 512)
     paths = np.asarray(search._paths(fit, x, jnp.asarray(dates)))
     beyond = (paths[:, 0, 0, 2] > 0).astype(int)

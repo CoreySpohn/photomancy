@@ -480,6 +480,7 @@ def test_a_fault_of_one_observer_stands_out_and_its_absence_does_not():
     assert any("'es: against the rest'" in one for one in end.remarks())
 
 
+@pytest.mark.medium(reason="a climb with an orbit and a mass")
 def test_positions_of_the_star_weigh_its_planet():
     """Fails if the pull on the star loses its mass, or its positions go to the planet.
 

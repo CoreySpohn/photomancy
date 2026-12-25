@@ -63,6 +63,7 @@ from skyscapes.light import sources
 from photomancy.infer._anneal import Annealed, anneal
 from photomancy.points import _FLOOR, PointEvidence, Responses, _key, point_evidence
 from photomancy.records import Positions
+from photomancy.records import _dates as _row_dates
 from photomancy.visit_fit import Draws, Fit, FreeOrbit
 
 __all__ = ["OrbitGroup", "Orbits", "all_orbits"]
@@ -681,7 +682,7 @@ def _steps(
         time_d = _dates(visits)
     else:
         rows = [one for one in fit.rows if isinstance(one, Positions)]
-        measured = [one.time_d for one in rows if one.planet is not None]
+        measured = [_row_dates(one) for one in rows if one.planet is not None]
         time_d = jnp.concatenate([jnp.zeros(0), *measured])
 
     def half_of(step):
@@ -1217,7 +1218,7 @@ def _read_again(fit: Fit, visits, found: Annealed) -> tuple:
 def _span(fit: Fit, visits) -> Array:
     """Return dates from the first datum to the last, on which paths are compared."""
     dates = [np.asarray(_dates(visits))] if visits else []
-    dates += [np.asarray(entry.time_d) for entry in fit.rows]
+    dates += [np.asarray(_row_dates(entry)) for entry in fit.rows]
     dates = np.concatenate(dates)
     return jnp.linspace(dates.min(), dates.max(), _COMPARED)
 

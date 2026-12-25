@@ -381,25 +381,26 @@ def test_empty_rows_change_nothing_that_the_spots_say():
 
     @eqx.filter_jit
     def ask(data, x):
-        law = replace(OTHER, rotation_d=x[0], strength=1e-3 * x[1])
-        term, sky = RowsTerm(data, OBSERVERS), scene(law, mass=1e-4 * x[2])
+        term = RowsTerm(data, OBSERVERS)
+
+        def star(x):
+            law = replace(OTHER, rotation_d=x[0], strength=1e-3 * x[1])
+            return scene(law, mass=1e-4 * x[2])
 
         def rows(x):
-            law = replace(OTHER, rotation_d=x[0], strength=1e-3 * x[1])
-            seen = {"a": scene(law, mass=1e-4 * x[2])}
-            return _row_parts(term.data, seen, OBSERVERS)[0]
+            return _row_parts(term.data, {"a": star(x)}, OBSERVERS)[0]
 
+        found = jax.value_and_grad(lambda x: term(star(x)))(x)
         slopes = jax.jacfwd(lambda x: rows(x)[0])(x)
         curvature = _information(rows, x) + jnp.eye(3)
         asked = _questions(rows(x), slopes, curvature, _row_observers(term.data))
-        return term(sky), curvature, asked, term.spots(sky, jnp.array([1.0, 3.0]))
+        return found, curvature, asked, term.spots(star(x), jnp.array([1.0, 3.0]))
 
     x = jnp.array([12.0, 2.0, 0.9])
-    for a, b in zip(*(jax.tree.leaves(ask(d, x)) for d in (data, longer)), strict=True):
+    short, long = (ask(rows, x) for rows in (data, longer))
+    for a, b in zip(*map(jax.tree.leaves, (short, long)), strict=True):
         np.testing.assert_allclose(b, a, rtol=1e-9, atol=1e-9)
-    slopes = [jax.grad(lambda x, d=d: ask(d, x)[0])(x) for d in (data, longer)]
-    np.testing.assert_allclose(*slopes, rtol=1e-9)
-    assert np.all(np.abs(slopes[0]) > 1e-3)
+    assert np.all(np.abs(short[0][1]) > 1e-3)
 
 
 def test_a_term_draws_light_and_velocity_of_one_star():
