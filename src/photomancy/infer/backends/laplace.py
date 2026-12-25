@@ -17,12 +17,14 @@ import jax.numpy as jnp
 import optax
 from hwoutils import linalg
 from hwoutils.leaves import as_float_leaf
-from hwoutils.numerics import safe_norm
 from jax.flatten_util import ravel_pytree
-from priorities import MultivariateNormal, Normal
 
 from photomancy.infer._scale import information_scale
-from photomancy.infer.backends._flat import flat_density, start_points
+from photomancy.infer.backends._flat import (
+    flat_density,
+    prior_widths,
+    start_points,
+)
 from photomancy.infer.backends.base import AbstractBackend, AbstractPlace
 from photomancy.infer.backends.importance import ImportanceInfo, modes_importance
 from photomancy.infer.fit import observed_hessian
@@ -110,24 +112,6 @@ def _map_optimize(neg_logdensity, init, n_steps, unit, gated):
     return jnp.where(neg_logdensity(z) < best_value, z, best_z)
 
 
-def _widths(logdensity):
-    """Return the prior width of each value under a normal law, and one for the rest.
-
-    Such a value is its own coordinate, in its own unit: a flux of 1e8 beside a contrast
-    of 1e-10. The other coordinates are logarithms, turns and the like, about one.
-    """
-
-    def of(law, part):
-        if isinstance(law, Normal):
-            return jnp.broadcast_to(law.scale, part.shape)
-        if isinstance(law, MultivariateNormal):
-            return jnp.broadcast_to(safe_norm(law.scale_tril), part.shape)
-        return jax.tree.map(jnp.ones_like, part)
-
-    free = logdensity.fit.free
-    return ravel_pytree({k: of(free[k], v) for k, v in logdensity.template.items()})[0]
-
-
 @eqx.filter_jit
 def _laplace_mode(logdensity, init, n_steps, min_eigenvalue):
     """One mode with the diagnostics that decide whether it is a usable proposal.
@@ -144,7 +128,7 @@ def _laplace_mode(logdensity, init, n_steps, min_eigenvalue):
 
     unravel = ravel_pytree(logdensity.template)[1]
     scale = information_scale(logdensity.fit, unravel(init), include_prior=True)
-    width, known = _widths(logdensity), scale is not None
+    width, known = prior_widths(logdensity), scale is not None
     unit = ravel_pytree(scale)[0] if known else width
     z_map = _map_optimize(neg, init, n_steps, unit, gated=known)
     grad = jax.grad(neg)(z_map)

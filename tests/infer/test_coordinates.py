@@ -13,7 +13,7 @@ from hwoutils.leaves import as_float_leaf
 from priorities import Normal, Uniform
 from test_support_swap import _cloud
 
-from photomancy.infer import AbstractTerm, Fit, Laplace, Posterior, run
+from photomancy.infer import AbstractTerm, Fit, Laplace, Pathfinder, Posterior, run
 from photomancy.infer.backends._flat import start_points
 
 
@@ -161,7 +161,8 @@ def test_schema_follows_an_edited_free_entry():
     assert wide.check_draws({"x": jnp.zeros((5, 3))}) == (5,)
 
 
-def test_a_laplace_fit_does_not_know_the_unit_of_a_value():
+@pytest.mark.parametrize("backend", [Laplace, Pathfinder])
+def test_a_normal_law_about_a_top_does_not_know_the_unit_of_a_value(backend):
     """Fails if a floor of the curvature, or a step to the top, is a plain number.
 
     Without data the draws are those of the prior and the evidence is one, for a
@@ -170,7 +171,7 @@ def test_a_laplace_fit_does_not_know_the_unit_of_a_value():
     """
     width = jnp.array([1e-10, 1e3])
     fit = Fit(_Bowl(jnp.zeros(2), jnp.zeros(())), {"x": Normal(0.0, width)}, ())
-    drawn = run(fit, Laplace(n_draws=1000), jax.random.key(0))
+    drawn = run(fit, backend(n_draws=1000), jax.random.key(0))
     np.testing.assert_allclose(drawn.log_evidence, 0.0, atol=1e-6)
     spread = jnp.std(drawn.samples["x"] / width, axis=0)
     np.testing.assert_allclose(spread, 1.0, atol=5 / 2000**0.5)
