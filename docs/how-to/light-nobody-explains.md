@@ -400,8 +400,7 @@ If the target is all you have, name the places that must not count, such as
 
 ## In a fit
 
-A fit takes the same entry, in `Images(observer, exposures, frames, image=leftover)`. That
-holds for `photomancy.visit_fit.maximize` and for `photomancy.infer.maximize`, and
+A fit takes the same entry, in `Images(observer, exposures, frames, image=leftover)`, and
 [fit a scene](fit-a-scene) shows the rest. The values of the star and of the optics that such a
 fit moves take up a part of the light, so learn with the same values free: give the law of the
 calibrator a `coronagraphoto.visit.Shared` value for each of them.
