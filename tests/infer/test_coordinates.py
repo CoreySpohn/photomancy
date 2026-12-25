@@ -159,3 +159,18 @@ def test_schema_follows_an_edited_free_entry():
     wide = eqx.tree_at(lambda f: f.model.x, fit, jnp.zeros(3))
     assert wide.draw_schema()["x"].shape == (3,)
     assert wide.check_draws({"x": jnp.zeros((5, 3))}) == (5,)
+
+
+def test_a_laplace_fit_does_not_know_the_unit_of_a_value():
+    """Fails if a floor of the curvature, or a step to the top, is a plain number.
+
+    Without data the draws are those of the prior and the evidence is one, for a
+    contrast and for a time in days. The curvatures of the two differ by 1e26, more than
+    the 1e16 that one matrix of numbers in 64 bits can hold.
+    """
+    width = jnp.array([1e-10, 1e3])
+    fit = Fit(_Bowl(jnp.zeros(2), jnp.zeros(())), {"x": Normal(0.0, width)}, ())
+    drawn = run(fit, Laplace(n_draws=1000), jax.random.key(0))
+    np.testing.assert_allclose(drawn.log_evidence, 0.0, atol=1e-6)
+    spread = jnp.std(drawn.samples["x"] / width, axis=0)
+    np.testing.assert_allclose(spread, 1.0, atol=5 / 2000**0.5)

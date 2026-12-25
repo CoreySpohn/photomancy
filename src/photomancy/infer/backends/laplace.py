@@ -17,7 +17,9 @@ import jax.numpy as jnp
 import optax
 from hwoutils import linalg
 from hwoutils.leaves import as_float_leaf
+from hwoutils.numerics import safe_norm
 from jax.flatten_util import ravel_pytree
+from priorities import MultivariateNormal, Normal
 
 from photomancy.infer._scale import information_scale
 from photomancy.infer.backends._flat import flat_density, start_points
@@ -43,15 +45,14 @@ def _init_leaves(init):
     return jax.tree.map(as_float_leaf, init) if isinstance(init, dict) else init
 
 
-def _map_optimize(neg_logdensity, init, n_steps, scale=None):
+def _map_optimize(neg_logdensity, init, n_steps, unit, gated):
     """Minimize ``neg_logdensity`` from ``init`` with ``optax.lbfgs``.
 
-    With a ``scale`` (the flat information scale at ``init``) L-BFGS runs in
-    ``q = z / scale`` and the run stops, read every ``STOP_CHECK_EVERY`` steps, once
-    the loss has failed to gain ``STOP_MIN_DELTA`` for ``STOP_PATIENCE`` steps and the
-    gradient norm in ``q`` is below ``_GRAD_TOL``; without one it runs all
-    ``n_steps``. A traced ``while_loop`` runs the steps, so a ``Laplace`` run stays
-    mappable.
+    L-BFGS runs in ``q = z / unit``. Where it is ``gated``, which needs the information
+    scale at ``init`` for a unit, the run stops, read every ``STOP_CHECK_EVERY`` steps,
+    once the loss has failed to gain ``STOP_MIN_DELTA`` for ``STOP_PATIENCE`` steps and
+    the gradient norm in ``q`` is below ``_GRAD_TOL``. Else it runs all ``n_steps``. A
+    traced ``while_loop`` runs the steps, so a ``Laplace`` run stays mappable.
 
     Returns the iterate with the lowest value. Once the gradient has reached round-off
     the quasi-Newton update is built from curvature pairs that are themselves
@@ -60,8 +61,6 @@ def _map_optimize(neg_logdensity, init, n_steps, scale=None):
     diverging step costs the run nothing only if it is not the one returned.
     """
     opt = optax.lbfgs()
-    gated = scale is not None
-    unit = jnp.ones_like(init) if scale is None else scale
 
     def neg_scaled(q):
         return neg_logdensity(q * unit)
@@ -111,6 +110,24 @@ def _map_optimize(neg_logdensity, init, n_steps, scale=None):
     return jnp.where(neg_logdensity(z) < best_value, z, best_z)
 
 
+def _widths(logdensity):
+    """Return the prior width of each value under a normal law, and one for the rest.
+
+    Such a value is its own coordinate, in its own unit: a flux of 1e8 beside a contrast
+    of 1e-10. The other coordinates are logarithms, turns and the like, about one.
+    """
+
+    def of(law, part):
+        if isinstance(law, Normal):
+            return jnp.broadcast_to(law.scale, part.shape)
+        if isinstance(law, MultivariateNormal):
+            return jnp.broadcast_to(safe_norm(law.scale_tril), part.shape)
+        return jax.tree.map(jnp.ones_like, part)
+
+    free = logdensity.fit.free
+    return ravel_pytree({k: of(free[k], v) for k, v in logdensity.template.items()})[0]
+
+
 @eqx.filter_jit
 def _laplace_mode(logdensity, init, n_steps, min_eigenvalue):
     """One mode with the diagnostics that decide whether it is a usable proposal.
@@ -127,17 +144,21 @@ def _laplace_mode(logdensity, init, n_steps, min_eigenvalue):
 
     unravel = ravel_pytree(logdensity.template)[1]
     scale = information_scale(logdensity.fit, unravel(init), include_prior=True)
-    flat_scale = None if scale is None else ravel_pytree(scale)[0]
-    z_map = _map_optimize(neg, init, n_steps, flat_scale)
+    width, known = _widths(logdensity), scale is not None
+    unit = ravel_pytree(scale)[0] if known else width
+    z_map = _map_optimize(neg, init, n_steps, unit, gated=known)
     grad = jax.grad(neg)(z_map)
-    eigvals, eigvecs = linalg.eigh(observed_hessian(neg, z_map, batch_size=1))
+    hessian = observed_hessian(neg, z_map, batch_size=1)
+    eigvals, eigvecs = linalg.eigh(width[:, None] * hessian * width)
     floored = jnp.maximum(eigvals, min_eigenvalue)
-    cov = (eigvecs / floored) @ eigvecs.T
+    turned = width[:, None] * eigvecs
+    cov = (turned / floored) @ turned.T
     d = z_map.shape[0]
     log_z = (
         logdensity(z_map)
         + 0.5 * d * jnp.log(2.0 * jnp.pi)
         - 0.5 * jnp.sum(jnp.log(floored))
+        + jnp.sum(jnp.log(width))
     )
     return (
         z_map,
@@ -284,7 +305,8 @@ class Laplace(AbstractBackend):
         min_eigenvalue: Floor on the precision eigenvalues of the proposal covariance
             and the indefiniteness threshold, in units of inverse squared unconstrained
             coordinate (the standard deviation of a flat direction is at most
-            ``1 / sqrt(min_eigenvalue)``). It trades a narrow proposal, whose weights
+            ``1 / sqrt(min_eigenvalue)``). A value with a normal prior counts in the
+            widths of that prior. It trades a narrow proposal, whose weights
             have a heavy right tail that a few thousand draws under-sample (a bias of
             about 0.02 nat on a prior-only orbit fit at 0.1), against a wide one,
             whose weights vary more (variance). The default 0.03 is unbiased on that
