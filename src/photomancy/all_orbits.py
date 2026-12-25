@@ -330,7 +330,7 @@ class _Visit(eqx.Module):
     Attributes:
         maps: One for each free planet.
         exact: The evidence that these were made from, one for each free planet.
-        time_d: Middle of the exposures that see the planets.
+        time_d: Mean time of the exposures that see the planets.
         nodes_nm: Wavelengths at which the light of a planet is read.
         weights: Share of the light of the star at each. They add to one.
         shared: What the lights of two planets share, one for each pair of free
@@ -630,7 +630,7 @@ def _visits(
             _Visit(
                 tuple(_Map.of(one) for one in maps),
                 tuple(maps),
-                maps[0].windows_s.mean() / d2s,
+                maps[0].time_s / d2s,
                 nodes_nm,
                 weights,
                 tuple(shared[pair] for pair in pairs),
@@ -1356,7 +1356,7 @@ class Orbits(eqx.Module):
     @property
     def _dates(self) -> Array:
         """Middle of each visit, in days."""
-        return jnp.stack([maps[0].windows_s.mean() for maps in self.maps]) / d2s
+        return jnp.stack([maps[0].time_s for maps in self.maps]) / d2s
 
     def remarks(self) -> tuple[str, ...]:
         """Say in words what to know before these numbers are used."""
