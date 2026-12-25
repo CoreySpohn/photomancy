@@ -474,6 +474,57 @@ def test_two_steps_that_answer_each_other_settle_or_say_so(against):
         np.testing.assert_allclose(place, ends, atol=0.01)
 
 
+class JumpExpansion(AbstractExpansion):
+    """Data of width 0.1 at 1 and of a width of its own at -1, about a place."""
+
+    place: jax.Array
+    variance: jax.Array
+    value: jax.Array
+    matrix: jax.Array
+    state: None = None
+
+    def line(self, damping):
+        """Return the line at this place."""
+        slope = jax.grad(lambda place: self.trial(place, None)[0])(self.place)
+        return Line(slope, lambda v: self.matrix @ v, lambda v: (None, 0.0))
+
+    def trial(self, place, state):
+        """Return the density of another place with the noise held."""
+        miss = (1 - place[0]) ** 2 + (1 + place[0]) ** 2 / self.variance
+        return -50.0 * miss, None
+
+    def form(self, coarse):
+        """Return the information."""
+        return self.matrix
+
+
+class Jump(Echo):
+    """Data whose noise is a little larger where the first number is below 0.012."""
+
+    against: float = 0.0
+
+    def begin(self, problem, place):
+        """Return nothing: the noise is formed anew at each place."""
+
+    def expand(self, problem, place, state, share):
+        """Return the data with the noise of this place."""
+        variance = jnp.where(place[0] < 0.012, 1.05, 1.0)
+        matrix = jnp.diag(jnp.array([100.0 * (1 + 1 / variance), 0.0]))
+        near = JumpExpansion(place, variance, place[0], matrix)
+        return replace(near, value=near.trial(place, None)[0])
+
+
+def test_a_climb_between_two_places_that_send_it_to_each_other_ends():
+    """Fails if it goes on for ever, each step with a gain at the noise it began with.
+
+    With the larger noise the top is at 0.024, where the noise is the smaller one, and
+    with that the top is at 0, where it is larger. No step promises less than 0.05.
+    """
+    place, said = climbed(Jump(), [0.3, 0.0])
+    assert "to and fro" in said
+    assert 0 <= place[0] < 0.025
+
+
 def test_a_climb_held_back_as_far_as_it_goes_does_not_ask_for_more_steps():
     """Fails if a drift that does not settle is told as too few steps."""
     state = begin(Numbers(()), jnp.zeros(2))

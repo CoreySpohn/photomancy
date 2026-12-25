@@ -62,6 +62,7 @@ _SHARE = 1 / 128  # tol: algorithm, least part of the way that a state is taken
 _STALE = 8  # tol: algorithm, products of a solve after which the form is made anew
 _UPWARD = 0.1  # tol: algorithm, upward curvature that counts, over that of the end
 _TRIES = 12  # dampings that one step may try
+_BACK = 1e-2  # tol: algorithm, miss of a step that returns to where the last one began
 _KEPT = 128  # last steps that the trace holds
 _TIED = 1e-7  # tol: algorithm, share of a width at which two values are one
 
@@ -74,6 +75,7 @@ REASONS = (
     "the volume of the drift does not settle",
     "the probability still curves upward along the drift",
     "it stands at a lowest point along some value: start beside it",
+    "it goes to and fro between two places where the noise differs: take a larger tol",
 )
 """Why a climb ended, in the order of ``Peak.stop``."""
 
@@ -297,13 +299,20 @@ def _advance(
     stop = jnp.where(~end.taken, jnp.where(jnp.isfinite(promised), 2, 3), stop)
     stop = jnp.where(scores, stop, 3).astype(jnp.int32)
 
+    lags, step = any(near.lags for near in nears), end.place - place
+    if not lags:
+        # The noise of real frames can jump with their light. Then each of two places
+        # may send a climb to the other, for ever, and with a gain at its own noise.
+        miss = jnp.linalg.norm(step + state.last)
+        returns = miss < _BACK * jnp.linalg.norm(step)
+        stop = jnp.where((stop == 0) & returns, 8, stop)
+
     # An end keeps what its entries were made of, so that they can be made again.
     stop, leave, beside = _put_off(nears, state, stop)
     after = _pick(leave, beside, _pick(stop == 0, end.entries, entries))
 
     share = state.share
-    step = end.place - place
-    if any(near.lags for near in nears):
+    if lags:
         # Two steps that answer each other: the lagging state is taken half as far.
         back = step @ state.last < 0
         share = jnp.where(back, share / 2, 2 * share)
@@ -838,11 +847,12 @@ def maximize(
             save(file, before)
     problem, state = before.problem, before.state
     if before.curvature is not None and is_concrete(state):
-        if int(state.stop) == 1 and float(state.left) > tol:
-            # It has ended for a larger ``tol`` than this one.
+        ended, left = int(state.stop), float(state.left)
+        if (ended == 1 and left > tol) or (ended == 8 and left < tol):
+            # It has ended for another ``tol`` than this one.
             on = jnp.zeros_like(state.stop), jnp.zeros_like(state.quiet)
             state = replace(state, stop=on[0], quiet=on[1])
-        elif int(state.stop) or int(state.steps) >= max_steps:
+        elif ended or int(state.steps) >= max_steps:
             return before
     while True:
         until = max_steps
