@@ -881,6 +881,8 @@ def test_invalid_numbers_are_found_in_compiled_code():
         Reach(result.reach.draws, [1.1, 0.0])
     with pytest.raises(ValueError, match="finite weight"):
         Draws({"u": [0.0]}, [jnp.nan], [0.0])
+    with pytest.raises(ValueError, match="batch below"):
+        Draws({"u": [0.0, 1.0]}, [0.0, 0.0], [0.0, 0.0], batch=[1, 2])
     with pytest.raises(PrecisionError):
         Draws({"u": jnp.zeros(1, jnp.float32)}, [0.0], [0.0])
     with pytest.raises(ValueError, match="several stars"):
