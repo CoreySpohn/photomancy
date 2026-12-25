@@ -75,12 +75,12 @@ __all__ = [
 _STEP = 0.375  # of the shortest wave, between the places of a table of images
 _MAP_STEP = 0.25  # of the shortest wave, between the points of a map
 _FLOOR = 1e-5  # tol: physical, of the largest A, below which nothing is known
-_BATCH = 64  # places whose images are solved for together
+_TILE = 8  # points along each side of a square whose images are read together
+_BATCH = _TILE**2  # places whose images are solved for together
 _PARTED = 0.5  # tol: statistical, lambda/D that a roll has to move a planet by
 _BLIND = 4e-9  # tol: physical, of the largest A, below which b is error of reads
 _SHARED = dict(points=6, margin=5)  # reads of the light that two planets share
 _PIXELS = 512  # pixels whose images are filtered together
-_PLACES = 1024  # places at which they are read together
 _KINDS = 4  # tol: algorithm, kinds of counts that stand for those of all pixels
 _READ = 0.05  # tol: statistical, least normal noise of b, over its error
 _REACH_RTOL = 1e-9  # tol: algorithm, relative slack at the edge of a response table
@@ -247,7 +247,7 @@ class Responses(eqx.Module):
                 f"{reach_arcsec:.4g} arcsec: ask for less"
             )
         data = jnp.moveaxis(images.data, 0, -1) / ready.plan.live_time_s
-        data = _on_points(data, known)
+        data = _on_points(data, np.flatnonzero(known), known.shape)
         return cls(
             lattice,
             lattice.filtered(data, known),
@@ -271,11 +271,27 @@ class Responses(eqx.Module):
         return bool(needed <= self.reach_arcsec * (1 + _REACH_RTOL))
 
 
-def _on_points(values, known) -> Array:
-    """Return values (..., P) of the known points on all of them, (..., Y, X)."""
-    full = jnp.zeros((*values.shape[:-1], known.size), values.dtype)
-    full = full.at[..., np.flatnonzero(known)].set(values)
-    return full.reshape(*values.shape[:-1], *known.shape)
+def _on_points(values, at, shape) -> Array:
+    """Return values (..., P) of some points of a lattice on all of them, (..., Y, X).
+
+    ``at`` holds their places among the raveled points.
+    """
+    full = jnp.zeros((*values.shape[:-1], math.prod(shape)), values.dtype)
+    return full.at[..., at].set(values).reshape(*values.shape[:-1], *shape)
+
+
+def _tiles(known) -> np.ndarray:
+    """Return the known points of a lattice in squares, by their places when raveled.
+
+    Reads at near places take the same points of a table. Shape (squares, 64). One that
+    is not full holds some points several times.
+    """
+    rows, columns = np.nonzero(known)
+    square = rows // _TILE * known.shape[1] + columns // _TILE
+    order = np.argsort(square, kind="stable")
+    ends = np.flatnonzero(np.diff(square[order])) + 1
+    parts = np.split(np.flatnonzero(known)[order], ends)
+    return np.stack([np.resize(part, _BATCH) for part in parts])
 
 
 def _safe_sqrt(x):
@@ -796,15 +812,55 @@ def _bend(ready, charge) -> Array:
     return jnp.where(jnp.isfinite(ratio), ratio, 0.0)
 
 
+def _side(table: Responses, places) -> int:
+    """Return how wide a square of the table holds all points that some reads take.
+
+    Args:
+        table: The table.
+        places: Known numbers, shape (..., N, 2). The N are read together.
+    """
+    lattice, places = table.lattice, np.moveaxis(np.asarray(places), -1, 0)
+    first = [np.floor(k) for k in lattice.grid.unit_to_pixel(*places)]
+    wide = max(np.max(np.max(k, axis=-1) - np.min(k, axis=-1)) for k in first)
+    # In steps of 8, so that one program serves most places.
+    return min(8 * math.ceil((wide + lattice.points) / 8), *lattice.grid.shape)
+
+
 @eqx.filter_jit
-def _images(table: Responses, places, live_s) -> Array:
+def _images(table: Responses, places, live_s, side: int) -> Array:
     """Return the images of places on the detector, shape (ny, nx, places).
 
-    ``places`` has the shape (K, places, 2) of :func:`detector_places`.
+    One product of matrices reads all places: the table on the square of points that
+    they take, and what each place takes of each point.
+
+    Args:
+        table: The table.
+        places: Shape (K, places, 2), of :func:`detector_places`.
+        live_s: Seconds of light in the record.
+        side: What :func:`_side` returns for the places.
     """
-    values, _ = table.lattice.at(table.filtered, places.reshape(-1, 2))
-    values = values.reshape(*values.shape[:2], *places.shape[:2]).mean(axis=2)
-    return values * live_s
+    lattice, frame = table.lattice, table.filtered.shape[:2]
+
+    def one(places):
+        x, y = lattice.grid.unit_to_pixel(*places.T)
+        corner, weights, each = [], [], jnp.arange(len(places))[:, None]
+        for axis, k in enumerate((y, x)):
+            first, some = lattice.short.near(k, axis)
+            low = jnp.min(jnp.floor(k)).astype(first.dtype) + 1 - lattice.points // 2
+            low = jnp.clip(low, 0, lattice.grid.shape[axis] - side)
+            at = (first - low)[:, None] + jnp.arange(lattice.points)
+            corner.append(low)
+            wide = jnp.zeros((len(places), side), some.dtype)
+            weights.append(wide.at[each, at].set(some))
+        part = table.filtered
+        for axis, low in enumerate(corner):
+            part = jax.lax.dynamic_slice_in_dim(part, low, side, 2 + axis)
+        up, across = weights
+        both = (up[:, :, None] * across[:, None, :]).reshape(len(places), -1)
+        return part.reshape(-1, side**2) @ both.T
+
+    images = jnp.mean(jax.lax.map(one, places), axis=0)
+    return images.reshape(*frame, -1) * live_s
 
 
 def _counts(law: FrameLaw, prepared, gains) -> list[tuple[Array, Array]]:
@@ -1050,11 +1106,10 @@ def point_evidence(
     )
     lattice = _lattice(cutoff, reach_arcsec, _MAP_STEP)
     known = lattice.disk(reach_arcsec)
-    places = _points(lattice)[known.ravel()]
-    number = len(places)
-    places = np.concatenate((places, np.repeat(places[:1], -number % _BATCH, axis=0)))
+    at = _tiles(known).ravel()
+    places = _points(lattice)[at]
 
-    on_detector, gains, brings, bends = {}, [], [], {}
+    on_detector, sides, gains, brings, bends = {}, {}, [], [], {}
     for i, name in enumerate(law.exposures):
         ready = prepared.get(name)
         if ready is None:
@@ -1063,6 +1118,8 @@ def point_evidence(
             continue
         on_detector[i] = detector_places(ready, places)
         _check_reach(chosen[name], on_detector[i], name)
+        near = on_detector[i].reshape(len(on_detector[i]), -1, _BATCH, 2)
+        sides[i] = _side(chosen[name], near)
         gains.append(_noise_per_record(ready, law.charge[i]))
         brings.append(_noise_per_record(ready, law.charge[i], stated=True))
         bends[i] = _bend(ready, law.charge[i])
@@ -1079,6 +1136,7 @@ def point_evidence(
                         table,
                         on_detector[i][:, start : start + _BATCH],
                         prepared[name].plan.live_time_s,
+                        sides[i],
                     )
                     h = h * bends[i][..., None]
                     empty = empty.at[:, :, fluxes.index(table.flux)].set(h)
@@ -1087,7 +1145,7 @@ def point_evidence(
 
     counted = _counts(law, prepared, gains)
     scored, sums, noise = _b_and_A(law, frames, batches(), brings, counted)
-    b, A, own, moved = (x[..., :number] for x in sums)
+    b, A, own, moved = sums
     # Leftover light has to tell a speckle from a planet, and those are as wide.
     parted = 0.0
     if float(law.turned) < math.inf:
@@ -1100,7 +1158,7 @@ def point_evidence(
     misfit = None
     if seen:
         # The margin supports interpolation but cannot contain the fitted planet.
-        inside = np.hypot(*places[:number].T) <= reach_arcsec
+        inside = np.hypot(*places.T) <= reach_arcsec
         gain = _best_gain(b[:, inside], A[:, :, inside])
         misfit = chi_square_sd(
             scored.chi_square - gain,
@@ -1108,23 +1166,26 @@ def point_evidence(
             scored.chi_square_variance,
         )
 
+    def on_points(values):
+        return _on_points(values, at, known.shape)
+
     def law_on_lattice(values):
-        parts = jnp.moveaxis(values[:, :number], 1, -1)
-        return jnp.moveaxis(_on_points(parts, known), (-2, -1), (1, 2))
+        parts = jnp.moveaxis(values, 1, -1)
+        return jnp.moveaxis(on_points(parts), (-2, -1), (1, 2))
 
     ready = [prepared[name] for name in law.exposures if name in prepared]
     return PointEvidence(
         lattice,
-        _on_points(b, known) if seen else None,
-        _on_points(A, known),
-        _on_points(own, known),
+        on_points(b) if seen else None,
+        on_points(A),
+        on_points(own),
         fluxes,
         jnp.stack([jnp.stack((one.start_s, one.stop_s)) for one in ready]),
         ready[0].scene.epoch,
         law.exposures,
         _unknowns(law),
         float(reach_arcsec),
-        _on_points(moved, known) if seen else None,
+        on_points(moved) if seen else None,
         misfit,
         parted,
         jax.tree.map(law_on_lattice, noise),
@@ -1186,13 +1247,17 @@ class SharedLight(eqx.Module):
 
 
 @eqx.filter_jit
-def _filtered(table: Responses, places, scale, lattice, reach_arcsec, kept) -> Array:
+def _filtered(
+    table, places, side: int, scale, at, lattice, reach_arcsec, kept
+) -> Array:
     """Return images of the points of a lattice, filtered for short reads.
 
     Args:
         table: The table, with some rows of its pixels only.
-        places: Those of the points on the detector that such reads take.
+        places: Those of the points on the detector that such reads take, in squares.
+        side: That of :func:`_side`.
         scale: Seconds of light in the record of each pixel, or zero without a record.
+        at: Which point each place is, as :func:`_tiles` returns it.
         lattice: The points.
         reach_arcsec: Distance from the star up to which they are read, a fixed number.
         kept: The points that are wanted.
@@ -1201,12 +1266,12 @@ def _filtered(table: Responses, places, scale, lattice, reach_arcsec, kept) -> A
         One row for each pixel, one column for each kept point.
     """
     images = jax.lax.map(
-        lambda one: _images(table, one[:, None], 1.0)[..., 0] * scale,
+        lambda one: _images(table, one, 1.0, side) * scale[..., None],
         jnp.moveaxis(places, 1, 0),
-        batch_size=_PLACES,
     )
+    images = jnp.moveaxis(images, 0, -2).reshape(scale.size, at.size)
     known = lattice.disk(reach_arcsec)
-    images = _on_points(images.reshape(len(images), -1).T, known)
+    images = _on_points(images, at.ravel(), known.shape)
     images = lattice.filtered(images, known)
     return images.reshape(len(images), -1)[:, kept]
 
@@ -1220,7 +1285,7 @@ def _pairs(law: FrameLaw, scored, left, right) -> Array:
     )
 
 
-def _around_seen(views, lattice, reach_arcsec: float) -> np.ndarray:
+def _around_seen(views, at, lattice, reach_arcsec: float) -> np.ndarray:
     """Return the points of a lattice that reads of light in the records take.
 
     It asks for light and not for information. So the noise of a law changes no shape,
@@ -1229,18 +1294,19 @@ def _around_seen(views, lattice, reach_arcsec: float) -> np.ndarray:
     Args:
         views: For each exposure the table, and the places on the detector of the points
             that reads take.
+        at: Which point each of these is.
         lattice: The points.
         reach_arcsec: Distance from the star up to which places are answered.
     """
-    known = lattice.disk(reach_arcsec)
-    seen = np.zeros(known.shape, dtype=bool)
+    seen = np.zeros(lattice.grid.shape, dtype=bool)
     for table, places in views:
-        power, at = np.asarray(table.power), np.moveaxis(np.asarray(places), -1, 0)
-        x, y = (np.rint(k).astype(int) for k in table.lattice.grid.unit_to_pixel(*at))
-        seen[known] |= np.any(power[y, x] > _BLIND * power.max(), axis=0)
+        power, places = np.asarray(table.power), np.moveaxis(np.asarray(places), -1, 0)
+        x, y = table.lattice.grid.unit_to_pixel(*places)
+        x, y = (np.rint(k).astype(int) for k in (x, y))
+        seen.flat[at] |= np.any(power[y, x] > _BLIND * power.max(), axis=0)
     away = np.hypot(*lattice.grid.coordinates())
     y, x = np.nonzero(seen & (away <= reach_arcsec + _step(lattice)))
-    kept, half = np.zeros(known.shape, dtype=bool), lattice.points // 2
+    kept, half = np.zeros(seen.shape, dtype=bool), lattice.points // 2
     for j in range(-half, half + 1):
         for i in range(-half, half + 1):
             kept[y + j, x + i] = True
@@ -1281,14 +1347,15 @@ def shared_light(
     cutoff = max(maps.lattice.cutoff for _, maps in planets) / 2
     reach = max(maps.reach_arcsec for _, maps in planets)
     lattice, sides = _lattice(cutoff, reach, **_SHARED), []
-    points = _points(lattice)[lattice.disk(reach).ravel()]
+    at = _tiles(lattice.disk(reach))
+    points = _points(lattice)[at]
     for responses, _ in planets:
         chosen, columns = _chosen(law, responses, prepared), []
         places = {name: detector_places(prepared[name], points) for name in chosen}
         for name, table in chosen.items():
             _check_reach(table, places[name], name)
         views = [(chosen[name], places[name]) for name in chosen]
-        kept = _around_seen(views, lattice, reach)
+        kept = _around_seen(views, at, lattice, reach)
         for i, (name, frame) in enumerate(zip(law.exposures, frames, strict=True)):
             shape = frame.data.shape
             if name not in prepared:
@@ -1302,7 +1369,9 @@ def shared_light(
                 _filtered(
                     replace(table, filtered=table.filtered[k : k + some]),
                     places[name],
+                    _side(table, places[name]),
                     light[k : k + some],
+                    at,
                     lattice,
                     reach,
                     kept,

@@ -51,6 +51,7 @@ from photomancy.points import (
     _bend,
     _best_gain,
     _images,
+    _side,
     shared_light,
 )
 
@@ -77,6 +78,11 @@ def _sky(flux, star=3e4, a_AU=2.2, star_mass=1e-12):
     )
     scene = Scene(FlatStar(star, 0.001), (planet,), dynamics, dust_free=True)
     return eqx.tree_at(lambda s: s.planets[0].flux_scale, scene, flux * jnp.ones(1))
+
+
+def read(table, places):
+    """Return what planets of flux 1 at some places add to the records of a table."""
+    return _images(table, places, SECONDS, _side(table, places))
 
 
 def _skies(flux, **planet):
@@ -621,7 +627,7 @@ class Faint:
     def images(self, places):
         """Electrons that a planet of flux 1 adds at some places, (pixels, places)."""
         images = [
-            _images(self.table, detector_places(ready, places), SECONDS)
+            read(self.table, detector_places(ready, places))
             for ready in self.prepared.values()
         ]
         return np.stack(images).reshape(-1, len(places))
@@ -795,7 +801,7 @@ def test_photons_of_a_planet_scatter_as_the_stated_noise_does():
     east, north = maps.lattice.grid.coordinates()
     place = np.array([[east[row, column], north[row, column]]])
     places = [detector_places(one, place) for one in ready]
-    images = jnp.stack([_images(table, at, SECONDS)[..., 0] for at in places])
+    images = jnp.stack([read(table, at)[..., 0] for at in places])
     weights = images / (1.2 * null.charge + 100.0)
     own = jnp.sum(weights**2 * 1.2 * images)
     np.testing.assert_allclose(maps.own[0, row, column], own, rtol=1e-5)
@@ -914,7 +920,7 @@ def test_a_found_planet_has_the_error_that_it_is_given(drifting):
             h.append(jnp.zeros((15, 15, int(near.sum()))))
             continue
         places = detector_places(ready, points[near])
-        h.append(_images(drifting.table, places, SECONDS))
+        h.append(read(drifting.table, places))
     h = jnp.stack(h)
     weighted = drifting.scored.solve(h)
 
