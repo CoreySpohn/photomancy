@@ -16,7 +16,7 @@ from jax.scipy.special import ndtr, ndtri
 from optixstuff.history import WavefrontHistory
 from optixstuff.light import Wavefront
 from orbix.system.charts import EccentricityVectorChart
-from priorities import Gaussian, Grain, Normal, Process, Uniform
+from priorities import Gaussian, Grain, Normal, Process, Uniform, chi_square_sd
 from scipy.stats import norm
 from skyscapes.light import sources
 from skyscapes.population import OrbitLaw
@@ -36,7 +36,8 @@ from test_visit_fit_rows import sky as tilted_system
 
 from photomancy import Responses, point_evidence
 from photomancy.drift import DriftBlock
-from photomancy.infer import NUTS, AbstractTerm, Fit, run
+from photomancy.frames import radius_pix
+from photomancy.infer import NUTS, AbstractTerm, Fit, misfits, run
 from photomancy.infer import maximize as maximize_any
 from photomancy.infer.blocks import AbstractBlock
 from photomancy.orbit import OrbitBlock
@@ -350,7 +351,8 @@ def test_a_climb_is_told_of_starlight_that_no_model_explains():
     not that of the model, in patches, and as much again moves with the pointing. The
     flux and its error are those of a law that holds the flux as a shared value, about
     the drift and at the light where the climb ended: the share is one of the light at
-    that drift. Without the entry the error is 1.7 times smaller.
+    that drift. Without the entry the error is 1.7 times smaller. And the chi squares
+    are those of good frames.
     """
     observatory = telescope(pixels=11, order=24, nodes=1)
     places_mas = [[10.0, 0.0], [-10.0, 0.0], [0.0, 10.0], [0.0, -10.0]]
@@ -387,6 +389,91 @@ def test_a_climb_is_told_of_starlight_that_no_model_explains():
     np.testing.assert_allclose(away, 0, atol=0.02)
     np.testing.assert_allclose(peak.sd[FLUX][0] / width, 1, atol=0.01)
     assert peak.sd[FLUX][0] > 1.5 * blind.sd[FLUX][0]
+    # Two patterns of unknown size take 242 of the 484 pixels with them.
+    asked = misfits(peak)
+    assert set(asked) == {"hwo", "hwo differences", "hwo planet a.0"}
+    assert max(abs(float(value)) for value in asked.values()) < 3, asked
+
+
+@pytest.mark.medium(reason="a climb of four frames, and matrices of all their pixels")
+def test_patches_of_unexplained_light_are_in_the_scatter_of_a_misfit():
+    """Fails if pixels that a grain ties count as so many independent ones.
+
+    Two rolls of a star and two of a fainter reference share one pattern, about ten
+    times the noise of a pixel, whose neighbors go together by 0.8. The chi square of
+    the pixels at the planet, and that of what differs between the exposures, are
+    compared with their mean and variance from the covariance of all pixels. Counted as
+    independent, the second one of good frames would scatter by 1.5 instead of one.
+    """
+    observatory = telescope(modes=(), pixels=7, order=24, nodes=1)
+    sky = {"a": system(1e5, 1e-3), "b": system(3e4, 0.0)}
+    turns = zip((70, 110, 70, 110), "aabb", strict=True)
+    exposures = [visit(f"e{i}", 1100.0 * i, *at) for i, at in enumerate(turns)]
+    kernel = np.exp(-0.5 * np.hypot(*np.mgrid[-6:7, -6:7]) ** 2)
+    names = [one.identity for one in exposures]
+    image = Leftover(names, 0.2, grain=Grain(kernel), common=1)
+    frames = simulate(sky, observatory, exposures, jax.random.key(2), image=image)
+    world = World(sky, {"hwo": observatory})
+    images = Images("hwo", exposures, frames, image=image)
+    peak = maximize_any(Fit(world, {FLUX: Normal(1.0, 1.0)}, (images,)))
+    assert peak.converged
+
+    light = peak.fit.terms[0].noise_charge
+    bare = {"a": system(1e5, 0.0), "b": sky["b"]}
+    joint, less = (
+        law(each, observatory, exposures, image=image, noise_charge=light).pixels
+        for each in (sky, bare)
+    )
+    variance = np.ravel(joint.noise.variance)
+    size, slope = np.ravel(joint.image.size), np.ravel(joint.mean - less.mean)
+    y, x = np.divmod(np.arange(49), 7)
+    spread = kernel[6 + y[:, None] - y, 6 + x[:, None] - x]
+    spread /= np.linalg.norm(spread, axis=1)[:, None]
+    alike = np.tile(spread @ spread.T, (4, 4))
+    whole = np.diag(variance) + size[:, None] * alike * size
+    # The flux at the top, and what is left there with its covariance.
+    weighed = np.linalg.solve(whole, slope)
+    known = 1 / (1 + slope @ weighed)
+    data = np.ravel([frame.data for frame in frames])
+    left = data - np.ravel(less.mean)
+    flux = float(peak.mean[FLUX][0])
+    np.testing.assert_allclose(flux, known * (1 + weighed @ left), rtol=1e-4)
+    left, covariance = left - flux * slope, whole - known * np.outer(slope, slope)
+
+    # Each pixel is whitened by the root of its own covariance over the exposures.
+    root = np.zeros((196, 196))
+    for pixel in range(49):
+        at = pixel + 49 * np.arange(4)
+        own = size[at] / np.sqrt(variance[at])
+        values, vectors = np.linalg.eigh(np.eye(4) + np.outer(own, own))
+        root[np.ix_(at, at)] = (vectors / np.sqrt(values)) @ vectors.T
+    root = root / np.sqrt(variance)
+    even = np.zeros((196, 49))
+    for pixel in range(49):
+        at = pixel + 49 * np.arange(4)
+        even[at, pixel] = root[np.ix_(at, at)].sum(axis=1)
+    even /= np.linalg.norm(even, axis=0)
+    # The pixels within 1.5 wavelengths over the diameter of the planet in each roll.
+    near = np.zeros((4, 49), dtype=bool)
+    for roll in range(2):
+        row, column = np.divmod(np.argmax(np.abs(slope.reshape(4, 49)[roll])), 7)
+        radius = radius_pix(observatory, exposures[roll])
+        near[roll] = np.hypot(y - row, x - column) <= radius
+    fitted = root @ slope * known**0.5
+    fourth = np.ravel(joint.noise.before) / variance**2
+    asked = {
+        "hwo differences": np.eye(196) - even @ even.T,
+        "hwo planet a.0": np.diag(1.0 * near.ravel()),
+    }
+    numbers = misfits(peak)
+    for name, form in asked.items():
+        scatter = form @ root @ covariance @ root.T @ form
+        raw = form @ (np.eye(196) - np.outer(fitted, fitted)) @ root
+        skew = np.sum((np.sum(raw**2, axis=0) * variance) ** 2 * fourth)
+        chi = np.sum((form @ root @ left) ** 2)
+        wide = 2 * np.sum(scatter**2) + skew
+        expected = chi_square_sd(chi, np.trace(scatter), wide)
+        np.testing.assert_allclose(numbers[name], expected, atol=1e-3)
 
 
 ELEMENTS = OrbitLaw(Uniform(0.0, 0.4), a_AU=Normal(2.2, 0.1))

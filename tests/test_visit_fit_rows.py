@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from coronagraphoto.exposure import Frame
 from orbix.system.charts import EccentricityVectorChart
-from priorities import LogUniform, Normal, Uniform
+from priorities import LogUniform, Normal, Uniform, chi_square_sd
 from scipy.stats import norm
 from skyscapes.population import OrbitLaw
 from skyscapes.scene import FlatStar, Planet, Scene
@@ -17,7 +17,6 @@ from system_helpers import with_empty_rows
 from test_visit_fit import EXPOSURES, telescope, with_frames
 
 from photomancy.infer import Fit as GeneralFit
-from photomancy.infer.expansion import in_sigmas
 from photomancy.orbit import OrbitBlock
 from photomancy.posterior import combined_parents
 from photomancy.records import (
@@ -411,7 +410,7 @@ def dense_questions(fit, x, curvature, name, observers):
     good = values > 1e-9
     along = vectors[:, good].T @ (says @ ahead / unit)
     chi, count = np.sum(along**2 / values[good]), 1.0 * good.sum()
-    rest, _ = in_sigmas(chi, count, 2 * count, True)
+    rest = chi_square_sd(chi, count, 2 * count)
     each = []
     for i in np.flatnonzero(mine):
         others = np.arange(len(data)) != i
