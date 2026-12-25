@@ -387,7 +387,7 @@ on to `photomancy.posterior.Draws` as `status`, and a survey refuses such a star
 
 The last row is not a false alarm. Positions alone cannot tell an orbit from its reflection
 through the plane of the sky, which turns `W_rad` and the argument of periapsis by half a
-turn each. A chain stays with one of the two, and how many chains sit on each is chance.
+turn each. A chain stays with the one on which it starts.
 The semi-major axis, eccentricity and inclination are the same for both, and passed in all
 20 runs. In the other 11 runs all four chains sat on the same one, and nothing said that
 there is a second: **chains that agree can all have missed the same peak.**
