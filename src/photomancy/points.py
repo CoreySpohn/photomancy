@@ -1023,7 +1023,11 @@ def point_evidence(
     parted = 0.0
     if float(law.turned) < math.inf:
         lod_arcsec = 2 / cutoff
-        parted = _PARTED * lod_arcsec / max(float(law.turned), 1e-300)
+        # A reference star that rolls does not move a planet of this one.
+        rolls = [one.pointing.at(0.5).roll_deg for one in prepared.values()]
+        half = np.radians(np.subtract.outer(rolls, rolls)) / 2
+        turned = min(float(law.turned), 2 * float(np.abs(np.sin(half)).max()))
+        parted = _PARTED * lod_arcsec / max(turned, 1e-300)
     misfit = None
     if seen:
         # The margin supports interpolation but cannot contain the fitted planet.

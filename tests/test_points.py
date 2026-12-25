@@ -492,8 +492,18 @@ def test_a_place_says_when_its_error_does_not_hold(drifting):
 
 @pytest.mark.medium(reason="maps of one roll and of three exposures")
 def test_a_star_image_that_one_roll_sees_is_no_error_of_a_planet(steady):
-    """Fails if a speckle counts for smaller than a planet without a mark."""
+    """Fails if a speckle counts for smaller than a planet without a mark.
+
+    A reference star with speckles of its own is no second roll, whichever way it turns.
+    """
     place = steady.place
+    more = _visit("four", 3500.0, 40, "reference")
+    exposures = (EXPOSURES[0], EXPOSURES[2], more)
+    image = Leftover([e.identity for e in exposures], floor=4e-8, common=0)
+    null = law(_skies(0.0), steady.observatory, exposures, image=image)
+    held = {"one": steady.prepared["one"]}
+    maps = point_evidence(null, steady.table, held, None, reach_arcsec=REACH)
+    assert int(maps.at(place)[2]) == MISFIT_LEFT_OUT
     for exposures, marked in ((EXPOSURES[:1], True), (EXPOSURES[:2], False)):
         image = Leftover([e.identity for e in exposures], floor=4e-8, common=1)
         null = law(_skies(0.0), steady.observatory, exposures, image=image)
