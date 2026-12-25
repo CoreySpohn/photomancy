@@ -506,14 +506,21 @@ def carry(
     error = s.together.error * (1 + jnp.maximum(s.together.tail, 0.0))
     values, share = _thinned(key, s.every.values, counted(s.every, s.since))
     last = jax.tree.map(lambda x: x[s.last], s.every)
+    weight = last.log_weight(s.powers)
+    # A search that ended before a round, or in one that no draw survived, has its
+    # start. One whose start holds no source at all has found that there can be none.
+    empty = (s.last < 0) | ~jnp.any(jnp.isfinite(weight))
+    weight, rest = pick(empty, (begun.log_base, begun.values), (weight, last.values))
+    possible = jnp.any(jnp.isfinite(begun.log_base))
+    weight = jax.nn.log_softmax(jnp.where(possible, weight, 0.0))
     return Carried(
-        jnp.where(known, values, last.values),
-        jnp.where(known, share, jax.nn.log_softmax(last.log_weight(s.powers))),
+        jnp.where(known, values, rest),
+        jnp.where(known, share, weight),
         s.together.log_evidence,
         error,
         known,
-        jnp.maximum(most, log_floor),
+        jnp.where(possible, jnp.maximum(most, log_floor), -jnp.inf),
         s.log_reports,
-        s.log_most_reports,
+        jnp.where(possible, s.log_most_reports, -jnp.inf),
         s.rounds,
     )

@@ -46,6 +46,13 @@ class _Sheet(AbstractSources):
         return step
 
 
+class _Nowhere(_Sheet):
+    """A sheet that no draw of the start is on."""
+
+    def start(self, key):
+        return super().start(key)[0], jnp.inf
+
+
 @jax.jit
 def _search(key, log_floor):
     return carry(key, _Sheet(), jnp.zeros(2), log_floor, size=4096)
@@ -68,6 +75,13 @@ def test_an_evidence_is_off_by_what_it_says():
     error = np.array([float(one.error) for one in found])
     assert error.max() < 0.15
     assert 0.5 < np.sqrt(np.mean(((log_evidence - _exact()) / error) ** 2)) < 1.4
+
+
+def test_a_source_that_can_be_nowhere_has_no_evidence():
+    """Fails if a start without a source gives a number, or none at all."""
+    found = carry(jax.random.key(0), _Nowhere(), jnp.zeros(2), -jnp.inf, size=256)
+    assert not found.known and found.log_most == found.log_most_reports == -jnp.inf
+    assert np.all(np.isfinite(found.share)) and np.all(np.isfinite(found.values))
 
 
 def test_a_bound_is_above():
