@@ -329,9 +329,9 @@ def eig_class(weights, class_probs, y_preds, obs_variance, *, key, n_samples=64)
 
     estimated with ``n_samples`` stratified draws per mode from the per-mode
     predictive (exact stratification over the mixture index). Saturates at the
-    class-prior entropy by construction; when modes are class-pure the data
-    processing inequality gives ``I(C; Y) <= I(M; Y)``, so the capped alias term is
-    its upper surrogate. The QoI semantics live entirely in the caller-supplied
+    class-prior entropy by construction. The observation tells of the class only
+    through the mode, so ``I(C; Y) <= I(M; Y)`` (data processing inequality), and the
+    capped alias term is its upper surrogate. The QoI semantics live entirely in the caller-supplied
     ``class_probs``; this core knows no domain.
 
     Args:

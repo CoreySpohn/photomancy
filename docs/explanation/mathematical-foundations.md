@@ -208,8 +208,8 @@ by stratified draws from the mixture predictive $\bar p$ (`eig_class`); for a
 detection-only observation the posterior reweighting is closed-form
 (`eig_detection_class`). The gain is bounded by the class entropy $H(C)$, so it
 saturates by construction: a settled classification scores zero no matter how much more
-precise further data would make the parameters. When modes are class-pure the data
-processing inequality gives $I(C; Y) \le I(M; Y)$, so the capped mode-discrimination
+precise further data would make the parameters. The observation tells of the class only through
+the mode, so the data processing inequality gives $I(C; Y) \le I(M; Y)$, so the capped mode-discrimination
 bound is a consistent upper surrogate of the classification gain.
 
 ## How the pieces interact
