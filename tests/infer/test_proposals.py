@@ -30,6 +30,7 @@ from photomancy.infer import (
     MixtureProposal,
     Pathfinder,
     PriorProposal,
+    StudentProposal,
     importance_evidence,
     khat_threshold,
     run,
@@ -169,6 +170,7 @@ def test_mixture_picks_follow_the_weights_and_skip_zero_weight():
     Shares 0.2, 0.5, 0.3 with zero-weight components between and after them, tagged by
     well separated means along one unwrapped coordinate; N = 8192 (4 sigma of 0.02 on
     the largest variance). Fails if the pick is biased or draws a zero-weight component.
+    Fails also if one weight counts for five components, whose density adds up to five.
     """
     fit = _orbit_fit()
     periods = fit.periods()
@@ -186,6 +188,11 @@ def test_mixture_picks_follow_the_weights_and_skip_zero_weight():
     # Equal components retain their shares under a large common log offset.
     shifted = MixtureProposal(means, 1e-4 * jnp.eye(d), jnp.full(5, -1e16))
     np.testing.assert_array_max_ulp(jnp.exp(shifted.log_pi), np.full(5, 0.2), maxulp=4)
+    with pytest.raises(ValueError, match="mixture has means"):
+        MixtureProposal(means, 1e-4 * jnp.eye(d), jnp.zeros(1))
+    for weights in (jnp.zeros(5), jnp.zeros(1)):
+        with pytest.raises(ValueError, match="log_pi needs one weight"):
+            StudentProposal(means, jnp.eye(d), weights)
     assert share[1] == 0.0 and share[4] == 0.0
     assert np.all(np.abs(share - pi) <= 4.0 * np.sqrt(pi * (1.0 - pi) / n) + 1e-12)
 
