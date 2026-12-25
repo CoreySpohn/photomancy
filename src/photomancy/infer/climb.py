@@ -28,7 +28,7 @@ anew at the same place, and a step still promises less.
 import os
 from collections.abc import Mapping
 from dataclasses import replace
-from functools import reduce
+from functools import partial, reduce
 from operator import add
 from typing import NamedTuple
 
@@ -62,7 +62,11 @@ _SHARE = 1 / 128  # tol: algorithm, least part of the way that a state is taken
 _STALE = 8  # tol: algorithm, products of a solve after which the form is made anew
 _UPWARD = 0.1  # tol: algorithm, upward curvature that counts, over that of the end
 _TRIES = 12  # dampings that one step may try
+_BACK = 1e-2  # tol: algorithm, miss of a step that returns to where the last one began
 _KEPT = 128  # last steps that the trace holds
+# On a GPU XLA tries out Triton kernels for every product of real matrices, which takes
+# most of the time in which a climb is compiled. Those of cuBLAS ran as fast in 64 bits.
+_COMPILER = {"xla_gpu_enable_triton_gemm": False}
 _TIED = 1e-7  # tol: algorithm, share of a width at which two values are one
 
 REASONS = (
@@ -74,6 +78,7 @@ REASONS = (
     "the volume of the drift does not settle",
     "the probability still curves upward along the drift",
     "it stands at a lowest point along some value: start beside it",
+    "it goes to and fro between two places where the noise differs: take a larger tol",
 )
 """Why a climb ended, in the order of ``Peak.stop``."""
 
@@ -297,13 +302,20 @@ def _advance(
     stop = jnp.where(~end.taken, jnp.where(jnp.isfinite(promised), 2, 3), stop)
     stop = jnp.where(scores, stop, 3).astype(jnp.int32)
 
+    lags, step = any(near.lags for near in nears), end.place - place
+    if not lags:
+        # The noise of real frames can jump with their light. Then each of two places
+        # may send a climb to the other, for ever, and with a gain at its own noise.
+        miss = jnp.linalg.norm(step + state.last)
+        returns = miss < _BACK * jnp.linalg.norm(step)
+        stop = jnp.where((stop == 0) & returns, 8, stop)
+
     # An end keeps what its entries were made of, so that they can be made again.
     stop, leave, beside = _put_off(nears, state, stop)
     after = _pick(leave, beside, _pick(stop == 0, end.entries, entries))
 
     share = state.share
-    step = end.place - place
-    if any(near.lags for near in nears):
+    if lags:
         # Two steps that answer each other: the lagging state is taken half as far.
         back = step @ state.last < 0
         share = jnp.where(back, share / 2, 2 * share)
@@ -463,7 +475,7 @@ def unsettled(state: ClimbState) -> Array:
     return jnp.where(state.stop == 0, short, state.stop)
 
 
-@eqx.filter_jit
+@partial(eqx.filter_jit, compiler_options=_COMPILER)
 def _compiled(function, problem: AbstractProblem, *args):
     return function(problem, *args)
 
@@ -482,7 +494,8 @@ def compiled(function, problem: AbstractProblem, *args):
         *args: What else the function takes.
     """
     if any(term.needs_numbers(problem.model) for term in problem.terms):
-        return eqx.filter_jit(lambda *args: function(problem, *args))(*args)
+        own = lambda *args: function(problem, *args)  # noqa: E731
+        return eqx.filter_jit(own, compiler_options=_COMPILER)(*args)
     return _compiled(function, problem, *args)
 
 
@@ -788,7 +801,8 @@ def maximize(
 
     **A long climb goes into a file.** With ``file="star.fit"`` the climb is written
     there every few steps. The same call goes on from the file if the program was
-    stopped, and ends where it would have ended, to the last bit. After the end
+    stopped, and ends where it would have ended: to the last bit on the same processor,
+    on a CPU. A GPU may end a few bits off. After the end
     ``hwoutils.files.load("star.fit")`` returns the peak.
     While it runs, ``load("star.fit").reason`` in another program says how many steps it
     has taken. Without a file a climb says nothing until it ends.
@@ -838,11 +852,12 @@ def maximize(
             save(file, before)
     problem, state = before.problem, before.state
     if before.curvature is not None and is_concrete(state):
-        if int(state.stop) == 1 and float(state.left) > tol:
-            # It has ended for a larger ``tol`` than this one.
+        ended, left = int(state.stop), float(state.left)
+        if (ended == 1 and left > tol) or (ended == 8 and left < tol):
+            # It has ended for another ``tol`` than this one.
             on = jnp.zeros_like(state.stop), jnp.zeros_like(state.quiet)
             state = replace(state, stop=on[0], quiet=on[1])
-        elif int(state.stop) or int(state.steps) >= max_steps:
+        elif ended or int(state.steps) >= max_steps:
             return before
     while True:
         until = max_steps
