@@ -332,9 +332,9 @@ class PointEvidence(eqx.Module):
 
     def __post_init__(self):
         """Filter all maps for reads between their points, whatever was given."""
-        maps = [self.A, self.own, *([] if self.b is None else [self.b, self.moved])]
-        shape = self.lattice.grid.shape
-        maps = jnp.concatenate([jnp.reshape(one, (-1, *shape)) for one in maps])
+        maps, shape = (self.A, self.own, self.b, self.moved), self.lattice.grid.shape
+        maps = [jnp.reshape(one, (-1, *shape)) for one in maps if one is not None]
+        maps = jnp.concatenate(maps)
         known = self.lattice.disk(self.reach_arcsec)
         self._filtered = self.lattice.filtered(maps, known)
 

@@ -147,7 +147,7 @@ class Setting:
         )
         self.spectrum = light.flux[1]
         self.place = np.asarray(light.offset_arcsec[1])
-        self.table = Responses.tabulate(self.ready[0], self.spectrum, REACH)
+        self.table = Responses.tabulate(self.ready[0], self.spectrum, REACH, pairs=True)
         self.null = self.law(0.0)
         self.frames = simulate(
             _skies(1.0),
@@ -682,7 +682,7 @@ def test_counts_of_a_chip_that_couples_or_counts(kind):
     """
     faint = Faint(kind)
     maps = faint.maps()
-    row, column = 45, 32
+    row, column = 45, 29  # near the planet
     east, north = maps.lattice.grid.coordinates()
     place = np.array([[east[row, column], north[row, column]]])
     h = faint.images(place).reshape(2, 15, 15)
@@ -878,15 +878,7 @@ def test_visits_that_share_an_unknown_are_not_added(drifting):
 
     # Without frames the maps cannot be summed, so give them a b of nothing.
     def seen(visits):
-        return [
-            eqx.tree_at(
-                lambda m: m.b,
-                m,
-                jnp.zeros(m.A.shape[1:]),
-                is_leaf=lambda x: x is None,
-            )
-            for m in visits
-        ]
+        return [dataclasses.replace(m, b=jnp.zeros(m.A.shape[1:])) for m in visits]
 
     places = np.tile(drifting.place, (2, 1))
     both = seen(maps(4e-8, drifting.observatory))
