@@ -4,7 +4,9 @@ Validates the implementation against synthetic test cases with known
 expected behavior.
 """
 
+import jax
 import jax.numpy as jnp
+import numpy as np
 
 from photomancy.postproc.core.detection.estimator import DetectionEstimator
 
@@ -116,19 +118,19 @@ class TestMawetSNR:
 
         assert jnp.isfinite(snr_val), f"SNR should be finite, got {snr_val}"
 
-    def test_snr_near_zero_for_no_planet(self):
-        """SNR should be near zero when there's no planet signal."""
-        shape = (101, 101)
-        background = 100.0
+    def test_an_empty_place_scatters_about_zero(self):
+        """Noise alone averages to no signal, and a flat image has no answer."""
+        places = jnp.array([[60.0, 50.5]])
+        flat = 100.0 * jnp.ones((101, 101))
+        noise = jax.random.normal(jax.random.key(0), (64, 101, 101))
 
-        # Uniform image, no planet
-        image = jnp.ones(shape) * background
-        planet_pos = jnp.array(
-            [[60.0, 50.5]]
-        )  # Position where we check for "detection"
-        fwhm = 5.0
+        @jax.vmap
+        def snr(image):
+            return DetectionEstimator.mawet(5.0)(image, places).statistic[0]
 
-        snr_val = DetectionEstimator.mawet(fwhm)(image, planet_pos).statistic[0]
-
-        # Should be close to zero (within noise)
-        assert abs(snr_val) < 1.0, f"SNR for no planet should be ~0, got {snr_val}"
+        values = snr(flat + noise)
+        # Twelve apertures fit on the ring. The candidate and a gap of half an
+        # aperture on both sides leave ten: a t with nine degrees of freedom.
+        assert abs(values.mean()) < 4 * np.sqrt(9 / 7 / 64)
+        assert 0.7 < values.std() / np.sqrt(9 / 7) < 1.4
+        assert jnp.isnan(snr(flat[None])).all()
