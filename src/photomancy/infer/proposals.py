@@ -309,7 +309,7 @@ class MixtureProposal(AbstractDensityProposal):
 
     With one covariance shared by every component (``from_cloud``) the density takes a
     fast path: the draws and centers are whitened once and the squared distances come
-    from a matrix product. The cost is ``n * K * S * d`` for ``n`` draws, ``K``
+    from their differences. The cost is ``n * K * S * d`` for ``n`` draws, ``K``
     components and ``S = (2 n_images + 1) ** p`` images of ``p`` periodic coordinates,
     evaluated in blocks of draws so memory stays bounded.
 
@@ -450,18 +450,18 @@ class MixtureProposal(AbstractDensityProposal):
                 - jnp.sum(jnp.log(jnp.diag(chol)))
                 - 0.5 * d * math.log(2.0 * math.pi)
             )
-            # From one center: squares of numbers far from zero lose the distances.
             centers = (means - means[0]) @ inv.T
-            c2 = jnp.sum(centers**2, axis=-1)
             white_shifts = shifts @ inv.T
 
             def block(rows):
                 y = ((rows - means[0]) @ inv.T)[:, None, :] + white_shifts[None]
-                d2 = (
-                    jnp.sum(y**2, axis=-1)[..., None]
-                    + c2
-                    - 2.0 * jnp.einsum("bsd,kd->bsk", y, centers)
-                )
+
+                # Even after centering, two modes may be many widths apart.
+                # Accumulate one coordinate at a time to bound the temporary.
+                def add(i, total):
+                    return total + (y[..., i, None] - centers[:, i]) ** 2
+
+                d2 = jax.lax.fori_loop(0, d, add, jnp.zeros((*y.shape[:2], k), y.dtype))
                 return logsumexp(-0.5 * d2 + const, axis=(1, 2))
 
         else:

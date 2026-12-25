@@ -340,6 +340,11 @@ def test_a_mixture_has_the_same_density_far_from_zero(place):
     mixture = MixtureProposal(jnp.array([[0.0], [1.0]]) + place, jnp.eye(1))
     got = mixture.log_prob(jnp.array([[0.5]]) + place, fit)
     np.testing.assert_allclose(got, jax.scipy.stats.norm.logpdf(0.5), rtol=1e-6)
+    # The far component contributes no mass at two widths from the near one.
+    mixed = MixtureProposal(jnp.array([[1e9], [0.0]]) + place, jnp.eye(1))
+    here = mixed.log_prob(jnp.array([[2.0]]) + place, fit)
+    expected = jax.scipy.stats.norm.logpdf(2.0) - math.log(2.0)
+    np.testing.assert_allclose(here, expected, rtol=1e-13)
 
 
 def test_cluster_to_mixture_takes_init_centers_and_checks_their_shape(split_cloud):
