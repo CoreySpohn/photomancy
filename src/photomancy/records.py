@@ -1410,6 +1410,11 @@ class RowsTerm(AbstractLinearGaussianTerm):
         if self.observers is None:
             return model.sky, model.observers, {t: f"sky[{t}]" for t in targets}
         system = resolve(model, self.system_path)
+        if not hasattr(system, "star"):
+            raise TypeError(
+                f"system_path {self.system_path!r} leads to a {type(system).__name__}, "
+                "which has no star. A World has its own observers: give none beside it"
+            )
         return (
             dict.fromkeys(targets, system),
             self.observers,
