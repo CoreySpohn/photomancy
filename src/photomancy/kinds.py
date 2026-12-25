@@ -108,6 +108,11 @@ class AbstractKind(eqx.Module):
     wander_arcsec: eqx.AbstractVar[Array]
     name: eqx.AbstractVar[str]
 
+    def __check_init__(self):
+        """Refuse a rate or a scatter below zero."""
+        for name in ("rate", "variability", "wander_arcsec"):
+            require_range(name, getattr(self, name), 0.0)
+
     @abstractmethod
     def sample(self, key: Array, sky: Sky, n: int) -> Path:
         """Draw ``n`` sources of the kind."""
@@ -182,7 +187,6 @@ class Planets(AbstractKind):
         name: str = "planet",
     ):
         """State the planets."""
-        require_range("rate", rate, 0.0)
         self.rate, self.law, self.radius_Rearth = rate, law, radius_Rearth
         self.albedo = {name: as_float_leaf(x) for name, x in albedo.items()}
         if not isinstance(albedo_scatter, Mapping):
@@ -194,6 +198,12 @@ class Planets(AbstractKind):
         self.star_mass_Msun, self.dist_pc = star_mass_Msun, dist_pc
         self.variability, self.name = variability, name
         self.wander_arcsec = as_float_leaf(0.0)
+
+    def __check_init__(self):
+        """Refuse a star without a mass or a distance, and scatter below zero."""
+        require_range("star_mass_Msun", self.star_mass_Msun, 0.0, open_low=True)
+        require_range("dist_pc", self.dist_pc, 0.0, open_low=True)
+        require_range("albedo_scatter", self.albedo_scatter, 0.0)
 
     @property
     def _mu(self) -> Array:
@@ -459,7 +469,6 @@ class Background(_Still):
         name: str = "background",
     ):
         """State the sources behind the star."""
-        require_range("rate", rate, 0.0)
         self.rate, self.brightness, self.track_arcsec = rate, brightness, track_arcsec
         self.own_motion_arcsec_per_d = own_motion_arcsec_per_d
         self.colors = {n: as_float_leaf(x) for n, x in (colors or {}).items()}
@@ -504,7 +513,6 @@ class Speckles(_Still):
         name: str = "speckle",
     ):
         """State the speckles."""
-        require_range("rate", rate, 0.0)
         self.rate, self.brightness = rate, brightness
         self.colors = {n: as_float_leaf(x) for n, x in (colors or {}).items()}
         self.color_scatter, self.variability = color_scatter, variability
