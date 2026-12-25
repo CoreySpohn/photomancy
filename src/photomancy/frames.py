@@ -185,6 +185,19 @@ def gain_of(one, charge: Array) -> tuple:
     return jnp.max(pull(jnp.ones_like(record))[0]), pull
 
 
+def _electrons_of(size: Array, one, gain: Array, pull) -> tuple[Array, Array]:
+    """Return light of the record in electrons, and what one adds to each pixel.
+
+    A pixel that counts photons adds less the fuller it is, and leftover light is stated
+    with that.
+    """
+    adds = gain
+    if not one.detector.gaussian_reads:
+        adds = pull(jnp.ones_like(size))[0]
+    some = adds > 0
+    return jnp.where(some, size / jnp.where(some, adds, 1.0), 0.0), adds
+
+
 def form(slopes, scored: Scored) -> Array:
     """Return the information about the values that the slopes belong to."""
 
@@ -348,8 +361,8 @@ class Frames(eqx.Module):
         prepared = prepare_all(*self.scene(place), self.images.exposures)
         words = each_of(pixels, self.data(groups)[1])
         seen = [jnp.zeros_like(image) for image in charge]
-        each = zip(laws_of(pixels), groups, backs, words, strict=True)
-        for each_law, places, back, word in each:
+        all_groups = zip(laws_of(pixels), groups, backs, words, strict=True)
+        for each_law, places, back, word in all_groups:
             if each_law.image is None:
                 continue
             if not each_law.image.is_one:
@@ -358,7 +371,10 @@ class Frames(eqx.Module):
                 gains, pulls = zip(
                     *(gain_of(prepared[i], charge[i]) for i in places), strict=True
                 )
-                size = each_law.image.size / jnp.stack(gains)[:, None, None]
+                each = zip(each_law.image.size, places, gains, pulls, strict=True)
+                size = jnp.stack(
+                    [_electrons_of(x, prepared[i], *more)[0] for x, i, *more in each]
+                )
                 image = replace(each_law.image, size=size, free=None)
                 own = [pull(back[k])[0] for k, pull in enumerate(pulls)]
                 shown = image.shine(image.collect(jnp.stack(own)[..., None]))
@@ -370,9 +386,11 @@ class Frames(eqx.Module):
             light, shown, known = [], [], []
             for k, i in enumerate(places):
                 gain, pull = gain_of(prepared[i], charge[i])
-                light.append(each_law.image.size[k] / gain)
-                shown.append(light[-1] * pull(back[k])[0])
-                known.append(light[-1] ** 2 * gain * pull(weight[k])[0])
+                size = each_law.image.size[k]
+                size, adds = _electrons_of(size, prepared[i], gain, pull)
+                light.append(size)
+                shown.append(size * pull(back[k])[0])
+                known.append(size**2 * adds * pull(weight[k])[0])
             # The image in its prior widths, from all frames and then without each.
             mean, information = sum(shown), 1.0 + sum(known)
             for i, image, own, knows in zip(places, light, shown, known, strict=True):

@@ -7,12 +7,15 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from chargedup import IntegratingDetector as Hardware
+from chargedup.counting import CountingDetector
 from coronagraphoto.exposure import Frame, prepare_all
 from coronagraphoto.frames import simulate
 from coronagraphoto.leftover import Follows, Leftover
 from coronagraphoto.observation import collect, read
 from coronagraphoto.visit import Shared, law, settled
 from jax.scipy.special import ndtr, ndtri
+from optixstuff import FramePlan
 from optixstuff.history import WavefrontHistory
 from optixstuff.light import Wavefront
 from orbix.system.charts import EccentricityVectorChart
@@ -36,10 +39,11 @@ from test_visit_fit_rows import sky as tilted_system
 
 from photomancy import Responses, point_evidence
 from photomancy.drift import DriftBlock
-from photomancy.frames import _Question, _skew, radius_pix
+from photomancy.frames import Frames, _Question, _skew, radius_pix
 from photomancy.infer import NUTS, AbstractTerm, Fit, misfits, run
 from photomancy.infer import maximize as maximize_any
 from photomancy.infer.blocks import AbstractBlock
+from photomancy.infer.place import at_model
 from photomancy.orbit import OrbitBlock
 from photomancy.records import (
     Astrometer,
@@ -416,6 +420,49 @@ def test_a_climb_is_told_of_starlight_that_no_model_explains():
     asked = misfits(peak)
     assert set(asked) == {"hwo", "hwo differences", "hwo planet a.0"}
     assert max(abs(float(value)) for value in asked.values()) < 3, asked
+
+
+@pytest.mark.medium(reason="two laws of three exposures, and their light")
+def test_full_pixels_that_count_show_all_of_the_unexplained_light():
+    """Fails if light in a full pixel is told by what an electron adds to an empty one.
+
+    A chip that counts photons, with up to 3 electrons in a frame. Its three exposures
+    hold one prior width of leftover light in every pixel. What two of them say of it in
+    a pixel is ``k / (1 + k)`` of it, with ``k`` its square over the variance of both.
+    """
+    parts = dict(pixel_scale_arcsec=0.05, shape=(5, 5), qe=0.8)
+    parts |= dict(dark_current_e_per_pixel_s=0.0, read_noise_e_rms=100.0)
+    chip = CountingDetector(Hardware(**parts), em_gain=5e3, threshold_e=500.0)
+    observatory = telescope(modes=(), order=24, nodes=1)
+    observatory = replace(observatory, detectors={"array": chip})
+    sky, plan = {"a": system(3e3, 1e-9)}, FramePlan(2.5, 400)
+    exposures = [
+        replace(visit(f"e{i}", 1100.0 * i, 70 + 20 * i), plan=plan) for i in range(3)
+    ]
+    ready = prepare_all(sky, observatory, exposures)
+    model = law(sky, observatory, exposures).charge
+    size_e = 0.3 * jnp.median(model)
+    names = [one.identity for one in exposures]
+    image = Leftover(names, floor=size_e / collect(ready[0]).starlight_e)
+    joint = law(sky, observatory, exposures, image=image)
+    adds = jnp.stack(
+        [
+            one.detector.push_forward(jnp.ones((5, 5)), charge, one.plan)
+            for one, charge in zip(ready, model, strict=True)
+        ]
+    )
+    assert jnp.min(adds) < 0.2 * jnp.max(adds)
+    frames = [
+        Frame(name, data, jnp.zeros((5, 5), int))
+        for name, data in zip(names, joint.pixels.center + adds * size_e, strict=True)
+    ]
+    images = Images("hwo", exposures, frames, image=image)
+    fit = Fit(World(sky, {"hwo": observatory}), {FLUX: Normal(1.0, 1.0)}, (images,))
+    problem, place = at_model(fit, fit.model)
+    seen = Frames(images, problem).begin(place).charge - model
+    knows = (size_e * adds) ** 2 / joint.pixels.noise.variance
+    others = jnp.sum(knows, axis=0) - knows
+    np.testing.assert_allclose(seen / size_e, others / (1 + others), rtol=1e-5)
 
 
 @pytest.mark.medium(reason="a climb of four frames, and matrices of all their pixels")
