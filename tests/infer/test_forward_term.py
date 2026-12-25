@@ -222,8 +222,10 @@ def test_footprint_check_and_assumptions_of_the_forward_are_the_terms():
     assert term.footprint_paths == ("mu",)
     assert term.assumptions == ("static_speckle",)
     model = _Model(jnp.ones(3))
-    with pytest.raises(ValueError, match="unbounded"):
-        Fit(model, {"mu": Normal(1.0, 1.0)}, (term,))
+    one_open = Uniform(jnp.zeros(3), jnp.array([2.0, 2.0, jnp.inf]))
+    for law in (Normal(1.0, 1.0), one_open):
+        with pytest.raises(ValueError, match="unbounded"):
+            Fit(model, {"mu": law}, (term,))
     fit = Fit(model, {"mu": Uniform(0.0, 2.0)}, (term,))
     assert fit.assumptions == ("static_speckle",)
     from photomancy.orbit.sheets import SheetSum

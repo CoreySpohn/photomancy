@@ -7,6 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.status import OBJECT_UNRESOLVED
 from priorities import LogUniform, Normal, chi_square_sd
 from scipy.stats import chi2, norm
 from system_helpers import with_empty_rows
@@ -19,6 +20,7 @@ from photomancy.infer import (
     Importance,
     Laplace,
     PriorProposal,
+    fits,
     held_by_prior,
     maximize,
     misfits,
@@ -29,6 +31,8 @@ from photomancy.infer import (
 )
 from photomancy.infer.expansion import disagreement
 from photomancy.infer.likelihoods import gaussian_loglike
+from photomancy.infer.questions import _held, in_words
+from photomancy.posterior import handed_on
 from photomancy.records import RowsTerm
 
 pytestmark = pytest.mark.float64_only(reason="orbits of years and errors of mas")
@@ -77,6 +81,21 @@ class ByHand:
         # An angle has a uniform law, and no slope before the data.
         lines = [not name.endswith("_rad") for name in self.peak.problem.names]
         return -0.5 * (miss @ self.inverse @ miss + np.sum(place[np.array(lines)] ** 2))
+
+
+def test_what_the_prior_holds_and_what_is_put_into_words():
+    """Fails if a direction is left out of which the data know less than the prior.
+
+    Of a sum the data know much, and of the difference half as much as the prior. It is
+    named with both its values, of which one goes down. Data that scatter by five and
+    more too little are told, and by less they are not.
+    """
+    together, apart = (np.array([1.0, sign]) / np.sqrt(2) for sign in (1, -1))
+    curvature = 9.0 * np.outer(together, together) + 1.5 * np.outer(apart, apart)
+    [found] = _held(("a", "b"), curvature, jnp.eye(2), 0.1)
+    np.testing.assert_allclose(abs(found["a"] - found["b"]), np.sqrt(2), rtol=1e-12)
+    [said] = in_words({"few": (-6.0, 3.0), "some": (-4.0, 3.0)})
+    assert said.startswith("'few' is -6.0") and "scatter less" in said
 
 
 def test_what_rounding_leaves_is_no_datum():
@@ -220,7 +239,7 @@ def test_a_wrong_row_is_found(ends):
 
 
 class Three(eqx.Module):
-    """Three numbers."""
+    """Some numbers, three for the most part."""
 
     x: jax.Array
 
@@ -235,6 +254,30 @@ class Straight(eqx.Module):
         return self.slopes @ model.x
 
 
+class Raw(eqx.Module):
+    """A normal law of width one that leaves an unknown datum as it is."""
+
+    data: jax.Array
+
+    def __call__(self, predicted):
+        """Return the log density of the known data."""
+        return -0.5 * jnp.nansum((self.data - predicted) ** 2)
+
+    def residual(self, predicted):
+        """Return what is left, not a number for an unknown datum."""
+        return self.data - predicted
+
+
+class Loose(ForwardTerm):
+    """An entry that lets its own chi square go far, and says if it was sampled."""
+
+    misfit_limit = 1e3
+
+    def remarks(self, problem, found, numbers, sampled=False):
+        """Return one word for the draws of a sampler."""
+        return ("sampled",) if sampled else ()
+
+
 @pytest.mark.medium(reason="two climbs of three numbers")
 def test_any_term_is_asked():
     """Fails if a term of a user's own is asked another way than rows and frames.
@@ -242,16 +285,19 @@ def test_any_term_is_asked():
     Twelve and five data, straight in three numbers. So the shares that these take, and
     what each set says against the other one, are matrices. In the second fit the sets
     contradict each other, and each by itself fits well. Fails too if a datum that is
-    taken in part counts as part of a normal number, which hides a fault of few data.
+    taken in part counts as part of a normal number, which hides a fault of few data, if
+    an unknown datum counts, or if a set may differ from the others by more than 3
+    because its own chi square may.
     """
     draw = np.random.default_rng(3)
     slopes = [draw.normal(size=(12, 3)), draw.normal(size=(5, 3))]
     noise = [draw.normal(size=12), draw.normal(size=5)]
     for shift in (0.0, 2.0):
         data = [noise[0], noise[1] + shift * slopes[1].sum(axis=1)]
-        terms = tuple(
-            ForwardTerm(Straight(jnp.array(a)), gaussian_loglike(jnp.array(d), 1.0))
-            for a, d in zip(slopes, data, strict=True)
+        unknown = Straight(jnp.vstack((slopes[1], np.full(3, 9.0))))
+        terms = (
+            Loose(Straight(jnp.array(slopes[0])), gaussian_loglike(data[0], 1.0)),
+            Loose(unknown, Raw(jnp.append(data[1], jnp.nan))),
         )
         end = maximize(
             Fit(Three(jnp.zeros(3)), {"x": Normal(0.0, 10.0)}, terms), tol=1e-9
@@ -264,17 +310,19 @@ def test_any_term_is_asked():
             left = d - a @ best
             cover = np.eye(len(d)) - a @ known @ a.T
             expected = chi_square_sd(left @ left, np.trace(cover), 2 * np.sum(cover**2))
-            found = numbers[f"ForwardTerm (terms[{i}])"]
+            found = numbers[f"Loose (terms[{i}])"]
             np.testing.assert_allclose(found, expected, atol=1e-3)
             # What this set says by itself, and what the other one and the prior say.
             b, e = slopes[1 - i], data[1 - i]
             own, rest = np.linalg.inv(a.T @ a), np.linalg.inv(b.T @ b + np.eye(3) / 100)
             apart = own @ a.T @ d - rest @ b.T @ e
             chi = apart @ np.linalg.solve(own + rest, apart)
-            found = numbers[f"ForwardTerm: against the rest (terms[{i}])"]
+            found = numbers[f"Loose: against the rest (terms[{i}])"]
             expected = chi_square_sd(chi, 3.0, 6.0)
             np.testing.assert_allclose(found, expected, atol=1e-3)
         assert any("against" in one for one in remarks(end)) == (shift > 0)
+        sizes = {name: left.size for name, left in residuals(end).items()}
+        assert sizes == {"Loose": 12, "Loose (terms[1])": 6}
 
 
 @pytest.mark.medium(reason="a climb and draws of three numbers")
@@ -284,7 +332,7 @@ def test_draws_and_a_climb_name_the_same_that_only_the_prior_knows():
     One of three numbers is measured. All have a law that is even in their logarithm, so
     the most probable draw has the other two at the low end of it.
     """
-    one = ForwardTerm(
+    one = Loose(
         Straight(jnp.array([[1.0, 0.0, 0.0]])), gaussian_loglike(jnp.ones(1), 0.01)
     )
     fit = Fit(Three(jnp.ones(3)), {"x": LogUniform(1e-3, 1e1)}, (one,))
@@ -294,3 +342,69 @@ def test_draws_and_a_climb_name_the_same_that_only_the_prior_knows():
         directions = held_by_prior(end)
         assert len(directions) == 2
         assert {name for one in directions for name in one} == {"x[1]", "x[2]"}
+
+    # Draws that are marked do not fit, and one without weight is not looked at.
+    assert fits(draws) and not fits(replace(draws, status=OBJECT_UNRESOLVED))
+    best = jnp.argmax(draws.log_target)
+    weights = draws.log_weights.at[best].set(-jnp.inf)
+    gone = {"x": draws.samples["x"].at[best].set(jnp.nan)}
+    [number] = misfits(replace(draws, log_weights=weights, samples=gone)).values()
+    assert np.isfinite(number)
+    # Weighted draws are no walk. Those of a sampler have other diagnostics.
+    assert remarks(draws) == () and remarks(replace(draws, info=None)) == ("sampled",)
+
+
+class Cliffs(eqx.Module):
+    """Three data of width 0.1 about one, which are impossible below some limits."""
+
+    low: jax.Array
+
+    def __call__(self, predicted):
+        """Return the log density."""
+        value = -0.5 * jnp.sum(((predicted - 1) / 0.1) ** 2)
+        return jnp.where(jnp.all(predicted > self.low), value, -jnp.inf)
+
+
+@pytest.mark.medium(reason="two climbs of three numbers, and draws")
+def test_a_reach_ends_where_the_data_refuse_and_goes_along_with_a_result():
+    """Fails if one side of a value is not asked, or a refusal counts as a fit.
+
+    Of three numbers the first is impossible two widths below the top, the second a
+    hundredth of one, and the third nowhere. A reach is asked at 5 widths and at halves
+    of the way. What is handed on holds as far.
+    """
+    prior = {"x": Normal(1.0, 100.0)}
+    term = ForwardTerm(Straight(jnp.eye(3)), Cliffs(jnp.array([0.8, 0.999, -jnp.inf])))
+    start = Three(jnp.array([1.2, 1.1, 1.2]))
+    peak = maximize(Fit(start, prior, (term,)), tol=1e-9)
+    assert peak.converged
+    np.testing.assert_allclose(reach(peak)["x"], [1.25, 0.0, 5.0], atol=1e-3)
+    told = handed_on(peak, parents=["a"])
+    width = told.validity.high - peak.mean["x"]
+    np.testing.assert_allclose(width, [0.125, 0.0, 0.5], atol=1e-4)
+
+
+@pytest.mark.medium(reason="a climb of five numbers, and draws")
+def test_what_is_handed_on_is_the_likelihood_of_the_data():
+    """Fails if a result holds the prior, another evidence, or the scatter of draws.
+
+    Data on two of five numbers. Both ways to hand on give the normal density of the
+    data at any values, and have two things to say.
+    """
+    slopes = jnp.zeros((3, 5)).at[:, :2].set([[1.0, 0.0], [1.0, 2.0], [0.5, -1.0]])
+    data = gaussian_loglike(jnp.array([1.0, -0.4, 0.8]), 0.3)
+    prior = {"x": Normal(jnp.arange(5.0) / 2, jnp.arange(1.0, 6.0))}
+    fit = Fit(Three(jnp.zeros(5)), prior, (ForwardTerm(Straight(slopes), data),))
+    peak = maximize(fit, tol=1e-9)
+    draws = run(peak.fit, Laplace(n_draws=4000, init=peak), jax.random.key(0))
+    for how, tol in ((None, 1e-6), (draws, 0.3)):
+        told = handed_on(peak, draws=how, parents=["a"])
+        assert bool(told.validity.misfit_included)
+        assert jnp.sum(jnp.any(told.factor.rows != 0, axis=1)) == 2
+        for values in ([0.9, -0.4, 1.0, 1.0, 1.0], [1.1, -0.8, 9.0, 0.0, 5.0]):
+            values = jnp.array(values)
+            shared = dict(zip(told.validity.names, values, strict=True))
+            found = told.evidence(shared=shared, min_draws=1, max_khat=jnp.inf)
+            np.testing.assert_allclose(found.log_prob, data(slopes @ values), atol=tol)
+    with pytest.raises(ValueError, match="each once"):
+        handed_on(peak, ["x[0]", "x[0]"])

@@ -106,6 +106,8 @@ def test_things_and_sets_that_do_not_exist_change_nothing(listed):
     np.testing.assert_allclose(wide.probability[:-3], exact.probability, atol=1e-12)
     nothing = Divisions(jnp.zeros(2), np.zeros((2, 3), dtype=bool))
     assert float(nothing.log_total) == 0.0
+    # A weight that is not a number is not the same as one that is impossible.
+    assert np.isnan(Divisions(jnp.array([jnp.nan, 0.0]), np.eye(2)).log_total)
 
 
 def test_derivatives_hold_where_a_factor_is_zero():
@@ -129,6 +131,7 @@ def test_derivatives_hold_where_a_factor_is_zero():
     # However much such a set would weigh.
     heavy = Divisions(jnp.array([0.0, 800.0]), np.ones((2, 1)), jnp.array([1.0, 0.0]))
     assert float(heavy.log_total) == 0.0
+    np.testing.assert_array_equal(heavy.probability, [1.0, 0.0])
 
     # Both singletons are certain even where their product underflows.
     unique = Divisions(jnp.zeros(2), jnp.eye(2), times=1e-180)
