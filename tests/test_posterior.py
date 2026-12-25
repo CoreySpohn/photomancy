@@ -1022,3 +1022,23 @@ def test_a_population_is_measured_from_sixty_stars():
     exact, found = survey_moments(survey, results, *grids, min_draws=50)
     np.testing.assert_array_less(np.abs(found[:, 0] - exact[:, 0]) / exact[:, 1], 0.1)
     np.testing.assert_allclose(found[:, 1], exact[:, 1], rtol=0.1)
+
+
+def test_stacking_changes_neither_errors_nor_admission():
+    """Fails if padding invents a batch or an unrelated star changes a Kish size."""
+    weights = jnp.array([[0.0, 0.0, -jnp.inf, -jnp.inf]])
+    independent = Draws({"u": jnp.ones_like(weights)}, weights, jnp.zeros_like(weights))
+    padded = jnp.array([[0.0, 0.0, 0.0, 0.0, -jnp.inf, -jnp.inf]])
+    grouped = Draws(
+        {"u": jnp.ones_like(padded)},
+        padded,
+        jnp.zeros_like(padded),
+        batch=[0, 0, 1, 1, 2, 2],
+        count=4,
+    )
+    stars = [Posterior(independent, parents=["a"]), Posterior(grouped, parents=["b"])]
+    found = eqx.filter_vmap(lambda one: one.evidence(min_draws=2, max_khat=np.inf))(
+        stack(stars)
+    )
+    np.testing.assert_allclose(found.object_error, [0.5, 0.0], rtol=1e-13)
+    np.testing.assert_array_equal(found.status, [0, 0])

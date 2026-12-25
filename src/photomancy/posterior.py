@@ -106,13 +106,18 @@ def _resolution(log_terms, draws, min_draws, max_khat):
     of each sum, and whether it is too poor to be used.
     """
     log_terms = stop_gradient(log_terms)
-    if draws.batch is None:
-        effective = kish_ess(log_terms)
-        error = jnp.sqrt(jnp.maximum(1 / effective - 1 / draws.count, 0.0))
-    else:
+    effective = kish_ess(log_terms)
+    error = jnp.sqrt(jnp.maximum(1 / effective - 1 / draws.count, 0.0))
+    if draws.batch is not None:
+        # A mixed stack marks independent rows with -1. Only real draws
+        # supply batch labels, even when a whole batch has zero weight.
+        grouped = draws.batch[..., 0] >= 0
+        real = jnp.arange(log_terms.shape[-1]) < draws.count[..., None]
+        batch = jnp.where(real, draws.batch, draws.batch[..., :1])
         spread = jnp.vectorize(_batch_error, signature="(n),(n)->()")
-        error = spread(log_terms, draws.batch)
-        effective = 1 / (error**2 + 1 / jnp.maximum(draws.count, 1))
+        error = jnp.where(grouped, spread(log_terms, batch), error)
+        batched = 1 / (error**2 + 1 / jnp.maximum(draws.count, 1))
+        effective = jnp.where(grouped, batched, effective)
     poor = effective < min_draws
     if not (is_concrete(max_khat) and np.isposinf(max_khat)):
         poor |= ~(pareto_khat(log_terms) <= max_khat)
@@ -237,7 +242,7 @@ class Draws(eqx.Module):
             that of the sums of the batches. ``None`` for independent draws.
         count: Number of draws that were made for each object, shape ``(...)``. By
             default ``N``: a draw that weighs nothing was made too, and the error of a
-            sum counts it. Give the smaller number if places were filled up.
+            sum counts it. Give the smaller number for trailing padding.
     """
 
     value: dict[str, Array]
