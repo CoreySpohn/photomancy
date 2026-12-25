@@ -268,7 +268,21 @@ def test_the_star_hands_on_what_was_found(plain):
     assert "false reports" in str(found)
 
 
-@pytest.mark.medium(reason="three searches for planets out to 20 AU")
+@pytest.mark.medium(reason="a small search for two kinds of sources")
+def test_a_kind_that_is_not_there_makes_no_dots():
+    """Ask with rates of zero, which leave the dots to noise.
+
+    Fails if that is refused, as where the bound of a set gets infinite, or if anything
+    but the density of false reports and their expected number is left.
+    """
+    dots = star([[[0.10, 0.02]], [[0.01, 0.11]], []])
+    found = find_objects(dots, planets(0.0), [speckles(0.0)], size=64)
+    alone = sum(visit.log_noise_density().sum() for visit in dots.visits)
+    np.testing.assert_allclose(found.log_prob, alone - 3 * 0.2, rtol=1e-9)
+    np.testing.assert_allclose(found.origin, [[0, 0, 1]] * 2, atol=1e-12)
+    assert found.left_out == 0 and found.number[0] == 1
+
+
 def test_a_speckle_that_stays_is_not_a_planet():
     """Turn one place of the detector with the roll, as a speckle does.
 
