@@ -46,7 +46,7 @@ pytestmark = pytest.mark.float64_only(reason="a factor holds 64-bit rows")
 
 BAND = Band(600.0, 720.0)
 IN, OUT = 650.0, 674.0
-DEPTH, CONTRAST, STAR = 0.5, 1e-8, 1e5
+DEPTH, CONTRAST, STAR = 0.5, 1e-8, 1e6
 AXIS = 0.5
 """Distance of the planet in AU: 50 mas at 10 pc, where the pose puts the lenslets."""
 
@@ -134,7 +134,7 @@ def observatory(finer=1):
         camera=camera,
     )
     return Observatory(
-        Telescope(area_m2=300.0),
+        Telescope(area_m2=30.0),
         {"chip": IntegratingDetector(hardware, oversample=2)},
         {"ifs": instrument},
     )
