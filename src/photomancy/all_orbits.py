@@ -104,7 +104,8 @@ class _Map(eqx.Module):
     """The maps of one visit, for the many reads of a search.
 
     A read weighs 8 points along each axis and not 10 as that of the evidence, which
-    takes half of the time. It is right to MAPERR of the largest value.
+    takes half of the time. It is right to 2e-8 of the largest value and to 5e-6 of its
+    own.
 
     Attributes:
         values: ``b``, ``A`` and ``own`` of a :class:`~photomancy.points.PointEvidence`,
