@@ -1479,7 +1479,8 @@ class Fit(eqx.Module):
         return len(self._batch_shape(x))
 
     def _batch_shape(self, x):
-        """Shape of the leading batch axes of an entry dict."""
+        """Shape of the leading batch axes of an entry dict with the keys of the fit."""
+        _check_keys(x, self.free, "draw (keys of fit.free)")
         for key in self.free:
             spec = self._schema_of(key)
             value = x[key]

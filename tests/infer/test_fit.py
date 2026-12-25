@@ -348,7 +348,15 @@ def test_refuses_two_writers():
 
 
 def test_refuses_unknown_paths_and_bad_entries():
-    """A path the model lacks, a node that is not an array leaf, a wrong kind."""
+    """Fails if a path that names nothing free is taken without a word.
+
+    A path the model lacks, a node that is not an array leaf, a wrong kind, and a draw
+    with a leaf that the fit holds, whose value would change nothing.
+    """
+    radius = "planets[0].Rp_Rearth"
+    fit = Fit(_scene(), {radius: LogUniform(0.5, 4.0)})
+    with pytest.raises(ValueError, match="extra keys"):
+        fit.log_density({radius: jnp.ones(()), "star.radius": jnp.ones(())})
     with pytest.raises(ValueError, match="unknown model path"):
         Fit(_scene(), {"planets[0].radius": LogUniform(0.5, 4.0)})
     with pytest.raises(ValueError, match="not one array leaf"):
