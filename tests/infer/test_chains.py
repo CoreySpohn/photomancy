@@ -13,6 +13,7 @@ from scipy.stats import norm, rankdata
 from photomancy.infer import (
     NUTS,
     AbstractTerm,
+    ChainAgreement,
     Fit,
     Importance,
     PriorProposal,
@@ -70,6 +71,12 @@ def test_chains_that_differ_are_found_and_an_angle_is_a_circle():
     assert int(compare_chains({"good": draws.ravel()}, 1).status) == OBJECT_UNRESOLVED
     with pytest.raises(ValueError, match="not 3 chains"):
         compare_chains({"good": draws.ravel()}, 3)
+    # Percentiles need draws in the tails, by themselves and enough of them.
+    one = jnp.ones(3)
+    short = ChainAgreement(
+        ("a", "b", "c"), 4, one, 1e3 * one, jnp.array([1e3, 100.0, 390.0])
+    )
+    np.testing.assert_array_equal(short.agree, [True, False, False])
     # Whole numbers of a period that is not whole are the same numbers.
     whole = jnp.asarray(rng.integers(0, 15, size=2000))
     counted, plain = (
@@ -224,6 +231,8 @@ def test_chains_start_from_a_peak_and_go_on_from_where_they_stand():
 
     assert np.all(np.isnan(go_on(other, drawn)))
     assert np.all(np.isfinite(go_on(fit, drawn)))
+    with pytest.raises(ValueError, match="kept every 1-th step"):
+        run(fit, NUTS(start=drawn, thin=2), jax.random.key(0))
     with pytest.raises(ValueError, match="without the state"):
         run(fit, NUTS(start=drawn.resample(jax.random.key(0))), jax.random.key(0))
     with pytest.raises(ValueError, match="one of the two"):

@@ -1,8 +1,8 @@
 # ruff: noqa: RUF022
 """Core JAX-based analysis primitives for photomancy post-processing.
 
-This module contains pure JAX mathematical functions built on jax, equinox,
-and hwoutils only. All functions are JIT-compilable and differentiable.
+Functions of images that can be compiled and differentiated. Those that make a kernel
+of their own size need its width as a plain number.
 """
 
 # Composable detection

@@ -6,6 +6,7 @@ A star at 10 pc is seen three times, 90 and 110 days apart, with the telescope r
 
 import math
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -16,11 +17,11 @@ from priorities import LogUniform, Uniform
 from skyscapes.population import OrbitLaw
 
 from photomancy import objects
-from photomancy.detections import Depth, Detections, PlaceErrors, Visit
-from photomancy.infer._carry import Carried, Point, spread
+from photomancy.detections import Depth, Detections, PlaceErrors, Visit, _Table
 from photomancy.infer.divisions import Divisions
+from photomancy.infer.evidence import importance_evidence
 from photomancy.kinds import Background, Path, Planets, Speckles, sky_of
-from photomancy.objects import _collect, _Engine, find_objects
+from photomancy.objects import _collect, _Engine, _laid_out, _Sources, find_objects
 
 pytestmark = pytest.mark.float64_only(reason="log evidences")
 
@@ -29,6 +30,7 @@ PLACES = PlaceErrors.even(LOD, 0.8, 1.0, REACH)
 R = np.linspace(0.0, REACH, 120)
 # A mask that hides what is closer than one lambda/D, without an edge.
 DEPTH = Depth.from_curve(R, 2e-11 / np.clip((R / LOD - 1) / 2, 1e-3, 1.0), PLACES)
+KEY = jax.random.key(7)
 LAW = OrbitLaw(Uniform(0.0, 0.1), a_AU=LogUniform(0.5, 2.0))
 
 
@@ -53,34 +55,6 @@ def test_kinds_refuse_what_no_kind_has():
         Speckles(1.0, LAW.a_AU, variability=-0.1)
 
 
-def test_partial_cycle_of_centers_has_the_proposal_shares():
-    """Fails if a short draw uses the first part of a systematic sample.
-
-    With 3:1 weights a batch of 64 should contain 16 from the far group.
-    Four binomial standard deviations allow 14 draws, conservative for
-    sampling without replacement. Centers are over 100 widths apart.
-    """
-    mass = jnp.log(jnp.array([3.0, 1.0]))
-    centers = jnp.array([[[0.0]], [[100.0]]])
-    found = Carried(
-        centers, mass, mass, jnp.array(False), jnp.zeros(2, jnp.int32), jnp.zeros(2)
-    )
-
-    def look(x):
-        return Point(0.0, 0.0, 0.0, jnp.zeros((1, 1)))
-
-    values, _ = spread(
-        jax.random.key(0),
-        found,
-        look,
-        lambda x: -(x[0] ** 2),
-        lambda x: x,
-        jnp.ones(1),
-        64,
-    )
-    assert abs(int(jnp.sum(values[:, 0] > 50)) - 16) <= 14
-
-
 def star(places, error=3e-3, depth=DEPTH, searched=(0.0, REACH), contrasts=None):
     """Three visits with the dots at these places."""
     visits = []
@@ -103,7 +77,7 @@ def star(places, error=3e-3, depth=DEPTH, searched=(0.0, REACH), contrasts=None)
 def plain():
     """Four dots of rough places, all sets of them, and their evidences by hand."""
     dots = star([[[0.10, 0.02], [-0.06, 0.12]], [[0.01, 0.11]], [[-0.09, 0.05]]], 0.02)
-    return dots, find_objects(dots, planets(), [speckles(0.3)], size=128)
+    return dots, find_objects(dots, planets(), [speckles(0.3)], size=2048)
 
 
 @pytest.mark.medium(reason="two compiled searches and three million plain planets")
@@ -162,6 +136,84 @@ def test_evidences_are_those_of_plain_draws(plain):
     assert np.all((wide > np.log(mean + 1e-300))[bound & (error < 0.2)])
 
 
+def bright_pair():
+    """Two dots of S/N 10 and 62, the second in two bands, and an empty visit between.
+
+    They are one planet. Planets have colors that scatter by 20 percent.
+    """
+    law = OrbitLaw(Uniform(0.0, 0.3), a_AU=LogUniform(0.7, 2.0))
+    host = {"star_mass_Msun": 1.0, "dist_pc": 10.0, "albedo_scatter": 0.2}
+    kind = Planets(1.5, law, LogUniform(0.8, 2.0), {"g": 0.3, "z": 0.2}, **host)
+    limits, bands = (1.2e-11, 2.0e-11, 1.2e-11), (("g",), ("z",), ("g", "z"))
+    seen = {
+        0: ([-0.002, -0.126], [1.18e-10], [1.44e-22]),
+        2: ([-0.024, 0.057], [7.43e-10, 4.81e-10], [1.44e-22, 3.24e-22]),
+    }
+    visits = []
+    for k, (day, roll) in enumerate(zip(DAYS, ROLLS, strict=True)):
+        depth = Depth.from_curve([0.0, REACH], [limits[k]] * 2, PLACES)
+        rule = {"threshold": 3.0, "searched_arcsec": (0.0, REACH), "false_alarms": 0.2}
+        found = {}
+        if k in seen:
+            place, bright, variance = seen[k]
+            error = np.diag([1.44e-4, 1.44e-4, *variance])[None]
+            found = {"offset_arcsec": [place], "contrast": [bright]}
+            found["covariance"] = error
+        visits.append(Visit(f"v{k}", day, roll, depth, bands=bands[k], **rule, **found))
+    return Detections(tuple(visits)), kind
+
+
+@pytest.mark.medium(reason="two searches for a bright planet and a million planets")
+def test_bright_dots_have_the_evidence_and_the_error_that_are_told():
+    """Ask with two keys for a planet that made two bright dots.
+
+    The truth is a mean over a million planets that go through the brighter dot and are
+    as bright as it says, and else come from the priors. It is good to 0.15.
+
+    Fails if the search loses planets among those that both dots allow, or if its error
+    does not say so.
+    """
+    dots, kind = bright_pair()
+    found = [find_objects(dots, kind, key=jax.random.key(k)) for k in range(2)]
+    both = found[0].find(0, 1)
+    told = np.array([float(x.log_evidence[both, 0]) for x in found])
+    error = np.array([float(x.evidence_error[both, 0]) for x in found])
+
+    table = _Table.of(dots, kind.variability, kind.wander_arcsec)
+    one = _laid_out((0, 1), 1, dots, kind, np.array([0, 1, 1]))
+    sources = _Sources(kind, sky_of(dots), table, one, jnp.zeros(1), jnp.zeros(1))
+
+    @jax.jit
+    def weights(key):
+        values, log_q = jax.vmap(sources.start)(jax.random.split(key, 100_000))
+        point = jax.vmap(sources.look)(values)
+        return point.log_prior + point.log_reports + point.log_misses - log_q
+
+    every = jnp.concatenate([weights(key) for key in jax.random.split(KEY, 10)])
+    truth, rough = importance_evidence(every)
+    assert rough < 0.2 and np.all(error < 0.15)
+    np.testing.assert_array_less(np.abs(told - truth) / np.hypot(error, rough), 3.5)
+
+
+def test_a_known_size_is_not_looked_for_by_its_light():
+    """Fails if hardly any source that is tried has a size that its law allows.
+
+    The brighter dot tells the size of a planet to 2 percent. That is a good start where
+    the size may be anything, and a bad one where it is known.
+    """
+    dots, kind = bright_pair()
+    offsets = np.array([0, 1, 1])
+    known = eqx.tree_at(lambda k: k.radius_Rearth, kind, LogUniform(1.2, 1.2001))
+    for one, tried in ((kind, True), (known, False)):
+        held = _laid_out((0, 1), 1, dots, one, offsets)
+        assert bool(held.anchor.bright) == tried
+        table = _Table.of(dots, one.variability, one.wander_arcsec)
+        sources = _Sources(one, sky_of(dots), table, held, jnp.zeros(1), jnp.zeros(1))
+        values, _ = jax.vmap(sources.start)(jax.random.split(KEY, 1000))
+        log_prior = jax.vmap(sources.look)(values).log_prior
+        assert jnp.mean(jnp.isfinite(log_prior)) > 0.2
+
+
 def test_a_speckle_has_the_evidence_of_a_place_on_the_detector(plain):
     """Integrate two dots over the place of one speckle and its brightness by hand.
 
@@ -203,8 +255,8 @@ def test_the_star_hands_on_what_was_found(plain):
     ask = {"min_draws": 20, "max_khat": 1.0, "max_left_out": 0.1}
     again = found.posterior.evidence(rate=2.0, **ask)
     np.testing.assert_allclose(again.log_prob, found.log_prob, rtol=1e-10)
-    np.testing.assert_allclose(again.left_out, found.left_out, rtol=0.1)
-    assert again.left_out < 0.1 and int(again.status) == 0
+    # A survey adds an error of its own to a bound, and has those of planets only.
+    assert found.left_out - 1e-3 < again.left_out < 0.1 and int(again.status) == 0
     for d in range(4):
         for i, rate in enumerate((0.2, 20.0)):
             planet = found.posterior.detection_weights(d, rate=rate, **ask).sum()
@@ -242,11 +294,11 @@ def test_a_speckle_that_stays_is_not_a_planet():
         depth=even,
         searched=(0.06, 1.0),
     )
-    alone = find_objects(dots, wide)
+    alone = find_objects(dots, wide, size=2048)
     everything = alone.find(0, 1, 2)
     assert alone.probability[everything, 0] > 0.95
     for rate in (0.2, 0.02):
-        found = find_objects(dots, wide, [speckles(rate)])
+        found = find_objects(dots, wide, [speckles(rate)], size=2048)
         assert found.probability[everything, 1] > 0.95
 
 
@@ -274,7 +326,7 @@ def test_two_planets_in_one_dot_are_marked():
         x, f = list(np.moveaxis(place[n], 1, 0)), list(np.moveaxis(bright[n], 1, 0))
         if merged:
             x[1], f[1] = (f[1] @ x[1] / f[1].sum())[None], f[1].sum()[None]
-        return find_objects(star(x, 1e-3, contrasts=f), planets(), size=128)
+        return find_objects(star(x, 1e-3, contrasts=f), planets(), size=2048)
 
     one = found(near, True)
     assert one.blended[1] > 0.5
@@ -294,7 +346,7 @@ def test_a_source_behind_the_star_moves_with_the_sky():
     track = np.array([[0.0, 0.0], [-0.06, 0.02], [-0.12, 0.04]])
     places = [np.array([[0.15, 0.05]]) + x for x in track]
     behind = Background(0.3, LogUniform(1e-11, 1e-9), track)
-    found = find_objects(star(places), planets(), [behind])
+    found = find_objects(star(places), planets(), [behind], size=2048)
     everything = found.find(0, 1, 2)
     assert found.probability[everything, 1] > 0.95
     # Its evidence: one place in the field, three normal errors of 3 mas.
@@ -321,7 +373,7 @@ def test_a_source_behind_the_star_may_come_into_the_field_later():
     track = np.array([[0.0, 0.0], [-0.30, 0.0], [-0.35, 0.0]])
     places = [[], np.array([[0.10, 0.05]]), np.array([[0.05, 0.05]])]
     behind = Background(0.3, LogUniform(1e-11, 1e-9), track)
-    found = find_objects(star(places), planets(), [behind])
+    found = find_objects(star(places), planets(), [behind], size=2048)
     both = found.find(0, 1)
     faint = np.exp(np.linspace(math.log(1e-11), math.log(1e-9), 2000))
     shown = np.array([float(DEPTH.snr(p[0], 1.0)) for p in places[1:]])

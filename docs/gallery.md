@@ -163,7 +163,7 @@ eventually has to show.
 result = viz.plot_corner_overlay(
     [posterior_fan(2500, seed=11), posterior_fan(2500, seed=12, width=0.45)],
     params=["period_d", "e", "cos_i"],
-    names=["1 epoch", "4 epochs"],
+    names=["5 epochs", "8 epochs"],
 )
 ```
 

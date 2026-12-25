@@ -28,10 +28,9 @@ def get_pca_basis(
         n_modes: Number of principal components (modes) to keep, 0 for the mean alone.
 
     Returns:
-        basis: The top n_modes eigen-images, shape (n_modes, Height*Width). A mode
-            that the frames do not have, such as the last of as many modes as frames,
-            is zero.
-        mean_ref: The mean of the reference cube, shape (Height, Width).
+        The top n_modes eigen-images, shape (n_modes, Height*Width), and the mean of
+        the reference cube, shape (Height, Width). A mode that the frames do not have,
+        such as the last of as many modes as frames, is zero.
     """
     n_frames, ny, nx = ref_cube.shape
     flat_refs = ref_cube.reshape(n_frames, -1)

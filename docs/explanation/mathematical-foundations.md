@@ -16,8 +16,8 @@ photomancy works with the unnormalized log-posterior, the logdensity
 $$ \ell(z) = \log p(D \mid z) + \log p(z). $$
 
 Here $z$ is the flat vector of the differentiable leaves of the scene. A scene is an
-Equinox PyTree, and a fit partitions it into $z$ (the inexact-array leaves) and a static
-remainder $S_0$. Scoring a position recombines them, $S = \mathrm{combine}(z, S_0)$,
+Equinox PyTree, and a fit parts it into the entries that its priors name, which are $z$,
+and a fixed remainder $S_0$. Scoring a position recombines them, $S = \mathrm{combine}(z, S_0)$,
 pushes $S$ through the forward model $f$ to predicted data, and evaluates the likelihood,
 $\log p(D \mid z) = \log L\big(f(S)\big)$. The forward model and likelihood operate on the
 structured scene, while the sampler manipulates only $z$.
@@ -52,7 +52,8 @@ evidence,
 
 $$ \log Z \approx \ell(z_\star) + \frac{d}{2}\log(2\pi) + \frac{1}{2}\log|\Sigma|, $$
 
-with $d$ the dimension of $z$. This is the per-fit evidence the Gaussian backend carries.
+with $d$ the dimension of $z$. It gives each mode of a fit its weight. The evidence that the
+`Laplace` backend returns is the mean of the importance weights of draws about the modes.
 
 ## Mixtures and total evidence
 
@@ -70,11 +71,10 @@ This mixture is the substrate the analytic information gain consumes, because it
 both the per-mode covariances (continuous-parameter uncertainty) and the weights (discrete
 uncertainty across modes, such as period aliases).
 
-The sampling backends reach the same posterior and evidence by other routes. Sequential
-Monte Carlo accumulates the evidence from its tempering normalizers, nested sampling
-integrates the likelihood over prior mass, and the No-U-Turn and microcanonical Langevin
-samplers return samples without an evidence. Each returns the same `Posterior` interface, so nothing downstream
-depends on which route produced it.
+The other backends reach the same posterior by other routes. Nested sampling integrates the
+likelihood over prior mass, importance sampling takes the mean of its weights, and the
+No-U-Turn and microcanonical Langevin samplers return samples without an evidence. Each
+returns the same `Posterior`.
 
 ## Sequential updating
 
@@ -208,8 +208,8 @@ by stratified draws from the mixture predictive $\bar p$ (`eig_class`); for a
 detection-only observation the posterior reweighting is closed-form
 (`eig_detection_class`). The gain is bounded by the class entropy $H(C)$, so it
 saturates by construction: a settled classification scores zero no matter how much more
-precise further data would make the parameters. When modes are class-pure the data
-processing inequality gives $I(C; Y) \le I(M; Y)$, so the capped mode-discrimination
+precise further data would make the parameters. The observation tells of the class only through
+the mode, so the data processing inequality gives $I(C; Y) \le I(M; Y)$, so the capped mode-discrimination
 bound is a consistent upper surrogate of the classification gain.
 
 ## How the pieces interact

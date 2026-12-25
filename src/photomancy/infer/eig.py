@@ -92,8 +92,8 @@ def _categorical_entropy(p, axis=-1):
 def _gain_factor(whitened):
     """Triangular QR factor of the stacked identity and whitened sensitivities."""
     # Householder QR is only row-wise stable when the rows are sorted by
-    # decreasing norm (Cox and Higham 1998, IMA Journal of Numerical Analysis
-    # 18); with the unit rows first, a large W loses the unit diagonal again on
+    # decreasing norm (Cox and Higham 1998, in Numerical Analysis 1997, Pitman,
+    # 57); with the unit rows first, a large W loses the unit diagonal again on
     # some LAPACK builds. A row permutation leaves T^T T unchanged.
     identity = jnp.eye(whitened.shape[1], dtype=whitened.dtype)
     stacked = jnp.concatenate([identity, whitened])
@@ -298,8 +298,7 @@ def eig_detectability(weights, det_weights):
     """Exact detection-channel mutual information ``I(D; M)`` (nats).
 
     ``I(D; M) = H_b(sum_k w_k d_k) - sum_k w_k H_b(d_k)`` for the binary detection
-    outcome ``D`` -- closed form, saturating at ``min(H_b(p_det), H(w))``. (The former
-    variance surrogate ``0.5*log(1 + Var_w(d)/0.25)`` undercounted by up to 2x.)
+    outcome ``D``, in closed form and at most ``min(H_b(p_det), H(w))``.
 
     Args:
         weights: Mode weights. Shape ``(K,)``.
@@ -363,10 +362,10 @@ def eig_class(weights, class_probs, y_preds, obs_variance, *, key, n_samples=64)
 
     estimated with ``n_samples`` stratified draws per mode from the per-mode
     predictive (exact stratification over the mixture index). Saturates at the
-    class-prior entropy by construction; when modes are class-pure the data
-    processing inequality gives ``I(C; Y) <= I(M; Y)``, so the capped alias term is
-    its upper surrogate. The QoI semantics live entirely in the caller-supplied
-    ``class_probs``; this core knows no domain.
+    class-prior entropy by construction. The observation tells of the class only
+    through the mode, so ``I(C; Y) <= I(M; Y)`` (data processing inequality), and the
+    capped alias term is its upper surrogate. The QoI semantics live entirely in the
+    caller-supplied ``class_probs``; this core knows no domain.
 
     Args:
         weights: Mode weights. Shape ``(K,)``.

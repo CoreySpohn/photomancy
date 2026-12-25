@@ -28,6 +28,7 @@ from hwoutils.constants import GM_SUN_AU3_PER_D2, two_pi
 from hwoutils.leaves import as_array_leaf, as_float_leaf, require_range
 from jax import Array
 from jax.scipy.special import ndtr
+from jax.scipy.stats import t
 from orbix.system import FrameOrbit
 from priorities import AbstractDistribution
 from skyscapes.physical_model.lambertian import reflected_contrast
@@ -36,6 +37,8 @@ from skyscapes.population import OrbitLaw
 from photomancy.detections import _to_detector
 
 __all__ = ["AbstractKind", "Background", "Planets", "Speckles"]
+
+_TAIL = 5.0  # tol: algorithm, degrees of freedom of the contrasts that are tried
 
 
 class Sky(NamedTuple):
@@ -59,13 +62,29 @@ class Anchor(NamedTuple):
 
     Attributes:
         place: Its place (east, north), shape (2,).
-        root: Cholesky factor of the covariance of the place, shape (2, 2).
+        contrast: Its contrast in the band of the rule of its visit.
+        root: Cholesky factor of the covariance of both, shape (3, 3).
         visit: Its visit.
+        band: Which band that is.
+        bright: Whether the third value of a source is its contrast here. If not, the
+            last row of ``root`` and ``contrast`` mean nothing.
     """
 
     place: Array
+    contrast: Array
     root: Array
     visit: Array
+    band: Array
+    bright: Array
+
+    def at(self, values) -> tuple[Array, Array]:
+        """Return the place and the contrast that the first values stand for."""
+        off = self.root @ values[:3]
+        return self.place + off[:2], self.contrast + off[2]
+
+    def log_area(self) -> Array:
+        """Return the log of the area in which one unit of both places lies."""
+        return jnp.log(self.root[0, 0] * self.root[1, 1])
 
 
 class Path(NamedTuple):
@@ -75,7 +94,7 @@ class Path(NamedTuple):
         place: Places (east, north) in arcsec, shape (V, 2).
         contrast: Contrasts, shape (V, B).
         log_density: Log density of the source in its values, for a search from an
-            anchor.
+            anchor. What the anchor itself says is not in it.
         value: What a population of the kind is a density of, by name.
         log_reference: Log density of this population there.
         number: Sources of the sky that a drawn one stands for, for each one that is in
@@ -93,8 +112,11 @@ class Path(NamedTuple):
 class AbstractKind(eqx.Module):
     """One kind of source.
 
-    A search describes a source by numbers of which the first two are the place at one
-    visit, in units of the error of the report there, and the others its own.
+    A search describes a source by numbers of which the first three are the place and
+    the contrast at one visit, in units of the errors of the report there, and the
+    others its own. So what the report says is as wide for all sources, however good it
+    is. Where the contrast was not measured, or says less than the law of the size, the
+    third is the normal score of the size.
 
     Attributes:
         rate: Expected number per star.
@@ -119,27 +141,74 @@ class AbstractKind(eqx.Module):
 
     @abstractmethod
     def start(self, key: Array, sky: Sky, anchor: Anchor) -> tuple[Array, Array]:
-        """Draw one source near the anchor, and the log of density over proposal."""
+        """Draw one source near the anchor, and return the log density of the draw."""
 
     @abstractmethod
     def path(self, values: Array, sky: Sky, anchor: Anchor) -> Path:
         """Return where a source of these values is."""
 
     @abstractmethod
-    def precision(self, sky: Sky) -> Array:
-        """Return the inverse variance of each value under the kind, roughly."""
+    def precision(self, sky: Sky, bent: Array, straight: Array) -> Array:
+        """Return the inverse variance of each value under the kind, roughly.
 
-    def turn(self) -> Array | None:
-        """Return signs whose change leaves the places alone, or None."""
-        return None
+        Args:
+            sky: The visits.
+            bent: Share of its width that is wanted, for the values whose change moves
+                the source along a bent line.
+            straight: The same for the others.
+        """
 
-    def wrap(self, values: Array) -> Array:
-        """Take an angle among the values into one turn."""
-        return values
+    @abstractmethod
+    def spread(self) -> Array:
+        """Return the scatter of the log contrast that the law of the size gives."""
+
+    def turn(self, step: Array) -> Array:
+        """Take the step of an angle into half a turn either way, and leave the rest."""
+        return step
 
 
 def _log_normal(x) -> Array:
     return -0.5 * jnp.sum(x**2) - x.size / 2 * math.log(2 * math.pi)
+
+
+def _scatter(law) -> Array:
+    """Return half of the log range that holds the middle 68 percent of a law."""
+    low, high = law.icdf(jnp.array([0.16, 0.84]))
+    return (jnp.log(high) - jnp.log(low)) / 2
+
+
+def _near(key) -> tuple[Array, Array]:
+    """Draw place and contrast by what a report says, and return their log density.
+
+    The contrast has the longer tails that a scatter between visits gives it.
+    """
+    first, second = jax.random.split(key)
+    u, z = jax.random.normal(first, (2,)), jax.random.t(second, _TAIL)
+    return jnp.append(u, z), _log_normal(u) + t.logpdf(z, _TAIL)
+
+
+def _size(law, z, contrast, unit, power, anchor) -> tuple[Array, Array]:
+    """Return the size of a source that is as bright as the anchor says.
+
+    Args:
+        law: Law of the size.
+        z: The third value of the source.
+        contrast: What it says that the contrast is.
+        unit: Contrast of a source of size one at the visit of the anchor.
+        power: Power of the size that the contrast goes with.
+        anchor: The report.
+
+    Returns:
+        The size, and the log density of ``z`` under the law.
+    """
+    some = anchor.bright & (contrast > 0) & (unit > 0)
+    contrast, unit = (jnp.where(some, x, 1.0) for x in (contrast, unit))
+    size = (contrast / unit) ** (1 / power)
+    slope = size / (power * contrast) * anchor.root[2, 2]
+    log_density = law.log_prob(size) + jnp.log(slope)
+    log_density = jnp.where(some, log_density, -jnp.inf)
+    size = jnp.where(anchor.bright, size, law.icdf(ndtr(z)))
+    return size, jnp.where(anchor.bright, log_density, _log_normal(z))
 
 
 class Planets(AbstractKind):
@@ -219,20 +288,18 @@ class Planets(AbstractKind):
         return size * (1 + edges["e"][1])
 
     def _count(self, sky) -> int:
-        """Return how many numbers the light of a planet has: its size and colors."""
-        return 1 + self._colored * len(sky.bands)
+        """Return how many numbers the colors of a planet have."""
+        return self._colored * len(sky.bands)
 
-    def _light(self, position, free, bands) -> tuple[Array, Array]:
-        """Return the contrast in each band along a path, and the radius."""
-        radius = self.radius_Rearth.icdf(ndtr(free[0]))
+    def _light(self, position, colors, bands) -> Array:
+        """Return the contrast in each band along a path of one Earth radius."""
         r = jnp.linalg.norm(position, axis=-1)
         phase = jnp.arccos(jnp.clip(position[..., 2] / r, -1.0, 1.0))
         albedo = jnp.stack([self.albedo[band] for band in bands])
         if self._colored:
             scatter = jnp.stack([self.albedo_scatter[band] for band in bands])
-            albedo = albedo * jnp.exp(scatter * free[1:])
-        contrast = reflected_contrast(phase[..., None], r[..., None], albedo, radius)
-        return contrast, radius
+            albedo = albedo * jnp.exp(scatter * colors)
+        return reflected_contrast(phase[..., None], r[..., None], albedo, 1.0)
 
     def _value(self, orbit, radius) -> tuple[dict[str, Array], Array]:
         """Return the values of a population, and the log density of this one."""
@@ -246,11 +313,12 @@ class Planets(AbstractKind):
         """Draw ``n`` planets."""
         first, second = jax.random.split(key)
         orbit = self.law.sample(first, mu_AU3_per_d2=jnp.full(n, self._mu))
-        free = jax.random.normal(second, (n, self._count(sky)))
+        free = jax.random.normal(second, (n, 1 + self._count(sky)))
 
         def one(orbit, free):
             position = orbit.at(sky.time_d)[0]
-            contrast, radius = self._light(position, free, sky.bands)
+            radius = self.radius_Rearth.icdf(ndtr(free[0]))
+            contrast = radius**2 * self._light(position, free[1:], sky.bands)
             value, log_reference = self._value(orbit, radius)
             place = position[:, :2] / self.dist_pc
             single = jnp.ones(())
@@ -265,38 +333,45 @@ class Planets(AbstractKind):
         law given the place.
         """
         keys = jax.random.split(key, 6)
-        u = jax.random.normal(keys[0], (2,))
-        across = jnp.linalg.norm(anchor.place + anchor.root @ u) * self.dist_pc
+        report, log_q = _near(keys[0])
+        across = jnp.linalg.norm(anchor.at(report)[0]) * self.dist_pc
         near = 1 - (across / self._widest_AU()) ** 2
         room = jnp.sqrt(jnp.where(near > 0, near, 1.0))
         slant = room * jax.random.uniform(keys[1], minval=-1.0, maxval=1.0)
         turned = jax.random.uniform(keys[2], maxval=two_pi)
         e = self.law.eccentricity.sample(keys[3])
         anomaly = jax.random.uniform(keys[4], maxval=two_pi)
-        free = jax.random.normal(keys[5], (self._count(sky),))
-        own = jnp.stack(
-            (jnp.arctanh(slant), turned, e * jnp.cos(anomaly), e * jnp.sin(anomaly))
+        colors = jax.random.normal(keys[5], (self._count(sky),))
+        root = jnp.sqrt(e)
+        own = (
+            jnp.arctanh(slant),
+            turned,
+            root * jnp.cos(anomaly),
+            root * jnp.sin(anomaly),
         )
-        values = jnp.concatenate((u, own, free))
-        log_q = _log_normal(u) + _log_normal(free) + jnp.log1p(-(slant**2))
+        own = jnp.stack(own)
+        log_q = log_q + _log_normal(colors) + jnp.log1p(-(slant**2))
         log_q = log_q - jnp.log(2 * room) - jnp.log(two_pi)
-        log_q = log_q + self.law.eccentricity.log_prob(e) - jnp.log(two_pi * e)
-        log_w = self.path(values, sky, anchor).log_density - log_q
-        return values, jnp.where(near > 0, log_w, -jnp.inf)
+        log_q = log_q + self.law.eccentricity.log_prob(e) - jnp.log(jnp.pi)
+        values = jnp.concatenate((report, own, colors))
+        return values, jnp.where(near > 0, log_q, jnp.inf)
 
     def path(self, values, sky, anchor):
         """Return the path of the planet that these values describe.
 
-        After the place come the depth ``asinh(z / across)``, the turn of the orbit
-        about the line from the star to the planet, the eccentricity times cosine and
-        sine of the eccentric anomaly then, and the light.
+        After what the anchor gives come the depth ``asinh(z / across)``, the turn of
+        the orbit about the line from the star to the planet, the root of the
+        eccentricity times cosine and sine of the eccentric anomaly then, and the
+        colors. With the root, an even law of the eccentricity is an even density.
         """
-        u, (depth, turned, near, moving), free = values[:2], values[2:6], values[6:]
-        e2 = near**2 + moving**2
-        bound = e2 < 1
-        near, moving = (jnp.where(bound, x, 0.0) for x in (near, moving))
-        e2 = jnp.where(bound, e2, 0.0)
-        x, y = (anchor.place + anchor.root @ u) * self.dist_pc
+        (depth, turned, near, moving), colors = values[3:7], values[7:]
+        e = near**2 + moving**2
+        bound = (e > 0) & (e < 1)
+        e = jnp.where(bound, e, 0.5)
+        root = jnp.sqrt(e)
+        near, moving = (jnp.where(bound, root * x, 0.0) for x in (near, moving))
+        place, bright = anchor.at(values)
+        x, y = place * self.dist_pc
         across = jnp.hypot(x, y)
         r = across * jnp.cosh(depth)
         out = jnp.stack((x, y, across * jnp.sinh(depth))) / r
@@ -305,39 +380,40 @@ class Planets(AbstractKind):
         a = r / (1 - near)
         speed = jnp.sqrt(self._mu * a) / r
         along = jnp.cos(turned) * level + jnp.sin(turned) * other
-        v = speed * (moving * out + jnp.sqrt(1 - e2) * along)
+        v = speed * (moving * out + jnp.sqrt(1 - e**2) * along)
         orbit = FrameOrbit.from_cartesian(
             r * out, v, mu_AU3_per_d2=self._mu, epoch_d=sky.time_d[anchor.visit]
         )
         position = orbit.at(sky.time_d)[0]
-        contrast, radius = self._light(position, free, sky.bands)
+        light = self._light(position, colors, sky.bands)
+        unit = light[anchor.visit, anchor.band]
+        radius, log_size = _size(self.radius_Rearth, values[2], bright, unit, 2, anchor)
         value, log_reference = self._value(orbit, radius)
         # From the measure of the law to that of the place, the depth, the turn and the
-        # eccentricity at the anchor: 1 / (8 pi^2 a r^2), and r for the depth.
+        # eccentricity at the anchor: 1 / (8 pi^2 a r^2), r for the depth, and 2 e for
+        # the root.
         log_density = self.law.log_prob(orbit) - jnp.log(8 * jnp.pi**2 * a * r)
-        log_density = log_density + 2 * jnp.log(self.dist_pc)
-        log_density = log_density + _log_normal(u) + _log_normal(free)
+        log_density = log_density + 2 * jnp.log(self.dist_pc) + jnp.log(2 * e)
+        log_density = log_density + anchor.log_area() + log_size + _log_normal(colors)
         log_density = jnp.where(bound, log_density, -jnp.inf)
         place, one = position[:, :2] / self.dist_pc, jnp.ones(())
-        return Path(place, contrast, log_density, value, log_reference, one)
+        return Path(place, radius**2 * light, log_density, value, log_reference, one)
 
-    def precision(self, sky):
-        """Return the inverse variance of each value, roughly."""
+    def spread(self):
+        """Return the scatter of the log contrast that the radius gives."""
+        return 2 * _scatter(self.radius_Rearth)
+
+    def precision(self, sky, bent, straight):
+        """Return the inverse variance of each value. Those of the orbit bend."""
         q = self.law.eccentricity.icdf(jnp.linspace(0.05, 0.95, 10))
-        shape = 2 / jnp.mean(q**2)
-        rest = jnp.ones(self._count(sky))
-        own = jnp.stack((jnp.array(1.0), jnp.array(0.3), shape, shape))
-        return jnp.concatenate((jnp.ones(2), own, rest))
+        shape = 2 / jnp.mean(q)
+        orbit = jnp.stack((jnp.array(1.0), jnp.array(0.3), shape, shape)) / bent**2
+        report, colors = (jnp.ones(n) / straight**2 for n in (3, self._count(sky)))
+        return jnp.concatenate((report, orbit, colors))
 
-    def turn(self):
-        """Return the signs of an orbit reflected through the plane of the sky."""
-        return jnp.array([1.0, 1.0, -1.0, -1.0, 1.0, 1.0])
-
-    def wrap(self, values):
-        """Take the turn of the orbit into one turn."""
-        inside = (values[3] >= 0) & (values[3] < two_pi)
-        turned = jnp.where(inside, values[3], jnp.mod(values[3], two_pi))
-        return values.at[3].set(turned)
+    def turn(self, step):
+        """Take the step of the turn of the orbit into half a turn either way."""
+        return step.at[4].add(-two_pi * jnp.round(step[4] / two_pi))
 
 
 class _Still(AbstractKind):
@@ -364,21 +440,20 @@ class _Still(AbstractKind):
     def _own_motion(self) -> Array:
         """Return the scatter of its own motion, in arcsec a day."""
 
-    def _follow(self, place, visit, motion, free, sky) -> tuple[Array, Array]:
-        """Return places and contrasts of a source that is at a place at one visit."""
+    def _follow(self, place, visit, motion, sky) -> Array:
+        """Return the places of a source that is at a place at one visit."""
         matrix, shift = self._frames(sky)
         home = jnp.linalg.solve(matrix[visit], place - shift[visit])
         places = matrix @ home + shift
         waits = (sky.time_d - sky.time_d[visit])[:, None]
-        places = places + waits * self._own_motion() * motion
-        first = self.brightness.icdf(ndtr(free[0]))
+        return places + waits * self._own_motion() * motion
+
+    def _light(self, free, sky) -> Array:
+        """Return the contrast in each band over that in the first."""
         scale = [jnp.zeros(()) + 1.0]
         for k, band in enumerate(sky.bands[1:]):
-            ratio = self.colors[band] * jnp.exp(self.color_scatter * free[1 + k])
-            scale.append(ratio)
-        contrast = first * jnp.stack(scale)
-        value = {"contrast": first}
-        return places, jnp.broadcast_to(contrast, (len(places), contrast.size)), value
+            scale.append(self.colors[band] * jnp.exp(self.color_scatter * free[k]))
+        return jnp.stack(scale)
 
     def _log_area(self, sky) -> Array:
         inner, outer = sky.field_arcsec
@@ -410,35 +485,49 @@ class _Still(AbstractKind):
         visit = jax.random.randint(keys[4], (n,), 0, count)
 
         def one(place, visit, motion, free):
-            places, contrast, value = self._follow(place, visit, motion, free, sky)
-            log_reference = self.brightness.log_prob(value["contrast"])
+            places = self._follow(place, visit, motion, sky)
+            first = self.brightness.icdf(ndtr(free[0]))
+            contrast = jnp.tile(first * self._light(free[1:], sky), (count, 1))
+            log_reference = self.brightness.log_prob(first)
             inside = self._inside(places, sky).at[visit].set(True)  # but for roundoff
             number = count / jnp.sum(inside)
+            value = {"contrast": first}
             return Path(places, contrast, log_reference, value, log_reference, number)
 
         return jax.vmap(one)(place, visit, motion, free)
 
     def start(self, key, sky, anchor):
         """Draw a source near the anchor, with any brightness."""
-        values = jax.random.normal(key, (4 + len(sky.bands),))
-        path = self.path(values, sky, anchor)
-        return values, path.log_density - _log_normal(values)
+        first, second = jax.random.split(key)
+        report, log_q = _near(first)
+        own = jax.random.normal(second, (1 + len(sky.bands),))
+        return jnp.concatenate((report, own)), log_q + _log_normal(own)
 
     def path(self, values, sky, anchor):
-        """Return where the source is: place, own motion, brightness and colors."""
-        u, motion, free = values[:2], values[2:4], values[4:]
-        place = anchor.place + anchor.root @ u
-        places, contrast, value = self._follow(place, anchor.visit, motion, free, sky)
+        """Return where the source is: what the anchor gives, own motion and colors."""
+        motion, colors = values[3:5], values[5:]
+        place, bright = anchor.at(values)
+        places = self._follow(place, anchor.visit, motion, sky)
+        light = self._light(colors, sky)
+        first, log_size = _size(
+            self.brightness, values[2], bright, light[anchor.band], 1, anchor
+        )
+        log_density = _log_normal(values[3:]) + log_size
+        log_density = log_density + anchor.log_area() - self._log_area(sky)
         inside = jnp.any(self._inside(places, sky))
-        log_density = _log_normal(values) - self._log_area(sky)
         log_density = jnp.where(inside, log_density, -jnp.inf)
-        log_reference = self.brightness.log_prob(value["contrast"])
-        one = jnp.ones(())
+        log_reference = self.brightness.log_prob(first)
+        value, one = {"contrast": first}, jnp.ones(())
+        contrast = jnp.tile(first * light, (len(places), 1))
         return Path(places, contrast, log_density, value, log_reference, one)
 
-    def precision(self, sky):
-        """Return the inverse variance of each value."""
-        return jnp.ones(4 + len(sky.bands))
+    def spread(self):
+        """Return the scatter of the log contrast."""
+        return _scatter(self.brightness)
+
+    def precision(self, sky, bent, straight):
+        """Return the inverse variance of each value. None of them bends a line."""
+        return jnp.ones(4 + len(sky.bands)) / straight**2
 
 
 class Background(_Still):

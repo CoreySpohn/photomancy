@@ -2,7 +2,8 @@
 
 Each set has a weight, and a division weighs the product of its sets. The number of
 divisions grows without measure: three things in each of five visits, of which a set
-takes one at most, allow 1.7 billion. Their sum needs no list of them. With ``f(S)`` the
+takes one at most, allow 150 million, and 1.7 billion if a thing by itself can be of
+two kinds. Their sum needs no list of them. With ``f(S)`` the
 sum over all divisions of the things in ``S``, and ``d`` the first thing in ``S``::
 
     f(nothing) = 1,    f(S) = sum over the sets g in S that hold d of W(g) f(S less g)
