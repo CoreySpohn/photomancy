@@ -1058,6 +1058,10 @@ def test_walls_follow_a_law_edited_in_place_and_survive_replace(walled_fits):
     raised = eqx.tree_at(law_e, frame, Uniform(0.2, 0.95))
     assert raised.walls == {"dynamics.orbits": ("e",)}
     assert raised.walls == Fit(raised.model, raised.free, raised.terms).walls
+    # A program reads the walls that were stored when the priors were changed.
+    told, edited = [], frame.with_priors(raised.free)
+    eqx.filter_jit(lambda fit: told.append(fit.walls))(edited)
+    assert told == [raised.walls]
     nuts = NUTS(n_warmup=10, n_draws=10)
     key = jax.random.key(0)
     with pytest.raises(ValueError, match=r"NUTS needs .*'dynamics.orbits'.*e"):
@@ -1733,13 +1737,17 @@ def test_expose_adds_an_entry_and_replaces_none():
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_block_forward_respects_instance_write_paths():
-    """Only descendants of the first element may change, with no alias duplicates."""
+    """Only descendants of the first element may change, with no alias duplicates.
+
+    Fails too if a block may replace the whole of which it owns a part.
+    """
     model = named_model()
     x = {"els[first]": {"u": jnp.asarray(4.0)}}
     fit = Fit(model, {"els[first]": _NamedWritingBlock()})
     assert float(fit.model_at(x).els[0].x) == 4.0
     for outputs, message in (
         (("els[1].x",), r"els\[1\]\.x.*declared writes"),
+        (("els",), r"'els' outside its declared writes"),
         (("els[0].x", "els[first].x"), r"els\[0\]\.x.*els\[first\]\.x"),
     ):
         fit = Fit(model, {"els[first]": _NamedWritingBlock(outputs=outputs)})
@@ -1801,6 +1809,7 @@ def test_hold_records_paths_that_survive_every_edit():
     )
     held = fit.hold("n")
     assert held.held == ("n",) and set(held.free) == {"a"}
+    assert held.hold("a").held == ("a", "n")
     for edited in (
         held.with_priors({"a": Normal(0.0, 3.0)}),
         held.append_term(term),

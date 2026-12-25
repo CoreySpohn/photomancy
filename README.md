@@ -113,8 +113,8 @@ reweighting fails its gate.
   backend produced them: the draws, their normalized weights, the fit's density at each
   draw, and the fit itself, so any quantity of the model can be read at every draw.
 - Bayesian evidence with a standard error for model comparison and detection. A backend
-  that cannot vouch for its estimate returns NaN rather than a wrong number; a fit that
-  misses a mode entirely is the one failure it cannot detect.
+  that cannot vouch for its estimate returns NaN rather than a wrong number. It cannot
+  detect a mode, or a long tail, that no draw has reached.
 - Multimodal posteriors carried as weighted draws, so period aliases and mirror
   ambiguities stay in the cloud rather than being collapsed onto one answer.
 - All orbits that a few images allow, with or without a detection in each of them, in
@@ -172,9 +172,7 @@ and works through
 
 Orbit fitting is implemented across radial-velocity, astrometry, photometry and
 detection-report data, and coronagraph frames are fitted and mapped against the
-coronagraphoto camera. Disk fitting and atmospheric retrieval are in progress. On
-the backend side, a stochastic variational backend with a normalizing-flow guide is
-planned.
+coronagraphoto camera. Disk fitting and atmospheric retrieval are in progress.
 
 ## License
 

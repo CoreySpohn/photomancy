@@ -414,6 +414,8 @@ def test_contract_paths_names_walls_and_ties():
     )
     with pytest.raises(ValueError, match="distinct"):
         _block((1, 1))
+    with pytest.raises(ValueError, match="rows"):
+        _block((-1,))
     with pytest.raises(ValueError, match="one per freed row"):
         _block((0,), (priorities.Normal(jnp.zeros(3), 1.0), REAL[1]))
     with pytest.raises(ValueError, match="scalar"):
@@ -448,6 +450,14 @@ def test_sample_and_from_unit_draw_the_offsets_from_the_laws():
     for k in range(2):
         u = laws[k].cdf(drawn[..., k])
         assert abs(float(jnp.mean(u)) - 0.5) < 0.026
+
+
+def test_a_place_outside_of_one_law_has_no_coordinates(model):
+    """Fails if a planet too far east keeps the coordinate of its north."""
+    east = float(_offsets(model, (1,))[0, 0])
+    beside = (priorities.Uniform(east + 0.01, east + 1.0), REAL[1])
+    x = _block((1,), beside).inverse(model)
+    assert all(np.isnan(value).all() for value in x.values())
 
 
 def test_same_map_tracks_the_supports_and_the_time():

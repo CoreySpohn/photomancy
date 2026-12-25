@@ -323,3 +323,9 @@ def test_dark_reflector_has_a_finite_magnitude():
     scene = _scene(orbit, mass_Mearth=23.0, radius_AU=0.00012, albedo=0.32)
     _, dmag = system_separation_dmag(scene, jnp.array([31.0]), albedo_area_AU2=0.0)
     np.testing.assert_array_equal(dmag, [750.0])
+    with pytest.raises(ValueError, match="one planet's photometric area"):
+        system_separation_dmag(scene, jnp.array([31.0]), albedo_area_AU2=jnp.ones(2))
+    # An empty place of a scene is as dark, whatever its planet would be.
+    empty = eqx.tree_at(lambda s: s.valid, scene, jnp.zeros(1, bool))
+    _, dmag = system_separation_dmag(empty, jnp.array([31.0]))
+    np.testing.assert_array_equal(dmag, [750.0])

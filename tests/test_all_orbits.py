@@ -25,11 +25,11 @@ from hwoutils.testing import ulps
 from jax.scipy.special import ndtr
 from optixstuff import FramePlan, Pointing
 from orbix.system.charts import EccentricityVectorChart
-from priorities import LogUniform, Normal, Uniform
+from priorities import Gaussian, LogUniform, Normal, Uniform
 from scipy.stats import kstest, multivariate_normal
 from skyscapes.physical_model import LambertianPhysicalModel
 from skyscapes.population import OrbitLaw
-from skyscapes.scene import FlatStar, Planet, Scene
+from skyscapes.scene import AYOZodi, FlatStar, Planet, Scene
 from system_helpers import with_empty_rows
 from test_frames_climb import refilled, telescope
 
@@ -295,6 +295,79 @@ def test_steps_keep_the_planet_where_they_say():
     assert kept == {0, 1} and solved > 3 and 2 < reflected < 10
 
 
+class _Asked(Exception):
+    """Ends a call where the answer is known."""
+
+
+def test_a_visit_ends_a_day_after_its_last_exposure():
+    """Fails if a short exposure ends the visit of a long one, or the offset is lost.
+
+    The long one takes three days. One of ten minutes on a second camera starts beside
+    it, and another one half a day after its end. The long one points 5 mas beside
+    the star, and the late one at it. Each camera has visits of its own.
+    """
+    one = telescope(modes=(), order=40)
+    band, chip = one.instruments["band"], one.detectors["array"]
+    cameras = {"band": band, "second": replace(band, detector="other")}
+    two = replace(one, detectors={"array": chip, "other": chip}, instruments=cameras)
+    plan, short = FramePlan(1000.0, 260), FramePlan(600.0, 1)
+    exposures = [
+        Exposure(
+            name,
+            target="star",
+            instrument=camera,
+            start_s=day * 86400.0,
+            pointing=pointing,
+            plan=plan,
+        )
+        for name, camera, day, pointing, plan in (
+            ("late", "band", 3.5, Pointing(0.0), short),
+            ("long", "band", 0.0, Pointing(0.0, offset_mas=[3.0, 4.0]), plan),
+            ("beside", "second", 0.5, Pointing(40.0, offset_mas=[30.0, 40.0]), short),
+        )
+    ]
+    whole = _fit(observatory=two)
+    frames = [Frame(e.identity, jnp.zeros((9, 9)), 0) for e in exposures]
+    images = Images("hwo", exposures, frames)
+    fit = search._Asked.of(whole.replace_term(0, images))
+    assert search._sorted_visits(fit, 1.0) == [(1, 0), (2,)]
+    assert search._sorted_visits(fit, 0.1) == [(1,), (2,), (0,)]
+
+    def reach(ready, spectrum, off_arcsec):
+        raise _Asked(off_arcsec)
+
+    nothing = Gaussian((), jnp.zeros(0), jnp.zeros((0, 0)))
+    with pytest.raises(_Asked) as told:
+        search._visits(fit, reach, 1.0, (), nothing, False)
+    np.testing.assert_allclose(told.value.args[0], 0.005, rtol=1e-12)
+
+
+def test_planets_of_two_colors_have_maps_of_their_own(monkeypatch):
+    """Fails if a planet is read in the images of one that is a tenth less red."""
+    asked = []
+
+    def reach(ready, spectrum, off_arcsec):
+        asked.append(np.asarray(spectrum))
+        if len(asked) == 2:
+            raise _Asked
+        return 0.1
+
+    def tabulate(ready, spectrum, reach_arcsec, pairs):
+        return SimpleNamespace(spectrum=spectrum, key=None)
+
+    def spectrum(scene, planet, ready):
+        return jnp.array([1.0, 1.0 + 0.1 * planet]), None, None
+
+    monkeypatch.setattr(search, "_spectrum", spectrum)
+    monkeypatch.setattr(search, "Responses", SimpleNamespace(tabulate=tabulate))
+    monkeypatch.setattr(search, "point_evidence", lambda *_, **__: None)
+    fit = _asked(2, observatory=telescope(modes=(), order=40))
+    nothing = Gaussian((), jnp.zeros(0), jnp.zeros((0, 0)))
+    with pytest.raises(_Asked):
+        search._visits(fit, reach, 1.0, (), nothing, False)
+    np.testing.assert_allclose(asked, [[1.0, 1.0], [1.0, 1.1]])
+
+
 def test_an_empty_series_has_no_dates_or_likelihood():
     """Fails if a fully masked entry poisons a score or changes the time span."""
     world = World({"star": _scene()}, {"camera": Astrometer()})
@@ -345,7 +418,9 @@ def test_a_camera_that_agrees_changes_no_share(monkeypatch):
 
     Two groups have a share of 0.5 each, and the populations scatter by 0.6 in the log
     of each. The camera here says 5 less than the maps for every draw of theirs, or
-    nothing for some of the second group. That is no reason to prefer this group.
+    nothing for some of the second group. That is no reason to prefer this group. Where
+    it does not agree, fails if the error of a share has no part of the camera, or if
+    draws that it could not place, or a group in which it scatters, are not told.
     """
     group, own = np.tile([0, 1], 512), np.repeat(np.arange(8), 128)
     log_w = 0.6 * np.random.default_rng(0).normal(size=(8, 2))[own, group]
@@ -369,6 +444,32 @@ def test_a_camera_that_agrees_changes_no_share(monkeypatch):
         np.testing.assert_allclose(told[2], errors, rtol=1e-9)
         evidence = told[0].draws.evidence
         np.testing.assert_allclose(evidence, np.log(np.mean(np.exp(log_w))) - 5)
+        silent = np.flatnonzero(np.isnan(np.asarray(told[0].difference)))
+        np.testing.assert_array_equal(silent, some)
+
+    # Every second draw of the second group gains a factor of 4. Its mean over 32 draws
+    # has an error, and a share p moves by p (1 - p) of that.
+    def scatters(fit, x, *_):
+        return jnp.where((jnp.arange(len(x)) % 2 == 0) & (x[:, 0] > 0), np.log(4), 0.0)
+
+    monkeypatch.setattr(search, "_camera", scatters)
+    x = zero[:, None] + group[:, None]
+    told = search._weighed(
+        _asked(), x + jnp.zeros(7), 0 * log_w, zero, group, own, *rest
+    )
+    ratios = np.tile([4.0, 1.0], 16)
+    relative = ratios.std(ddof=1) / np.sqrt(32) / ratios.mean()
+    np.testing.assert_allclose(told[1][0], 1 / 3.5, rtol=1e-12)
+    np.testing.assert_allclose(told[2], 2.5 / 3.5**2 * relative, rtol=1e-9)
+    np.testing.assert_allclose(told[0].scatter, np.log(2), rtol=1e-12)
+    # A group with one draw may be off by as much as it is.
+    lone = (np.arange(1024) == 5).astype(int)
+    told = search._weighed(
+        _asked(), 0 * x + jnp.zeros(7), 0 * log_w, zero, lone, own, *rest
+    )
+    alone = search._parts(0 * log_w, lone, own, 8)[1]
+    expected = np.hypot(alone, 1023 / 1024**2)
+    np.testing.assert_allclose(told[2], expected, rtol=1e-9)
 
     # A group down by 700 nats on the maps gains 750 with the camera.
     # The other group still has a finite weight to describe its orbits.
@@ -572,8 +673,63 @@ def test_two_planets_that_can_change_places_are_both_ways_there():
             assert mine[:2].max() > 0.9 * mine.sum()
 
 
+def test_a_reader_is_told_what_a_result_rests_on():
+    """Give a result by hand one fault after the other.
+
+    Fails if nothing is said of a group that a population never saw, of evidences that
+    scatter, of draws that the camera could not place, of two visits an hour apart that
+    share a drift (it forgets in 3000 s), or of maps whose errors do not hold.
+    """
+    fit, own = _fit(), np.repeat([0, 1], 32)
+
+    def visit(date, **more):
+        one = _visit(1, date, (0.0, 0.13, 7.0))
+        return replace(one, exact=tuple(replace(maps, **more) for maps in one.exact))
+
+    def group(**more):
+        never = {"fate": np.zeros((1, 3, 4)), "planets": ("planet 0",)}
+        return SimpleNamespace(**{"found_by": 2, "share": 1.0, **never, **more})
+
+    def camera(difference):
+        return SimpleNamespace(reason="", difference=difference, scatter=0.1)
+
+    def draws(second):
+        log_w = np.where(own == 0, 0.0, second)
+        return SimpleNamespace(log_weight=log_w, weights=np.full(64, 1 / 64))
+
+    good = {"groups": (group(),), "population": own, "evidence_error": 0.05}
+    good |= {"draws": draws(0.0), "camera": camera(jnp.zeros(8)), "fit": fit}
+    good["_x"] = jnp.full((64, 7), 0.3)
+
+    def told(days=(0.0, 1.0, 150.0), first=(), **parts):
+        visits = [visit(day, unknowns=("drift",)) for day in days]
+        if first:
+            visits[0] = visit(days[0], **dict(first))
+        result = SimpleNamespace(**{**good, **parts})
+        return search._remarked(result, visits, [], 512, True, False)
+
+    assert told() == ()
+    lost = jnp.zeros(8).at[jnp.array([1, 4, 6])].set(jnp.nan)
+    for said, parts in (
+        ("group 2 is in 1 of 2", {"groups": (group(), group(found_by=1, share=0.5))}),
+        ("scatter by 2.1", {"evidence_error": 0.7, "draws": draws(3.0)}),
+        ("could not place the planet for 3 of 8", {"camera": camera(lost)}),
+        ("visits share ['drift']", {"days": (0.0, 0.05, 150.0)}),
+    ):
+        [one] = told(**parts)
+        assert said in one
+    _, marked = told(camera=None, first={"misfit": jnp.asarray(np.array(10.0))}.items())
+    assert "at visit 1, 100% of the orbits stand where the errors" in marked
+
+
 def test_zero_weight_orbits_cannot_widen_an_interval():
-    """Fails if a rejected draw becomes an endpoint of an interpolation."""
+    """Fails if a rejected draw becomes an endpoint of an interpolation.
+
+    Or if an angle that lies about zero gets the whole turn for its range.
+    """
+    around = np.array([[0.1], [6.2], [0.0], [6.1], [0.2]])
+    low, middle, high = search._quantiles(around, np.full(5, 0.2), [True])[:, 0]
+    assert high - low < 0.4 and abs((middle + 1) % (2 * np.pi) - 1) < 0.11
     values = np.array([[1.0], [2.0], [3.0]])
     bounds = search._quantiles(values, np.array([0.0, 1.0, 0.0]), [False])
     np.testing.assert_array_equal(bounds, 2.0)
@@ -584,7 +740,7 @@ def test_a_bright_planet_behind_the_mask_is_not_unknown():
 
     Close to the star the mask lets through a small share of the light. A planet that
     would have a significance of 3000 beside the mask still has to show there, and the
-    frames show nothing.
+    frames show nothing. On the star nothing is known, and beyond the maps neither.
     """
     visit = _visit(1, 0.0, mask_lod=1.2)
     place = jnp.array([[0.08 * LOD, 0.0]])
@@ -600,6 +756,10 @@ def test_a_bright_planet_behind_the_mask_is_not_unknown():
             # tol: physical, a map is right to about 4e-9 of its largest value
             np.testing.assert_allclose(told, expected, atol=beside**2 * 1e-8)
     assert expected < -15
+    fate, shown = search._fates((visit,), np.zeros((1, 1, 1, 2)), flux.reshape(1, 1, 1))
+    assert search.FATES[int(fate[0, 0, 0])] == "hidden" and np.isnan(shown).all()
+    far = _visit(1, 0.0).maps[0].read(jnp.array([0.0, 1.2 * REACH]))
+    np.testing.assert_array_equal(far, 0.0)
 
 
 def test_first_visit_of_a_track_is_relative_to_the_star():
@@ -681,7 +841,11 @@ def test_frame_masks_follow_each_planet_in_a_group():
 
 
 def test_the_light_of_a_planet_in_another_group_changes_no_names():
-    """Fails if a planet is looked for in a group of planets that it is not in."""
+    """Fails if a planet is looked for in a group of planets that it is not in.
+
+    Or if its own light is taken for that of another one: here the third planet is alone
+    in the second group, and its light is the tenth value of the fit.
+    """
     scene = _scene(2)
     alone = [
         jax.tree.map(lambda leaf, i=i: leaf[i : i + 1], scene.planets[0])
@@ -690,6 +854,15 @@ def test_the_light_of_a_planet_in_another_group_changes_no_names():
     scene = eqx.tree_at(lambda s: s.planets, scene, tuple(alone))
     light = {"sky[star].planets[1].flux_scale": LogUniform(0.2, 5.0)}
     assert search._exchanges(_asked(2, {**_orbits(2), **light}, {"star": scene})) == ()
+    groups = tuple(SimpleNamespace(n_planets=n, flux_scale=np.ones(n)) for n in (2, 1))
+    [path] = light
+    fit = SimpleNamespace(
+        sky={"star": SimpleNamespace(planets=groups)},
+        fit=SimpleNamespace(leaf_laws=light),
+        problem=SimpleNamespace(spans={path: slice(9, 10)}),
+    )
+    each = [search._Planet("star", k, k, ORBITS, k, None) for k in range(3)]
+    assert [search._own_light(fit, one) for one in each] == [None, None, 9]
 
 
 @pytest.mark.medium(reason="maps of two visits")
@@ -723,7 +896,20 @@ def test_maps_end_where_a_bright_planet_no_longer_counts():
 
 
 def test_values_that_no_map_knows_are_refused():
-    """Fails if light of the star or of a held planet, or two stars, are searched."""
+    """Fails if light of the star or of a held planet, or two stars, are searched.
+
+    Or that of the dust around the Sun, or with one population, which knows no error.
+    """
+    dusty = Scene(
+        _scene().star, _scene().planets, _scene().dynamics, local_zodi=AYOZodi()
+    )
+    dust = {**_orbits(), "sky[star].local_zodi.flux_scale": Normal(1.0, 0.1)}
+    dusty = _fit(free=dust, sky={"star": dusty})
+    with pytest.raises(ValueError, match="Shared"):
+        all_orbits(dusty, jax.random.key(0))
+    for few in ({"populations": 1}, {"size": 4097}):
+        with pytest.raises(ValueError, match="two populations or more"):
+            all_orbits(dusty, jax.random.key(0), **few)
     star = {"sky[star].star.flux_scale": Normal(3e5, 0.1)}
     with pytest.raises(ValueError, match="Shared"):
         all_orbits(_fit(free={**_orbits(), **star}), jax.random.key(0))
@@ -739,7 +925,13 @@ def test_values_that_no_map_knows_are_refused():
 
 
 def test_planets_with_different_priors_keep_their_names():
-    """Fails if two planets are exchanged that the priors tell apart."""
+    """Fails if two planets are exchanged that the priors tell apart.
+
+    Or whose angles are stated at two dates.
+    """
+    dates = jnp.array([0.0, 10.0])
+    apart = eqx.tree_at(lambda s: s.dynamics.orbits.epoch_d, _scene(2), dates)
+    assert search._exchanges(_asked(2, sky={"star": apart})) == ()
     for sizes, ways in (([4.0, 3.0], 0), ([4.0, 4.0], 1)):
         law = replace(LAW, a_AU=LogUniform(1.0, jnp.array(sizes)))
         fit = _asked(2, {**_orbits(2, law), **LIGHT})
@@ -948,6 +1140,40 @@ def test_a_search_from_frames_to_groups():
     plt.close(fig)
 
 
+@pytest.mark.slow(reason="a small search over three positions, 40 s")
+def test_a_question_is_asked_of_orbits_by_their_weight():
+    """Fails if a drawn orbit has another date or weight than in the search."""
+    sky, days = {"star": _scene()}, jnp.array([0.0, 150.0, 400.0])
+    offsets = np.asarray(sky["star"].positions(days))[:, 0].T
+    measured = Positions("star", "camera", days, 0, offsets, 1e-4 * np.eye(2))
+    world = World(sky, {"camera": Astrometer()})
+    fit = Fit(world, _orbits(), (RowsTerm([measured]),))
+    found = all_orbits(fit, jax.random.key(0), size=128, populations=2)
+
+    def asked(world):
+        scene = world.sky["star"]
+        return scene.positions(days)[:, 0].T, scene.dynamics.orbits.a_AU[0]
+
+    places, sizes = map(np.asarray, found.of_each(asked, 1000))
+    assert places.shape == (1000, 3, 2)
+    # Each orbit passes the measured places, good to 0.01 arcsec along each axis.
+    assert np.sqrt(np.mean((places - offsets) ** 2)) < 0.015
+    at = found.draws.names.index(f"{ORBITS}.a_AU")
+    held, weight = (
+        np.asarray(found.draws.values)[:, at],
+        np.asarray(found.draws.weights),
+    )
+    # 1000 draws at even steps of the summed weight miss a mean by a step at most.
+    np.testing.assert_allclose(sizes.mean(), weight @ held, atol=np.ptp(held) / 1000)
+    # The planet can be nearer to us than the star or beyond it: two groups.
+    assert len(found.groups) > 1
+    of_last = held[np.asarray(found.group) == len(found.groups) - 1]
+    rare = np.asarray(found.of_each(asked, 5, group=len(found.groups) - 1)[1])
+    np.testing.assert_allclose(
+        np.abs(rare[:, None] - of_last).min(axis=1), 0, atol=1e-9
+    )
+
+
 def test_a_single_date_keeps_the_sense_of_an_orbit():
     """Fails if zero elapsed time makes both directions clockwise."""
     fit = _asked()
@@ -956,9 +1182,13 @@ def test_a_single_date_keeps_the_sense_of_an_orbit():
     assert places[1, 0] * places[0, 1] > places[0, 0] * places[1, 1]
     turned = np.asarray(search._motions(fit, x, jnp.zeros(2)))
     zero = np.zeros(1, int)
+    # Seen at two dates, before the star and beyond it.
+    dark = np.zeros((1, 1, 2))
+    sights = np.zeros((1, 1, 2, 2)), dark, dark, np.array([[[-1.0, 2.0]]])
     group = search._described(
-        fit, None, turned, np.asarray(x), zero, zero, zero, zero, 0, [1.0], [0.0]
+        fit, sights, turned, np.asarray(x), zero, zero, zero, zero, 0, [1.0], [0.0]
     )
+    np.testing.assert_array_equal(group.near_side, [[1.0, 0.0]])
     assert group.turns[0] == 0
     assert group.counterclockwise[0] == 1
 

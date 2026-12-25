@@ -233,6 +233,7 @@ class Depth(eqx.Module):
         Returns:
             The depth, round about the star.
         """
+        require_range("common", common, 0.0, 1.0)
         r, noise = np.asarray(separation_arcsec), np.asarray(noise)
         step = float(places.lod_arcsec) / 8
         side = math.ceil(r[-1] / step) + 2

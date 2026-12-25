@@ -1,15 +1,19 @@
 """An orbit that is free as a whole: its draws, its start and what is refused."""
 
+from dataclasses import replace
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.epoch import Epoch
 from orbix.system import FrameOrbit
 from orbix.system.charts import EccentricityVectorChart
 from priorities import LogNormal, LogUniform, Normal, Uniform
 from scipy.stats import ks_2samp
 from skyscapes.population import OrbitLaw
+from system_helpers import with_empty_rows
 from test_frames_climb import EXPOSURES, FLUX, ORBITS, SKY, STAR, telescope
 
 from photomancy.infer import Fit
@@ -100,11 +104,23 @@ def test_a_fit_starts_at_the_orbit_of_the_sky_at_any_epoch():
         np.testing.assert_allclose(values[f"{ORBITS}.a_AU"], 2.2, rtol=1e-10)
         np.testing.assert_allclose(values[f"{ORBITS}.cos_i"], np.cos(1.0), rtol=1e-10)
 
-    # The mean date of the velocities is the epoch that a climb and a sampler want.
+    # Of two orbits only one stands at the new date already.
+    pair = FrameOrbit.from_classical(
+        jnp.array([2.2, 3.0]), 0.1, 1.0, 0.5, 0.3, 0.2, mu_AU3_per_d2=mu
+    )
+    later = at_epoch(pair, jnp.array([0.0, 700.0]))
+    np.testing.assert_array_equal(later.epoch_d, [0.0, 700.0])
+    np.testing.assert_allclose(later.at_each(9e2)[0], pair.at_each(9e2)[0], atol=1e-10)
+
+    # The mean date of the velocities is the epoch that a climb and a sampler want. Rows
+    # that say nothing do not count, and what the fit holds stays held.
     dates = jnp.array([300.0, 500.0, 1000.0])
     rows = Velocities("a", "es", dates, dates, 1.0, perspective_removed=True)
+    rows = replace(with_empty_rows(rows), time_d=jnp.append(dates, 9e3 + dates))
     world = World(sky, {"es": Velocimeter()})
-    amid = at_mean_date(Fit(world, ORBIT, (RowsTerm((rows,)),)))
+    fit = Fit(world, {**ORBIT, MASS: Normal(1.0, 0.1)}, (RowsTerm((rows,)),))
+    amid = at_mean_date(fit.hold(MASS))
+    assert amid.held == (MASS,)
     found = amid.model.sky["a"].dynamics.orbits
     np.testing.assert_allclose(found.epoch_d, 600.0)
     np.testing.assert_allclose(
@@ -126,13 +142,23 @@ def test_a_free_mass_moves_the_orbit_with_it():
 
 
 def test_orbits_that_cannot_be_free_are_refused():
-    """Fails if a tied leaf, a lone mass or one planet twice passes."""
+    """Fails if a tied leaf, a lone mass, one planet twice or the last one passes.
+
+    Or if a fit starts at a sky that counts its days from another date.
+    """
     with pytest.raises(ValueError, match="tied"):
         blank_fit({f"{ORBITS}.a_AU": Normal(2.2, 0.5)})
     with pytest.raises(ValueError, match="orbits"):
         blank_fit({MASS: Normal(1.0, 0.1)})
     with pytest.raises(ValueError, match="rows"):
         OrbitBlock(EccentricityVectorChart(), LAW, (0, 0), SYSTEM)
+    with pytest.raises(ValueError, match="rows"):
+        OrbitBlock(EccentricityVectorChart(), LAW, (-1,), SYSTEM)
+    fit, dynamics = blank_fit(ORBIT), SKY["a"].dynamics
+    moved = replace(dynamics, frame=replace(dynamics.frame, epoch=Epoch(2461000.5)))
+    there = {**SKY, "a": eqx.tree_at(lambda s: s.dynamics, SKY["a"], moved)}
+    with pytest.raises(ValueError, match="state both from one date"):
+        at_model(fit, World(there, fit.model.observers))
     for lost in (
         OrbitBlock(EccentricityVectorChart(), LAW, (0,), "sky[b].dynamics"),
         OrbitBlock(EccentricityVectorChart(), LAW, (1,), SYSTEM),

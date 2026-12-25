@@ -410,6 +410,8 @@ def test_a_term_draws_light_and_velocity_of_one_star():
 def test_the_rows_say_what_the_spots_did():
     """Fails if what the spots did is not the normal law given the rows.
 
+    Or if they are told to make the star brighter where it was fainter.
+
     Three velocities and four values of the brightness in another band, asked at two
     other dates. The covariances are written out by hand, the noise and the wide zeros
     of the instruments with them. The agreement is that of the sum over a turn, 1e-6.
@@ -445,6 +447,9 @@ def test_the_rows_say_what_the_spots_did():
     np.testing.assert_allclose(mean, across @ inverse @ miss, rtol=1e-6)
     left = np.diag(shared(2, t, t)) - np.diag(across @ inverse @ across.T)
     np.testing.assert_allclose(sd, np.sqrt(left), rtol=1e-6)
+    # Where the brightness was measured the light is that, but for a constant.
+    light, _ = RowsTerm(data[1:], OBSERVERS).spots(sky, jnp.asarray(dates_b))["light"]
+    assert np.corrcoef(light, miss[3:])[0, 1] > 0.9
     # Between the dates the rows know more than the law does.
     assert sd[0] < 0.8 * np.sqrt(shared(2, t, t)[0, 0])
     # On a world, where each entry names its star, beside rows of another star.
@@ -471,6 +476,8 @@ def test_spots_that_cannot_be_told_are_refused():
             Fit(World({"a": sky}, OBSERVERS), {}, (RowsTerm((entry,)),))
         with pytest.raises(ValueError, match=word):
             Fit(sky, {}, (RowsTerm((entry,), who),))
+    with pytest.raises(ValueError, match="one error, or one for each"):
+        replace(light, sd=np.full(3, 1e-4))
     lost = World({"a": scene(SPOTS)}, {"ground": Velocimeter()})
     with pytest.raises(TypeError, match="must be a Photometer"):
         Fit(lost, {}, (RowsTerm((light,)),))

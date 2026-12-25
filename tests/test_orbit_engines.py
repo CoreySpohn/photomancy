@@ -6,6 +6,7 @@ completed run and the two backends.
 """
 
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import ClassVar
 
 import equinox as eqx
@@ -18,7 +19,13 @@ from hwoutils.model_paths import resolve  # noqa: F401
 from orbix.system import System
 from orbix.system.charts import disk_to_plane
 from orbix.system.core import Body, SkyFrame
-from priorities import LogUniform, Normal, Uniform
+from priorities import (
+    LogNormal,
+    LogUniform,
+    Normal,
+    TruncatedDistribution,
+    Uniform,
+)
 from skyscapes.physical_model import LambertianPhysicalModel
 from skyscapes.population import OrbitLaw, kipping_eccentricity
 from skyscapes.scene import FlatStar, Planet, Scene
@@ -188,11 +195,14 @@ def test_completed_weight_is_the_generic_weight(fit):
 
 
 @pytest.mark.medium(reason="two densities of a proposal, run eagerly")
-def test_no_proposal_reaches_beyond_the_eccentricities_of_the_law():
+def test_no_proposal_reaches_beyond_the_laws():
     """A law of e from 0.2 to 0.6, asked at a circle, below it and inside it.
 
+    And one of the semi-major axis and the mass of the star, asked beside the slowest
+    and the fastest orbit that these allow, which it draws between.
+
     Fails if a proposal gives an orbit density where it draws none, or an infinite one
-    at a circle.
+    at a circle, or if an axis or a period without an upper end is taken.
     """
     law = OrbitLaw(period_d=LogUniform(50.0, 5000.0), eccentricity=Uniform(0.2, 0.6))
     block = ThieleInnesBlock(law, Uniform(0.9, 1.1), rows=(0,), system="")
@@ -216,6 +226,57 @@ def test_no_proposal_reaches_beyond_the_eccentricities_of_the_law():
     for log_q in (shape, turned):
         np.testing.assert_array_equal(jnp.isneginf(log_q), [True, True, False])
         assert jnp.isfinite(log_q[2])
+
+    mass, round_ish = Uniform(0.9, 1.1), Uniform(0.0, 0.9)
+    law = OrbitLaw(a_AU=LogUniform(0.5, 10.0), eccentricity=round_ish)
+    block = ThieleInnesBlock(law, mass, rows=(0,), system="")
+    slow, fast = log_rate_bounds(block, fit.model)
+    rates = 0.5 * np.log(GM_SUN_AU3_PER_D2 * np.array([0.9 / 10.0**3, 1.1 / 0.5**3]))
+    np.testing.assert_allclose([slow, fast], rates, rtol=1e-12)
+    completion = Completion.from_fit(Fit(_system(), {"orbits": block}, (_term(),)))
+    z = jnp.stack([jnp.array([n, 0.1, 0.1]) for n in (slow - 0.01, slow, fast + 0.01)])
+    log_q = ShapePriorProposal().log_prob(z.at[1, 0].add(0.01), completion)
+    np.testing.assert_array_equal(jnp.isfinite(log_q), [False, True, False])
+    half = TruncatedDistribution(LogNormal(0.0, 1.0), low=0.5)
+    for sizes, weights in (
+        (law, Normal(1.0, 0.05)),
+        (OrbitLaw(a_AU=half, eccentricity=round_ish), mass),
+        (OrbitLaw(period_d=half, eccentricity=round_ish), mass),
+    ):
+        endless = ThieleInnesBlock(sizes, weights, rows=(0,), system="")
+        with pytest.raises(Exception, match="finite bounds above zero"):
+            log_rate_bounds(endless, fit.model)
+
+
+@pytest.mark.medium(reason="one compiled draw of orbits through a place")
+def test_drawn_orbits_go_through_a_measured_place():
+    """Draw orbits of a companion of a fifth of a solar mass, whose first row is empty.
+
+    Fails if the empty row is the place that they go through, if the mass of the
+    companion does not count for its own period, or if its star gets another mass than
+    its law allows.
+    """
+    heavy = eqx.tree_at(lambda s: s.planets.mass_Msun, _system(), jnp.array([0.2]))
+    errors = np.stack((np.full((2, 2), np.inf), 0.004**2 * np.eye(2)))
+    places = [[np.nan, np.nan], PLACES[1]]
+    data = Positions("s", "ccd", [0.0, 120.0], 0, places, errors)
+    law = OrbitLaw(period_d=LogUniform(20.0, 9000.0), eccentricity=Uniform(0.0, 0.5))
+    block = ThieleInnesBlock(law, Uniform(0.9, 1.1), rows=(0,), system="")
+    fit = Fit(heavy, {"orbits": block}, (RowsTerm((data,), WHO),))
+    z, log_q = eqx.filter_jit(ScaleRotateProposal().sample)(KEY, fit, 256)
+    some = np.isfinite(log_q)
+    assert some.mean() > 0.5
+    models = jax.vmap(lambda x: fit.model_at(x))(fit.from_flat(z[some])[0])
+
+    def place(model):
+        east, north = model.solve(jnp.array([120.0])).offset_arcsec(1, 0)
+        return jnp.stack((east[0], north[0]))
+
+    off = np.asarray(jax.vmap(place)(models)) - PLACES[1]
+    np.testing.assert_allclose(off.std(axis=0), 0.004, rtol=0.25)
+    np.testing.assert_allclose(off.mean(axis=0), 0.0, atol=0.0012)
+    mass = np.asarray(models.star.mass_Msun)
+    assert 0.9 < mass.min() and mass.max() < 1.1
 
 
 class _MassTerm(AbstractTerm):
@@ -302,6 +363,26 @@ def test_a_nan_score_refuses_the_slice(fit):
     )
     assert np.all(np.isnan(np.asarray(post.log_weights)))
     assert np.isnan(float(post.log_evidence))
+
+
+def test_a_star_without_a_position_has_no_weight_and_no_evidence():
+    """Fails if a world whose rows say nothing gets weights beside those that do."""
+    count = 4
+
+    class Blank(CompletedProposal):
+        """Orbits of a fit in which no position has an error that is finite."""
+
+        def _completion(self, fit):
+            some = jnp.zeros((count, 3)), jnp.zeros(count), jnp.zeros(count)
+            return SimpleNamespace(
+                fit_rest=SimpleNamespace(terms=()),
+                scale_AU=jnp.asarray(np.nan),
+                complete=lambda *_: (*some, jnp.full(count, 8.0)),
+            )
+
+    base = SimpleNamespace(sample=lambda *_: (jnp.zeros((count, 3)), jnp.zeros(count)))
+    _, log_w, *_ = Blank(base).weigh(KEY, None, count)
+    assert jnp.isnan(log_w).all()
 
 
 def test_completion_refuses_a_term_on_another_system():
@@ -505,15 +586,6 @@ def test_a_short_arc_with_a_law_of_the_axis_matches_a_brute_force():
     # Later rounds hide a wrong density of the first. Alone it is worth 150 draws.
     first = run(fit, replace(ungated, n_rounds=1), KEY)
     np.testing.assert_allclose(first.log_evidence, 6.41, atol=0.4)
-    slowest, fastest = 0.995 / 10.0**3, 1.005 / 0.5**3
-    np.testing.assert_allclose(
-        log_rate_bounds(block, fit.model),
-        0.5 * np.log(GM_SUN_AU3_PER_D2 * np.array([slowest, fastest])),
-        rtol=1e-12,
-    )
-    endless = ThieleInnesBlock(law, Normal(1.0, 0.05), rows=(0,), system="")
-    with pytest.raises(Exception, match="finite bounds above zero"):
-        log_rate_bounds(endless, fit.model)
 
 
 def test_any_epoch_refits_with_over_dispersed_kernels_in_every_round():
@@ -535,6 +607,7 @@ def test_any_epoch_refits_with_over_dispersed_kernels_in_every_round():
     kw = {"n_centers": 32, "defensive_fraction": 0.1}
     key = jax.random.key(1)
     assert any_epoch().proposal.base.bandwidth == 2.0
+    assert any_epoch(n_rounds=5).n_rounds == 5
 
     def covariances(bandwidth):
         first = ShapePriorProposal(bandwidth).adapt(key, z, lw, _Fit(), **kw)

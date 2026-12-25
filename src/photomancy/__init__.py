@@ -1,16 +1,23 @@
 """photomancy: divination from light.
 
-A JAX-native Bayesian inference and value-of-information engine for fitting
-astrophysical scenes (orbits, disks, and later atmospheres and images) to
-direct-imaging data. orbix builds the geometry, skyscapes builds the scene, and
-photomancy divines the scene back from the data: posteriors, evidence, and the
-next-best observation.
+What do frames, velocities and positions say about the planets of a star, and when
+should one look again? orbix builds the geometry, skyscapes the scene and coronagraphoto
+the frames. Start from the question:
 
-The engine is forward-model agnostic. A fit is a ``logdensity`` over a partitioned
-scene PyTree, assembled from a forward model, a likelihood, and a prior, and run
-through a uniform ``Backend`` that returns one ``Posterior``. That machinery is
-``photomancy.infer``, which holds no astronomy; the orbit, disk, atmosphere and
-measurement-term modules build on it.
+- Is there a planet in the frames of one visit, and where?
+  :func:`photomancy.points.point_evidence`
+- How many objects do several visits show, and which dots are the same one?
+  :func:`photomancy.objects.find_objects`
+- Which orbits do a few visits allow, and where will the planet be?
+  :func:`photomancy.all_orbits.all_orbits`
+- What are the best values of all that is not known, and how well are they known?
+  :func:`photomancy.infer.maximize`
+- What is their whole distribution, and the evidence? :func:`photomancy.infer.run`
+
+The last three take a :class:`photomancy.infer.Fit`: a model, the entries of it that
+are free with their priors, and the data, whose kinds are in :mod:`photomancy.records`.
+A fit is a normalized log density. ``photomancy.infer`` holds the machinery and no
+astronomy.
 """
 
 from photomancy.measurements import (

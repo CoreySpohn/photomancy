@@ -340,7 +340,7 @@ class _Visit(eqx.Module):
     Attributes:
         maps: One for each free planet.
         exact: The evidence that these were made from, one for each free planet.
-        time_d: Middle of the exposures that see the planets.
+        time_d: Mean time of the exposures that see the planets.
         nodes_nm: Wavelengths at which the light of a planet is read.
         weights: Share of the light of the star at each. They add to one.
         shared: What the lights of two planets share, one for each pair of free
@@ -677,7 +677,7 @@ def _visits(fit: _Asked, reach, gap_d, tables, about, squares, light=None) -> tu
             _Visit(
                 tuple(_Map.of(one) for one in maps),
                 tuple(maps),
-                maps[0].windows_s.mean() / d2s,
+                maps[0].time_s / d2s,
                 nodes_nm,
                 weights,
                 tuple(shared[pair] for pair in pairs),
@@ -1383,11 +1383,39 @@ class Orbits(eqx.Module):
             One turn of each planet around the star, (east, north) in arcsec, shape
             ``(count, K, 181, 2)``, and its places at the visits, ``(count, K, V, 2)``.
         """
-        weight = np.asarray(self.draws.weights) * (np.asarray(self.group) == group)
+        return _turns(_Asked.of(self.fit), self._drawn(count, group), self._dates)
+
+    def _drawn(self, count: int, group: int | None) -> Array:
+        """Return places of the search, drawn by their weights."""
+        weight = np.asarray(self.draws.weights)
+        if group is not None:
+            weight = weight * (np.asarray(self.group) == group)
         edges = np.cumsum(weight) / weight.sum()
         at = np.searchsorted(edges, (np.arange(count) + 0.5) / count)
-        some = self._x[np.minimum(at, len(edges) - 1)]
-        return _turns(_Asked.of(self.fit), some, self._dates)
+        return self._x[np.minimum(at, len(edges) - 1)]
+
+    def of_each(self, function, count: int = 400, group: int | None = None):
+        """Return what a function of the model is for each of some orbits.
+
+        Where the planet can be at a later visit, for example::
+
+            days = jnp.array([500.0, 800.0])
+            places = found.of_each(lambda world: world.sky["a"].positions(days))
+
+        All orbits that are returned weigh the same, and one that is probable stands in
+        there more than once.
+
+        Args:
+            function: Takes the model and returns arrays.
+            count: Number of orbits, drawn by their weights.
+            group: The group, a place in :attr:`groups`, or None for all of them.
+
+        Returns:
+            What the function returns, with a first axis of ``count``.
+        """
+        model_at = _Asked.of(self.fit).problem.model_at
+        some = self._drawn(count, group)
+        return jax.lax.map(lambda x: function(model_at(x)), some, batch_size=64)
 
     def start(self, group: int = 0) -> World:
         """Return the model with the most probable orbit of a group.
@@ -1403,7 +1431,7 @@ class Orbits(eqx.Module):
     @property
     def _dates(self) -> Array:
         """Middle of each visit, in days."""
-        return jnp.stack([maps[0].windows_s.mean() for maps in self.maps]) / d2s
+        return jnp.stack([maps[0].time_s for maps in self.maps]) / d2s
 
     def remarks(self) -> tuple[str, ...]:
         """Say in words what to know before these numbers are used."""

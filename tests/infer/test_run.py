@@ -11,6 +11,7 @@ where the old chains are trapped by its walls, NUTS against MCLMC.
 import math
 import os
 from dataclasses import replace
+from types import SimpleNamespace
 
 import equinox as eqx
 import jax
@@ -66,7 +67,7 @@ from photomancy.infer.backends._flat import (
 )
 from photomancy.infer.backends.base import AbstractBackend, BackendDraws
 from photomancy.infer.backends.grid import gauss_legendre_rule, midpoint_rule
-from photomancy.infer.backends.laplace import _merge_modes
+from photomancy.infer.backends.laplace import _map_optimize, _merge_modes
 from photomancy.infer.backends.pathfinder import pathfinder_fit
 from photomancy.infer.blocks import AbstractBlock
 from photomancy.infer.diagnostics import khat_threshold, pareto_khat
@@ -312,13 +313,13 @@ def test_a_mode_has_its_own_width_on_the_seam_and_beside_another(split_cloud, mi
     x = {KEY: {"t": jnp.mod(middle + both, two_pi)}}
     fields = dict(samples=x, fit=fit, log_target=fit.log_density(x))
     turned = replace(split_cloud, **fields)
-    law = cluster_to_mixture(turned, 1, jax.random.key(0), cov_floor=0.0)
+    law = cluster_to_mixture(turned, 1, jax.random.key(0))
     width = law.component_distribution.scale_tril[0, 0, 0]
     np.testing.assert_allclose(width, 0.01, rtol=1e-6)
 
     x = {KEY: split_cloud.samples[KEY] + 0.001 * jnp.sign(both)[:, None]}
     pair = replace(split_cloud, samples=x)
-    law = cluster_to_mixture(pair, 2, jax.random.key(3), cov_floor=0.0)
+    law = cluster_to_mixture(pair, 2, jax.random.key(3))
     widths = jnp.ravel(law.component_distribution.scale_tril)
     np.testing.assert_allclose(widths, 0.001, rtol=1e-4)
 
@@ -584,6 +585,13 @@ def test_merge_distance_wraps_on_periodic_coordinates():
         *args[:3], jnp.array([True, False, True]), (6.0, None), 1.0
     )
     assert np.asarray(index).tolist() == [0, -1, 2]
+    # The distance is counted in the widths of the better mode, here three of them and
+    # not a half as in those of the wide one.
+    means, covs = jnp.array([[0.0], [3.0]]), jnp.array([[[1.0]], [[36.0]]])
+    kept, _ = _merge_modes(
+        means, covs, jnp.array([2.0, 1.0]), jnp.ones(2, bool), (None,), 1.0
+    )
+    assert np.asarray(kept).all()
 
 
 def test_explicit_starts_refuse_a_wrong_leading_length():
@@ -879,12 +887,13 @@ def test_mclmc_recovers_the_mean():
     _check_contract(post, fit, 4000)
     assert np.isnan(float(post.log_evidence))
     assert abs(_moments(post)[0] - 1.5) < 0.05
+    np.testing.assert_array_equal(post.info.chain, np.repeat([0, 1], 2000))
     ag = np.asarray(post.samples["planets[0].physical_model.Ag"]).ravel()
     assert abs(ag.mean() - 0.55) < 0.05
 
 
 def test_chain_key_is_fresh_after_prior_starts(monkeypatch):
-    """Fails if NUTS or MCLMC sends the prior draw key to the chains.
+    """Fails if NUTS or MCLMC sends the prior draw key, or one key twice, to the chains.
 
     This checks only the root splits. The compiled chains were checked
     separately by hand. JAX flags the key selections in
@@ -915,6 +924,26 @@ def test_chain_key_is_fresh_after_prior_starts(monkeypatch):
         start_key = None
         with jax.debug_key_reuse(True), pytest.raises(ChainsReached):
             run(fit, backend, jax.random.key(0))
+
+    # Chains that go on twice with one key take other steps each time.
+    used = []
+
+    def keep_key(fit, key, *args):
+        used.append(tuple(np.asarray(jax.random.key_data(key)).tolist()))
+        raise ChainsReached
+
+    monkeypatch.setattr("photomancy.infer.backends.nuts._nuts_chains", keep_key)
+    state = nuts.ChainState(jnp.zeros((1, 1)), jnp.ones(1), jnp.ones((1, 1, 1)))
+    for count in (4, 8):
+        some = jnp.zeros(count, int)
+        flags = some, some > 0, some, jnp.ones(1), 1, None, jnp.ones(1)
+        info = nuts.NUTSInfo(*flags, state)
+        x, even = {KEY: jnp.ones((count, 1))}, jnp.full(count, -jnp.log(count))
+        nan = jnp.asarray(jnp.nan)
+        start = Posterior(x, even, even, nan, nan, fit, info, "monte_carlo")
+        with pytest.raises(ChainsReached):
+            run(fit, NUTS(start=start), jax.random.key(0))
+    assert len(set(used)) == 2
 
 
 def test_pathfinder_mean_is_that_of_the_scored_gaussian():
@@ -1052,6 +1081,23 @@ def test_laplace_stops_on_a_stall_only_when_the_gradient_gate_is_met(monkeypatch
     finally:
         monkeypatch.undo()
         jax.clear_caches()
+
+
+def test_a_step_that_leaves_the_minimum_is_not_returned(monkeypatch):
+    """Fails if the last step of an optimizer is taken for its best one.
+
+    Three steps go half of the way to 2 each, and the fourth goes far away, as one of
+    L-BFGS does when its slopes are rounding alone.
+    """
+
+    def update(slope, count, *_, **__):
+        return jnp.where(count < 3, -0.5 * slope, 1e10), count + 1
+
+    steps = SimpleNamespace(init=lambda z: jnp.zeros((), jnp.int32), update=update)
+    fake = SimpleNamespace(lbfgs=lambda: steps, apply_updates=lambda z, step: z + step)
+    monkeypatch.setattr("photomancy.infer.backends.laplace.optax", fake)
+    found = _map_optimize(lambda z: 0.5 * jnp.sum((z - 2) ** 2), jnp.zeros(1), 4)
+    np.testing.assert_allclose(found, 1.75, rtol=1e-12)
 
 
 @pytest.mark.slow(
@@ -1348,20 +1394,21 @@ def test_a_ladder_that_stops_short_of_one_refuses_the_slice():
     """An adaptive run whose last proposal was fitted below temperature one is NaN.
 
     Truth source: ``_exact_log_z`` for the one-leaf fit. With 2000 draws per round and
-    16 centers, a rung needs a Kish size of 1000 and the full step to temperature one
-    leaves about 380: two rounds stop at a temperature below one (NaN evidence, standard
-    error and weights, ``reached_target`` false, the rung on record); eight rounds reach
-    one and the evidence is within 3 standard errors. Fails if a short ladder returns
-    weights from a proposal fitted at a lower temperature, whose Kish size and k-hat
-    look healthy.
+    300 centers, a rung needs a Kish size of 600, two draws for each, and the full step
+    to temperature one leaves about 380: two rounds stop at a temperature below one (NaN
+    evidence, standard error and weights, ``reached_target`` false, the rung on record).
+    Eight rounds with 16 centers reach one and the evidence is within 3 standard errors.
+    Fails if a short ladder returns weights from a proposal fitted at a lower
+    temperature, whose Kish size and k-hat look healthy, or if a rung leaves fewer draws
+    than its kernels need.
     """
     fit = _leaf_fit()
-    settings = {"n_draws": 2000, "n_adapt_draws": 2000, "n_centers": 16}
+    settings = {"n_draws": 2000, "n_adapt_draws": 2000}
+    few = {"n_rounds": 2, "n_centers": 300, "target_cess": 0.05}
     short = run(
-        fit,
-        AdaptiveImportance(PriorProposal(), n_rounds=2, **settings),
-        jax.random.key(0),
+        fit, AdaptiveImportance(PriorProposal(), **few, **settings), jax.random.key(0)
     )
+    np.testing.assert_allclose(short.info.n_eff_per_round[0], 600, rtol=1e-3)
     assert not bool(short.info.reached_target)
     assert 0.0 < float(short.info.temperatures[0]) < 1.0
     assert float(short.info.temperatures[-1]) == 1.0
@@ -1370,7 +1417,7 @@ def test_a_ladder_that_stops_short_of_one_refuses_the_slice():
     assert np.isnan(np.asarray(short.log_weights)).all()
     full = run(
         fit,
-        AdaptiveImportance(PriorProposal(), n_rounds=8, **settings),
+        AdaptiveImportance(PriorProposal(), n_rounds=8, n_centers=16, **settings),
         jax.random.key(0),
     )
     assert bool(full.info.reached_target)

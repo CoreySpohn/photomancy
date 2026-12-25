@@ -34,7 +34,6 @@ close (``blended``). Where that is likely, take the images
 import itertools
 import math
 from collections.abc import Sequence
-from dataclasses import replace
 
 import equinox as eqx
 import jax
@@ -274,6 +273,11 @@ class Sensitivity(eqx.Module):
     best: Array
 
 
+def _percent(share: float) -> str:
+    """Write a probability. A search leaves out too much to call one certain."""
+    return "over 99%" if share > 0.99 else f"{share:.0%}"
+
+
 class Objects(eqx.Module):
     """The objects that a list of dots shows, summed over all ways to divide it.
 
@@ -378,18 +382,21 @@ class Objects(eqx.Module):
                 break
             held = np.flatnonzero(np.asarray(self.sets[k]))
             what = ", ".join(
-                f"{name} {share:.0%}"
+                f"{name} {_percent(share)}"
                 for name, share in zip(names, shares[k], strict=True)
                 if share > 0.005
             )
             lines.append(f"dots {tuple(held.tolist())} are one source: {what}")
         lines += self._each_dot(names, visit_of)
         counts = ", ".join(
-            f"{n}: {p:.0%}" for n, p in enumerate(np.asarray(self.number)) if p > 0.005
+            f"{n} ({_percent(p)})"
+            for n, p in enumerate(np.asarray(self.number))
+            if p > 0.005
         )
-        lines.append(f"planets that made dots: {counts}")
+        lines.append(f"planets that were seen: {counts}")
         lines.append(
-            f"planets that no visit reported, expected: {float(self.unseen):.2f}"
+            f"planets beside these that no visit shows: {float(self.unseen):.2f} "
+            "expected, from the rate that was stated"
         )
         lines += self._remarks()
         return "\n".join(lines)
@@ -398,7 +405,7 @@ class Objects(eqx.Module):
         out = []
         for d, row in enumerate(np.asarray(self.origin)):
             what = ", ".join(
-                f"{name} {share:.0%}"
+                f"{name} {_percent(share)}"
                 for name, share in zip([*names, "noise"], row, strict=True)
                 if share > 0.005
             )
@@ -588,13 +595,15 @@ class _Engine:
                     }
                     part = min(parts, key=lambda h: most[h, k] + parts[h])
                     most[g, k] = most[part, k] + parts[part]
-                    # Beside its dots taken alone, a set below this does not matter.
-                    with np.errstate(divide="ignore"):
-                        floor = sum(alone[d] for d in group) - np.log(float(kind.rate))
-                    floor += log_share
+                    # Beside its dots taken alone, a set below this does not matter, and
+                    # none does of a kind that is not there.
+                    rate, floor = float(kind.rate), np.inf
+                    if rate > 0:
+                        floor = sum(alone[d] for d in group) - math.log(rate)
+                        floor += log_share
                 if most[g, k] < floor:
-                    bound = floor if np.isfinite(most[g, k]) else -np.inf
-                    self._give_up(g, k, part, bound)
+                    some = np.isfinite(most[g, k]) and np.isfinite(floor)
+                    self._give_up(g, k, part, floor if some else most[g, k])
                     continue
                 key, own = jax.random.split(key)
                 self._look(own, g, k, size, floor, most, peak)
@@ -622,7 +631,9 @@ class _Engine:
             row = self.rows[part, k]
             log_weight = row.log_weight - logsumexp(row.log_weight) + bound
             tilt = np.broadcast_to(self.tilt[g, k], row.tilt.shape)
-            self.rows[g, k] = replace(row, log_weight=log_weight, tilt=tilt)
+            changed = np.asarray(log_weight), tilt
+            row = eqx.tree_at(lambda row: (row.log_weight, row.tilt), row, changed)
+            self.rows[g, k] = row
 
     def _look(self, key, g, k, size, floor, most, peak):
         kind, group = self.kinds[k], self.groups[g]

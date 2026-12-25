@@ -1,10 +1,9 @@
 """Retrieval targets for atmosphere fitting: free paths and default priors.
 
-A retrieval "target" is a set of model paths and a law for each. The fixed-T
-abundance target (``abundance_paths`` + ``default_abundance_prior``) is the first;
-temperature / TP-structure targets slot in alongside as skyscapes grows its T-varying
-forward (the ``for_retrieval`` model is inert in temperature, so abundance is the only
-fittable target there).
+A retrieval "target" is a set of model paths and a law for each. The one here is the
+abundances at a fixed temperature (``abundance_paths`` and ``default_abundance_prior``).
+The ``for_retrieval`` model of skyscapes does not change with temperature, so nothing
+else can be fitted with it.
 """
 
 import jax.numpy as jnp

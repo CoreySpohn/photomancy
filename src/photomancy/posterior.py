@@ -290,12 +290,18 @@ class Draws(eqx.Module):
         for name, x in {**self.value, "log_reference": self.log_reference}.items():
             if x.shape[: len(shape)] != shape:
                 raise ValueError(f"{name} has shape {x.shape}, log_weight {shape}")
-        _raise_if(self.invalid(), "a draw in use needs a finite weight and density")
+        _raise_if(
+            self.invalid(),
+            "a draw in use needs a finite weight and density, and a batch below their "
+            "number",
+        )
 
     def invalid(self) -> Array:
-        """Say whether a draw in use has no finite weight or reference density."""
+        """Say whether a draw in use lacks a finite weight, a density or a batch."""
         used = ~jnp.isneginf(self.log_weight)
         good = jnp.isfinite(self.log_weight) & jnp.isfinite(self.log_reference)
+        if self.batch is not None:
+            good &= self.batch < self.batch.shape[-1]
         return jnp.any(used & ~good)
 
     def log_terms(self, log_density: Callable | None) -> Array:

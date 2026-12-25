@@ -5,6 +5,7 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.map_coordinates import map_coordinates
 
+from photomancy.postproc import DetectionEstimator
 from photomancy.postproc.core.detection.filters import (
     ApertureFilter,
     GaussianFilter,
@@ -144,20 +145,28 @@ class TestAnnulusSampler:
         radius = 50.0 * 2**0.5
         assert radius - 5.0 <= far.min() < far.max() <= radius + 5.0
 
-    def test_explicit_annulus_bounds_override_defaults(self):
-        """Non-negative annulus bounds replace the automatic ones."""
-        n = 101
-        image = jax.random.normal(jax.random.PRNGKey(2), (n, n))
-        filt = GaussianFilter(kernel_1d=gaussian_kernel_1d(4.0), order=3)
-        filtered = filt.prepare(image)
-        validity = jnp.ones((n, n))
-        center = jnp.array([(n - 1) / 2.0, (n - 1) / 2.0])
-        pos = jnp.array([50.0, 70.0])
-        auto = AnnulusSampler(fwhm=4.0)
-        fixed = AnnulusSampler(fwhm=4.0, annulus_inner=10.0, annulus_outer=14.0)
-        _, mask_auto, _ = auto(filtered, pos, filt, validity, center)
-        _, mask_fixed, _ = fixed(filtered, pos, filt, validity, center)
-        assert int(jnp.sum(mask_fixed)) != int(jnp.sum(mask_auto))
+    def test_an_annulus_that_is_stated_is_taken(self):
+        """Look at planets 20 and 6 pixels from the star, in rings that are stated.
+
+        Fails if either radius is not the stated one, if pixels within 1.5 widths of the
+        planet, which hold its light, count as noise, or if the core of the star does.
+        """
+        ones = jnp.ones((101, 101))
+        y, x = np.mgrid[:101, :101] - 50.0
+        r, star = np.hypot(y, x), jnp.array([50.0, 50.0])
+        for far, stated, ring in (
+            (20.0, (15.0, None), (15.0, 24.0)),
+            (20.0, (None, 23.0), (16.0, 23.0)),
+            (6.0, (None, None), (4.0, 10.0)),
+        ):
+            inner, outer = stated
+            estimator = DetectionEstimator.matched_filter(
+                4.0, annulus_inner=inner, annulus_outer=outer
+            )
+            at = jnp.array([50.0, 50.0 + far])
+            _, mask, _ = estimator.sampler(ones, at, estimator.filter, ones, star)
+            noise = (r >= ring[0]) & (r <= ring[1]) & (np.hypot(y, x - far) > 6.0)
+            np.testing.assert_array_equal(mask, noise.ravel())
 
     def test_validity_map_thins_annulus(self):
         """Invalid pixels drop out of the annulus mask."""
@@ -177,8 +186,6 @@ class TestAnnulusSampler:
 
 def test_annulus_uses_propagated_gaussian_validity():
     """NumPy reflected box erosion defines the mask; pixel membership is exact."""
-    from photomancy.postproc import DetectionEstimator
-
     image = jax.random.normal(jax.random.PRNGKey(18), (33, 33))
     valid = np.ones((33, 33))
     valid[16, 5] = 0.0

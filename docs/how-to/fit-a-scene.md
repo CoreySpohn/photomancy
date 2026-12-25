@@ -165,10 +165,28 @@ A value that is made of others has a quoted error too:
 A climb goes up from where it starts. Started far from the planet, it can end on a lesser
 peak, so give it a start near the answer when you have one: `maximize(fit, {FLUX: 1.3})`.
 
+**An orbit needs such a start,** also where only velocities and measured places are fitted. From a
+poor first guess the climb went wrong for six of six made-up stars, and for one of them it said
+`converged`. Only the misfits of the next section told. [`all_orbits`](all-orbits) looks at all orbits
+of a planet of the `World` and gives the start. It takes nothing of the star or the telescope as free,
+so leave those values out of its fit, as you believe them to be, and free them for the climb:
+
+% Not run: the orbit is held on this page.
+```python notest
+found = all_orbits(Fit(world, {ORBIT: orbit, FLUX: law_of_flux}, data), key)
+peak = maximize(Fit(world, {ORBIT: orbit, FLUX: law_of_flux, STATIC: law_of_modes}, data), found.start(0))
+```
+
+**When a visit is added, search again** and do not go on from the old peak. A fourth visit after four
+years, fitted from the peak of the first three, ended with a size of the orbit of 2.89 +- 0.05 AU. The
+truth was 2.6, and no misfit told of it.
+
 A climb on real frames takes minutes to hours. With `maximize(fit, file="star.fit")` it is
 written to a file every few steps. If the program is stopped, the same line goes on from
 there and ends where it would have ended. Later `hwoutils.files.load("star.fit")` gives the
 peak back.
+While the climb runs, `load("star.fit").reason` in another program says how many
+steps it has taken. Without a file it is silent until it ends.
 
 ## Ask whether to believe it
 
@@ -206,7 +224,7 @@ plt.show()
 `misfits` asks the frames in three ways: all of them, what differs between the exposures, and
 the pixels around the planet. Each number says how rare such a chi square is, in standard
 deviations, so a 5 means the same for a few data as for many. Noise alone brings one number in
-740 above 3, and about one in a million above 5. What is left of the frames looks
+740 above 3, and one in 3.5 million above 5. What is left of the frames looks
 like noise, and no number stands out. `remarks` puts those that do into words: above 5 for
 frames, and above 3 for velocities, positions and brightness. With several sets of data each is
 also held `against the rest`: two instruments that contradict each other can each fit well by
@@ -259,7 +277,8 @@ evidence, the probability of the same frames with all free values integrated out
 the size of the noise too, so both fits need their noise at one light, that of the fit with
 the planet:
 
-```python
+% Not run: two more climbs would double the time of this page.
+```python notest
 images = with_planet.fit.terms[0]          # they state the light where that climb ended
 without = without_planet.fit.replace_term(0, images)
 gain = gain_over(

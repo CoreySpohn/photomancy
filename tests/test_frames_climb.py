@@ -550,6 +550,19 @@ def test_the_reach_of_a_pixel_does_not_depend_on_the_size_of_the_mirror():
         fit = SimpleNamespace(observatory=made)
         radii.append(radius_pix(fit.observatory, visit("one", 0.0, 0.0)))
     np.testing.assert_allclose(radii[1], radii[0], rtol=1e-12)
+    # Optics that state no diameter have that of a round mirror of their area.
+    band = original.instruments["band"]
+    disk = SimpleNamespace(
+        detector=band.detector,
+        passband=band.passband,
+        optics=SimpleNamespace(diameter_m=None),
+        collecting_area_m2=lambda telescope: np.pi,
+    )
+    bare = SimpleNamespace(
+        telescope=None, detectors=original.detectors, instruments={"band": disk}
+    )
+    wider = radius_pix(bare, visit("one", 0.0, 0.0)) / radius
+    np.testing.assert_allclose(wider, band.optics.diameter_m / 2.0, rtol=1e-12)
 
 
 @pytest.mark.medium(reason="two laws, one of a drift with a settling time")

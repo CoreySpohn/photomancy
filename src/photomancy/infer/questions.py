@@ -18,6 +18,7 @@ the most probable draw. :func:`held_by_prior` reads what is known from the covar
 the draws.
 """
 
+import weakref
 from collections import Counter
 from dataclasses import replace
 
@@ -59,6 +60,7 @@ __all__ = [
 _LOW = -5.0  # tol: statistical, standard deviations by which data scatter too little
 _AGAIN = 3  # tol: algorithm, times that an entry is expanded about what it finds
 _PRIOR_DRAWS = 4096  # tol: statistical, widths of the prior to about a per cent
+_last = [lambda: None, None]  # the end that was asked last, and its answer
 _NEAREST = 1 / 64  # tol: algorithm, least share of the way at which a reach is asked
 
 
@@ -143,7 +145,7 @@ def misfits(end: Peak | Posterior) -> dict[str, Array]:
     that the climb sits on a wrong top, or that the data hold something that the model
     lacks, or less noise than they are said to: then the free values can be anywhere.
     :func:`remarks` knows the limits. Noise alone brings one number in 740 above 3, and
-    about one in a million above 5. **No such number does not mean that nothing is
+    one in 3.5 million above 5. **No such number does not mean that nothing is
     missing.** In a sum of 10,000 pixels a planet that the sky lacks reads 5 only when
     its own S/N is 27, less what the free values take up of its light. A companion
     with a period longer than the velocities span can spoil a mass and stay unseen. A
@@ -164,7 +166,7 @@ def fits(end: Peak | Posterior) -> Array:
     """Return whether nothing of :func:`misfits` stands out, and the search has ended.
 
     A number stands out above 5 for frames, and above 3 for all else, which comes by
-    chance once in 700. Then the data hold something that the model does not have, and
+    chance once in 740. Then the data hold something that the model does not have, and
     the values can be anywhere. A climb has to have converged, and chains to agree.
     Frames of which no pixel counts do not fit either.
 
@@ -181,7 +183,13 @@ def fits(end: Peak | Posterior) -> Array:
 
 
 def _numbers(end) -> tuple[dict, object, object]:
-    """Return the numbers with their limits, the density, and the place."""
+    """Return the numbers with their limits, the density, and the place.
+
+    An end never changes, and with frames each number costs an image for every free
+    value. So the answer for the last end is kept while that end lives.
+    """
+    if _last[0]() is end:
+        return _last[1]
     problem, state, curvature = _place_of(end)
     if isinstance(end, Posterior):
         # What one set of data adds is a difference of two curvatures. That of draws is
@@ -190,7 +198,10 @@ def _numbers(end) -> tuple[dict, object, object]:
     each = compiled(_misfits, problem, state, curvature)
     if isinstance(end, Posterior):
         each = _by_themselves(each)
-    return told(each, problem.terms), problem, state.place
+    out = told(each, problem.terms), problem, state.place
+    if is_concrete((end, out)):
+        _last[:] = weakref.ref(end, lambda _: _last.__setitem__(1, None)), out
+    return out
 
 
 def _bend(problem, state) -> Array:

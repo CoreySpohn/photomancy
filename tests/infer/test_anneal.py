@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 from jax.scipy.special import logsumexp
 
+from photomancy.infer import _anneal
 from photomancy.infer._anneal import anneal
 
 pytestmark = pytest.mark.float64_only(reason="log densities over hundreds of nats")
@@ -103,3 +104,10 @@ def test_no_draw_in_the_data_is_no_answer():
         jax.random.key(0), lambda y: y[0] * jnp.nan, (False,), populations=2, size=64
     )
     assert np.isneginf(np.asarray(found.log_evidence)).all()
+
+
+def test_a_search_that_runs_out_of_powers_has_no_evidence(monkeypatch):
+    """Fails if a population that never reached the posterior gives an evidence."""
+    monkeypatch.setattr(_anneal, "_POWERS", 1)
+    found = anneal(jax.random.key(0), _bumps, CIRCLE, populations=2, size=64)
+    assert np.isnan(np.asarray(found.log_evidence)).all()

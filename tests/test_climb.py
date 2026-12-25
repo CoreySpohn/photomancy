@@ -33,8 +33,14 @@ from test_rows_in_a_climb import (
     STAR as MASS_MSUN,
 )
 
-from photomancy.infer import Fit, ForwardTerm, Laplace, maximize, run
-from photomancy.infer.climb import compiled
+from photomancy.infer import AbstractTerm, Fit, ForwardTerm, Laplace, maximize, run
+from photomancy.infer.climb import REASONS, begin, climb, compiled, placed, unsettled
+from photomancy.infer.expansion import (
+    AbstractExpansion,
+    AbstractProblem,
+    Line,
+    TermExpansion,
+)
 from photomancy.infer.likelihoods import gaussian_loglike
 from photomancy.infer.place import at_model
 from photomancy.orbit import OrbitBlock, SheetSum, ThieleInnesBlock
@@ -346,6 +352,156 @@ def test_a_fit_that_moves_more_than_the_climb_has_no_widths_from_it():
     assert peak.converged
     with pytest.raises(ValueError, match="went together here"):
         peak.place_in(orbit_fit("constants"))
+
+
+class Numbers(AbstractProblem):
+    """Two numbers with a normal prior of width one about 0 and 3."""
+
+    terms: tuple
+    model: None = None
+
+    def model_at(self, place):
+        """Return the numbers."""
+        return place
+
+    def log_prior(self, place):
+        """Return the log density of the prior."""
+        return -0.5 * jnp.sum((place - jnp.array([0.0, 3.0])) ** 2)
+
+
+def climbed(term, start, max_steps=60):
+    """Climb from two numbers, and return where it ends, and why."""
+    problem = Numbers((term,))
+    state = begin(problem, jnp.array(start))
+    settings = dict(tol=1e-3, formed=True, max_products=20)
+    state = climb(problem, state, until=max_steps, **settings)
+    return state.place, REASONS[int(unsettled(state))]
+
+
+class Steep(AbstractTerm):
+    """Data that know the first number to 1e-3, and say that they know nothing."""
+
+    reads = ()
+
+    def __call__(self, model):
+        """Return the log density."""
+        return -0.5e6 * model[0] ** 2
+
+    def draw(self, key, model):
+        """Hold no data to draw."""
+        raise NotImplementedError
+
+    def expand(self, problem, place, state, share):
+        """Return the term with an information of zero."""
+        return TermExpansion.of(self, problem, place, jnp.zeros((2, 2)))
+
+
+def test_a_step_that_is_held_back_does_not_end_a_climb():
+    """Fails if a damped step that promises little is taken for a top.
+
+    One number can move by tiny steps only, because its data hide how much they know.
+    The damping that this needs holds the other one too, which is three widths off.
+    """
+    place, why = climbed(Steep(), [0.01, 0.0])
+    assert why == "converged"
+    np.testing.assert_allclose(place, [0.0, 3.0], atol=0.05)
+
+
+class EchoExpansion(AbstractExpansion):
+    """Echoes about a place: two data of width 0.1 where each number should be."""
+
+    place: jax.Array
+    state: jax.Array
+    value: jax.Array
+    matrix: jax.Array
+    lags = True
+
+    def line(self, damping):
+        """Return the line toward the echoes."""
+        slope = self.matrix @ (self.state - self.place)
+        return Line(slope, lambda v: self.matrix @ v, lambda v: (self.state, 0.0))
+
+    def trial(self, place, state):
+        """Return the density of another place with the same echoes."""
+        return -50.0 * jnp.sum((place - state) ** 2), state
+
+    def form(self, coarse):
+        """Return the information."""
+        return self.matrix
+
+
+class Echo(AbstractTerm):
+    """Data that want each number at its echo, ``1 - against * number`` within 20."""
+
+    against: jax.Array = eqx.field(converter=jnp.asarray)
+    reads = ()
+
+    def __call__(self, model):
+        """Hold no density by itself."""
+        raise NotImplementedError
+
+    def draw(self, key, model):
+        """Hold no data to draw."""
+        raise NotImplementedError
+
+    def begin(self, problem, place):
+        """Return the echoes of a start: none."""
+        return jnp.zeros(2)
+
+    def expand(self, problem, place, state, share):
+        """Return the entry, its echoes a part of the way from the last ones."""
+        there = 1.0 - jnp.clip(self.against * place, -20.0, 20.0)
+        echo = state + share * (there - state)
+        value = -50.0 * jnp.sum((place - echo) ** 2)
+        return EchoExpansion(place, echo, value, 100.0 * jnp.eye(2))
+
+
+@pytest.mark.parametrize("against", [(1.0, 0.0), (40.0, 0.0), (120.0, -0.9)])
+def test_two_steps_that_answer_each_other_settle_or_say_so(against):
+    """Fails if a state that lags is not held back, or hides what is left of its way.
+
+    A number goes to its echo ``1 - a x``, which then moves ``a`` times as far to the
+    other side. They meet if an echo goes a small part of its way at a time, and with
+    the prior the ends are ``(1 + p / 100) / (a + 1.01)``, ``p`` the center of the
+    prior. In the last case the first echo asks for tiny steps, and the second has ten
+    times the usual way to go. That climb may be stopped, but has to say so.
+    """
+    place, said = climbed(Echo(jnp.array(against)), [0.3, 0.0], max_steps=400)
+    if against[0] < 100 or said == "converged":
+        assert said == "converged"
+        ends = np.array([1.0, 1.03]) / (np.array(against) + 1.01)
+        # A gain of 1e-3 is a gap of 0.0045.
+        np.testing.assert_allclose(place, ends, atol=0.01)
+
+
+def test_a_climb_held_back_as_far_as_it_goes_does_not_ask_for_more_steps():
+    """Fails if a drift that does not settle is told as too few steps."""
+    state = begin(Numbers(()), jnp.zeros(2))
+    for share, why in ((1 / 128, "does not settle"), (1 / 64, "too many steps")):
+        one = replace(state, share=share * state.share)
+        assert why in REASONS[int(unsettled(one))]
+
+
+class Few(eqx.Module):
+    """Two numbers."""
+
+    x: jax.Array
+
+
+def test_an_end_that_another_fit_cannot_hold_is_refused():
+    """Fails if a start is outside of a prior, or has no slope in one number of two."""
+    fit = Fit(Few(jnp.ones(2)), {"x": Uniform(0.0, 5.0)}, ())
+    root = 0.1 * jnp.eye(2)
+    place, _ = placed(fit, Few, jnp.array([1.0, 2.0]), root)
+    np.testing.assert_allclose(place, fit.to_flat({"x": jnp.array([1.0, 2.0])}))
+    with pytest.raises(ValueError, match="outside the priors"):
+        placed(fit, Few, jnp.array([1.0, 6.0]), root)
+
+    def bent(point):
+        return Few(jnp.array([point[0], 1 + jnp.sqrt(point[1])]))
+
+    with pytest.raises(ValueError, match="no slope at this end"):
+        placed(fit, bent, jnp.array([1.0, 0.0]), root)
 
 
 STAR, FLUX = "sky[a].star.flux_scale", "sky[a].planets[0].flux_scale"

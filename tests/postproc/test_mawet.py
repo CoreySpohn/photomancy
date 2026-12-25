@@ -133,4 +133,8 @@ class TestMawetSNR:
         # aperture on both sides leave ten: a t with nine degrees of freedom.
         assert abs(values.mean()) < 4 * np.sqrt(9 / 7 / 64)
         assert 0.7 < values.std() / np.sqrt(9 / 7) < 1.4
+        # A gap of one and a half on both sides leaves eight.
+        wide = DetectionEstimator.mawet(5.0, fast=True, exclusion_buffer=1.5)
+        assert wide(flat + noise[0], places).dof[0] == 7
+        assert (wide.filter.order, DetectionEstimator.mawet(5.0).filter.order) == (1, 3)
         assert jnp.isnan(snr(flat[None])).all()

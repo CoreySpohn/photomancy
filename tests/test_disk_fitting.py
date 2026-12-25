@@ -12,6 +12,7 @@ import pytest
 from hwoutils.constants import rad2deg
 from hwoutils.epoch import Epoch
 from hwoutils.model_paths import assign, resolve
+from jax.scipy.special import ndtr
 from optixstuff.grids import PixelGrid, SkyOrientation
 from priorities import Normal
 from skyscapes.population import IsotropicInclination
@@ -356,6 +357,8 @@ def test_default_disk_prior_support_and_centers(make_system):
     assert all(jnp.isfinite(law.log_prob(x[path])) for path, law in prior.items())
     for path in (PEAK, HEIGHT):
         np.testing.assert_array_max_ulp(prior[path].icdf(jnp.asarray(0.5)), x[path], 2)
+        upper = prior[path].icdf(ndtr(1.0)) / x[path]
+        np.testing.assert_allclose(jnp.log(upper), 0.5, rtol=1e-9)
     inc = prior["midplane_inc_deg"]
     np.testing.assert_array_equal(inc.support(), [0.0, 180.0])
     assert jnp.all(jnp.isneginf(inc.log_prob(jnp.asarray([0.0, 180.0]))))

@@ -1,13 +1,16 @@
 """Tests for log-evidence calibration to Gaussian detection significance."""
 
+from types import SimpleNamespace
+
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 from jax.test_util import check_grads
 from scipy.optimize import brentq
 from scipy.special import erfc, erfcinv, log_ndtr, ndtri_exp
 
-from photomancy.infer import sigma_from_log_bayes_factor
+from photomancy.infer import gain_over, sigma_from_log_bayes_factor
 
 
 def test_benneke_seager_table(precision):
@@ -102,3 +105,20 @@ def test_extreme_tail_reference(precision):
     )
     expected = -ndtri_exp(log_p - np.log(2))
     np.testing.assert_allclose(actual, expected, atol=1e-3, rtol=0)
+
+
+def test_only_evidences_of_the_same_data_at_one_light_compare():
+    """Fails if one datum in common, or one pixel at the same light, is enough."""
+
+    def end(light, parents=("r1", "r2"), log_evidence=0.0):
+        term = SimpleNamespace(parents=parents, noise_at=light)
+        fit = SimpleNamespace(terms=(term,))
+        return SimpleNamespace(fit=fit, log_evidence=jnp.asarray(log_evidence))
+
+    light, other = jnp.array([5.0, 7.0]), jnp.array([5.0, 7.5])
+    assert gain_over(end(light, log_evidence=4.0), end(light)) == 4.0
+    with pytest.raises(ValueError, match="other data"):
+        gain_over(end(light), end(light, parents=("r1", "r3")))
+    with pytest.raises(ValueError, match="different light"):
+        gain_over(end(light), end(other))
+    assert jnp.isnan(jax.jit(lambda other: gain_over(end(light), end(other)))(other))

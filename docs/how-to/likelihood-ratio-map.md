@@ -160,7 +160,7 @@ nothing is known, such as under the mask.
 
 It is the width that the law expects, so ask whether the frames agree with the law. `misfit`
 says how rare their chi square is with the best planet taken out, in standard deviations: 0 is
-what the law expects, noise alone moves it by about 1, and a 5 comes about once in a million
+what the law expects, noise alone moves it by about 1, and a 5 comes once in 3.5 million
 visits. Above 5 every place of the map carries the mark `MISFIT_LEFT_OUT`:
 
 ```{code-cell} ipython3

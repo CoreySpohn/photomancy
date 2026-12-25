@@ -20,6 +20,8 @@ from hwoutils.testing import ulps
 from jax.flatten_util import ravel_pytree
 from orbix.system import FrameChart
 from priorities import Uniform
+from scipy.special import ndtr
+from scipy.stats import kstest, truncnorm
 from test_fit import _block, _relative, _scene
 
 from photomancy.infer import (
@@ -27,6 +29,7 @@ from photomancy.infer import (
     Fit,
     Importance,
     Laplace,
+    LeafProposal,
     MixtureProposal,
     Pathfinder,
     PriorProposal,
@@ -186,6 +189,8 @@ def test_mixture_picks_follow_the_weights_and_skip_zero_weight():
     # Equal components retain their shares under a large common log offset.
     shifted = MixtureProposal(means, 1e-4 * jnp.eye(d), jnp.full(5, -1e16))
     np.testing.assert_array_max_ulp(jnp.exp(shifted.log_pi), np.full(5, 0.2), maxulp=4)
+    lost = MixtureProposal(means, jnp.eye(d), jnp.zeros(5).at[1:].set(jnp.nan))
+    np.testing.assert_array_equal(lost.log_pi, [0.0, *[-np.inf] * 4])
     assert share[1] == 0.0 and share[4] == 0.0
     assert np.all(np.abs(share - pi) <= 4.0 * np.sqrt(pi * (1.0 - pi) / n) + 1e-12)
 
@@ -218,9 +223,9 @@ def test_the_shared_covariance_path_equals_the_general_path():
     )
 
 
-@pytest.mark.parametrize("shared,limit", [(True, 225), (False, 600)])
+@pytest.mark.parametrize("shared,limit", [(True, 90), (False, 120)])
 def test_mixture_balances_blocks_and_trims_padding(monkeypatch, shared, limit):
-    """Five images cost 45 or 120 elements per row, so five rows fit."""
+    """Three components cost 18 or 24 elements per row, so five rows fit."""
 
     class OnePeriod:
         def periods(self):
@@ -273,8 +278,10 @@ def test_from_cloud_unwraps_the_cell_edge_and_skips_dead_draws():
     mixture = from_cloud(
         jax.random.key(1), x, jnp.zeros(n), n_centers=32, periods=periods
     )
+    # The kernels are those of 32 points and not of 4000.
     sd = float(mixture.chols[0, i, i])
-    assert 0.0 < sd < 0.2
+    width = (32 * (d + 2) / 4) ** (-1 / (d + 4)) * 0.1
+    np.testing.assert_allclose(sd, width, rtol=0.05)
     assert mixture.means.shape == (32, d)
     rows = jnp.asarray([0, 1000, n])
     dead_x = jnp.insert(x, rows, jnp.nan, axis=0)
@@ -295,7 +302,7 @@ def test_a_defensive_proposal_is_the_prior_mixture_of_its_base():
     fit = _orbit_fit()
     d = len(fit.periods())
     base = MixtureProposal(jnp.zeros((1, d)), 0.05 * jnp.eye(d))
-    proposal = DefensiveProposal(base, 0.2)
+    proposal = DefensiveProposal(base, 0.2, prior=PriorProposal("roberts"))
 
     @eqx.filter_jit
     def compare(proposal, fit, key):
@@ -308,6 +315,11 @@ def test_a_defensive_proposal_is_the_prior_mixture_of_its_base():
 
     log_q, expected = compare(proposal, fit, jax.random.key(0))
     np.testing.assert_allclose(np.asarray(log_q), np.asarray(expected), rtol=1e-9)
+    # The next round draws from the same prior.
+    some = jax.random.normal(jax.random.key(1), (16, d))
+    ask = dict(n_centers=4, defensive_fraction=0.1)
+    after = proposal.adapt(jax.random.key(2), some, jnp.zeros(16), fit, **ask)
+    assert after.prior == proposal.prior and after.fraction == 0.1
 
 
 def test_kish_temperature_hits_the_target_kish_size_of_the_cloud():
@@ -376,6 +388,42 @@ def test_the_unit_cube_of_a_block_has_the_block_unit_size():
     assert template["dynamics.orbits"].shape == (block.unit_size,)
     stored = fit.from_unit(jax.tree.map(lambda u: u + 0.5, template))
     assert bool(jnp.isfinite(fit.log_density(stored)))
+
+
+def test_draws_of_a_leaf_follow_the_density_that_they_state():
+    """Two peaks in a range, against truncated normal laws in SciPy.
+
+    The range begins nine widths above the first peak, whose log mass makes up for it,
+    and twice as wide this peak ends at six widths, before the range does. Fails if a
+    draw in an upper tail lands on the other side or its mass rounds to zero, or if a
+    peak adds to the density beyond its end. Without a peak the draws are even.
+    """
+    mean, sd = np.array([-1.3, 1.0]), np.array([0.2, 0.05])
+    log_pi = np.array([43.0, 0.0])
+    low, high, widen, even = 0.5, 3.0, 2.0, 0.2
+
+    def draw(log_pi):
+        leaf = LeafProposal("x", mean, sd, log_pi, -np.inf, 3.0)
+        keys = jax.random.split(jax.random.key(0), 2000)
+        ask = dict(widen=widen, uniform=even)
+        return jax.vmap(lambda key: leaf.sample(key, low, 9.0, **ask))(keys)
+
+    mass = np.exp(log_pi) * np.diff(ndtr((mean - [[high], [low]]) / sd), axis=0)[0]
+    share, scale = 0.8 * mass / mass.sum(), widen * sd
+    ends = np.maximum(low, mean - 6 * scale), np.minimum(high, mean + 6 * scale)
+    law = truncnorm(*((end - mean) / scale for end in ends), mean, scale)
+    value, log_q = map(np.asarray, draw(log_pi))
+    density = law.pdf(value[:, None]) @ share + even / (high - low)
+    np.testing.assert_allclose(log_q, np.log(density), rtol=1e-9)
+
+    def below(x):
+        flat = even * (np.clip(x, low, high) - low) / (high - low)
+        return law.cdf(np.asarray(x)[:, None]) @ share + flat
+
+    # tol: statistical, one set of 2000 good draws in a thousand is farther off
+    assert kstest(value, below).statistic < 1.95 / np.sqrt(2000)
+    _, log_q = draw(np.full(2, -np.inf))
+    np.testing.assert_allclose(log_q, -np.log(high - low), rtol=1e-12)
 
 
 _STALLED_NATS = 100.0

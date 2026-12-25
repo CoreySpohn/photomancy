@@ -11,10 +11,6 @@ need ``log Z``.
 The chains run inside a ``filter_jit``, so the array leaves of the fit's forward (e.g. a
 coronagraph PSF datacube) thread as traced inputs to BlackJAX rather than being baked
 into the compiled kernel as constants.
-
-BlackJAX 1.6 made ``logdensity_fn`` a required argument of the tuner (it raises when
-left at its ``None`` default) and renamed ``Lfactor`` to ``l_factor``; the pinned floor
-is 1.6 because 1.5 does not accept the keyword at all.
 """
 
 import equinox as eqx

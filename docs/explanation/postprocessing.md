@@ -32,7 +32,7 @@ Everything in `photomancy.postproc` runs through JAX. That means:
 
 1. **JIT Compilation**: Functions compile to XLA and run on CPU or GPU with no code changes.
 2. **Differentiability**: You can backpropagate through the entire pipeline. This enables gradient-based optimization of coronagraph masks, observer integration times, or orbital parameters.
-3. **Vectorization**: `vmap` replaces Python loops. Checking 10,000 candidate positions takes roughly the same time as checking one.
+3. **Vectorization**: `vmap` replaces Python loops over candidate positions.
 
 ### SNR Estimation
 
@@ -87,15 +87,6 @@ The naive approach, looping over planet candidates, wastes work because the expe
 ---
 
 ## Usage
-
-### Disk Image Orientation
-
-`make_simple_disk` follows the FITS display convention: row index increases
-north and column index increases west. Displaying the array with
-`imshow(origin="lower")` and no axis inversion shows north up and east left.
-The major-axis position angle `pa_deg` is measured from north through east,
-counterclockwise on this image. For example, PA 30 degrees points along
-(column, row) = (-0.5, 0.866), with the opposite end of the ring on the same axis.
 
 ### Basic SNR Calculation
 
