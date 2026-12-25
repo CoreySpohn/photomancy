@@ -175,6 +175,18 @@ def test_a_free_drift_has_the_law_that_the_visit_integrates(settle_s):
     np.testing.assert_allclose(block.mean_nm[:, 2], [(400 * 1 + 600 * 3) / 1e3, -2.0])
     assert abs(float(inside[2, 2])) < 1e-9
 
+    # A later exposure finds the drift as the slew before the others has left it.
+    later = visit("r4", 6200.0, 110)
+    images = Images("hwo", [later], [Frame("r4", jnp.zeros((3, 3)), 0)], joint.after)
+    freed = Fit(World(FAINT, {"hwo": drifting}), {}, [images]).expose(DRIFT)
+    [block] = freed.blocks.values()
+    belief = law(FAINT, drifting, [later], joint.after).belief
+    belief = belief.select([f"r4:{mode}" for mode in modes])
+    assert float(jnp.abs(belief.mean[0])) > 1.0
+    np.testing.assert_allclose(block.mean_nm[0], belief.mean, atol=1e-9)
+    covariance = block.root_nm @ block.root_nm.T
+    np.testing.assert_allclose(covariance, belief.root @ belief.root.T, atol=1e-9)
+
 
 def frames_of_nothing(name="r1", start_s=0.0, observer="hwo", **parts):
     """One entry of images that is never scored."""

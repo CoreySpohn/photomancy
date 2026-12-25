@@ -20,6 +20,7 @@ import jax.numpy as jnp
 import numpy as np
 from coronagraphoto.exposure import Exposure, prepare_all
 from coronagraphoto.observatory import Observatory, Telescope
+from coronagraphoto.visit import State
 from hwoutils.leaves import as_float_leaf, is_concrete
 from hwoutils.linalg import pinv, svd
 from hwoutils.model_paths import join, resolve
@@ -81,6 +82,7 @@ class DriftBlock(AbstractBlock):
         sky: Mapping,
         observatory: Observatory,
         exposures: Iterable[Exposure],
+        state: State | None = None,
     ) -> "DriftBlock":
         """Return the block of a telescope for some exposures, from its own law.
 
@@ -90,6 +92,8 @@ class DriftBlock(AbstractBlock):
             observatory: The observatory, with the drift and the known history of its
                 telescope.
             exposures: All exposures that see the wavefront, in any order.
+            state: The state in which they find the observatory, such as after the slews
+                of others, or None for one that nobody has touched for a long time.
 
         Raises:
             ValueError: If the telescope has no drift, if the times are traced, or if
@@ -113,6 +117,9 @@ class DriftBlock(AbstractBlock):
 
         states, modes = drift.states, len(drift.names)
         belief, clock_s, inside = drift.stationary(), windows_s[0, 0], []
+        if state is not None:
+            belief = state.belief.select(states)
+            clock_s = clock_s if state.clock_s is None else state.clock_s
         for k, one in enumerate(ready):
             gap_s = jnp.maximum(one.start_s - clock_s, 0.0)
             belief = drift.advance(belief, gap_s, 0.0, "wait").select(belief.names)

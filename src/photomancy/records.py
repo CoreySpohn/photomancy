@@ -383,7 +383,9 @@ class Images(AbstractTerm):
                 "knows of the drift and of the shared values goes together. Give the "
                 "fit all exposures in one entry"
             )
-        block = DriftBlock.during(self._telescope, sky, observatory, self.exposures)
+        block = DriftBlock.during(
+            self._telescope, sky, observatory, self.exposures, state
+        )
         model = assign(model, f"{self._telescope}.drift", None)
         history = block.forward({"x": jnp.zeros(block.unit_size)}, model)
         model = assign(model, block.owns, history[block.owns])
