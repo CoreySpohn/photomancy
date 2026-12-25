@@ -943,6 +943,11 @@ def test_a_search_from_frames_to_groups():
     assert turns.shape == (5, 1, 181, 2) and places.shape == (5, 1, 2, 2)
     # A turn starts at the first visit, and the picture has a panel for each group.
     np.testing.assert_allclose(turns[:, :, 0], places[:, :, 0], atol=1e-12)
+    # Any question of the same orbits: where they are on the days of the visits.
+    asked_too = found.of_each(
+        lambda world: world.sky["star"].positions(found._dates), 5, group=0
+    )
+    np.testing.assert_allclose(np.moveaxis(asked_too, 1, -1), places, rtol=0, atol=1e-9)
     fig, axes = plot_orbit_groups(found, most=2, tracks=5)
     assert len(axes) == min(2, len(found.groups))
     plt.close(fig)

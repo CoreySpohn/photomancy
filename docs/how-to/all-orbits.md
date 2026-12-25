@@ -173,7 +173,9 @@ two groups have no such way between them. For each group you read:
   the inclination: 1 or -1 for an orbit seen from above, 0 for one seen from its edge.
   `node_rad` is the direction on the sky of the line in which the orbit crosses the plane
   of the sky, from north through east. `longitude_rad` says where on the orbit the planet
-  is on day zero, and `peri_rad` where its nearest point to the star is.
+  is on day zero, counted from that line, and `peri_rad` how far ahead of the planet the
+  nearest point to the star then is. So it is not the argument of periapsis of other tables,
+  which is the sum of the two.
   `planets[0].flux_scale[0]` is the factor on the brightness.
 - **How the planet goes around.** Counterclockwise is from north through east, as you see
   it on the sky. The share says on how many orbits of the group it does so. Near a half
@@ -216,8 +218,18 @@ print(f"probability of a size within 0.3 AU of the truth: "
 print(f"the same before the images: {np.log(2.4 / 1.8) / np.log(4.0):.2f}")
 ```
 
-Any other question about the orbit is asked in the same way, such as where the planet
-will be at the next visit.
+`of_each` asks anything of orbits that are drawn by their weights. It takes a function of the
+whole model, so nobody has to put an orbit together from its angles. Here it says where the
+planet can be on day 400, in a third visit:
+
+```{code-cell} ipython3
+east, north = found.of_each(
+    lambda world: world.sky["star"].positions(jnp.array([400.0]))[:, 0, 0]
+).T
+for name, x in (("east", east), ("north", north)):
+    low, middle, high = np.percentile(x, [16, 50, 84])
+    print(f"{name:5s} {middle:+.3f} arcsec, 68 percent from {low:+.3f} to {high:+.3f}")
+```
 
 ## Is it a planet at all?
 
