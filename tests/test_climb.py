@@ -501,8 +501,6 @@ class JumpExpansion(AbstractExpansion):
 class Jump(Echo):
     """Data whose noise is a little larger where the first number is below 0.012."""
 
-    against: float = 0.0
-
     def begin(self, problem, place):
         """Return nothing: the noise is formed anew at each place."""
 
@@ -520,7 +518,7 @@ def test_a_climb_between_two_places_that_send_it_to_each_other_ends():
     With the larger noise the top is at 0.024, where the noise is the smaller one, and
     with that the top is at 0, where it is larger. No step promises less than 0.05.
     """
-    place, said = climbed(Jump(), [0.3, 0.0])
+    place, said = climbed(Jump(jnp.zeros(2)), [0.3, 0.0])
     assert "to and fro" in said
     assert 0 <= place[0] < 0.025
 
