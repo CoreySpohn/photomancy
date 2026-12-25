@@ -41,6 +41,12 @@ class TestGetPCABasis:
         expected = jnp.eye(n_frames).at[-1, -1].set(0.0)
         assert jnp.allclose(gram, expected, atol=1e-4)
 
+    def test_no_modes_leave_the_mean(self):
+        """Fails if a sweep over the number of modes cannot start at zero."""
+        cube = jax.random.normal(jax.random.PRNGKey(0), (4, 8, 8))
+        left = pca_subtract(cube[0], *get_pca_basis(cube, 0))
+        assert jnp.allclose(left, cube[0] - cube.mean(0), atol=1e-6)
+
     def test_repeated_images_have_no_modes(self):
         """Fails if rounding of a repeated mean is normalized into a unit mode."""
         image = jnp.arange(1.0, 13.0).reshape(3, 4) * 0.1

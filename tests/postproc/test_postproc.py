@@ -156,3 +156,12 @@ def test_excluded_pixel_next_to_valid_candidate():
         expected, actual = (np.asarray(getattr(r, field)) for r in results)
         assert np.isfinite(expected).all()
         np.testing.assert_array_equal(actual, expected)
+
+
+def test_an_aperture_that_is_nowhere_is_not_dark():
+    """Fails if a place that is NaN has the flux 0, as an empty sky has."""
+    from photomancy.postproc import aperture_photometry
+
+    image = jnp.ones((9, 9))
+    assert aperture_photometry(image, (4.0, 4.0), 2.0) == 13
+    assert jnp.isnan(aperture_photometry(image, (jnp.nan, 4.0), 2.0))
