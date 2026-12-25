@@ -319,8 +319,9 @@ about the orbit, like the one on its size above, does not depend on this choice.
   numbers may be one for each, in the order of the orbits from the inside out. If their priors
   are the same, nothing tells which is which, and the search lists each way to join the sources
   of the two images as a group. The light of the two may overlap in the images: that is part of
-  the search. So this is also what to do where `find_objects` says that two planets may be one
-  dot (`found.blended`). It holds dots and no images, so make the `Fit` from the frames of all
+  the search. So this is also what to do where
+  [`find_objects`](count-planets-and-look-again) says that two planets may be one dot
+  (`found.blended`). It holds dots and no images, so make the `Fit` from the frames of all
   visits, with one free orbit for each planet.
 - When enough images fix the orbit, `maximize(fit, found.start(0))` climbs to the top of
   the first group with the full camera.
