@@ -302,6 +302,8 @@ def test_dots_that_break_their_own_rule_are_refused():
     errors = np.diag([1e-6, 1e-6, SEEN**2])[None]
     with pytest.raises(ValueError, match="outside the searched region"):
         _visit(offset_arcsec=[[0.6, 0]], contrast=[9 * SEEN], covariance=errors)
+    with pytest.raises(ValueError, match="common"):
+        _depth(common=50.0)
     with pytest.raises(ValueError, match="a name each"):
         Detections((_visit(), _visit()))
 
