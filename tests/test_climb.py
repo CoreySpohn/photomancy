@@ -506,7 +506,7 @@ class Jump(Echo):
 
     def expand(self, problem, place, state, share):
         """Return the data with the noise of this place."""
-        variance = jnp.where(place[0] < 0.012, 1.05, 1.0)
+        variance = jnp.where(place[0] < 0.012, 1.05, 1.0).astype(place.dtype)
         matrix = jnp.diag(jnp.array([100.0 * (1 + 1 / variance), 0.0]))
         near = JumpExpansion(place, variance, place[0], matrix)
         return replace(near, value=near.trial(place, None)[0])
