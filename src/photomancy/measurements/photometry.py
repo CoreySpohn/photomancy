@@ -11,10 +11,11 @@ from typing import ClassVar, Self
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from hwoutils.constants import Rearth2AU
 from hwoutils.conversions import contrast_to_delta_mag, delta_mag_to_contrast
 from hwoutils.interpolation import interp_linear
-from hwoutils.leaves import as_float_leaf
+from hwoutils.leaves import as_float_leaf, is_concrete, require_range
 from hwoutils.model_paths import resolve
 from hwoutils.numerics import COARSEST
 from hwoutils.precision import require_float64
@@ -92,6 +93,19 @@ class DMagData(eqx.Module):
     valid: jnp.ndarray
     snr_thresh: float = eqx.field(static=True, default=5.0)
 
+    def __check_init__(self):
+        """Refuse a detection without an error, and a curve that does not rise."""
+        if not is_concrete(self):
+            return
+        valid = np.asarray(self.valid)
+        error = np.where(valid & self.is_detected, self.dmag_err, 1.0)
+        require_range("dmag_err of a detection", error, 0.0, open_low=True)
+        real = np.isfinite(self.dmag0_grid)
+        tail = np.cumsum(real[..., ::-1], axis=-1)[..., ::-1] == 0
+        rising = np.diff(self.sep_grid, axis=-1) >= 0
+        if not np.all((rising | tail[..., 1:])[valid]):
+            raise ValueError("sep_grid of a contrast curve must increase")
+
     @classmethod
     def from_detections_and_nulls(
         cls,
@@ -138,7 +152,6 @@ class DMagData(eqx.Module):
         null_time_d = jnp.asarray(null_time_d)
         n_det = det_time_d.shape[0]
         n_null = null_time_d.shape[0]
-        n_total = n_det + n_null
 
         time_d = jnp.concatenate([det_time_d, null_time_d])
         sep_grid = jnp.concatenate(
@@ -153,17 +166,16 @@ class DMagData(eqx.Module):
         dmag_obs = jnp.concatenate([jnp.asarray(det_dmag_obs), jnp.zeros(n_null)])
         dmag_err = jnp.concatenate([jnp.asarray(det_dmag_err), jnp.ones(n_null)])
 
-        # Pad sep_grid columns to max_pts
-
-        return cls(
-            time_d=_pad_1d(time_d, max_n),
-            sep_grid=_pad_2d(sep_grid, max_n, max_pts),
-            dmag0_grid=_pad_2d(dmag0_grid, max_n, max_pts, fill=-jnp.inf),
-            is_detected=_pad_1d(is_detected, max_n).astype(bool),
-            dmag_obs=_pad_1d(dmag_obs, max_n),
-            dmag_err=_pad_1d(dmag_err, max_n, fill=1.0),
-            valid=_valid_mask(n_total, max_n),
+        return cls.pad(
+            time_d=time_d,
+            sep_grid=sep_grid,
+            dmag0_grid=dmag0_grid,
+            is_detected=is_detected,
+            dmag_obs=dmag_obs,
+            dmag_err=dmag_err,
             snr_thresh=snr_thresh,
+            max_n=max_n,
+            max_pts=max_pts,
         )
 
     @classmethod
@@ -243,12 +255,12 @@ class DMagData(eqx.Module):
         """
         n = jnp.asarray(time_d).shape[0]
         return cls(
-            time_d=_pad_1d(time_d, max_n),
-            sep_grid=_pad_2d(sep_grid, max_n, max_pts),
-            dmag0_grid=_pad_2d(dmag0_grid, max_n, max_pts, fill=-jnp.inf),
-            is_detected=_pad_1d(is_detected, max_n).astype(bool),
-            dmag_obs=_pad_1d(dmag_obs, max_n),
-            dmag_err=_pad_1d(dmag_err, max_n, fill=1.0),
+            time_d=_pad_1d(time_d, n, max_n),
+            sep_grid=_pad_2d(sep_grid, n, max_n, max_pts),
+            dmag0_grid=_pad_2d(dmag0_grid, n, max_n, max_pts, fill=-jnp.inf),
+            is_detected=_pad_1d(is_detected, n, max_n).astype(bool),
+            dmag_obs=_pad_1d(dmag_obs, n, max_n),
+            dmag_err=_pad_1d(dmag_err, n, max_n, fill=1.0),
             valid=_valid_mask(n, max_n),
             snr_thresh=snr_thresh,
         )
@@ -304,6 +316,12 @@ class PhotometryData(eqx.Module):
     is_upper_limit: jnp.ndarray
     valid: jnp.ndarray
 
+    def __check_init__(self):
+        """Refuse a measurement without an error."""
+        if is_concrete(self):
+            error = np.where(self.valid, self.contrast_err, 1.0)
+            require_range("contrast_err", error, 0.0, open_low=True)
+
     @classmethod
     def pad(
         cls,
@@ -333,12 +351,12 @@ class PhotometryData(eqx.Module):
         """
         n = jnp.asarray(time_d).shape[0]
         return cls(
-            time_d=_pad_1d(time_d, max_n),
-            contrast=_pad_1d(contrast, max_n),
-            contrast_err=_pad_1d(contrast_err, max_n, fill=1.0),
-            band_id=_pad_1d(band_id, max_n).astype(int),
-            planet=_pad_1d(planet, max_n).astype(int),
-            is_upper_limit=_pad_1d(is_upper_limit, max_n).astype(bool),
+            time_d=_pad_1d(time_d, n, max_n),
+            contrast=_pad_1d(contrast, n, max_n),
+            contrast_err=_pad_1d(contrast_err, n, max_n, fill=1.0),
+            band_id=_pad_1d(band_id, n, max_n).astype(int),
+            planet=_pad_1d(planet, n, max_n).astype(int),
+            is_upper_limit=_pad_1d(is_upper_limit, n, max_n).astype(bool),
             valid=_valid_mask(n, max_n),
         )
 
@@ -619,10 +637,11 @@ def loglike_dmag(alpha_pred, dMag_pred, data):
     # --- Detection branch: Gaussian on measured dMag ---
     residual = dMag_pred - _as_wide(data.dmag_obs)
     error = _as_wide(data.dmag_err)
-    safe_err = jnp.where(error > 0, error, 1.0)
+    safe_err = jnp.where(error > 0, error, 1.0)  # a null may hold no error
     ll_det = -0.5 * (residual / safe_err) ** 2 - jnp.log(
         safe_err * jnp.sqrt(2.0 * jnp.pi)
     )
+    ll_det = jnp.where(error > 0, ll_det, jnp.nan)
 
     # --- Branchless selection ---
     ll = jnp.where(data.is_detected, ll_det, ll_null)

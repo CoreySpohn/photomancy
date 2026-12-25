@@ -132,3 +132,33 @@ def test_dmag_data_pad_produces_max_sized_valid_container():
     value = loglike_dmag(jnp.array([0.15]), jnp.array([21.0]), null)
     assert abs(value + jnp.log(2.0)) < 64 * jnp.finfo(value.dtype).eps
     assert bool(padded.is_detected[0]) and not bool(padded.is_detected[1])
+
+
+@pytest.mark.parametrize(
+    "odd",
+    [
+        {"dmag_err": [0.1]},
+        {"dmag_err": [0.0, 1.0]},
+        {"dmag_err": [jnp.nan, 1.0]},
+        {"sep_grid": [[0.3, 0.2, 0.1]] * 2},
+    ],
+)
+def test_dmag_data_refuses_what_it_would_read_wrongly(odd):
+    """Fails if a missing or impossible error is read as one magnitude.
+
+    A column of another length is no column either, and a curve whose separations fall
+    is read as if nothing were seen.
+    """
+    rows = dict(
+        time_d=[0.0, 1.0],
+        sep_grid=[[0.1, 0.2, 0.3]] * 2,
+        dmag0_grid=[[20.0, 22.0, 24.0]] * 2,
+        is_detected=[True, False],
+        dmag_obs=[21.0, 0.0],
+        dmag_err=[0.1, 1.0],
+        max_n=4,
+        max_pts=4,
+    )
+    assert int(DMagData.pad(**rows).valid.sum()) == 2
+    with pytest.raises(ValueError, match=r"each of 2 rows|dmag_err|must increase"):
+        DMagData.pad(**(rows | odd))
