@@ -149,8 +149,10 @@ fig.colorbar(shown, label="b / sqrt(A)")
 plt.show()
 ```
 
-The significance `b / sqrt(A)` is normal with unit width where there is no planet, so a
-value of 5 is five standard deviations of the noise. Half its square is the gain in log
+The significance `b / sqrt(A)` has unit width where there is no planet, so a value of 5 is
+five standard deviations of the noise. With many electrons it is also normal. With few,
+noise reaches a 5 more often than that, and `maps.report(places)` gives the chance from the
+electrons themselves ([Did we miss it?](did-we-miss-it)). Half its square is the gain in log
 likelihood that the best planet at that place brings. Blank places are those about which
 nothing is known, such as under the mask.
 
@@ -203,8 +205,8 @@ significance of 13, while its flux is less than 3 times its error.
 ## Before there are frames
 
 The information `A` needs no data: it is the same for any frames of these exposures. Give
-`point_evidence` no frames, and `report` is the chance that a planet of a given flux would
-be seen above a threshold.
+`point_evidence` no frames, and `detection_chance` is the chance that a planet of a given
+flux would be seen above a threshold.
 
 ```{code-cell} ipython3
 planned = point_evidence(
@@ -213,7 +215,7 @@ planned = point_evidence(
     {exposure.identity: one for exposure, one in zip(exposures, ready, strict=True)},
     reach_arcsec=reach,
 )
-chance = planned.report(jnp.array([0.0, 0.22]), 5e-7, 5.0)
+chance = planned.detection_chance(jnp.array([0.0, 0.22]), 5e-7, 5.0)
 print(f"chance of a detection above 5: {float(chance):.2f}")
 ```
 

@@ -157,9 +157,6 @@ b, A, status = visit.at(place)
 print("flux", b[0] / A[0, 0], "+-", A[0, 0] ** -0.5)
 print("log ratio", visit.log_ratio(place, 1.0))
 print("marks", status_names(status))
-print(
-    "chance that a flux of 1 is reported above 3 sigma", visit.report(place, 1.0, 3.0)
-)
 ```
 
 **No mark says that the error holds**, as far as the frames can tell. `MISFIT_LEFT_OUT` in
@@ -168,13 +165,44 @@ law knows it, or the law left out `squares` and the drift was not small, or it h
 image that the rolls do not tell from a planet at this place. The numbers are then still
 there, and the text of `PointEvidence.at` says what to do.
 
-`report` needs no frames: give `point_evidence` no frames and it says what a visit
-would be able to say.
+**Is there a planet?** `report` says how often noise alone gives as much light as was
+seen: at this place, and at one or more of all the places that are asked at once.
+
+```python continuation
+report = visit.report(place)
+print("noise alone gives as much here with a chance of", report.chance)
+print("as rare as", report.sd, "standard deviations of a normal number")
+
+axis = 0.05 * np.arange(-5, 6)  # half a lambda/D apart
+places = np.stack(np.meshgrid(axis, axis), axis=-1).reshape(-1, 2)
+print("the most sure of all places", visit.report(places).anywhere.min())
+```
+
+The chance is that of the electrons, each with its weight in `b`, and not of a normal
+law. That matters where they are few. With 64 of them under the image of a planet noise
+passes 5 standard deviations 7 times as often as a normal law says. Ask all the places
+among which the planet was looked for. Places closer than half a lambda/D share their
+noise, and `anywhere` is then too large: 3 times for a quarter of a lambda/D.
+
+**It holds for the noise that the law knows.** That is the noise of photons, the dark
+current and the reads, and the drift and leftover light as the law states them. Speckles
+that nobody predicts follow no law, and then the chance is too small. No calculation
+replaces a look at places without a planet: `visit.scatter(places)` says how far the
+light there is from none, in quoted errors, and it should be 1.
+
+`detection_chance` asks before the visit. It gives the chance that a planet of some flux
+is seen above a threshold, with the noise of its own photons, and it needs no frames:
+give `point_evidence` none. For a flux of 0 it is the chance of a false alarm.
+
+```python continuation
+print("a flux of 1 passes 3 sigma with", visit.detection_chance(place, 1.0, 3.0))
+print("and noise alone does with", visit.detection_chance(place, 0.0, 3.0))
+```
 
 **The error of a flux of a planet that was found is larger.** Its place comes from the
 same frames, and the error is that of flux and place together, about twice `A^-1/2`
 near a mask. `measure` draws both, so quote the spread of its fluxes. It is no measure of
-whether the planet is there: that is `b / sqrt(A)`, or the log ratio.
+whether the planet is there: that is what `report` says, or the log ratio.
 
 ```python continuation
 offsets, fluxes = visit.measure(jax.random.key(1), place, 0.04, draws=2000)
