@@ -7,6 +7,7 @@ camera has a test of its own at the end.
 
 from dataclasses import replace
 from functools import partial
+from types import SimpleNamespace
 
 import equinox as eqx
 import jax
@@ -263,6 +264,37 @@ def test_the_error_of_a_share_is_not_small_by_chance():
     assert np.isfinite(search._parts(told[0], group, own, 8)[1]).all()
     told[0, 2:] = -np.inf
     assert search._parts(told[0], group, own, 8)[1][1] > 0.3 * 0.5
+
+
+def test_a_camera_that_agrees_changes_no_share(monkeypatch):
+    """Fails if an error shrinks by a camera that says what the maps say.
+
+    Two groups have a share of 0.5 each, and the populations scatter by 0.6 in the log
+    of each. The camera here says 5 less than the maps for every draw of theirs, or
+    nothing for some of the second group. That is no reason to prefer this group.
+    """
+    group, own = np.tile([0, 1], 512), np.repeat(np.arange(8), 128)
+    log_w = 0.6 * np.random.default_rng(0).normal(size=(8, 2))[own, group]
+    lost, scored = [], SimpleNamespace(misfit=jnp.zeros(()), status=0, reason="")
+    without = SimpleNamespace(log_prob=0.0), None
+    monkeypatch.setattr(search, "_explained", lambda *_: without)
+
+    def camera(fit, x, *_):
+        return jnp.full(len(x), -5.0).at[jnp.array(lost, int)].set(jnp.nan)
+
+    monkeypatch.setattr(search, "_camera", camera)
+    shares, errors = search._parts(log_w, group, own, 8)
+    for some in ([], [40, 41, 42]):
+        lost[:] = some
+        rest = 64, scored, None, False, (), jax.random.key(0)
+        zero = jnp.zeros(1024)
+        told = search._weighed(
+            _fit(), jnp.zeros((1024, 7)), log_w, zero, group, own, *rest
+        )
+        np.testing.assert_allclose(told[1], shares, rtol=1e-12)
+        np.testing.assert_allclose(told[2], errors, rtol=1e-9)
+        evidence = told[0].draws.evidence
+        np.testing.assert_allclose(evidence, np.log(np.mean(np.exp(log_w))) - 5)
 
 
 @pytest.mark.medium(reason="a search over two positions")

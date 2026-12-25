@@ -1356,7 +1356,18 @@ def _evidences(log_w, own) -> np.ndarray:
 
 
 def _weighed(
-    fit, x, log_w, log_ratio, group, parts, count, scored, about, squares, light, key
+    fit,
+    x,
+    log_w,
+    log_ratio,
+    group,
+    own,
+    count,
+    scored,
+    about,
+    squares,
+    light,
+    key,
 ) -> tuple:
     """Weigh some draws of each group with the camera, and correct the shares.
 
@@ -1364,7 +1375,9 @@ def _weighed(
         The check, the shares and their errors after it, and the weights of all draws,
         those of each group times what the camera says of it.
     """
-    shares, errors = parts
+    populations = own.max() + 1
+    shares, _ = _parts(log_w, group, own, populations)
+    log_z = float(logsumexp(jnp.asarray(log_w))) - math.log(len(log_w))
     picked = _picked(key, log_w, group, shares, count)
     at = np.concatenate(picked)
     dark, _ = _explained(fit, _without(fit.sky, fit._orbits), about, squares, light)
@@ -1374,7 +1387,9 @@ def _weighed(
     difference = np.asarray(scores - log_ratio[full])
     difference = difference[: len(at)]
     known = np.isfinite(difference)
-    difference = np.where(known, difference, 0.0)
+    # Where the camera is silent the maps stand, but for what it says of all draws.
+    usual = np.median(difference[known]) if known.any() else 0.0
+    difference = np.where(known, difference, usual)
     split = np.split(difference, np.cumsum([len(one) for one in picked])[:-1])
     # Far from the noise of the maps the difference is hundreds, the same for all.
     common = difference.max()
@@ -1387,12 +1402,15 @@ def _weighed(
     ]
     ruled_out = factor == 0
     relative = np.array(spread) / np.where(ruled_out, 1.0, factor)
-    relative = np.hypot(relative, errors / shares)
-    new = shares * factor / np.sum(shares * factor)
-    # Of a share p the group itself moves (1 - p), and any other group its own share.
+    with np.errstate(divide="ignore"):
+        log_factor = common + np.log(factor)
+    # Shares that add to one move together from population to population.
+    log_w = log_w + log_factor[group]
+    new, errors = _parts(log_w, group, own, populations)
+    # The camera weighs each group by itself. Of a share p the group moves (1 - p), and
+    # any other group its own share.
     others = np.sum((new * relative) ** 2) - (new * relative) ** 2
-    after = new * np.sqrt(((1 - new) * relative) ** 2 + others)
-    log_z = float(logsumexp(jnp.asarray(log_w))) - math.log(len(log_w))
+    after = np.hypot(errors, new * np.sqrt(((1 - new) * relative) ** 2 + others))
     weight = [
         math.log(share) - math.log(len(one)) + one_difference
         for share, one, one_difference in zip(shares, picked, split, strict=True)
@@ -1410,9 +1428,7 @@ def _weighed(
         scored.misfit,
         "" if int(scored.status) == 0 else scored.reason,
     )
-    with np.errstate(divide="ignore"):
-        log_factor = common + np.log(factor)
-    return check, new, after, log_w + log_factor[group]
+    return check, new, after, log_w
 
 
 def _quantiles(values, weights, circle) -> np.ndarray:
@@ -1782,8 +1798,7 @@ def all_orbits(
             break
         light = tuple(map(jnp.maximum, seen, light)) if light else seen
         maps, _ = _visits(fit, reach_arcsec, gap_d, tables, about, squares, light)
-    parts = _parts(log_w, group, own, populations)
-    shares, errors = parts
+    shares, errors = _parts(log_w, group, own, populations)
     if camera and visits:
         checked, shares, errors, log_w = _weighed(
             fit,
@@ -1791,7 +1806,7 @@ def all_orbits(
             log_w,
             log_ratio,
             group,
-            parts,
+            own,
             camera,
             scored,
             about,
