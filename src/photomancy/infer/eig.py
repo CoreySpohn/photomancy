@@ -116,10 +116,15 @@ def eig_geometric(cov_old, jacobian, obs_variance, qoi_projection=None):
         eig = jnp.sum(jnp.log(jnp.abs(jnp.diagonal(triangular))))
     else:
         phi = jnp.asarray(qoi_projection)
-        marg_old = phi @ cov_old @ phi.T
-        marg_root = shrink @ phi.T
-        marg_new = marg_root.T @ marg_root
-        eig = 0.5 * (jnp.linalg.slogdet(marg_old)[1] - jnp.linalg.slogdet(marg_new)[1])
+
+        def log_volume(factor):
+            # Forming the projected covariance would square its condition number.
+            projected = factor @ phi.T
+            order = jnp.argsort(-jnp.max(jnp.abs(projected), axis=1))
+            r = jnp.linalg.qr(projected[order], mode="r")
+            return jnp.sum(jnp.log(jnp.abs(jnp.diagonal(r))))
+
+        eig = log_volume(root.T) - log_volume(shrink)
     return eig, cov_new
 
 
@@ -278,6 +283,8 @@ def eig_detectability(weights, det_weights):
         "eig_detectability", weights, det_weights
     )
     p_det = jnp.sum(weights * det_weights)
+    # A softmax can sum to just over one when every mode reports.
+    p_det = jnp.clip(p_det, 0.0, 1.0)
     return _binary_entropy(p_det) - jnp.sum(weights * _binary_entropy(det_weights))
 
 
@@ -771,9 +778,10 @@ def _marginal_and_variance(row, log_weights=None):
         relative = jnp.sum((scaled - mean) ** 2) / (row.size**2 * mean**2)
     else:
         marginal = logsumexp(row + log_weights)
-        weights = jnp.exp(log_weights)
-        mean = jnp.sum(weights * scaled)
-        relative = jnp.sum((weights * (scaled - mean)) ** 2) / mean**2
+        # w_i (g_i - mean) / mean is the change in normalized mass.
+        relative = jnp.sum(
+            (jax.nn.softmax(row + log_weights) - jnp.exp(log_weights)) ** 2
+        )
     return marginal, relative
 
 

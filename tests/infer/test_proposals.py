@@ -183,6 +183,9 @@ def test_mixture_picks_follow_the_weights_and_skip_zero_weight():
     z, _ = _draw(mixture, fit, jax.random.key(0), n)
     pick = np.rint(np.asarray(z[:, j]) / 10.0).astype(int)
     share = np.bincount(pick, minlength=5) / n
+    # Equal components retain their shares under a large common log offset.
+    shifted = MixtureProposal(means, 1e-4 * jnp.eye(d), jnp.full(5, -1e16))
+    np.testing.assert_array_max_ulp(jnp.exp(shifted.log_pi), np.full(5, 0.2), maxulp=4)
     assert share[1] == 0.0 and share[4] == 0.0
     assert np.all(np.abs(share - pi) <= 4.0 * np.sqrt(pi * (1.0 - pi) / n) + 1e-12)
 

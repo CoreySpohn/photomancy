@@ -44,6 +44,7 @@ from hwoutils.leaves import as_bulk_leaf, as_float_leaf, as_leaf, is_traced
 from hwoutils.lowrank import solve_modes
 from hwoutils.precision import float_dtype, host_build, like, require_float64
 from hwoutils.quadratic import Quadratic
+from scipy.special import betaln
 
 from photomancy.infer._precision import _as_wide
 
@@ -494,11 +495,8 @@ def _kernel_log_const(kind, shape):
     if kind == "huber":
         core = math.sqrt(2.0 * math.pi) * math.erf(shape / math.sqrt(2.0))
         return -math.log(core + 2.0 * math.exp(-0.5 * shape**2) / shape)
-    return (
-        math.lgamma(0.5 * (shape + 1.0))
-        - math.lgamma(0.5 * shape)
-        - 0.5 * math.log(shape * math.pi)
-    )
+    # The two gamma functions of many degrees of freedom would cancel.
+    return -float(betaln(0.5, 0.5 * shape)) - 0.5 * math.log(shape)
 
 
 def _build(data, sigma, mask, kind, shape_param=0.0):

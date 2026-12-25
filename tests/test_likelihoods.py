@@ -81,9 +81,11 @@ def test_scalar_sigma_and_no_mask_match_scipy():
     Fails if: scalar sigma does not broadcast or the default mask drops elements.
     """
     data, _, predicted, _ = _problem()
-    ours = student_t_loglike(data, 0.7, nu=2.5)(predicted)
-    expected = stats.t.logpdf(predicted, 2.5, loc=data, scale=0.7).sum()
-    np.testing.assert_allclose(ours, expected, rtol=1e-12, atol=0.0)
+    # Fails if large degrees of freedom cancel the log normalization.
+    for nu in (2.5, 1e12):
+        ours = student_t_loglike(data, 0.7, nu=nu)(predicted)
+        expected = stats.t.logpdf(predicted, nu, loc=data, scale=0.7).sum()
+        np.testing.assert_allclose(ours, expected, rtol=1e-12, atol=0.0)
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")

@@ -33,6 +33,7 @@ from photomancy.infer import (
 )
 from photomancy.infer.backends.grid import midpoint_rule
 from photomancy.infer.blocks import AbstractBlock
+from photomancy.infer.eig import _marginal_and_variance
 from photomancy.infer.evidence import importance_evidence
 
 norm = jax.scipy.stats.norm
@@ -933,6 +934,17 @@ def test_contrastive_eig_is_a_lower_bound_capped_at_log_n_eff():
     capped = eig_contrastive(tiny, term, jax.random.key(9), n_outer=2000)
     assert 1.5 < float(capped.eig) <= math.log(16.0) + 1e-9
     assert float(capped.bias_scale) > 0.1 > float(est.bias_scale)
+
+
+def test_the_bias_scale_keeps_an_unlikely_draw():
+    """Fails if squaring a tiny marginal loses the relative variance.
+
+    Two equally likely explanations after the observation, versus masses
+    effectively zero and one before it, give two squared changes of 1/4.
+    """
+    row = jnp.array([0.0, -500.0])
+    _, relative = _marginal_and_variance(row, row[::-1])
+    assert relative == 0.5
 
 
 def test_nested_eig_gates_on_the_cloud_size():

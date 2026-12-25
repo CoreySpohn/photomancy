@@ -223,7 +223,11 @@ class AbstractDensityProposal(AbstractProposal):
         z, log_q = self.sample(key, fit, n)
         x, volume = fit.from_flat(z)
         log_target = fit.log_density(x, batch_size=batch_size)
-        return z, log_target + volume - log_q, log_target, jnp.asarray(True)
+        # A proposal can drop draws beyond the images it sums. Count each
+        # such draw in the denominator, with exactly zero weight.
+        dead = jnp.isneginf(log_q) & jnp.all(jnp.isnan(z), axis=-1)
+        log_w = jnp.where(dead, -jnp.inf, log_target + volume - log_q)
+        return z, log_w, jnp.where(dead, -jnp.inf, log_target), jnp.asarray(True)
 
 
 class PriorProposal(AbstractDensityProposal):
@@ -348,7 +352,7 @@ class MixtureProposal(AbstractDensityProposal):
         log_pi = jnp.where(jnp.isnan(log_pi), -jnp.inf, log_pi)
         self.means = means
         self.chols = jnp.linalg.cholesky(covs)
-        self.log_pi = log_pi - logsumexp(log_pi)
+        self.log_pi = jax.nn.log_softmax(_as_wide(log_pi))
         self.n_images = n_images
 
     @property
@@ -397,7 +401,7 @@ class MixtureProposal(AbstractDensityProposal):
         """
         d = x.shape[1]
         factor = 1.0 if bandwidth == "silverman" else float(bandwidth)
-        log_w = log_weights - logsumexp(log_weights)
+        log_w = jax.nn.log_softmax(_as_wide(log_weights))
         w = jnp.exp(log_w)
         ess = 1.0 / jnp.sum(w**2)
         # A dead draw (zero weight, possibly NaN) must not reach the weighted sums.
@@ -534,7 +538,10 @@ class StudentProposal(AbstractDensityProposal):
     fails. Its tails are wider than those of that law, so a posterior with a longer
     tail does not hang on one draw. Look at the number that the draws are worth
     (``kish_ess``): with hundreds of unknowns no such law covers them, and it says so.
-    A second top that no draw reaches is unseen.
+    A second top that no draw reaches is unseen. Draws outside the periodic
+    images in the density are dead (NaN coordinates and log density -inf).
+    They count toward the draw count with zero weight, keeping the importance
+    mean unbiased even for a broad angle.
 
     Attributes:
         means: Middle of each component in the flat vector, ``(K, d)``.
@@ -578,7 +585,7 @@ class StudentProposal(AbstractDensityProposal):
             known = _built_in(fit)
             log_pi = jnp.stack([_real_log_prob(known, place) for place in places])
         chol = jnp.linalg.cholesky(root @ root.T)
-        return cls(means, chol, log_pi - logsumexp(log_pi), **settings)
+        return cls(means, chol, jax.nn.log_softmax(log_pi), **settings)
 
     def log_prob(self, z, fit):
         """Return the log density, summed over the images of angles.
@@ -625,8 +632,12 @@ class StudentProposal(AbstractDensityProposal):
         place = (jnp.arange(n) + jax.random.uniform(which)) / n
         of = jnp.minimum(jnp.searchsorted(edges, place), k - 1)
         z = _wrap_cell(self.means, periods)[of] + self.wider * step @ self.chol.T
+        period = _period_array(periods)
+        inside = (z >= -self.n_images * period) & (z < (self.n_images + 1) * period)
+        kept = jnp.all((period == 0) | inside | ~jnp.isfinite(z), axis=1)
         z = _wrap_cell(z, periods)
-        return z, self.log_prob(z, fit)
+        log_q = self.log_prob(z, fit)
+        return jnp.where(kept[:, None], z, jnp.nan), jnp.where(kept, log_q, -jnp.inf)
 
 
 class DefensiveProposal(AbstractDensityProposal):
@@ -683,11 +694,14 @@ class DefensiveProposal(AbstractDensityProposal):
             their mixture log density, shape ``(n,)``.
         """
         k_base, k_prior, k_pick = jax.random.split(key, 3)
-        z_base, _ = self.base.sample(k_base, fit, n)
-        z_prior, _ = self.prior.sample(k_prior, fit, n)
+        z_base, base_q = self.base.sample(k_base, fit, n)
+        z_prior, prior_q = self.prior.sample(k_prior, fit, n)
         pick = jax.random.uniform(k_pick, (n, 1)) < self.fraction
         z = jnp.where(pick, z_prior, z_base)
-        return z, self.log_prob(z, fit)
+        dead = jnp.isneginf(jnp.where(pick[:, 0], prior_q, base_q)) & jnp.all(
+            jnp.isnan(z), axis=1
+        )
+        return z, jnp.where(dead, -jnp.inf, self.log_prob(z, fit))
 
     def adapt(self, key, z, log_weights, fit, *, n_centers, defensive_fraction):
         """The default refit, keeping this proposal's prior component and bandwidth.

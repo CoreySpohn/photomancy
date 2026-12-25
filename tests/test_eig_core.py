@@ -65,7 +65,13 @@ def test_alias_breaking_eig_zero_when_modes_agree():
 
 
 def test_detectability_eig_zero_when_modes_agree():
-    """Zero when all modes agree on detectability; positive when split."""
+    """Fails if rounding of a certain detection takes its entropy outside [0, 1].
+
+    Any normalized pair gives exactly zero information when both always report.
+    """
+    pair = jnp.array([0.5, 0.5 + jnp.finfo(float).eps])
+    gain = eig_detectability(pair, jnp.ones_like(pair))
+    np.testing.assert_allclose(gain, 0, atol=ulps(128, 1.0))
     weights = jnp.array([0.5, 0.5])
     assert jnp.allclose(eig_detectability(weights, jnp.array([1.0, 1.0])), 0.0)
     assert eig_detectability(weights, jnp.array([1.0, 0.0])) > 0.0
@@ -218,7 +224,15 @@ def test_geometric_eig_qoi_projection_ignores_nuisance_gain():
 
 
 def test_geometric_eig_identity_projection_matches_full():
-    """Phi = I reproduces the unprojected gain."""
+    """Fails if a projection loses the width of a well measured sum.
+
+    One observed sum leaves the difference unchanged. Allow 64 roundings
+    of the log gain for factorization and projection.
+    """
+    row = jnp.full((1, 2), 1e9)
+    gain, _ = eig_geometric(jnp.eye(2), row, 1.0, jnp.eye(2))
+    expected = 0.5 * np.log1p(2e18)
+    np.testing.assert_allclose(gain, expected, rtol=0, atol=ulps(64, expected))
     cov = jnp.array([[2.0, 0.3], [0.3, 1.0]])
     jac = jnp.array([[1.0, 0.5], [0.2, 2.0]])
     eig_full, _ = eig_geometric(cov, jac, 0.5)

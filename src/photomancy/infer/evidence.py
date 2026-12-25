@@ -88,7 +88,8 @@ def importance_evidence(log_weights):
     n = log_weights.shape[-1]
     log_z = logsumexp(log_weights) - jnp.log(n)
     norm = jax.nn.softmax(log_weights)
-    se = jnp.sqrt(jnp.maximum(jnp.sum(norm**2) - 1.0 / n, 0.0))
+    # The two second moments cancel for nearly uniform weights.
+    se = jnp.linalg.norm(norm - 1.0 / n)
     return log_z, se
 
 

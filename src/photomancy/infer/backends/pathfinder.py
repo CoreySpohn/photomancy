@@ -50,7 +50,9 @@ def pathfinder_fit(logdensity, init, key, n_steps, history_size):
         maxcor=history_size,
     )
     cov = lbfgs.lbfgs_inverse_hessian_formula_1(state.alpha, state.beta, state.gamma)
-    return state.position, cov, state.elbo
+    # BlackJAX scores the shifted Gaussian in bfgs_sample. The optimizer
+    # iterate itself agrees with its mean only at a stationary point.
+    return state.position + cov @ state.grad_position, cov, state.elbo
 
 
 class PathfinderInfo(eqx.Module):

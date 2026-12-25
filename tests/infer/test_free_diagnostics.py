@@ -273,7 +273,16 @@ def test_batch_prefix_equals_per_slice_loop():
 
 
 def test_weighted_quantile_matches_numpy_with_repetition(precision):
-    """Integer weights reproduce the repeated-sample quantile exactly."""
+    """Fails if a rounded CDF skips an exact rank or ends before the last draw."""
+    ranks = jnp.arange(20)
+    levels = jnp.arange(1, 21) / 20
+    np.testing.assert_array_equal(
+        weighted_quantile(jnp.zeros(20), ranks, levels), ranks
+    )
+    tails = jnp.array([-jnp.inf, -900.0, 0.0, -60.0, -jnp.inf])
+    np.testing.assert_array_equal(
+        weighted_quantile(tails, jnp.arange(5), jnp.array([0.0, 1.0])), [1, 3]
+    )
     rng = np.random.default_rng(2)
     values = rng.normal(size=(12, 3)).astype(precision)
     counts = rng.integers(0, 6, size=12)

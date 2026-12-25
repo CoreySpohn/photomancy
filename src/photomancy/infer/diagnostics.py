@@ -332,7 +332,9 @@ def weighted_cov(log_weights, values):
 
 
 def _quantile(log_weights, values, *, q):
-    weights, no_support, values = _prepare(log_weights, values)
+    # Keep equal masses exactly one until after the cumulative sum.
+    shifted, _, no_support = _shift_log_weights(log_weights)
+    weights = jnp.exp(shifted)
     q = jnp.asarray(q, dtype=weights.dtype)
     event = values.shape[1:]
     flat = values.reshape(values.shape[0], -1)
@@ -342,8 +344,13 @@ def _quantile(log_weights, values, *, q):
         sorted_w = weights[order]
         cum = jnp.cumsum(sorted_w)
         cum = cum / cum[-1]
-        hit = (cum[None, :] >= q.reshape(-1, 1)) & (sorted_w[None, :] > 0)
-        return column[order][jnp.argmax(hit, axis=1)]
+        levels = q.reshape(-1, 1)
+        live = jnp.isfinite(log_weights[order])
+        hit = (cum[None, :] >= levels) & live
+        # Even a mass too small to change the cumulative sum sets an endpoint.
+        last = live.size - 1 - jnp.argmax(live[::-1])
+        index = jnp.where(levels[:, 0] == 1, last, jnp.argmax(hit, axis=1))
+        return column[order][index]
 
     out = jax.vmap(one_column, in_axes=1, out_axes=1)(flat)
     out = out.reshape(q.shape + event)

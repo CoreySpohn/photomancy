@@ -53,6 +53,7 @@ from photomancy.infer import (
     Pathfinder,
     Posterior,
     PriorProposal,
+    StudentProposal,
     check_chains,
     run,
 )
@@ -66,6 +67,7 @@ from photomancy.infer.backends._flat import (
 from photomancy.infer.backends.base import AbstractBackend, BackendDraws
 from photomancy.infer.backends.grid import gauss_legendre_rule, midpoint_rule
 from photomancy.infer.backends.laplace import _merge_modes
+from photomancy.infer.backends.pathfinder import pathfinder_fit
 from photomancy.infer.blocks import AbstractBlock
 from photomancy.infer.diagnostics import khat_threshold, pareto_khat
 from photomancy.infer.evidence import importance_evidence
@@ -340,6 +342,13 @@ def test_an_angle_without_data_has_the_evidence_of_its_law():
     post = run(fit, Laplace(n_draws=4000), jax.random.key(0))
     error = float(post.log_evidence_se)
     assert error < 0.01 and abs(float(post.log_evidence)) < 5 * error
+
+    # The Student tails extend past the images even at moderate width.
+    # A uniform angle integrates to one. Allow five sampling errors.
+    proposal = StudentProposal(jnp.zeros((1, 1)), jnp.array([[two_pi]]), jnp.zeros(1))
+    _, log_w, _, _ = proposal.weigh(jax.random.key(0), fit, 2048)
+    log_z, error = importance_evidence(log_w)
+    assert abs(log_z) < 5 * error
 
 
 @pytest.mark.parametrize("place", [0.0, 1e8])
@@ -908,6 +917,25 @@ def test_chain_key_is_fresh_after_prior_starts(monkeypatch):
             run(fit, backend, jax.random.key(0))
 
 
+def test_pathfinder_mean_is_that_of_the_scored_gaussian():
+    """Fails if a nonstationary iterate stands in for BlackJAX's Gaussian.
+
+    One iteration keeps the initial point. Compare to the mean of 1024
+    independent draws from the selected law within five standard errors.
+    """
+    pathfinder = pytest.importorskip("blackjax.vi.pathfinder")
+    key, draws = jax.random.split(jax.random.key(0))
+    start = jnp.array([2.0])
+
+    def score(x):
+        return -0.5 * x @ x
+
+    state, _ = pathfinder.approximate(key, score, start, maxiter=1, maxcor=2)
+    actual, _ = pathfinder.sample(draws, state, 1024)
+    mean, _, _ = pathfinder_fit(score, start, key, 1, 2)
+    assert abs(float(actual.mean() - mean[0])) < 5 * float(actual.std()) / 32
+
+
 def test_pathfinder_importance_weights_target_the_fit():
     """Pathfinder's mixture proposal is corrected to the fit's density."""
     fit = _leaf_fit()
@@ -1387,6 +1415,12 @@ def test_importance_evidence_is_the_importance_mean_of_its_weights():
     infinite variance) returns NaN evidence and error with finite weights and its
     ``info.khat`` above ``khat_threshold``.
     """
+    # Fails if the error loses the spread of nearly equal weights.
+    # Two equal groups with weights 1 +/- delta have SE delta / sqrt(n).
+    delta = 1e-10
+    weights = jnp.log1p(delta * jnp.array([-1.0, 1.0, -1.0, 1.0]))
+    _, error = importance_evidence(weights)
+    np.testing.assert_allclose(error, delta / 2, rtol=0, atol=4 * np.finfo(float).eps)
     fit = _leaf_fit()
     proposal = PriorProposal()
     key = jax.random.key(4)
