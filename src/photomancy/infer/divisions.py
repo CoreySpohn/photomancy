@@ -104,7 +104,8 @@ class Divisions(eqx.Module):
         there = ~jnp.isneginf(log_weight) & (size > 0)
         power = jnp.where(there, log_weight, 0.0) - sets @ scale
         self.sets, self.log_scale = sets, scale
-        self.weight = jnp.where(there, times * jnp.exp(power), 0.0)
+        # Only a set whose factor is zero can be so much above the unit of the others.
+        self.weight = jnp.where(there, times * jnp.exp(jnp.minimum(power, 700)), 0.0)
         self.sums = _sums(self.weight, self._mask, count)
 
     @property
