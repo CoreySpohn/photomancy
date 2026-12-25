@@ -312,13 +312,13 @@ def test_a_mode_has_its_own_width_on_the_seam_and_beside_another(split_cloud, mi
     x = {KEY: {"t": jnp.mod(middle + both, two_pi)}}
     fields = dict(samples=x, fit=fit, log_target=fit.log_density(x))
     turned = replace(split_cloud, **fields)
-    law = cluster_to_mixture(turned, 1, jax.random.key(0), cov_floor=0.0)
+    law = cluster_to_mixture(turned, 1, jax.random.key(0))
     width = law.component_distribution.scale_tril[0, 0, 0]
     np.testing.assert_allclose(width, 0.01, rtol=1e-6)
 
     x = {KEY: split_cloud.samples[KEY] + 0.001 * jnp.sign(both)[:, None]}
     pair = replace(split_cloud, samples=x)
-    law = cluster_to_mixture(pair, 2, jax.random.key(3), cov_floor=0.0)
+    law = cluster_to_mixture(pair, 2, jax.random.key(3))
     widths = jnp.ravel(law.component_distribution.scale_tril)
     np.testing.assert_allclose(widths, 0.001, rtol=1e-4)
 
