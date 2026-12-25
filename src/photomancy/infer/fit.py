@@ -1245,11 +1245,12 @@ class Fit(eqx.Module):
                             f"entry {read!r}: "
                             f"{term.describe_read(read, self.model)}"
                         )
-        self._check_integrated(written)
+        # First what a term finds missing in the model: all others look it up there.
         self._check_terms(
             [(path, canonical[path]) for path in leaf_paths],
             {key: self.free[key] for key in blocks},
         )
+        self._check_integrated(written)
 
     def _check_integrated(self, written) -> None:
         """Refuse an unknown that is integrated twice, or free and integrated.

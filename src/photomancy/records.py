@@ -46,7 +46,7 @@ from coronagraphoto.visit import (
     settled,
 )
 from hwoutils.constants import arcsec2rad, d2s, mas2arcsec, pc2m, yr2d, yr2s
-from hwoutils.leaves import as_float_leaf, is_concrete
+from hwoutils.leaves import as_float_leaf, is_concrete, require_range
 from hwoutils.linalg import eigh
 from hwoutils.model_paths import assign, resolve
 from hwoutils.precision import require_float64
@@ -80,6 +80,7 @@ from photomancy.infer.fit import (
     LinearGaussian,
 )
 
+_ROUNDED = 1e-6  # tol: algorithm, rounding of a covariance made in 32 bits
 _ALONE = 1e-14  # tol: algorithm, share of the precision of a row that no other predicts
 
 __all__ = [
@@ -529,6 +530,10 @@ class Velocimeter(eqx.Module):
 
     extra_m_per_s: Array = eqx.field(converter=as_float_leaf, default=0.0)
 
+    def __check_init__(self):
+        """Refuse a noise below zero."""
+        require_range("extra_m_per_s", self.extra_m_per_s, 0.0)
+
 
 class Astrometer(eqx.Module):
     """A camera whose north and scale are known only so well.
@@ -549,7 +554,9 @@ class Astrometer(eqx.Module):
     observer: AbstractObserver | None = eqx.field(default=None, kw_only=True)
 
     def __check_init__(self):
-        """Refuse a place that is no path in the solar system."""
+        """Refuse widths below zero, and a place that is no path in the solar system."""
+        require_range("north_sd_deg", self.north_sd_deg, 0.0)
+        require_range("scale_sd", self.scale_sd, 0.0)
         if not isinstance(self.observer, AbstractObserver | None):
             raise TypeError(
                 "observer takes an orbix.observatory.AbstractObserver, got "
@@ -577,10 +584,57 @@ class Photometer(eqx.Module):
     darkness: Array | None = eqx.field(converter=_optional, default=None)
     faculae: Array | None = eqx.field(converter=_optional, default=None)
 
+    def __check_init__(self):
+        """Refuse a noise below zero."""
+        require_range("extra", self.extra, 0.0)
+
+
+def _check_rows(name: str, time_d, values, errors) -> None:
+    """Refuse rows with a number or an error that is none.
+
+    A row says nothing if its error is infinite, and then the rest of it is not read. A
+    NaN for the error would pass for that, and the row would be left out in silence.
+
+    Args:
+        name: What the rows hold, for the message.
+        time_d: Dates, ``(n,)``.
+        values: Numbers, ``(n,)`` or ``(n, 2)``.
+        errors: Standard deviations of the first kind, one for all or ``(n,)``, or
+            covariances of the second, ``(2, 2)`` or ``(n, 2, 2)``.
+    """
+    if not is_concrete(time_d, values, errors):
+        return
+    errors, numbers = np.asarray(errors), np.column_stack((time_d, values))
+    pairs = errors.ndim > 1
+    errors = np.broadcast_to(
+        errors, (len(numbers), *(errors.shape[-2:] if pairs else ()))
+    )
+    said = ~np.any(np.isinf(errors), axis=(1, 2) if pairs else ())
+    if not np.all(np.isfinite(numbers[said])):
+        raise ValueError(
+            f"{name}: a date or a number is NaN or infinite. Give a row that says "
+            "nothing an infinite error"
+        )
+    errors = errors[said]
+    if not pairs:
+        fine = errors >= 0  # false for NaN. An instrument can add noise to a zero.
+    elif fine := np.all(np.isfinite(errors)):
+        size = np.linalg.eigvalsh(errors)
+        fine = np.abs(errors[:, 0, 1] - errors[:, 1, 0]) <= _ROUNDED * size[:, 1]
+        fine &= size[:, 0] > _ALONE * size[:, 1]
+    if not np.all(fine):
+        raise ValueError(
+            f"{name}: an error is NaN or below zero, or a covariance not symmetric and "
+            "positive in all directions"
+        )
+
 
 def _wide(sd) -> bool:
     """Say whether a constant with this width is integrated out."""
     return sd is not None and not (is_concrete(sd) and np.all(np.asarray(sd) == 0))
+
+
+_TREND = ("slope_sd_m_per_s_per_yr", "bend_sd_m_per_s_per_yr2")
 
 
 class Velocities(eqx.Module):
@@ -636,6 +690,11 @@ class Velocities(eqx.Module):
             raise ValueError("velocities need one of each for each of their dates")
         if jnp.shape(self.sd_m_per_s) not in ((), shape):
             raise ValueError("velocities need one error, or one for each date")
+        rows = self.time_d, self.velocity_m_per_s, self.sd_m_per_s
+        _check_rows("velocities", *rows)
+        for name in ("zero_sd_m_per_s", *_TREND):
+            if getattr(self, name) is not None:
+                require_range(name, getattr(self, name), 0.0)
 
 
 class Brightness(eqx.Module):
@@ -676,6 +735,8 @@ class Brightness(eqx.Module):
             raise ValueError("a series of brightness needs one for each of its dates")
         if jnp.shape(self.sd) not in ((), shape):
             raise ValueError("brightness needs one error, or one for each date")
+        _check_rows("brightness", self.time_d, self.value, self.sd)
+        require_range("level_sd", self.level_sd, 0.0)
 
 
 def _said(entry) -> Array:
@@ -787,6 +848,8 @@ class Positions(eqx.Module):
             raise ValueError("positions need one 2 x 2 covariance, or one for each")
         if self.planet is not None and self.source is not None:
             raise ValueError("a position is that of a planet or that of a source")
+        rows = self.time_d, self.offset_arcsec, self.covariance_arcsec2
+        _check_rows("positions", *rows)
 
     @classmethod
     def from_separation_pa(
@@ -818,6 +881,10 @@ class Positions(eqx.Module):
             **more: ``parents`` and ``source``.
         """
         time_d = jnp.asarray(time_d)
+        if time_d.ndim != 1:
+            raise ValueError("positions need a list of dates")
+        if is_concrete(separation_arcsec) and np.any(np.less(separation_arcsec, 0)):
+            raise ValueError("a separation_arcsec is below zero")
         far, far_sd, angle, angle_sd = (
             jnp.broadcast_to(jnp.asarray(x), time_d.shape)
             for x in (separation_arcsec, separation_sd_arcsec, pa_deg, pa_sd_deg)
@@ -865,6 +932,15 @@ def _places(entry: Positions, system, observers: Mapping) -> Array:
     if entry.planet is None:
         return star_positions(system, time_d).T
     return sky_positions(system, time_d)[:, entry.planet].T
+
+
+def _check_noise(entry, instrument) -> None:
+    """Refuse a row that neither its own error nor its instrument gives a noise."""
+    velocities = isinstance(entry, Velocities)
+    own = entry.sd_m_per_s if velocities else entry.sd
+    more = instrument.extra_m_per_s if velocities else instrument.extra
+    if is_concrete(own, more) and np.any((np.asarray(own) == 0) & (more == 0)):
+        raise ValueError(f"a {_what(entry)} by {entry.observer!r} has no noise at all")
 
 
 def _check_places(entry: Positions, system, observers: Mapping) -> None:
@@ -1444,6 +1520,7 @@ class RowsTerm(AbstractLinearGaussianTerm):
             else:
                 _check_spots(one, system)
                 _check_perspective(one, system)
+                _check_noise(one, observers[one.observer])
 
     def integrates(self, model) -> dict[str, object]:
         """Return what several terms could share: spots, a trend, the north of a camera.

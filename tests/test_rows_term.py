@@ -74,6 +74,37 @@ def test_rows_refuse_two_stars_and_a_wrong_observer():
         RowsTerm((one,), {"rv": Astrometer()})
 
 
+@pytest.mark.parametrize(
+    ("offset", "covariance", "message"),
+    [
+        ([0.1, np.nan], np.eye(2), "a number is NaN"),
+        ([0.1, 0.0], np.diag([np.nan, 1.0]), "an error is NaN"),
+        ([0.1, 0.0], [[1.0, 0.5], [0.0, 1.0]], "not symmetric"),
+        ([0.1, 0.0], np.ones((2, 2)), "positive in all directions"),
+    ],
+)
+def test_a_position_that_is_none_is_refused(offset, covariance, message):
+    """Fails if a position with NaN for its error is left out in silence.
+
+    So was it, as if nothing had been measured. An infinite error says that.
+    """
+    covariance = 1e-4 * np.asarray(covariance)
+    with pytest.raises(ValueError, match=message):
+        Positions("a", "cam", [0.0], 0, [offset], covariance)
+    nothing = Positions("a", "cam", [0.0], 0, [offset], np.diag([np.inf, 1.0]))
+    assert not nothing.known[0]
+
+
+def test_a_velocity_without_any_noise_is_refused():
+    """Fails if an error of zero, or below, gives a density that is NaN or wrong."""
+    with pytest.raises(ValueError, match="below zero"):
+        Velocities("a", "rv", [0.0], [1.0], [-1.0], perspective_removed=True)
+    exact = Velocities("a", "rv", [0.0], [1.0], 0.0, perspective_removed=True)
+    Fit(_system(), {}, (RowsTerm([exact], {"rv": Velocimeter(1.0)}),))
+    with pytest.raises(ValueError, match="no noise at all"):
+        Fit(_system(), {}, (RowsTerm([exact], {"rv": Velocimeter()}),))
+
+
 def test_a_fit_of_frames_alone_has_no_rows_to_name():
     """Fails if the question who measured the rows needs a row.
 
