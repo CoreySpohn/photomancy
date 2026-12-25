@@ -14,11 +14,12 @@ import numpy as np
 import pytest
 from chargedup import IntegratingDetector as Hardware
 from chargedup.integration import IntegratingDetector
-from coronagraphoto.exposure import Exposure, prepare_all
+from coronagraphoto.exposure import Exposure, Frame, prepare_all
 from coronagraphoto.frames import simulate
+from coronagraphoto.leftover import Leftover
 from coronagraphoto.observation import detector_places, source_response
 from coronagraphoto.observatory import Instrument, Observatory, Telescope
-from coronagraphoto.visit import StarImage, law
+from coronagraphoto.visit import law
 from hwoutils.constants import Rearth2AU
 from hwoutils.epoch import Epoch
 from hwoutils.status import MISFIT_LEFT_OUT
@@ -128,7 +129,9 @@ class Setting:
         self.observatory = _observatory(drift_nm)
         self.image = None
         if image_sd:
-            self.image = StarImage([e.identity for e in EXPOSURES], image_sd)
+            self.image = Leftover(
+                [e.identity for e in EXPOSURES], floor=image_sd, common=1
+            )
         self.ready = prepare_all(_skies(1.0), self.observatory, EXPOSURES)
         light = sources(
             self.ready[0].scene,
@@ -317,7 +320,7 @@ def test_maps_are_the_whole_law_of_a_planet_that_stands_still(steady):
     """Fails if f b - f^2 A / 2 is not what a planet does to the log density."""
     maps = steady.maps()
     assert maps.parents == tuple(e.identity for e in EXPOSURES)
-    assert maps.unknowns == ("star_image",)
+    assert maps.unknowns == ("leftover",)
     for flux in (0.5, 1.0, 1.4):
         whole = steady.law(flux, noise_charge=steady.null.charge)
         ratio = whole.given(steady.frames)[0].log_prob - steady.scored.log_prob
@@ -375,7 +378,39 @@ def test_two_rolls_at_places_between_the_points(drifting, drifting_maps):
         # tol: statistical, 1 in log likelihood for two planets of S/N 50
         np.testing.assert_allclose(off, 0.0, atol=4e-4)
         assert shared.read(jnp.array([0.0, 1.2 * REACH]), jnp.asarray(places[0])) == 0
-    assert drifting_maps.unknowns == ("drift", "star_image")
+    assert drifting_maps.unknowns == ("drift", "leftover")
+
+
+def test_light_at_empty_places_says_whether_errors_hold(steady):
+    """Fails if a scatter beyond the law goes unseen, or a blind place counts.
+
+    The frames of the law without a planet, and frames that scatter twice as much. The
+    places lie on a ring, about ten of them a lambda/D apart, so chance moves the
+    number by a fifth.
+    """
+    frames, _ = steady.null.sample(jax.random.key(5))
+    center = steady.null.pixels.center
+    wild = [
+        Frame(frame.exposure, mean + 2 * (frame.data - mean), frame.status)
+        for frame, mean in zip(frames, center, strict=True)
+    ]
+    angle = np.linspace(0, 2 * np.pi, 24, endpoint=False)
+    ring = np.hypot(*steady.place) * np.stack((np.cos(angle), np.sin(angle)), -1)
+    maps = [
+        point_evidence(
+            steady.null, steady.table, steady.prepared, some, reach_arcsec=REACH
+        )
+        for some in (frames, wild)
+    ]
+    calm, twice = (one.scatter(ring) for one in maps)
+    print(calm, twice)
+    assert 0.5 < calm < 1.5
+    np.testing.assert_allclose(twice, 2 * calm, rtol=1e-6)
+    beyond = np.array([[0.0, 1.2 * REACH]])
+    both = maps[0].scatter(np.concatenate((ring, beyond)))
+    np.testing.assert_allclose(both, calm, rtol=1e-12)
+    with pytest.raises(eqx.EquinoxRuntimeError, match="nothing is known at any"):
+        maps[0].scatter(beyond)
 
 
 @pytest.mark.medium(reason="maps of two rolls")
@@ -441,7 +476,7 @@ def test_a_star_image_that_one_roll_sees_is_no_error_of_a_planet(steady):
     """Fails if a speckle counts for smaller than a planet without a mark."""
     place = steady.place
     for exposures, marked in ((EXPOSURES[:1], True), (EXPOSURES[:2], False)):
-        image = StarImage([e.identity for e in exposures], 4e-8)
+        image = Leftover([e.identity for e in exposures], floor=4e-8, common=1)
         null = law(_skies(0.0), steady.observatory, exposures, image=image)
         held = {e.identity: steady.prepared[e.identity] for e in exposures}
         for frames in (None, steady.frames[: len(exposures)]):
@@ -578,7 +613,7 @@ def test_a_found_planet_has_the_error_that_it_is_given(drifting):
 def _one_law(observatory, exposures, image_sd=None, flux=0.0, **rules):
     image = None
     if image_sd:
-        image = StarImage([e.identity for e in exposures], image_sd)
+        image = Leftover([e.identity for e in exposures], floor=image_sd, common=1)
     return law(_skies(flux), observatory, exposures, image=image, **rules)
 
 
@@ -644,7 +679,7 @@ def test_visits_that_share_an_unknown_are_not_added(drifting):
 
     places = np.tile(drifting.place, (2, 1))
     both = seen(maps(4e-8, drifting.observatory))
-    with pytest.raises(ValueError, match="star_image"):
+    with pytest.raises(ValueError, match="leftover"):
         log_ratio_of_visits(both, places, jnp.ones(2), independent=("drift",))
     drift = seen(maps(None, drifting.observatory))
     with pytest.raises(ValueError, match="drift"):

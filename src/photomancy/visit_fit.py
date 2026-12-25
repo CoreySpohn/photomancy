@@ -31,11 +31,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from coronagraphoto.exposure import Exposure, Frame
+from coronagraphoto.leftover import Leftover
 from coronagraphoto.observatory import Observatory
 from coronagraphoto.visit import (
     FrameLaw,
     Shared,
-    StarImage,
     State,
 )
 from hwoutils.constants import deg2rad, rad2deg
@@ -390,8 +390,8 @@ class Fit(eqx.Module):
         return None if images is None else images.state
 
     @property
-    def image(self) -> StarImage | tuple[StarImage, ...] | None:
-        """Star images that exposures share."""
+    def image(self) -> Leftover | tuple[Leftover, ...] | None:
+        """Leftover light that exposures share."""
         images = self.images
         return None if images is None else images.image
 
@@ -1141,12 +1141,13 @@ class Fitted(eqx.Module):
         """Say in words what stands out in :meth:`misfits`, and what it does not say.
 
         **A low number is no reason to state a smaller error of the star.** A
-        :class:`~coronagraphoto.visit.StarImage` states an error for each pixel by
-        itself. A real one is a few patterns, which leave most pixels below their error
-        together, so frames scatter less than the law allows where all is stated right.
-        That was so in most fits to two toys with an unknown static error and a star
-        image of its true size, and the real errors were not below the quoted ones. With
-        a third of the true size stated they were larger on the same frames.
+        :class:`~coronagraphoto.leftover.Leftover` without a grain states an error for
+        each pixel by itself. A real one is a few patterns, which leave most pixels
+        below their error together, so frames scatter less than the law allows where all
+        is stated right. That was so in most fits to two toys with an unknown static
+        error and a star image of its true size, and the real errors were not below the
+        quoted ones. With a third of the true size stated they were larger on the same
+        frames.
 
         Returns:
             One sentence for each number that stands out, as in :attr:`fits`, one for

@@ -32,11 +32,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from coronagraphoto.exposure import Exposure, Frame, prepare_all
+from coronagraphoto.leftover import Leftover
 from coronagraphoto.visit import (
     MISFIT_LIMIT,
     FrameLaw,
     Shared,
-    StarImage,
     State,
     law,
     settled,
@@ -136,7 +136,8 @@ class Images(AbstractTerm):
         state: The state in which the exposures find the observatory, with the shared
             values, from ``coronagraphoto.visit.settled``. None for one that has settled
             and shares nothing.
-        image: Star image that exposures share, or several of them, or None.
+        image: Starlight that the optics do not predict and that exposures share, or
+            several such, or None.
         time_bins: As for ``coronagraphoto.observation.collect``.
         noise_charge: Charge of each exposure at which its noise is formed, as
             ``FrameLaw.charge`` has it, or None for a climb to find.
@@ -150,7 +151,7 @@ class Images(AbstractTerm):
     exposures: tuple[Exposure, ...] = eqx.field(converter=tuple)
     frames: tuple[Frame, ...] = eqx.field(converter=tuple)
     state: State | None = None
-    image: StarImage | tuple[StarImage, ...] | None = None
+    image: Leftover | tuple[Leftover, ...] | None = None
     time_bins: int = eqx.field(static=True, default=1)
     noise_charge: Array | tuple[Array, ...] | None = eqx.field(
         default=None, converter=lambda x: jax.tree.map(as_float_leaf, x)

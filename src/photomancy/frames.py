@@ -53,7 +53,15 @@ from jax import Array
 from jax.flatten_util import ravel_pytree
 from jax.scipy.linalg import block_diag, solve_triangular
 from optixstuff.light import Wavefront
-from priorities import Gaussian, GridNoise, GroupedLaw, Scored, SetLaw, pixel_root
+from priorities import (
+    Gaussian,
+    GridNoise,
+    GroupedLaw,
+    Patterns,
+    Scored,
+    SetLaw,
+    pixel_root,
+)
 
 from photomancy.infer.expansion import (
     AGAINST,
@@ -342,12 +350,25 @@ class Frames(eqx.Module):
         for each_law, places, back, word in each:
             if each_law.image is None:
                 continue
+            if not each_law.image.is_one:
+                # Many pixels say what the light in one is, and its own noise is few
+                # of them, so no exposure is left out here.
+                gains, pulls = zip(
+                    *(gain_of(prepared[i], charge[i]) for i in places), strict=True
+                )
+                size = each_law.image.size / jnp.stack(gains)[:, None, None]
+                image = replace(each_law.image, size=size, free=None)
+                own = [pull(back[k])[0] for k, pull in enumerate(pulls)]
+                shown = image.shine(image.collect(jnp.stack(own)[..., None]))
+                for i, found in zip(places, shown[..., 0], strict=True):
+                    seen[i] = found
+                continue
             used = ~is_unknown(word | each_law.status)
             weight = jnp.where(used, 1.0 / each_law.noise.variance, 0.0)
             light, shown, known = [], [], []
             for k, i in enumerate(places):
                 gain, pull = gain_of(prepared[i], charge[i])
-                light.append(each_law.image[k] / gain)
+                light.append(each_law.image.size[k] / gain)
                 shown.append(light[-1] * pull(back[k])[0])
                 known.append(light[-1] ** 2 * gain * pull(weight[k])[0])
             # The image in its prior widths, from all frames and then without each.
@@ -979,7 +1000,11 @@ def misfits_of(near: FrameExpansion, curvature: Array) -> dict:
         frames = jnp.pad(frames, ((0, 0),) * 3 + ((ends[g], ends[-1] - ends[g + 1]),))
         variance = noise.variance
         noise = GridNoise(jnp.zeros_like(variance), variance)
-        root = pixel_root(noise, _recorded(each.image, variance), ok)
+        image = each.image
+        if image is not None:
+            size = _recorded(image.size, variance)
+            image = Patterns(size, image.loads, image.free)
+        root = pixel_root(noise, image, ok)
         reads = np.asarray(each.reads, dtype=int)
         shared = jnp.einsum("eyxk,ekm->eyxm", each.response, pixels.belief.root[reads])
         slope = jnp.moveaxis(slope, 0, -1)
