@@ -50,8 +50,8 @@ and run `pip install -e ".[test,docs]"`.
 
 Fit the orbit of one planet from four epochs of relative astrometry. The model is an
 [orbix](https://github.com/CoreySpohn/orbix) `System`, the orbit is freed by a
-`ThieleInnesBlock` with its prior, and the data are a `RelativeAstrometryTerm` drawn at the
-true orbit.
+`ThieleInnesBlock` with its prior, and the data are four `Positions` drawn at the true
+orbit, in a `RowsTerm`.
 
 ```python
 import jax
@@ -63,8 +63,8 @@ from priorities import LogUniform, Uniform
 from skyscapes.population import OrbitLaw, kipping_eccentricity
 
 from photomancy.infer import Fit, run
-from photomancy.measurements import AstrometryData, RelativeAstrometryTerm
 from photomancy.orbit import any_epoch, classical_elements
+from photomancy.records import Astrometer, Positions, RowsTerm
 
 jax.config.update("jax_enable_x64", True)
 
@@ -79,14 +79,17 @@ truth = System.from_classical(
     w_rad=jnp.array([2.0]),
     M0_rad=jnp.array([1.0]),
 )
-layout = AstrometryData.from_separation_pa(
+layout = Positions.from_separation_pa(
+    "star",
+    "camera",
     time_d=[0.0, 90.0, 180.0, 270.0],
-    separation_arcsec=[0.1] * 4,
-    separation_err_arcsec=[0.004] * 4,
-    pa_deg=[0.0] * 4,
-    pa_err_deg=[1.0] * 4,
+    planet=0,
+    separation_arcsec=0.1,
+    separation_sd_arcsec=0.004,
+    pa_deg=0.0,
+    pa_sd_deg=1.0,
 )
-term = RelativeAstrometryTerm(layout).draw(jax.random.key(0), truth)
+term = RowsTerm([layout], {"camera": Astrometer()}).draw(jax.random.key(0), truth)
 
 law = OrbitLaw(
     period_d=LogUniform(50.0, 5000.0), eccentricity=kipping_eccentricity(0.9)

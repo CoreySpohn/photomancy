@@ -61,13 +61,6 @@ def _relative_positions(system, time_d, planet):
     return sky_positions(system, time_d)[:, planet, jnp.arange(time_d.size)]
 
 
-def _stellar_reflex(system, time_d):
-    """Stellar barycentric east/north offsets (arcsec), excluding frame motion."""
-    if isinstance(system, System):
-        return jnp.stack(system.solve(time_d).offset_arcsec(0, "barycenter"))
-    return system.star_reflex(time_d=time_d)
-
-
 def _band_table(system, quadrature, transmissions, time_d, resolution):
     """Band contrasts ``(W, K, T)`` of a system, one filter response per band."""
 

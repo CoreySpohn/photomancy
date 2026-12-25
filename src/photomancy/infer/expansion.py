@@ -222,17 +222,19 @@ def disagreement(pull: Array, spread: Array) -> tuple[Array, Array]:
     Args:
         pull: What they say of the free values, less what the others predict that they
             say, ``(n,)``.
-        spread: The covariance that this should have, ``(n, n)``. Where it is zero the
-            data say nothing.
+        spread: The covariance that this should have, ``(n, n)``, in units of the prior.
+            Of a value where it is next to nothing the data say nothing: velocities do
+            not see the node of an orbit, and what rounding leaves there is no datum.
 
     Returns:
         The number, and whether the data say anything.
     """
-    scale = jnp.sqrt(jnp.maximum(jnp.diagonal(spread), 0.0))
-    scale = jnp.where(scale > 0, scale, 1.0)
-    values, vectors = eigh(spread / jnp.outer(scale, scale))
+    size = jnp.diagonal(spread)
+    knows = size > _KNOWS
+    share = jnp.where(knows, 1 / jnp.sqrt(jnp.where(knows, size, 1.0)), 0.0)
+    values, vectors = eigh(spread * jnp.outer(share, share))
     said = values > _SAID
-    along = vectors.T @ (pull / scale)
+    along = vectors.T @ (pull * share)
     chi = jnp.sum(jnp.where(said, along**2 / jnp.where(said, values, 1.0), 0.0))
     count = jnp.sum(said)
     return in_sigmas(chi, 1.0 * count, 2.0 * count, count > 0)

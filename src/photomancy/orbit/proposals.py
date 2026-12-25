@@ -7,9 +7,9 @@ distribution function.
 
 ``ScaleRotateProposal`` draws an orbit shape from the block's own law and fixes the
 size and the node so that the orbit passes through a sky position drawn from the error
-kernel of one astrometric row (the anchor), the construction of Blunt et al. (2017)
+of one measured position (the anchor), the construction of Blunt et al. (2017)
 ("Orbits for the Impatient"), which is exact in the law and efficient when one or two
-rows constrain the orbit. Its density in the flat vector is closed form, so it is a
+positions constrain the orbit. Its density in the flat vector is closed form, so it is a
 proposal like any other: ``Importance(ScaleRotateProposal())`` weights its draws to the
 fit's own density.
 """
@@ -19,6 +19,7 @@ import jax
 import jax.numpy as jnp
 from hwoutils.constants import GM_SUN_AU3_PER_D2, two_pi
 from hwoutils.model_paths import resolve
+from jax.scipy.linalg import solve_triangular
 from orbix.system import ClassicalChart
 from orbix.system.charts import disk_to_plane
 
@@ -27,8 +28,8 @@ from photomancy.infer import (
     DefensiveProposal,
     MixtureProposal,
 )
-from photomancy.measurements import RelativeAstrometryTerm
 from photomancy.orbit.completion import _block_of
+from photomancy.records import Positions, RowsTerm
 
 __all__ = ["ScaleRotateProposal", "ShapePriorProposal"]
 
@@ -229,15 +230,16 @@ def _pad(a):
 
 
 class ScaleRotateProposal(AbstractDensityProposal):
-    """Orbits through a sky position drawn near one astrometric row.
+    """Orbits through a sky position drawn near one measured position.
 
     A draw takes the eccentricity, ``cos i``, the argument of periapsis and the mean
     anomaly at the anchor time from the block's isotropic law, the star mass from its
-    law, and the anchor position ``t`` from the Gaussian of the row. The size ``a`` and
-    the node ``W`` that put the orbit through ``t`` are solved, the mean motion follows
-    from the enclosed mass, and the orbit is moved to the model epoch and written in the
-    Thiele-Innes chart. At fixed shape the map ``t -> (ln a, W)`` has Jacobian
-    ``1 / rho^2`` with ``rho = |t|``, so the density in the stored coordinates is
+    law, and the anchor position ``t`` from the normal law of its error. The size ``a``
+    and the node ``W`` that put the orbit through ``t`` are solved, the mean motion
+    follows from the enclosed mass, and the orbit is moved to the model epoch and
+    written in the Thiele-Innes chart. At fixed shape the map ``t -> (ln a, W)`` has
+    Jacobian ``1 / rho^2`` with ``rho = |t|``, so the density in the stored coordinates
+    is
 
     ``log 2 + log p_e - log e + log N(t) + 2 log rho + log p_M + log M_enclosed
     + log_volume + log |dx/dy|``
@@ -249,24 +251,25 @@ class ScaleRotateProposal(AbstractDensityProposal):
     stay unbiased.
 
     Valid for a fit whose only free entry is one ``ThieleInnesBlock`` and whose terms
-    include one ``RelativeAstrometryTerm``. A fit with any other free entry (the planet
-    radius of a report fit, say) is refused by name: draw it with
+    include a ``RowsTerm`` with ``Positions`` of its planet. A fit with any other free
+    entry (the planet radius of a report fit, say) is refused by name: draw it with
     :func:`~photomancy.orbit.backends.any_epoch`, which completes a proposed leaf.
     Reference: Blunt et al. (2017), AJ 153, 229.
 
     Fails if the Jacobian is wrong: the evidence of a fit with no terms is not zero.
 
     Attributes:
-        anchor: Row of the astrometry term to anchor on; ``None`` takes the first
-            valid row.
+        anchor: Which position of the first ``Positions`` to anchor on; ``None`` takes
+            the first with a finite error.
     """
 
     anchor: int | None = eqx.field(static=True, default=None)
 
     def _setup(self, fit):
-        """Block, anchor data and row, flat positions, system, size, mass, epoch.
+        """Block, anchor, flat positions, system, size, mass, epoch.
 
-        ``inner`` is the mass interior to the block's row and ``epoch`` the row's epoch.
+        The anchor is a date, a place and the root of its covariance. ``inner`` is the
+        mass interior to the block's row and ``epoch`` the row's epoch.
         """
         key, block = _block_of(fit)
         others = sorted(k for k in fit.free if k != key)
@@ -275,41 +278,43 @@ class ScaleRotateProposal(AbstractDensityProposal):
                 f"ScaleRotateProposal draws only the orbit block {key!r}; the free "
                 f"entries {others} need a proposal that completes them (any_epoch)"
             )
-        terms = [t for t in fit.terms if isinstance(t, RelativeAstrometryTerm)]
-        if len(terms) != 1:
-            raise ValueError("ScaleRotateProposal needs one RelativeAstrometryTerm")
-        data = terms[0].data
-        row = jnp.argmax(data.valid) if self.anchor is None else self.anchor
+        rows = [one for t in fit.terms if isinstance(t, RowsTerm) for one in t.data]
+        mine = [one for one in rows if isinstance(one, Positions)]
+        mine = [one for one in mine if one.planet == block.rows[0]]
+        if not mine:
+            raise ValueError(
+                "ScaleRotateProposal needs a RowsTerm with Positions of planet "
+                f"{block.rows[0]}"
+            )
+        one = mine[0]
+        row = jnp.argmax(one.known) if self.anchor is None else self.anchor
+        shape = (one.time_d.size, 2, 2)
+        covariance = jnp.broadcast_to(one.covariance_arcsec2, shape)[row]
+        root = jnp.linalg.cholesky(covariance)
+        anchor = one.time_d[row], one.offset_arcsec[row], root
         names, sizes = fit.flat_layout()
         position = [names.index((key, n)) for n in block.coordinate_names]
         planets = resolve(fit.model, block.reads[0])
         inner = jnp.sum(planets[..., : block.rows[0] + 1], axis=-1)
         epoch = resolve(fit.model, block.owns).epoch_d[..., block.rows[0]]
         system = resolve(fit.model, block.system)
-        return block, data, row, position, system, len(sizes), inner, epoch
+        return block, anchor, position, system, len(sizes), inner, epoch
 
-    def _log_gaussian(self, data, row, east, north):
-        """Log density of the anchor row's error kernel at ``(east, north)``."""
-        sx, sy, rho = (
-            data.east_err_arcsec[row],
-            data.north_err_arcsec[row],
-            data.corr[row],
-        )
-        dx, dy = (
-            (east - data.east_arcsec[row]) / sx,
-            (north - data.north_arcsec[row]) / sy,
-        )
-        quad = (dx**2 - 2 * rho * dx * dy + dy**2) / (1.0 - rho**2)
-        return -0.5 * quad - jnp.log(two_pi * sx * sy * jnp.sqrt(1.0 - rho**2))
+    def _log_gaussian(self, anchor, t):
+        """Log density of the error of the anchor at places ``(n, 2)``."""
+        _, middle, root = anchor
+        z = solve_triangular(root, (t - middle).T, lower=True)
+        volume = jnp.sum(jnp.log(jnp.diagonal(root)))
+        return -0.5 * jnp.sum(z**2, axis=0) - jnp.log(two_pi) - volume
 
-    def _density(self, block, data, row, e, t, mass, enclosed, x, log_jac, table):
+    def _density(self, block, anchor, e, t, mass, enclosed, x, log_jac, table):
         """Closed-form log density in the stored coordinates (see the class)."""
         rho = jnp.hypot(t[:, 0], t[:, 1])
         return (
             jnp.log(2.0)
             + log_density_e(e, table)
             - jnp.log(e)
-            + self._log_gaussian(data, row, t[:, 0], t[:, 1])
+            + self._log_gaussian(anchor, t)
             + 2.0 * jnp.log(rho)
             + block.star_mass_Msun.log_prob(mass)
             + jnp.log(enclosed)
@@ -319,8 +324,8 @@ class ScaleRotateProposal(AbstractDensityProposal):
 
     def _draw(self, key, fit, n):
         """Draw ``n`` orbits; return ``(z, log_q, inside)``, ``z`` NaN outside."""
-        block, data, row, position, system, dim, inner, epoch = self._setup(fit)
-        t_anchor = data.time_d[row]
+        block, anchor, position, system, dim, inner, epoch = self._setup(fit)
+        t_anchor, middle, root = anchor
         dist_pc = system.frame.dist_pc
         k = jax.random.split(key, 7)
         table = eccentricity_table(block)
@@ -331,18 +336,9 @@ class ScaleRotateProposal(AbstractDensityProposal):
         mass = block.star_mass_Msun.sample(k[4], (n,))
         enclosed = mass + inner
         mu = GM_SUN_AU3_PER_D2 * enclosed
-        sx, sy, corr = (
-            data.east_err_arcsec[row],
-            data.north_err_arcsec[row],
-            data.corr[row],
-        )
-        z1 = jax.random.normal(k[5], (n,))
-        z2 = jax.random.normal(k[6], (n,))
-        east = data.east_arcsec[row] + sx * z1
-        north = data.north_arcsec[row] + sy * (
-            corr * z1 + jnp.sqrt(jnp.maximum(1.0 - corr**2, 0.0)) * z2
-        )
-        t = jnp.stack([east, north], -1)
+        numbers = [jax.random.normal(one, (n,)) for one in k[5:]]
+        t = middle + jnp.stack(numbers, axis=-1) @ root.T
+        east, north = t[:, 0], t[:, 1]
         zero = jnp.zeros_like(e)
         logit_e = jnp.log(e) - jnp.log1p(-e)
         shape = jnp.stack(
@@ -364,7 +360,7 @@ class ScaleRotateProposal(AbstractDensityProposal):
         inside = (x[:, 0] > lo) & (x[:, 0] < hi)
         y = jnp.where(inside[:, None], block.chart.unconstrain(x, support), jnp.nan)
         x, log_jac = block.chart.constrain(y, support)
-        log_q = self._density(block, data, row, e, t, mass, enclosed, x, log_jac, table)
+        log_q = self._density(block, anchor, e, t, mass, enclosed, x, log_jac, table)
         z = jnp.zeros((n, dim)).at[:, jnp.asarray(position)].set(y)
         return z, log_q, inside
 
@@ -373,8 +369,8 @@ class ScaleRotateProposal(AbstractDensityProposal):
 
         Args:
             key: PRNG key.
-            fit: The fit with one ``ThieleInnesBlock`` and one
-                ``RelativeAstrometryTerm``.
+            fit: The fit with one ``ThieleInnesBlock`` and ``Positions`` of its
+                planet in a ``RowsTerm``.
             n: Number of draws.
 
         Returns:
@@ -391,8 +387,8 @@ class ScaleRotateProposal(AbstractDensityProposal):
 
         Args:
             key: PRNG key.
-            fit: The fit with one ``ThieleInnesBlock`` and one
-                ``RelativeAstrometryTerm``.
+            fit: The fit with one ``ThieleInnesBlock`` and ``Positions`` of its
+                planet in a ``RowsTerm``.
             n: Number of draws.
             batch_size: Draws per batch of the fit's density.
 
@@ -413,23 +409,23 @@ class ScaleRotateProposal(AbstractDensityProposal):
 
         Args:
             z: Flat vectors, shape ``(n, d)``.
-            fit: The fit with one ``ThieleInnesBlock`` and one
-                ``RelativeAstrometryTerm``.
+            fit: The fit with one ``ThieleInnesBlock`` and ``Positions`` of its
+                planet in a ``RowsTerm``.
 
         Returns:
             Log density of each row, shape ``(n,)``.
         """
-        block, data, row, position, system, _, inner, epoch = self._setup(fit)
+        block, anchor, position, system, _, inner, epoch = self._setup(fit)
         support = block.chart_support(fit.model)
         x, log_jac = block.chart.constrain(z[:, jnp.asarray(position)], support)
         r2 = x[:, 1] ** 2 + x[:, 2] ** 2
         e = jnp.sqrt(r2 / (1.0 + r2))
         enclosed = block.chart.implied_mu(x) / GM_SUN_AU3_PER_D2
         orbit = block.chart.to_orbit(x, mu_AU3_per_d2=1.0, epoch_d=epoch)
-        east, north = orbit.offsets_arcsec(data.time_d[row], system.frame.dist_pc)
+        east, north = orbit.offsets_arcsec(anchor[0], system.frame.dist_pc)
         t = jnp.stack([east, north], -1)
         table = eccentricity_table(block)
         mass = enclosed - inner
-        log_q = self._density(block, data, row, e, t, mass, enclosed, x, log_jac, table)
+        log_q = self._density(block, anchor, e, t, mass, enclosed, x, log_jac, table)
         lo, hi = log_rate_bounds(block, fit.model)
         return jnp.where((x[:, 0] > lo) & (x[:, 0] < hi), log_q, -jnp.inf)

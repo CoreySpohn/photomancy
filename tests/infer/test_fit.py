@@ -9,6 +9,7 @@ up to named changes of coordinates (the offset is zero to rounding).
 import dataclasses
 import enum
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import ClassVar
 
@@ -32,25 +33,16 @@ from priorities.testing import check_distribution
 from skyscapes.physical_model import LambertianPhysicalModel
 from skyscapes.population import OrbitLaw, kipping_eccentricity
 from skyscapes.scene import FlatStar, Planet, Scene
+from system_helpers import WHO, _new_term, places
 from term_utils import NamedElement, named_model
 
-from photomancy import (
-    PhotometryTerm,
-    ProperMotionAnomalyTerm,
-    RadialVelocityTerm,
-    RelativeAstrometryTerm,
-    StellarAstrometryTerm,
-)
+from photomancy import PhotometryTerm
 from photomancy.infer import AbstractTerm, Fit, ForwardTerm, Laplace, run
 from photomancy.infer.blocks import AbstractBlock, Tie
 from photomancy.infer.likelihoods import gaussian_loglike
-from photomancy.measurements import (
-    AstrometryData,
-    PhotometryData,
-    ProperMotionAnomalyData,
-    RadialVelocityData,
-)
+from photomancy.measurements import PhotometryData
 from photomancy.orbit import OrbitBlock
+from photomancy.records import RowsTerm
 
 GOLDEN = json.loads(
     (Path(__file__).parent.parent / "data" / "fit_density_golden.json").read_text()
@@ -63,58 +55,32 @@ ALBEDO_BOUNDS = (0.01, 1.0)
 EARTH_MASS_MSUN = Mearth2kg / Msun2kg
 
 
+# Frozen values of each term by itself.
+TERMS = json.loads(
+    (
+        Path(__file__).parent.parent / "data" / "measurement_terms_golden.json"
+    ).read_text()
+)
+# The frozen values are the density of what the two velocities of each spectrograph
+# differ by, whatever its zero is. That along their mean is a root of two wider, and has
+# the density of the zero's prior.
+ZERO_M_PER_S = 1e9
+FLAT = -2 * np.log(np.sqrt(2) * ZERO_M_PER_S * np.sqrt(2 * np.pi))
+
+
 def _relative():
-    return RelativeAstrometryTerm(
-        AstrometryData.from_separation_pa(
-            time_d=TIMES,
-            separation_arcsec=[0.13, 0.11, 0.09, 0.15],
-            separation_err_arcsec=[0.004] * 4,
-            pa_deg=[45.0, 120.0, 210.0, 310.0],
-            pa_err_deg=[1.0] * 4,
-            max_n=4,
-        )
-    )
+    return _new_term("relative")
 
 
 def _stellar():
-    return StellarAstrometryTerm(
-        AstrometryData.pad(
-            time_d=TIMES,
-            east_arcsec=[1e-4, -2e-4, 3e-4, 2e-4],
-            north_arcsec=[-1e-4, 1e-4, 2e-4, -2e-4],
-            east_err_arcsec=[5e-5] * 4,
-            north_err_arcsec=[8e-5] * 4,
-            corr=[0.2, -0.3, 0.1, 0.0],
-            max_n=4,
-        )
-    )
+    return _new_term("stellar")
 
 
 def _rv():
-    return RadialVelocityTerm(
-        RadialVelocityData.pad(
-            time_d=TIMES,
-            rv=[2.0, -4.0, 8.0, 1.0],
-            rv_err=[1.5] * 4,
-            inst_ids=[0, 1, 0, 1],
-            instruments=("a", "b", "c"),
-            max_n=4,
-        ),
-        jitters=jnp.array([0.5, 0.8, 1.0]),
-    )
-
-
-def _pma():
-    return ProperMotionAnomalyTerm(
-        ProperMotionAnomalyData(
-            t_hip=jnp.array(0.0),
-            t_gaia=jnp.array(9000.0),
-            gaia_window=jnp.array(1023.0),
-            pm_anomaly=jnp.array([2e-7, -3e-7]),
-            pm_anomaly_cov=jnp.array([[4e-14, 1e-14], [1e-14, 9e-14]]),
-            valid=jnp.array(True),
-        )
-    )
+    """Velocities whose zeros have a prior so wide that it is flat."""
+    term = _new_term("rv")
+    data = [replace(one, zero_sd_m_per_s=ZERO_M_PER_S) for one in term.data]
+    return replace(term, data=data)
 
 
 def _photometry():
@@ -249,7 +215,10 @@ def test_golden_fixed_mass_astrometry(offsets):
 
 
 def test_golden_free_mass_kinematics(offsets):
-    """Free planet mass with stellar astrometry, RV and proper-motion anomaly.
+    """Free planet mass with positions of the star and its velocities.
+
+    The frozen values hold a proper-motion anomaly too, which is taken off by its own
+    frozen value, and flat zeros of the two spectrographs.
 
     The old coordinate is ``ln`` of the mass in Earth masses and the new leaf is
     the mass in solar masses, so old = new + log(mass_Msun).
@@ -262,9 +231,13 @@ def test_golden_free_mass_kinematics(offsets):
             "dynamics.planets.mass_Msun": jax.tree.map(jnp.asarray, law),
             "dynamics.orbits": _block(),
         },
-        (_stellar(), _rv(), _pma()),
+        (_stellar(), _rv()),
     )
-    golden = GOLDEN["g2"]
+    golden = GOLDEN["g2"] | {"values": []}
+    for old, terms in zip(GOLDEN["g2"]["values"], TERMS["g2"], strict=True):
+        more = FLAT - terms["ProperMotionAnomalyTerm"][0]
+        parts = {name: old[name] + more for name in ("loglike", "total")}
+        golden["values"].append(old | parts)
 
     def entries(i):
         mass = jnp.exp(golden["ln_mass_Mearth"][i]) * EARTH_MASS_MSUN
@@ -727,27 +700,16 @@ def test_orbit_fit_recovers_the_truth_on_a_scene():
     truth = scene.dynamics.orbits
     times = jnp.array(TIMES)
     east, north = scene.positions(times)[:, 0, jnp.arange(4)]
-    data = AstrometryData.pad(
-        time_d=times,
-        east_arcsec=east,
-        north_arcsec=north,
-        east_err_arcsec=jnp.full(4, 1e-4),
-        north_err_arcsec=jnp.full(4, 1e-4),
-        corr=jnp.zeros(4),
-        planet=jnp.zeros(4, dtype=int),
-        max_n=4,
-    )
     block = _block()
-    term = RelativeAstrometryTerm(data)
+    term = RowsTerm((places(times, east, north, 1e-4, 1e-4),), WHO)
     fit = Fit(scene, {"dynamics.orbits": block}, (term,))
     x_true = {"dynamics.orbits": block.inverse(scene)}
     x_other = {"dynamics.orbits": {k: v + 0.3 for k, v in block.inverse(scene).items()}}
     assert fit.log_likelihood(x_true) > fit.log_likelihood(x_other) + 100.0
     built = fit.model_at(x_true).dynamics.orbits
     np.testing.assert_allclose(built.a_AU, truth.a_AU, rtol=1e-10)
-    np.testing.assert_allclose(
-        term.predict(fit.model_at(x_true)), [east, north][:], atol=1e-12
-    )
+    seen = fit.model_at(x_true).positions(times)[:, 0]
+    np.testing.assert_allclose(seen, [east, north], atol=1e-12)
     draws = fit.sample_prior(jax.random.key(7), (8,))
     assert np.all(np.isfinite(fit.log_density(draws)))
     assert np.all(fit.log_density(draws) < fit.log_density(x_true))

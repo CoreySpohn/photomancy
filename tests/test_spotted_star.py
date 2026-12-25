@@ -13,10 +13,11 @@ from priorities import LogNormal, LogUniform, Uniform
 from skyscapes.physical_model import LambertianPhysicalModel
 from skyscapes.population import OrbitLaw
 from skyscapes.scene import FlatStar, Planet, Scene, SpotLaw
+from system_helpers import with_empty_rows
 
 from photomancy.infer import Fit as GeneralFit
+from photomancy.infer import Laplace, misfits, remarks, run
 from photomancy.infer import maximize as climb
-from photomancy.infer import misfits
 from photomancy.orbit import OrbitBlock
 from photomancy.records import (
     Astrometer,
@@ -27,6 +28,10 @@ from photomancy.records import (
     Velocimeter,
     Velocities,
     World,
+    _information,
+    _questions,
+    _row_observers,
+    _row_parts,
 )
 from photomancy.visit_fit import Fit, Free, FreeOrbit, maximize
 
@@ -304,7 +309,8 @@ def spotted():
         Free("strength", lambda sky, _: sky["a"].star.spots.strength,
              LogNormal(np.log(2e-3), 1.0)),
     ]  # fmt: skip
-    return maximize(Fit({"a": sky}, OBSERVERS, [*drawn.data, positions], free))
+    fit = Fit({"a": sky}, OBSERVERS, [*drawn.data, positions], free)
+    return maximize(fit, tol=1e-6)
 
 
 @pytest.mark.medium(reason="a climb with an orbit and the law of the spots free")
@@ -321,6 +327,9 @@ def test_a_fit_finds_the_mass_and_the_rotation_of_a_spotted_star(spotted):
         assert abs(belief.mean[i] - value) < 3 * width, (name, belief.mean[i], width)
         assert width < 0.4 * value
     assert {"harps", "ground", "ccd: against the rest"} <= set(end.misfits())
+    # What is quoted holds the spots at their best numbers, and the end says so.
+    [said] = [one for one in end.remarks() if "of the spots of 'a' are free" in one]
+    assert said.startswith("['strength', 'rotation_d']")
 
 
 @pytest.mark.medium(reason="a climb with an orbit and the law of the spots free")
@@ -340,7 +349,7 @@ def test_the_general_climb_ends_there_too(spotted):
     block = OrbitBlock(EccentricityVectorChart(), free[0].law, (0,), path)
     free = {block.owns: block, **dict(laws.values())}
     world = World(old.sky, OBSERVERS)
-    peak = climb(GeneralFit(world, free, (RowsTerm(old.data),)))
+    peak = climb(GeneralFit(world, free, (RowsTerm(old.data),)), tol=1e-6)
     assert peak.reason == "converged"
     for name, (where, _) in laws.items():
         i = old.names.index(name)
@@ -350,6 +359,50 @@ def test_the_general_climb_ends_there_too(spotted):
     numbers = spotted.misfits()
     for name, value in misfits(peak).items():
         np.testing.assert_allclose(value, numbers[name], atol=0.02)
+    assert remarks(peak) == spotted.remarks()
+    # Weighted draws about the end miss the same tails. Those of a sampler do not.
+    draws = run(peak.fit, Laplace(n_draws=200, init=peak), jax.random.key(0))
+    assert any("of the spots" in one for one in remarks(draws))
+    assert not any("of the spots" in one for one in remarks(replace(draws, info=None)))
+
+
+def test_empty_rows_change_nothing_that_the_spots_say():
+    """Fails if a row with an infinite error enters the noise that rows share.
+
+    Neither the density nor its slope in the numbers of the law may move, nor one of the
+    questions that a fit asks each observer, nor what the spots are found to have done.
+    """
+    days = runs(np.random.default_rng(1), 2, 5)
+    light = 1 + 1e-3 * np.sin(days)
+    data = [
+        Velocities("a", "es", days, 3 * np.cos(days), 1.0, perspective_removed=True),
+        Brightness("a", "tess", days + 0.3, light, 2e-4),
+        Positions("a", "ccd", days[:3], 0, 0.1 * np.ones((3, 2)), 4e-6 * np.eye(2)),
+    ]
+    longer = [with_empty_rows(one) for one in data]
+
+    @eqx.filter_jit
+    def ask(data, x):
+        term = RowsTerm(data, OBSERVERS)
+
+        def star(x):
+            law = replace(OTHER, rotation_d=x[0], strength=1e-3 * x[1])
+            return scene(law, mass=1e-4 * x[2])
+
+        def rows(x):
+            return _row_parts(term.data, {"a": star(x)}, OBSERVERS)[0]
+
+        found = jax.value_and_grad(lambda x: term(star(x)))(x)
+        slopes = jax.jacfwd(lambda x: rows(x)[0])(x)
+        curvature = _information(rows, x) + jnp.eye(3)
+        asked = _questions(rows(x), slopes, curvature, _row_observers(term.data))
+        return found, curvature, asked, term.spots(star(x), jnp.array([1.0, 3.0]))
+
+    x = jnp.array([12.0, 2.0, 0.9])
+    short, long = (ask(rows, x) for rows in (data, longer))
+    for a, b in zip(*map(jax.tree.leaves, (short, long)), strict=True):
+        np.testing.assert_allclose(b, a, rtol=1e-9, atol=1e-9)
+    assert np.all(np.abs(short[0][1]) > 1e-3)
 
 
 def test_a_term_draws_light_and_velocity_of_one_star():
@@ -413,6 +466,12 @@ def test_the_rows_say_what_the_spots_did():
     np.testing.assert_allclose(sd, np.sqrt(left), rtol=1e-6)
     # Between the dates the rows know more than the law does.
     assert sd[0] < 0.8 * np.sqrt(shared(2, t, t)[0, 0])
+    # On a world, where each entry names its star, beside rows of another star.
+    other = replace(data[0], target="a")
+    whole = RowsTerm((other, *data)).spots(
+        World({"a": scene(SPOTS), "b": sky}, OBSERVERS), ask, "b"
+    )
+    np.testing.assert_allclose(whole["velocity_m_per_s"], (mean, sd), rtol=1e-9)
     with pytest.raises(ValueError, match="no row here sees"):
         RowsTerm(data[:1], OBSERVERS).spots(scene(None), ask)
 

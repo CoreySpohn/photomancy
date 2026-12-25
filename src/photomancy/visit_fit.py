@@ -98,11 +98,15 @@ from photomancy.records import (
     Velocimeter,
     Velocities,
     World,
+    _check_places,
     _check_spots,
+    _dates,
     _integrated,
+    _log_density,
     _one_images,
     _row_names,
     _row_parts,
+    _said,
 )
 
 __all__ = [
@@ -120,7 +124,6 @@ _EVEN = 1e-3  # tol: algorithm, share of its light that a sign of the drift may 
 _DRAWN = 100  # tol: statistical, independent draws that a result is made from, least
 _EDGE = 1e-4  # tol: algorithm, a start is this share of its law from the law's ends
 _ASKED_EDGE = 1e-12  # tol: algorithm, the same for a start that a caller states
-_ROW_LIMIT = 3.0  # tol: statistical, standard deviations by which rows stand out
 
 
 def _prior(prior):
@@ -420,18 +423,21 @@ class Fit(eqx.Module):
         """``free``, each orbit with the epoch of its angles.
 
         An orbit without one takes the mean date of the velocities and positions of its
-        star, and that of the orbit in the sky where there are none.
+        star, and that of the orbit in the sky where there are none. A row with an
+        infinite error has no say.
         """
         out = []
         for one in self.free:
             if isinstance(one, FreeOrbit) and one.epoch_d is None:
-                dates = [
-                    e.time_d
+                mine = [
+                    e
                     for e in self.rows
                     if e.target == one.target and not isinstance(e, Brightness)
                 ]
-                if dates:
-                    epoch = jnp.mean(jnp.concatenate(dates))
+                if mine:
+                    dates = jnp.concatenate([_dates(e) for e in mine])
+                    said = jnp.concatenate([_said(e) for e in mine])
+                    epoch = jnp.mean(dates, where=said)
                     one = replace(one, epoch_d=epoch)
             out.append(one)
         return tuple(out)
@@ -458,9 +464,7 @@ class Fit(eqx.Module):
         """Return the log density of the velocities, brightness and positions."""
         if not self.rows:
             return jnp.zeros((), float_dtype())
-        z, half, q = self._row_white(x)
-        count = len(q) * jnp.log(2 * jnp.pi)
-        return -0.5 * (z @ z + count) - half
+        return _log_density(*self._row_parts(x))
 
     def __check_init__(self):
         """Refuse values that a fit cannot move, and data that do not fit."""
@@ -532,8 +536,7 @@ class Fit(eqx.Module):
                         f"proper motion makes, and {entry.target!r} has none"
                     )
                 continue
-            if not 0 <= entry.planet < len(scene.body_index):
-                raise ValueError(f"{entry.target!r} has no planet {entry.planet}")
+            _check_places(entry, scene, self.observers)
             twice = parents & set(entry.parents)
             if twice or exposures & set(entry.parents):
                 raise ValueError(
@@ -1084,8 +1087,17 @@ class Fitted(eqx.Module):
         is asked under the whole law. In the other two, what neighbors couple and lines
         share counts as noise of each pixel by itself. Where lines share most of the
         noise, those two see little, and can be beyond 5 on either side where all is
-        right. Each observer of velocities or positions adds the chi square of its rows
-        under its own name.
+        right.
+
+        Each observer of velocities, brightness or positions adds three numbers.
+        ``<name>`` is the chi square of its rows by themselves. ``<name>: worst row`` is
+        the row that is farthest from what all other data predict for it, for the number
+        of its rows. ``<name>: against the rest`` is what the observer says of the free
+        values against what everything else says of them. Frames beside rows get that
+        number too, ``images: against the rest``. It is a cautious one: in 200 fits of
+        four frames beside velocities, brightness and positions, without a fault, it was
+        1.2 too low on the average and never above 2.2. No row is dropped or weighed
+        down: see which one it is, and decide.
 
         **A fault can spoil a mass and stay unseen**, above all a companion that is not
         in the sky, with a period longer than the velocities span. If a mass matters,
@@ -1132,10 +1144,13 @@ class Fitted(eqx.Module):
         That is one above 5 for frames, or above 3 for the numbers of rows, which come
         by chance once in 700. Then the data hold something that the model does not
         have, and the values can be anywhere. It does not say that nothing is missing: a
-        map of :meth:`law` looks for one more planet.
+        map of :meth:`law` looks for one more planet. Frames of which no pixel counts do
+        not fit either.
         """
-        numbers = [value < limit for value, limit in self._numbers().values()]
-        return self.converged & jnp.all(jnp.stack(numbers))
+        numbers = self._numbers()
+        good = [value < limit for value, limit in numbers.values()]
+        counts = self.linear.fit.images is None or "sum" in numbers
+        return self.converged & jnp.all(jnp.array([counts, *good]))
 
     def remarks(self) -> tuple[str, ...]:
         """Say in words what stands out in :meth:`misfits`, and what it does not say.
@@ -1151,8 +1166,8 @@ class Fitted(eqx.Module):
 
         Returns:
             One sentence for each number that stands out, as in :attr:`fits`, one for
-            frames that scatter too little or of which no pixel counts, and one for a
-            noise that grew. Or none.
+            frames that scatter too little or of which no pixel counts, one for a noise
+            that grew, and one for numbers of the spots that are free. Or none.
         """
         fit, numbers, found = self.linear.fit, self._numbers(), World(*self.model())
         named = numbers
@@ -1310,6 +1325,10 @@ class Fitted(eqx.Module):
         law has it, and the camera is asked. Where the log probability differs from that
         of the normal law by 0.5, the reach ends. The difference is taken to grow as the
         cube of the distance.
+
+        **A short reach does not say that a quoted error is wrong.** In 12 fits of two
+        planets, of a kind whose errors held over 200 skies, six to ten of the values
+        had a reach below 1.5: along a curved ridge the widths can still be right.
 
         Args:
             names: Names of free values, or None for all of them. Each takes two images

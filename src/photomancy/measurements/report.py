@@ -6,7 +6,7 @@ scales are in arcsec. A null is a censored counts measurement; a detection carri
 counts and a position whose covariance is a function of its reported counts. Those
 counts are data, so the joint density of a detection factorizes into the counts, which
 ``ReportTerm`` scores, and a Gaussian position with a data-fixed covariance, which a
-``RelativeAstrometryTerm`` on ``ReportData.astrometry()`` scores.
+``RowsTerm`` on ``ReportData.astrometry(...)`` scores.
 """
 
 import math
@@ -35,7 +35,7 @@ from photomancy.measurements._observables import (
     _relative_positions,
     sky_positions,
 )
-from photomancy.measurements.astrometry import AstrometryData
+from photomancy.records import Positions
 
 __all__ = [
     "AbstractReportPredictor",
@@ -244,27 +244,35 @@ class ReportData(eqx.Module):
             rows.corr,
         )
 
-    def astrometry(self, planet: int = 0) -> AstrometryData:
-        """The positions of the detected rows, as relative astrometry data.
+    def astrometry(self, target: str, observer: str, planet: int = 0) -> Positions:
+        """Return the positions of the detected rows.
 
-        ``ReportTerm`` scores the counts; a ``RelativeAstrometryTerm`` on these data
-        scores the positions. Rows that are not valid detections are padding.
+        ``ReportTerm`` scores the counts, and a ``RowsTerm`` on these the positions. A
+        row that is no valid detection has an infinite error and says nothing.
 
         Args:
+            target: The star's scene, by name.
+            observer: Name of the ``Astrometer`` that took them.
             planet: Index of the planet the rows report (the predictor's ``planet``).
 
         Returns:
-            Relative astrometry data of shape ``(R,)``, valid on the detected rows.
+            Positions of shape ``(R,)``.
         """
-        return AstrometryData(
-            time_d=self.time_d,
-            east_arcsec=self.east_arcsec,
-            north_arcsec=self.north_arcsec,
-            east_err_arcsec=self.east_err_arcsec,
-            north_err_arcsec=self.north_err_arcsec,
-            corr=self.corr,
-            planet=jnp.full(self.time_d.shape, planet, int),
-            valid=self.valid & self.is_detected,
+        found = self.valid & self.is_detected
+        east, north = (
+            jnp.where(found, sd, 1.0)
+            for sd in (self.east_err_arcsec, self.north_err_arcsec)
+        )
+        both = self.corr * east * north
+        covariance = jnp.stack((east**2, both, both, north**2), axis=-1)
+        covariance = jnp.where(found[:, None], covariance, jnp.inf)
+        return Positions(
+            target,
+            observer,
+            self.time_d,
+            planet,
+            jnp.stack((self.east_arcsec, self.north_arcsec), axis=-1),
+            covariance.reshape(-1, 2, 2),
         )
 
 
@@ -508,9 +516,9 @@ class ReportTerm(AbstractProposingTerm):
 
     The term scores the counts of every valid row: a null is the probability of counts
     below the threshold, a detection the density of its counts on the detection region.
-    The position of a detection is not scored here; ``data.astrometry()`` gives the data
-    of the ``RelativeAstrometryTerm`` that scores it. ``draw`` generates the whole
-    report, positions and their errors included.
+    The position of a detection is not scored here; ``data.astrometry(...)`` gives the
+    ``Positions`` that a ``RowsTerm`` scores. ``draw`` generates the whole report,
+    positions and their errors included.
 
     For a precomputed predictor, diffraction scales always come from
     ``predictor.table.lod_arcsec[data.mode]``. For any other predictor,
