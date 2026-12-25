@@ -131,6 +131,30 @@ class FitProblem(AbstractProblem):
         """Return the log density of a place before the data, but for a constant."""
         return self.walk(place)[2]
 
+    def away(self, place, model) -> Array:
+        """Return where a model is, less a place, an angle the short way around.
+
+        Args:
+            place: The place that :func:`at_model` gave with this problem.
+            model: The other model.
+        """
+        other, there = at_model(self.fit, model, self.flat)
+        (names, sizes), turns = self.fit.flat_layout(), []
+        owners = np.repeat([key for key, _ in names], sizes)
+        periods = np.array([period or np.inf for period in self.fit.periods()])
+        for key in sorted(self.units):
+            unit, moved = self.units[key], other.units[key].center
+            if unit.kind == "quantile":
+                period, width = 1.0, _TURN
+            else:
+                period, width = periods[owners == key], unit.width
+            moved = moved - unit.center
+            whole = jnp.where(np.isfinite(period), period, 1.0)
+            around = whole * jnp.round(moved / whole)
+            moved = moved - jnp.where(np.isfinite(period), around, 0.0)
+            turns.append(moved / width)
+        return there - place + jnp.concatenate(turns)
+
     def precision(self, place):
         """Return the curvature of the priors, with one for each angle."""
         circles = [

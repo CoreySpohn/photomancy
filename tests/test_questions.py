@@ -7,7 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from priorities import Normal, chi_square_sd
+from priorities import LogUniform, Normal, chi_square_sd
 from scipy.stats import chi2, norm
 from system_helpers import with_empty_rows
 from test_climb import SYSTEM, orbit_fit
@@ -266,3 +266,22 @@ def test_any_term_is_asked():
             expected = chi_square_sd(chi, 3.0, 6.0)
             np.testing.assert_allclose(found, expected, atol=1e-3)
         assert any("against" in one for one in remarks(end)) == (shift > 0)
+
+
+@pytest.mark.medium(reason="a climb and draws of three numbers")
+def test_draws_and_a_climb_name_the_same_that_only_the_prior_knows():
+    """Fails if the prior is looked at in one draw, where it may be next to flat.
+
+    One of three numbers is measured. All have a law that is even in their logarithm, so
+    the most probable draw has the other two at the low end of it.
+    """
+    one = ForwardTerm(
+        Straight(jnp.array([[1.0, 0.0, 0.0]])), gaussian_loglike(jnp.ones(1), 0.01)
+    )
+    fit = Fit(Three(jnp.ones(3)), {"x": LogUniform(1e-3, 1e1)}, (one,))
+    peak = maximize(fit)
+    draws = run(fit, Laplace(n_draws=4000, init=peak), jax.random.key(0))
+    for end in (peak, draws):
+        directions = held_by_prior(end)
+        assert len(directions) == 2
+        assert {name for one in directions for name in one} == {"x[1]", "x[2]"}
