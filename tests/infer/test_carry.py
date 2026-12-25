@@ -67,6 +67,7 @@ def _exact(missed=True):
     return np.log(np.sum(density * (ndtr(-14 - 4 * c) if missed else 1.0)) * area)
 
 
+@pytest.mark.medium(reason="eight searches, each from a start of 16 rounds of draws")
 def test_an_evidence_is_off_by_what_it_says():
     """Fails if draws miss a part of the sheet, or if their error leaves that out."""
     found = [_search(key, -jnp.inf) for key in jax.random.split(jax.random.key(0), 8)]

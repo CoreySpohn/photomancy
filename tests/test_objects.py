@@ -272,8 +272,11 @@ def test_evidences_are_those_of_plain_draws(plain):
     np.testing.assert_array_less(np.abs(pull[checked]), 4.5)
     left = sums[checked, 0] / sums[checked, 2]
     assert left.min() < 0.7
-    # Two searches give this share, so it is no better than the evidences are.
-    off = np.abs(np.log(np.asarray(found.missed)[checked] / left))
+    # A planet that shows at every visit is missed at none. Else two searches give this
+    # share, so it is no better than the evidences are.
+    told, all_three = np.asarray(found.missed), sets.sum(axis=1) == 3
+    np.testing.assert_array_equal(told[checked & all_three], 1.0)
+    off = np.abs(np.log(told[checked] / left))
     either = np.hypot(error, np.asarray(found.evidence_error[:, 0]))[checked]
     assert np.all(off < 4.5 * either) and off.max() < 0.5
     np.testing.assert_allclose(found.shown[0], np.mean(seen), atol=0.02)

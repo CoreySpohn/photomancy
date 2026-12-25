@@ -666,7 +666,10 @@ class _Engine:
             self.told[k, group[0]] = peak[k][group[0]] - reports
         if k == 0:
             self.rows[g, k] = row
-            if known:
+            seen = set(self.dots.visit_of[list(group)].tolist())
+            if len(seen) == len(self.dots.visits):  # nowhere else to be missed
+                self.missed[g] = 1.0
+            elif known:
                 missed = math.exp(self.log_evidence[g, k] - reports)
                 self.missed[g] = min(missed, 1.0)
 
