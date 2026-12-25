@@ -24,8 +24,9 @@ their priors, and data terms score the measurements. `run(fit, backend, key)` tu
 into a `Posterior`, a cloud of weighted draws with the evidence and its standard error,
 whichever backend produced it. The same machinery serves orbit fitting from astrometry,
 radial velocity and photometry, so an improvement to a backend or to the information-gain
-calculation reaches every domain at once. Coronagraph frames are fitted pixel by pixel
-from the law of a visit (`photomancy.visit_fit`), and mapped for planets
+calculation reaches every domain at once. Coronagraph frames are an entry of
+the same fit (`photomancy.records.Images`), pixel by pixel with the law of a visit, and
+`photomancy.infer.maximize` climbs to the top of any fit. Frames are also mapped for planets
 (`photomancy.point_evidence`).
 
 ## Installation

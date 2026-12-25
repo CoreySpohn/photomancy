@@ -131,11 +131,18 @@ def _changed(pixels: SetLaw | GroupedLaw, **fields) -> SetLaw | GroupedLaw:
     return GroupedLaw(laws, pixels.belief)
 
 
-def _images(pixels: SetLaw | GroupedLaw):
-    """Return the star image of each group, as ``_changed`` takes it."""
-    if not isinstance(pixels, GroupedLaw):
-        return pixels.image
-    return tuple(law.image for law in pixels.groups)
+def light_of_image(joint: FrameLaw):
+    """Return how strong a law takes the star image to be, in each group of pixels."""
+    if not isinstance(joint.pixels, GroupedLaw):
+        return joint.pixels.image
+    return tuple(law.image for law in joint.pixels.groups)
+
+
+def with_light_of_image(joint: FrameLaw, light) -> FrameLaw:
+    """Return a law that takes the star image to be this strong, None for as it is."""
+    if light is None:
+        return joint
+    return replace(joint, pixels=_changed(joint.pixels, image=light))
 
 
 def solve(scored: Scored, images):
@@ -273,7 +280,7 @@ class Frames(eqx.Module):
         if state is not None:
             about = Gaussian(self.windows, state.drift_nm, state.spread_nm)
             charge = state.charge
-        return law(
+        joint = law(
             *self.scene(place),
             self.images.exposures,
             self.images.state,
@@ -282,6 +289,7 @@ class Frames(eqx.Module):
             noise_charge=charge,
             time_bins=self.images.time_bins,
         )
+        return with_light_of_image(joint, self.images.image_light)
 
     def camera(
         self,
@@ -337,7 +345,7 @@ class Frames(eqx.Module):
         return FrameState(
             drift_nm,
             charge,
-            _images(joint.pixels),
+            light_of_image(joint),
             joint.belief.root[rows],
             jnp.zeros_like(place),
             jnp.zeros_like(joint.belief.mean),
@@ -503,11 +511,16 @@ class FrameExpansion(AbstractExpansion):
         pixels = _changed(pixels, status=words)
         scored = scored.rescore(pixels, *frames.data(joint.groups))
         scatter = jax.tree.map(jnp.subtract, joint.charge, charge)
-        fresh = replace(state, image=_images(joint.pixels), tilt=tilt, shift=shift)
+        fresh = replace(state, image=light_of_image(joint), tilt=tilt, shift=shift)
         value, groups = scored.log_prob, joint.groups
         out = cls(frames, place, fresh, pixels, scored, record, scatter, value, groups)
         here = scored.rescore(out.restate(), *out.data)
         return replace(out, value=out.density(here, place, state.drift_nm))
+
+    @property
+    def log_prob(self) -> Array:
+        """Log density of the frames, with the drift integrated out."""
+        return self.scored.log_prob
 
     @property
     def lags(self) -> bool:
@@ -825,7 +838,7 @@ def law_with(images, end, centers, state: FrameState, shared) -> FrameLaw:
     drift = end[1].telescope.drift
     states = () if drift is None else drift.states
     windows = tuple(f"{e.identity}:{s}" for e in images.exposures for s in states)
-    return law(
+    joint = law(
         *end,
         images.exposures,
         before,
@@ -834,6 +847,7 @@ def law_with(images, end, centers, state: FrameState, shared) -> FrameLaw:
         noise_charge=state.charge,
         time_bins=images.time_bins,
     )
+    return with_light_of_image(joint, images.image_light)
 
 
 def said_of(faults, exposures) -> str:

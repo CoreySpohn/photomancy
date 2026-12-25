@@ -14,7 +14,6 @@ from coronagraphoto.frames import simulate
 from coronagraphoto.leftover import Follows, Leftover
 from coronagraphoto.observation import collect, read
 from coronagraphoto.visit import Shared, law, settled
-from jax.scipy.special import ndtr, ndtri
 from optixstuff import FramePlan
 from optixstuff.history import WavefrontHistory
 from optixstuff.light import Wavefront
@@ -23,28 +22,36 @@ from priorities import Gaussian, Grain, Normal, Process, Uniform, chi_square_sd
 from scipy.stats import norm
 from skyscapes.light import sources
 from skyscapes.population import OrbitLaw
-from test_visit_fit import (
+from test_frames_climb import (
     MODES,
     PLANET,
-    STATIC,
     TWO_ROLLS,
-    Ring,
+    draws_about,
     make_fit,
     optic,
+    refilled,
     system,
     telescope,
     visit,
 )
-from test_visit_fit_rows import sky as tilted_system
+from test_frames_climb import STATIC as STATIC_PATH
+from test_rows_in_a_climb import sky as tilted_system
 
 from photomancy import Responses, point_evidence
 from photomancy.drift import DriftBlock
 from photomancy.frames import Frames, _Question, _skew, radius_pix
-from photomancy.infer import NUTS, AbstractTerm, Fit, misfits, run
-from photomancy.infer import maximize as maximize_any
-from photomancy.infer.blocks import AbstractBlock
+from photomancy.infer import (
+    NUTS,
+    AbstractTerm,
+    Fit,
+    fits,
+    kish_ess,
+    maximize,
+    misfits,
+    run,
+)
 from photomancy.infer.place import at_model
-from photomancy.orbit import OrbitBlock
+from photomancy.orbit import OrbitBlock, at_mean_date
 from photomancy.records import (
     Astrometer,
     Images,
@@ -55,13 +62,10 @@ from photomancy.records import (
     World,
     sky_positions,
 )
-from photomancy.visit_fit import Fit as VisitFit
-from photomancy.visit_fit import FreeOrbit, maximize
 
 pytestmark = pytest.mark.float64_only(reason="log densities of thousands of electrons")
 
 FLUX = "sky[a].planets[0].flux_scale"
-STATIC_PATH = "observers[hwo].instruments[band].optics.wavefront_nm"
 DRIFT = "observers[hwo].telescope.drift"
 STATIC_NM = jnp.array([0.0, 20.0, 30.0])
 FAINT = {"a": system(60.0, 3e-4)}
@@ -281,43 +285,6 @@ def test_a_trend_of_a_star_is_integrated_once():
             fit.append_term(again)
 
 
-class RingBlock(AbstractBlock):
-    """The orbit of ``Ring`` in the coordinates of a climb: a size and a longitude."""
-
-    owns = "sky[a].dynamics.orbits"
-    reads = ()
-    writes = ("sky[a].dynamics.orbits",)
-    coordinate_names = ("x",)
-
-    def forward(self, x, model):
-        """Return the orbit at ``x``."""
-        held = model.sky["a"].dynamics.orbits
-        mu, epoch_d = held.mu_AU3_per_d2, held.epoch_d
-        one = Ring().from_unit(ndtr(x["x"])[None], mu_AU3_per_d2=mu, epoch_d=epoch_d)
-        return {self.owns: one}
-
-    def inverse(self, model):
-        """Return the coordinates of a circle that is seen face on."""
-        held = model.sky["a"].dynamics.orbits
-        (east, north, _), size = held.to_cartesian()[0][0], held.a_AU[0]
-        elements = jnp.stack((size, jnp.arctan2(east, north)))
-        return {"x": ndtri(Ring().unit_of(elements))}
-
-    def log_prob(self, x, model):
-        """Return the standard normal density."""
-        return jnp.sum(-0.5 * x["x"] ** 2 - 0.5 * jnp.log(2 * jnp.pi))
-
-    def sample(self, key, model):
-        """Draw from it."""
-        return {"x": jax.random.normal(key, (2,))}
-
-    def same_layout(self, other):
-        """Any other one is this one."""
-        return type(other) is type(self)
-
-    same_map = same_layout
-
-
 @SHORT_CHAINS
 @pytest.mark.slow(reason="a climb, 2000 draws and four chains on frames, 150 s")
 @pytest.mark.parametrize("lacking", [0.0, 0.4], ids=["right", "lacking"])
@@ -326,32 +293,26 @@ def test_a_sampler_on_frames_finds_what_the_climb_found(lacking):
 
     Eight unknowns, 10 to 40 electrons in a pixel. In the second case the frames hold a
     checkerboard that neither the model nor the law has. With the noise of the light
-    tried the flux is then 0.7 widths higher. The climb of ``visit_fit`` and that of the
-    general fit are one, and a sampler starts from the end of the second.
+    tried the flux is then 0.7 widths higher. The weighted draws and the sampler have
+    the drift free, and the climb integrates it.
     """
     observatory = telescope(order=24, nodes=1)
     parts = dict(sky=FAINT, exposures=TWO_ROLLS, observatory=observatory)
-    climb = make_fit([*PLANET, STATIC], **parts)
+    whole = make_fit({**PLANET, STATIC_PATH: 5.0}, **parts)
     y, x = np.mgrid[:9, :9]
     pattern = lacking * jnp.where((x + y) % 2, 1.0, -1.0)
-    model = climb._camera(climb._start(climb.x0)[0])[0]
-    frames = tuple(
-        replace(frame, data=frame.data + pattern * image)
-        for frame, image in zip(climb.frames, model, strict=True)
+    problem, place = at_model(whole, whole.model)
+    frames = Frames(whole.terms[0], problem)
+    model = frames.camera(place, jnp.zeros(2))[0]
+    whole = refilled(
+        whole,
+        [
+            replace(frame, data=frame.data + pattern * image)
+            for frame, image in zip(whole.terms[0].frames, model, strict=True)
+        ],
     )
-    climb = eqx.tree_at(lambda f: f.data[0].frames, climb, frames)
-    end = maximize(climb, nodes=1)
-    assert bool(end.converged) and bool(end.fits) == (lacking == 0)
-
-    ring = RingBlock()
-    free = {**free_values(), ring.owns: ring}
-    whole = Fit(World(FAINT, {"hwo": observatory}), free, climb.data)
-    peak = maximize_any(whole)
-    ends, width = end.belief, jnp.linalg.norm(end.belief.root, axis=1)
-    for path, at in ((FLUX, slice(0, 1)), (STATIC_PATH, slice(3, 6))):
-        away = (peak.mean[path] - ends.mean[at]) / width[at]
-        np.testing.assert_allclose(away, 0, atol=0.05)
-        np.testing.assert_allclose(peak.sd[path] / width[at], 1, atol=0.01)
+    peak = maximize(whole)
+    assert bool(peak.converged) and bool(fits(peak)) == (lacking == 0)
 
     fit = peak.fit.expose(DRIFT)
     middle, root = peak.place_in(fit)
@@ -362,12 +323,14 @@ def test_a_sampler_on_frames_finds_what_the_climb_found(lacking):
     agreement = drawn.info.agreement
     assert jnp.max(agreement.r_hat) < 1.03 and jnp.min(agreement.bulk_draws) > 300
     assert drawn.info.gradients_per_draw < 15
-    weighted = end.draws(2000)
-    flux, static = drawn.samples[FLUX], drawn.samples[STATIC_PATH]
-    for i, mine in ((0, flux[:, 0]), (4, static[:, 1]), (5, static[:, 2])):
-        np.testing.assert_allclose(mine.mean(), ends.mean[i], atol=0.35 * width[i])
-        np.testing.assert_allclose(mine.mean(), weighted.mean[i], atol=0.35 * width[i])
-        np.testing.assert_allclose(mine.std(), width[i], rtol=0.2)
+    weighted = draws_about(peak, 2000)
+    weights = jnp.exp(weighted.log_weights)
+    for path, i in ((FLUX, 0), (STATIC_PATH, 1), (STATIC_PATH, 2)):
+        width, mine = peak.sd[path][i], drawn.samples[path][:, i]
+        np.testing.assert_allclose(mine.mean(), peak.mean[path][i], atol=0.35 * width)
+        mean = weights @ weighted.samples[path][:, i]
+        np.testing.assert_allclose(mine.mean(), mean, atol=0.35 * width)
+        np.testing.assert_allclose(mine.std(), width, rtol=0.2)
 
 
 @pytest.mark.medium(reason="two climbs with one value, and a law of a visit")
@@ -399,7 +362,7 @@ def test_a_climb_is_told_of_starlight_that_no_model_explains():
     def climb(image):
         images = Images("hwo", exposures, frames, image=image)
         world = World(sky, {"hwo": observatory})
-        return maximize_any(Fit(world, {FLUX: Normal(1.0, 1.0)}, (images,)))
+        return maximize(Fit(world, {FLUX: Normal(1.0, 1.0)}, (images,)))
 
     peak, blind = climb(told), climb(None)
     assert peak.converged
@@ -485,7 +448,7 @@ def test_patches_of_unexplained_light_are_in_the_scatter_of_a_misfit():
     frames = simulate(sky, observatory, exposures, jax.random.key(2), image=image)
     world = World(sky, {"hwo": observatory})
     images = Images("hwo", exposures, frames, image=image)
-    peak = maximize_any(Fit(world, {FLUX: Normal(1.0, 1.0)}, (images,)))
+    peak = maximize(Fit(world, {FLUX: Normal(1.0, 1.0)}, (images,)))
     assert peak.converged
 
     light = peak.fit.terms[0].noise_charge
@@ -599,18 +562,24 @@ def a_map(scene, exposures):
 
 @pytest.fixture(scope="module")
 def star():
-    """Two frames, velocities and places of one star: a climb, and the general fit."""
+    """Two frames, velocities and places of one star: a climb, and a fit to sample."""
     sky, observatory = tilted_system(), telescope(order=24, nodes=1)
     frames = simulate(sky, observatory, TWO_ROLLS, jax.random.key(5), windows=4)
-    data, rows = [Images("hwo", TWO_ROLLS, frames)], measured(sky["a"])
-    free = [PLANET[0], STATIC, FreeOrbit("planet", "a", 0, ELEMENTS)]
-    observers = {"hwo": observatory, **WHO}
-    end = maximize(VisitFit(sky, observers, [*data, *rows], free), nodes=1)
-    assert end.converged and end.fits
+    images = Images("hwo", TWO_ROLLS, frames, coarse_nodes=1)
+    world = World(sky, {"hwo": observatory, **WHO})
     chart = OrbitBlock(EccentricityVectorChart(), ELEMENTS, (0,), "sky[a].dynamics")
-    entries = (end.images, RowsTerm(rows, WHO, "sky[a]"))
-    free = {**free_values(), ORBITS: chart}
-    return end, Fit(World(sky, observers), free, entries).expose(DRIFT)
+    free, entries = (
+        {**free_values(), ORBITS: chart},
+        (images, RowsTerm(measured(sky["a"]))),
+    )
+    end = maximize(at_mean_date(Fit(world, free, entries)))
+    assert end.converged and fits(end)
+    return end, Fit(world, free, end.fit.terms).expose(DRIFT)
+
+
+def size_of(model):
+    """Return the size of the orbit."""
+    return model.sky["a"].dynamics.orbits.a_AU[0]
 
 
 def light_and_size(end, fit, n_warmup=60, n_draws=150):
@@ -627,27 +596,28 @@ def light_and_size(end, fit, n_warmup=60, n_draws=150):
 def test_frames_velocities_and_positions_are_one_fit(star):
     """Fails if rows do not reach the density of the frames, or an orbit is misread.
 
-    The climb states the orbit at the mean date of the rows and in another chart than
-    the general fit. The light has a long tail to bright planets close to the mask,
-    which a normal law does not have, so it is compared with the weighted draws.
+    The climb states the orbit at the mean date of the rows, and the sampler at that of
+    the scene. The light has a long tail to bright planets close to the mask, which a
+    normal law does not have, so it is compared with the weighted draws.
     """
     end, fit = star
     middle, root = end.place_in(fit)
     slope = jax.grad(lambda z: fit.real_log_prob(fit.unravel(z)))(middle)
     assert jnp.linalg.norm(root.T @ slope) < 0.5
     flux, size = light_and_size(end, fit)
-    width = jnp.linalg.norm(end.belief.root, axis=1)
-    place = end.belief.names.index("planet.a_AU")
-    away = abs(size.mean() - end.belief.mean[place])
-    assert away < 0.35 * width[place]
-    np.testing.assert_allclose(size.std(), width[place], rtol=0.2)
-    weighted = end.draws(8000)
-    assert weighted.effective > 100  # one draw far out in the tail can weigh a lot
-    order = jnp.argsort(weighted.values[:, 0])
-    share = jnp.cumsum(weighted.weights[order])
+    middle, width = end.of(size_of)
+    assert abs(size.mean() - middle) < 0.35 * width
+    np.testing.assert_allclose(size.std(), width, rtol=0.2)
+    weighted = draws_about(end, 8000)
+    assert kish_ess(weighted.log_weights) > 100
+    # One draw far out in the tail can weigh a lot.
+    values = weighted.samples[FLUX][:, 0]
+    order = jnp.argsort(values)
+    share = jnp.cumsum(jnp.exp(weighted.log_weights)[order])
     for part in (0.16, 0.5, 0.84):
-        expected = weighted.values[order[jnp.searchsorted(share, part)], 0]
-        assert abs(jnp.quantile(flux, part) - expected) < 0.4 * width[0], part
+        expected = values[order[jnp.searchsorted(share, part)]]
+        away = abs(jnp.quantile(flux, part) - expected)
+        assert away < 0.4 * end.sd[FLUX][0], part
 
 
 @SHORT_CHAINS
@@ -668,9 +638,8 @@ def test_a_map_of_another_visit_joins_the_frames(star):
     with pytest.raises(ValueError, match="'r1' would count twice"):
         fit.append_term(MapOfAVisit(of_these))
     flux, size = light_and_size(end, fit.append_term(term), 50, 60)
-    width = jnp.linalg.norm(end.belief.root, axis=1)
-    assert flux.std() < 0.7 * width[0]
-    assert size.std() < 0.6 * width[end.belief.names.index("planet.a_AU")]
+    assert flux.std() < 0.7 * end.sd[FLUX][0]
+    assert size.std() < 0.6 * end.of(size_of)[1]
     assert abs(flux.mean() - 1) < 3.5 * flux.std()
     assert abs(size.mean() - 2.2) < 3.5 * size.std()
 

@@ -821,7 +821,8 @@ class _Widths(AbstractProblem):
         images, rows = self.fit.images, self.fit.rows
         terms = [RowsTerm(rows)] if rows else []
         if images is not None:
-            terms.insert(0, replace(images, noise_charge=None, coarse_nodes=self.nodes))
+            images = replace(images, noise_charge=None, image_light=None)
+            terms.insert(0, replace(images, coarse_nodes=self.nodes))
         return tuple(terms)
 
     def model_at(self, place):
@@ -1272,14 +1273,14 @@ class Fitted(eqx.Module):
 
     @property
     def images(self) -> Images | None:
-        """The images of the fit with the light of its noise stated.
+        """The images of the fit with the light of its noise and of its image stated.
 
         They are an entry of ``photomancy.infer.Fit`` as they stand.
         """
         images = self.linear.fit.images
         if images is None:
             return None
-        return replace(images, noise_charge=self.noise_charge)
+        return images.stated(self.linear.frames.state)
 
     def place_in(self, fit) -> tuple[Array, Array]:
         """Return where this end is in another fit of the same values, and how wide.

@@ -1,7 +1,7 @@
 """Rows of a star, its planets and its field: what they are, and rows that are empty.
 
 The predictions are held against the element arrays of ``kinematics`` and against
-densities written out in NumPy. Fits of rows are in ``test_visit_fit_rows`` and stars
+densities written out in NumPy. Fits of rows are in ``test_rows_in_a_climb`` and stars
 with spots in ``test_spotted_star``.
 """
 
@@ -34,9 +34,9 @@ from system_helpers import (
     with_empty_rows,
 )
 
+from photomancy.infer import Fit
 from photomancy.orbit import SheetSum
-from photomancy.records import Astrometer, Positions, RowsTerm, Velocimeter
-from photomancy.visit_fit import Fit
+from photomancy.records import Astrometer, Positions, RowsTerm, Velocimeter, World
 
 pytestmark = pytest.mark.float64_only(reason="log densities of rows")
 
@@ -373,7 +373,7 @@ def test_positions_of_what_is_not_there_are_refused():
         with pytest.raises(ValueError, match=match):
             term.check(scene)
         with pytest.raises(ValueError, match=match):
-            Fit({"s": scene}, term.observers, [entry], [])
+            Fit(World({"s": scene}, term.observers), {}, (RowsTerm([entry]),))
 
     row = [0.0], 0.0, 0.0, 1e-3, 1e-3
     for planet in (1, -1):

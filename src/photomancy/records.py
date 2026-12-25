@@ -55,7 +55,7 @@ from jax.scipy.linalg import solve_triangular
 from jax.scipy.special import ndtr, ndtri
 from orbix.observatory import AbstractObserver
 from orbix.system import System, sky_design
-from priorities import Normal, chi_square_sd
+from priorities import Normal, Patterns, chi_square_sd
 from skyscapes.scene import Scene, SpotLaw
 
 from photomancy.drift import DriftBlock, history_during
@@ -65,7 +65,9 @@ from photomancy.frames import (
     FrameState,
     cameras_overlap,
     law_with,
+    light_of_image,
     said_of,
+    with_light_of_image,
 )
 from photomancy.infer.expansion import (
     AGAINST,
@@ -144,6 +146,9 @@ class Images(AbstractTerm):
         time_bins: As for ``coronagraphoto.observation.collect``.
         noise_charge: Charge of each exposure at which its noise is formed, as
             ``FrameLaw.charge`` has it, or None for a climb to find.
+        image_light: How strong ``image`` is taken to be in each pixel, held like the
+            noise, or None for a climb to find. If it followed the light of each trial,
+            a misfit would tell a sampler how bright the star is.
         coarse_nodes: Wavelength nodes on which a climb forms the matrix that
             preconditions its steps, or None for all. The answer is the same.
         reads: Empty: the entry reads the model directly.
@@ -159,6 +164,7 @@ class Images(AbstractTerm):
     noise_charge: Array | tuple[Array, ...] | None = eqx.field(
         default=None, converter=lambda x: jax.tree.map(as_float_leaf, x)
     )
+    image_light: Patterns | tuple[Patterns | None, ...] | None = None
     coarse_nodes: int | None = eqx.field(static=True, default=2)
     reads: ClassVar[tuple[str, ...]] = ()
     forward_fields: ClassVar[tuple[str, ...]] = ()
@@ -191,16 +197,17 @@ class Images(AbstractTerm):
             )
         return observers[self.observer]
 
-    def _law(self, model, noise_charge):
-        return law(
+    def _law(self, model) -> FrameLaw:
+        joint = law(
             model.sky,
             self._observatory(model),
             self.exposures,
             self.state,
             image=self.image,
-            noise_charge=noise_charge,
+            noise_charge=self.noise_charge,
             time_bins=self.time_bins,
         )
+        return with_light_of_image(joint, self.image_light)
 
     def lit_by(self, model) -> "Images":
         """Return these images with their noise formed at the light of a model.
@@ -208,7 +215,10 @@ class Images(AbstractTerm):
         Args:
             model: A model near the best one, with the fields of :class:`World`.
         """
-        return replace(self, noise_charge=self._law(model, None).charge)
+        joint = replace(self, noise_charge=None, image_light=None)._law(model)
+        return replace(
+            self, noise_charge=joint.charge, image_light=light_of_image(joint)
+        )
 
     def __call__(self, model) -> Array:
         """Return the log density of the frames at a model.
@@ -221,7 +231,7 @@ class Images(AbstractTerm):
             recorded pixel holds.
         """
         self._require_light()
-        joint = self._law(model, self.noise_charge)
+        joint = self._law(model)
         frames = {frame.exposure: frame for frame in self.frames}
         data, status = (
             joint.arrange([getattr(frames[name], field) for name in joint.exposures])
@@ -240,7 +250,7 @@ class Images(AbstractTerm):
             model: The model, with the fields of :class:`World`.
         """
         self._require_light()
-        frames, _ = self._law(model, self.noise_charge).sample(key)
+        frames, _ = self._law(model).sample(key)
         return replace(self, frames=frames)
 
     def _require_light(self) -> None:
@@ -263,7 +273,19 @@ class Images(AbstractTerm):
     # ----- what a climb asks ------------------------------------------------------
 
     def begin(self, problem, place) -> FrameState:
-        """Return the drift that is predicted, and the light of the model."""
+        """Return the drift that is predicted, and the light of the model.
+
+        Raises:
+            ValueError: If the law of the drift is free, such as its size.
+        """
+        drift = f"{self._telescope}.drift."
+        paths = (path for path in problem.fit.free if isinstance(path, str))
+        law = [path for path in paths if path.startswith(drift)]
+        if law:
+            raise ValueError(
+                f"{law} belong to the law of the drift. The covariance is held during "
+                "a step, so no step can judge them. Compare whole fits or use a sampler"
+            )
         return Frames(self, problem).begin(place)
 
     def expand(self, problem, place, state, share) -> FrameExpansion:
@@ -277,6 +299,18 @@ class Images(AbstractTerm):
         """
         return cameras_overlap(model.sky, self._observatory(model), self.exposures)
 
+    def with_numbers(self, model, known):
+        """Return a model whose detectors read out as long as those of another.
+
+        An exposure ends with its last read, so these numbers go into its times.
+        """
+
+        def times(model):
+            detectors = self._observatory(model).detectors.values()
+            return [one.hardware.read_time_s for one in detectors]
+
+        return eqx.tree_at(times, model, times(known))
+
     def nodes_of(self, observatory) -> int | None:
         """Return the nodes of the coarse matrix, or None where all are needed."""
         instruments = [observatory.instruments[e.instrument] for e in self.exposures]
@@ -285,14 +319,23 @@ class Images(AbstractTerm):
         return min(self.coarse_nodes, *(i.rule.nodes_nm.size for i in instruments))
 
     def stated(self, state) -> "Images":
-        """Return the images with the light of their noise stated."""
-        return replace(self, noise_charge=state.charge)
+        """Return the images with the light of their noise and of their image stated."""
+        return replace(self, noise_charge=state.charge, image_light=state.image)
+
+    @property
+    def noise_at(self) -> tuple:
+        """The light at which the noise is formed, and that of the star image."""
+        return self.noise_charge, self.image_light
 
     misfit_limit: ClassVar[float] = MISFIT_LIMIT
 
+    def counts(self, numbers) -> bool:
+        """Say whether a pixel counts: then the frames have a misfit of their own."""
+        return any(name.split(" (terms[")[0] == self.observer for name in numbers)
+
     def remarks(self, problem, found, numbers, sampled=False) -> tuple[str, ...]:
         """Say that no pixel counts, where that is so."""
-        if any(name.split(" (terms[")[0] == self.observer for name in numbers):
+        if self.counts(numbers):
             return ()
         return (
             "no pixel of the frames counts in this fit: see their status. What it says "
@@ -913,6 +956,18 @@ def _check_spots(entry, system) -> None:
             )
 
 
+def _check_perspective(entry, system) -> None:
+    """Refuse velocities that hold a change which the star has no motion for."""
+    if not isinstance(entry, Velocities) or entry.perspective_removed:
+        return
+    dynamics = system if isinstance(system, System) else system.dynamics
+    if dynamics.frame.pm_east_mas_per_yr is None:
+        raise ValueError(
+            f"the velocities of {entry.observer!r} hold the change that proper motion "
+            f"makes, and {entry.target!r} has none"
+        )
+
+
 def _spot_rows(entries: tuple, target: str, system, observers: Mapping) -> tuple | None:
     """Return the rows that see the spots of a star, their dates, and what they see.
 
@@ -1376,10 +1431,12 @@ class RowsTerm(AbstractLinearGaussianTerm):
             self._check_observers(model.observers)
         sky, observers, _ = self._seen(model)
         for one in self.data:
+            system = sky[one.target]
             if isinstance(one, Positions):
-                _check_places(one, sky[one.target], observers)
+                _check_places(one, system, observers)
             else:
-                _check_spots(one, sky[one.target])
+                _check_spots(one, system)
+                _check_perspective(one, system)
 
     def integrates(self, model) -> dict[str, object]:
         """Return what several terms could share: spots, a trend, the north of a camera.
@@ -1482,6 +1539,26 @@ class RowsTerm(AbstractLinearGaussianTerm):
         """Return the rows about a place of a climb, with their information."""
         known = _information(lambda place: self._rows(problem.model_at(place)), place)
         return RowsExpansion.of(self, problem, place, known)
+
+    def dates_at(self, model, system: str) -> tuple[Array, Array]:
+        """Return when a star and its planets were measured, without its brightness.
+
+        Args:
+            model: The model.
+            system: Path of the orbits' ``System``.
+
+        Returns:
+            The date of each velocity and position, and whether it says something.
+        """
+        paths = self._seen(model)[2]
+        mine = [
+            row
+            for row in self.data
+            if not isinstance(row, Brightness) and system.startswith(paths[row.target])
+        ]
+        dates = jnp.concatenate([jnp.zeros(0), *(_dates(row) for row in mine)])
+        said = jnp.concatenate([jnp.zeros(0, bool), *(_said(row) for row in mine)])
+        return dates, said
 
     def remarks(self, problem, found, numbers, sampled=False) -> tuple[str, ...]:
         """Say which noise grew, and what the errors of a climb hold fixed."""

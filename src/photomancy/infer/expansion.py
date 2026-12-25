@@ -97,6 +97,15 @@ class AbstractExpansion(eqx.Module):
     matrix: eqx.AbstractVar[Array | None]
 
     @property
+    def log_prob(self) -> Array:
+        """Log density of the data at the place, with every constant.
+
+        What the entry integrates is integrated. By default it is :attr:`value`, which
+        an entry may state up to a constant.
+        """
+        return self.value
+
+    @property
     def lags(self) -> bool:
         """Whether the state holds a slope that is taken over a step late.
 

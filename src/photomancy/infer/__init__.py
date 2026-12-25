@@ -56,7 +56,11 @@ from photomancy.infer.eig import (
     eig_linearized,
     eig_nested,
 )
-from photomancy.infer.evidence import importance_evidence, sigma_from_log_bayes_factor
+from photomancy.infer.evidence import (
+    gain_over,
+    importance_evidence,
+    sigma_from_log_bayes_factor,
+)
 from photomancy.infer.expansion import AbstractExpansion, AbstractProblem
 from photomancy.infer.fit import (
     AbstractLinearGaussianTerm,
@@ -80,8 +84,10 @@ from photomancy.infer.proposals import (
     DefensiveProposal,
     MixtureProposal,
     PriorProposal,
+    StudentProposal,
 )
 from photomancy.infer.questions import (
+    fits,
     held_by_prior,
     misfits,
     reach,
@@ -131,6 +137,7 @@ __all__ = [
     "Posterior",
     "PriorProposal",
     "ReweightInfo",
+    "StudentProposal",
     "Tie",
     "UpdateInfo",
     "block_order",
@@ -142,6 +149,8 @@ __all__ = [
     "eig_contrastive",
     "eig_linearized",
     "eig_nested",
+    "fits",
+    "gain_over",
     "gauss_legendre_rule",
     "held_by_prior",
     "importance_evidence",

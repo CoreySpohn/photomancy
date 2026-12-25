@@ -265,6 +265,27 @@ class AbstractBlock(eqx.Module):
         """What each coordinate of the unit cube sets, for a result to name it."""
         return tuple(f"unit[{i}]" for i in range(self.unit_size))
 
+    def unit_values(self, c: ArrayLike) -> Array:
+        """Return what a point of the unit cube sets, in the order of its names.
+
+        Here it is the point itself.
+
+        Args:
+            c: Point of the unit cube, shape ``(unit_size,)``.
+        """
+        return jnp.asarray(c)
+
+    def twin(self, x: dict[str, ArrayLike]) -> dict[str, Array] | None:
+        """Return other coordinates that the data may be unable to tell from these.
+
+        Such as a drift of the other sign, where light is even in a wavefront. A cloud
+        that is drawn about one place is drawn about its twin too. None without one.
+
+        Args:
+            x: Coordinates, one array per name in ``coordinate_names``.
+        """
+        return None
+
     @property
     def unit_circles(self) -> tuple[bool, ...]:
         """Whether each coordinate of the unit cube is an angle over a full turn.
