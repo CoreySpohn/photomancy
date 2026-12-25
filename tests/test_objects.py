@@ -447,6 +447,7 @@ def test_a_kind_that_is_not_there_makes_no_dots():
     assert found.left_out == 0 and found.number[0] == 1
 
 
+@pytest.mark.medium(reason="a search over three visits, 25 s")
 def test_a_speckle_that_stays_is_not_a_planet():
     """Turn one place of the detector with the roll, as a speckle does.
 
