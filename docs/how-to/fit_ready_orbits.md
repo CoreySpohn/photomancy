@@ -399,7 +399,7 @@ ax.set_ylabel("Log posterior")
 ax.legend(fontsize="small", frameon=False);
 ```
 
-The climbs end on several peaks. The best sit at the true period, a few end on nearby periods
+The climbs end on several peaks. The best sit at the true period, a few end on longer periods
 that fit the three points almost as well, and the rest stop on shorter or much longer periods
 that fit poorly.
 So a fit to sparse astrometry takes the whole posterior and trusts no single climb. Chains

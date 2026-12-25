@@ -629,7 +629,8 @@ class PointEvidence(eqx.Module):
             Root mean square of ``b / sqrt(A)`` over the places where it is known.
 
         Raises:
-            ValueError: Before there are frames, or if nothing is known at any place.
+            ValueError: Before there are frames.
+            RuntimeError: If nothing is known at any place.
         """
         if self.b is None:
             raise ValueError("there are no frames yet, so no light was seen")
@@ -664,7 +665,8 @@ class PointEvidence(eqx.Module):
             Places of shape (draws, 2), and fluxes of shape (draws,), or (draws, F).
 
         Raises:
-            ValueError: Before there are frames, or if nothing is known in the region.
+            ValueError: Before there are frames.
+            RuntimeError: If nothing is known in the region.
         """
         if self.b is None:
             raise ValueError(

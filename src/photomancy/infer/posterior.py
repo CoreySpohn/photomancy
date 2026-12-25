@@ -1048,7 +1048,8 @@ def cluster_to_mixture(
         A :class:`priorities.Mixture` of :class:`priorities.MultivariateNormal`.
 
     Raises:
-        ValueError: If a mode has no more draws than there are coordinates.
+        ValueError: If the posterior is batched, or ``init`` does not fit.
+        RuntimeError: If a mode has draws, but no more than there are coordinates.
     """
     if jnp.ndim(posterior.log_weights) != 1:
         raise ValueError("cluster_to_mixture takes one slice; map it over a batch")
