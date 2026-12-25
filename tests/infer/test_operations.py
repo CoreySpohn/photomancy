@@ -33,6 +33,7 @@ from photomancy.infer import (
 )
 from photomancy.infer.backends.grid import midpoint_rule
 from photomancy.infer.blocks import AbstractBlock
+from photomancy.infer.evidence import importance_evidence
 
 norm = jax.scipy.stats.norm
 
@@ -226,9 +227,8 @@ def test_prior_swap_agrees_with_direct_sampling_and_the_exact_evidence(cloud):
 
     Truth source: the closed-form evidence of the Gaussian term under
     ``Uniform(1, 3)`` and a quadrature run of the same fit.
-    Tolerance basis: the reported standard error, 4 sigma (the reported error is an
-    upper bound by construction), plus 1e-3 on the mean and 1e-2 on the sd, which is
-    the Monte Carlo error of 20000 weighted draws.
+    Tolerance basis: the reported standard error, 4 sigma, plus 1e-3 on the mean and
+    1e-2 on the sd, which is the Monte Carlo error of 20000 weighted draws.
     Fails if: the ratio uses the wrong sign or prior, the evidence is not updated or
     ``log_target`` goes stale.
     """
@@ -237,7 +237,7 @@ def test_prior_swap_agrees_with_direct_sampling_and_the_exact_evidence(cloud):
     )
     exact = _log_z_window(1.0, 3.0)
     se = float(swapped.log_evidence_se)
-    assert se > float(cloud.log_evidence_se) and se < 0.05
+    assert 0.0 < se < 0.05
     assert abs(float(swapped.log_evidence) - exact) < 4 * se
     _check_target(swapped)
     direct = grid_run(swapped.fit, Grid({KEY: midpoint_rule(1.0, 3.0, 2000)}))
@@ -643,10 +643,17 @@ def test_append_agrees_with_a_refit_and_the_exact_evidence(cloud):
     below 1e-6) and the closed-form product of the two Gaussians.
     Tolerance basis: 4 reported standard errors on the evidence; 1e-2 on the moments.
     Fails if: the term is evaluated on the wrong model, the old terms are counted
-    twice, or the evidence increment is dropped.
+    twice, or the evidence increment is dropped. The error of the evidence is that of
+    the new weights, as if the two terms had been weighed at once: it fails if the
+    errors of the old evidence and of the gain are added as independent ones, which
+    is a fifth too much or too little here.
     """
     extra = _Gauss(jnp.asarray(1.8))
     out = _append(cloud, extra, {"min_n_eff": 1000, "max_khat": 0.7})
+    # 1e-9: the variance is a difference of sums of 8000 squares of 1e-4.
+    np.testing.assert_allclose(
+        out.log_evidence_se, importance_evidence(out.log_weights)[1], rtol=1e-9
+    )
     assert len(out.fit.terms) == 2 and len(cloud.fit.terms) == 1
     _check_target(out)
     refit = grid_run(out.fit, Grid({KEY: midpoint_rule(0.0, HIGH, 64)}))

@@ -268,6 +268,46 @@ def test_a_source_behind_the_star_moves_with_the_sky():
     np.testing.assert_allclose(found.log_evidence[everything, 1], log_e, atol=0.15)
 
 
+@pytest.mark.medium(reason="a search for planets and one for distant sources")
+def test_a_source_behind_the_star_may_come_into_the_field_later():
+    """Move the star by more than the field, so that a source is there from visit 1 on.
+
+    The sky is even, so a source is as likely at any visit as at the first. How many are
+    reported is a sum here over sources on a wide part of the sky.
+
+    Fails if a source has to be in the field of the visit that is listed first, or if
+    the sources that a moving field meets are not counted.
+    """
+    track = np.array([[0.0, 0.0], [-0.30, 0.0], [-0.35, 0.0]])
+    places = [[], np.array([[0.10, 0.05]]), np.array([[0.05, 0.05]])]
+    behind = Background(0.3, LogUniform(1e-11, 1e-9), track)
+    found = find_objects(star(places), planets(), [behind])
+    both = found.find(0, 1)
+    faint = np.exp(np.linspace(math.log(1e-11), math.log(1e-9), 2000))
+    shown = np.array([float(DEPTH.snr(p[0], 1.0)) for p in places[1:]])
+    chance = np.prod(jax.scipy.stats.norm.cdf(faint[:, None] * shown - 5), axis=1)
+    log_e = -math.log(math.pi * REACH**2) - math.log(2) - math.log(2 * math.pi * 9e-6)
+    log_e += math.log(chance.mean())
+    np.testing.assert_allclose(found.log_evidence[both, 1], log_e, atol=0.15)
+    assert found.probability[both, 1] > 0.95
+    # What is reported of an even sky, for one source in a field.
+    rng, size = np.random.default_rng(0), 400_000
+    low, high = np.array([-0.25, -0.25]), np.array([0.60, 0.25])
+    home = low + (high - low) * rng.random((size, 2))
+    bright = np.exp(rng.uniform(math.log(1e-11), math.log(1e-9), size))
+    missed = np.ones(size)
+    for k in range(3):
+        at = home + track[k]
+        chance = jax.scipy.stats.norm.cdf(np.asarray(DEPTH.snr(at, bright)) - 5)
+        near = np.zeros(size, dtype=bool)
+        for dot in places[k]:
+            near |= np.hypot(*(at - dot).T) < LOD
+        seen = np.where(near | (np.hypot(*at.T) > REACH), 0.0, chance)
+        missed *= 1 - seen
+    expected = np.mean(1 - missed) * np.prod(high - low) / (math.pi * REACH**2)
+    np.testing.assert_allclose(found.shown[1], expected, rtol=0.05)
+
+
 def test_a_star_without_dots_counts_an_error_that_visits_share():
     """Integrate three empty visits over their common error and over all planets.
 

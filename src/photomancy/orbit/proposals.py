@@ -19,6 +19,7 @@ import jax
 import jax.numpy as jnp
 from hwoutils.constants import GM_SUN_AU3_PER_D2, two_pi
 from hwoutils.model_paths import resolve
+from hwoutils.numerics import roundoff
 from jax.scipy.linalg import solve_triangular
 from orbix.system import ClassicalChart
 from orbix.system.charts import disk_to_plane
@@ -122,7 +123,18 @@ def log_density_e(e, table):
     grid, cdf = table
     k = jnp.clip(jnp.searchsorted(grid, e) - 1, 0, _TABLE - 1)
     mass = cdf[k + 1] - cdf[k]
-    return jnp.log(jnp.maximum(mass, 0.0)) - jnp.log(grid[k + 1] - grid[k])
+    out = jnp.log(jnp.maximum(mass, 0.0)) - jnp.log(grid[k + 1] - grid[k])
+    # A draw at an edge comes back from its coordinates to rounding.
+    edge = roundoff(1.0, n_ops=32)
+    inside = (e >= grid[0] - edge) & (e <= grid[-1] + edge)
+    return jnp.where(inside, out, -jnp.inf)
+
+
+def _log_density_on_a_ring(e, table):
+    """Log density of ``e`` less ``ln e``, as in the plane; zero density at a circle."""
+    some = e > 0
+    out = log_density_e(e, table) - jnp.log(jnp.where(some, e, 1.0))
+    return jnp.where(some, out, -jnp.inf)
 
 
 class ShapePriorProposal(AbstractDensityProposal):
@@ -166,8 +178,8 @@ class ShapePriorProposal(AbstractDensityProposal):
         lo, hi = log_rate_bounds(block, fit.model)
         r2 = x[:, 1] ** 2 + x[:, 2] ** 2
         e = jnp.sqrt(r2 / (1.0 + r2))
-        log_pe = log_density_e(e, eccentricity_table(block))
-        log_x = -jnp.log(hi - lo) + log_pe - jnp.log(two_pi * e) - 2.0 * jnp.log1p(r2)
+        log_ring = _log_density_on_a_ring(e, eccentricity_table(block))
+        log_x = -jnp.log(hi - lo) + log_ring - jnp.log(two_pi) - 2.0 * jnp.log1p(r2)
         # The chart maps the bounds of a period, and not those of a semi-major axis.
         inside = (x[:, 0] >= lo) & (x[:, 0] <= hi)
         return jnp.where(inside, log_x + log_jac, -jnp.inf)
@@ -312,8 +324,7 @@ class ScaleRotateProposal(AbstractDensityProposal):
         rho = jnp.hypot(t[:, 0], t[:, 1])
         return (
             jnp.log(2.0)
-            + log_density_e(e, table)
-            - jnp.log(e)
+            + _log_density_on_a_ring(e, table)
             + self._log_gaussian(anchor, t)
             + 2.0 * jnp.log(rho)
             + block.star_mass_Msun.log_prob(mass)

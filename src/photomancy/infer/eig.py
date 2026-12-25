@@ -24,6 +24,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.leaves import as_float_leaf
+from hwoutils.linalg import eigvalsh
 from hwoutils.precision import require_float64
 from jax.scipy.linalg import solve_triangular
 from jax.scipy.special import logsumexp, xlogy
@@ -126,17 +127,19 @@ def _logdet_positive_definite(cov):
     """Log determinant through a Cholesky factor, plus a positive-definite flag.
 
     Returns ``(logdet, ok)``. ``ok`` is false when the factor has a nonpositive or
-    nonfinite diagonal, or when the squared ratio of its smallest to largest
-    diagonal entry is within a factor of 100 of the working precision: ``cov`` is
-    then not positive definite to the accuracy its dtype can carry, and its
-    smallest eigenvalues (which set the log determinant) are rounding noise. The
+    nonfinite diagonal, or when the ratio of the smallest to the largest eigenvalue
+    is within a factor of 100 of the working precision: ``cov`` is then not
+    positive definite to the accuracy its dtype can carry, and its smallest
+    eigenvalues (which set the log determinant) are rounding noise. The diagonal of
+    the factor does not show this, it can be all ones for a singular matrix. The
     returned ``logdet`` is then a placeholder the caller must discard.
     """
     diag = jnp.diagonal(jnp.linalg.cholesky(cov))
     ok = jnp.all(jnp.isfinite(diag) & (diag > 0.0))
     safe = jnp.where(ok, diag, 1.0)
+    eigenvalues = eigvalsh(jax.lax.stop_gradient(cov))
     eps = jnp.finfo(safe.dtype).eps
-    ok = ok & ((jnp.min(safe) / jnp.max(safe)) ** 2 > 100.0 * eps)
+    ok = ok & (eigenvalues[0] > 100.0 * eps * eigenvalues[-1])
     return 2.0 * jnp.sum(jnp.log(safe)), ok
 
 
@@ -382,6 +385,26 @@ def _probit_gaussian_mass(mean, cov, a, b):
     return norm.cdf((a + b @ mean) / jnp.sqrt(1.0 + b @ cov @ b))
 
 
+def _mills(z):
+    """Hazard ``lam = phi(z) / Phi(z)`` and ``lam (lam + z)``, right in both tails.
+
+    Far below zero ``lam`` is close to ``-z`` and their sum loses every digit, so
+    there both come from the series of the normal tail in ``q = 1 / z^2`` (Abramowitz
+    and Stegun 26.2.12): ``lam = -z (1 + q s)`` and ``lam (lam + z) = s (1 + q s)`` with
+    ``s = 1 - 2 q + 10 q^2 - 74 q^3 + ...``. At ``z = -40`` the first term left out
+    and the rounding of the direct form are both below ``1e-9``.
+    """
+    far = z < -40.0
+    q = 1.0 / jnp.where(far, z, -40.0) ** 2
+    s = 1.0 + q * (-2.0 + q * (10.0 - 74.0 * q))
+    near = jnp.where(far, -40.0, z)
+    lam = jnp.exp(norm.logpdf(near) - norm.logcdf(near))
+    return (
+        jnp.where(far, -z * (1.0 + q * s), lam),
+        jnp.where(far, s * (1.0 + q * s), lam * (lam + near)),
+    )
+
+
 def _ep_probit_update(mean, cov, a, b):
     """Mass and moments of the tilted density ``N(theta; mean, cov) Phi(a + b theta)``.
 
@@ -411,9 +434,9 @@ def _ep_probit_update(mean, cov, a, b):
     t = jnp.sqrt(t2)
     z = (a + b @ mean) / t
     log_mass = norm.logcdf(z)
-    lam = jnp.exp(norm.logpdf(z) - log_mass)
+    lam, shrink = _mills(z)
     mean_new = mean + cov_b * (lam / t)
-    cov_new = cov - jnp.outer(cov_b, cov_b) * (lam * (lam + z) / t2)
+    cov_new = cov - jnp.outer(cov_b, cov_b) * (shrink / t2)
     return log_mass, mean_new, cov_new
 
 
@@ -591,7 +614,7 @@ def _linearized_scores(
             alias_val = eig_detectability(
                 weights, det_w
             ) + p_det * eig_alias_breaking_from_covariances(
-                det_weights, y_preds, pred_cov
+                det_weights, jnp.where(reported, y_preds, 0.0), pred_cov
             )
         return weighted_geom + alias_val, weighted_geom, alias_val, y_preds, det_w
 
@@ -722,7 +745,7 @@ class EIGEstimate(eqx.Module):
             over the outer draws. It is the upward bias of the nested form and the
             size of the downward gap of the contrastive form; it is a leading-order
             term, so it understates the bias when it is not small (few inner draws, a
-            saturated bound near ``log n_eff``).
+            saturated bound near the entropy of the weights).
         n_eff: Kish size of the cloud's weights.
     """
 
@@ -760,8 +783,9 @@ def eig_contrastive(posterior, term, key, *, n_outer, batch_size=None):
     Estimator: ``mean_k [log p(y_k | x_k) - log sum_m w_m p(y_k | x_m)]`` over
     ``n_outer`` outer draws ``x_k ~ p`` with ``y_k ~ p(y | x_k)``, the inner sum over
     every stored draw with its weight, diagonal included (Poole et al. 2019, the
-    noise-contrastive bound). In expectation it is below the true gain and it cannot
-    exceed ``log n_eff``; ``bias_scale`` is the leading-order gap. Cost: ``n_outer * N``
+    noise-contrastive bound). In expectation it is below the true gain and below the
+    entropy of the weights, ``-sum_m w_m log w_m``: ``log N`` for equal weights, and at
+    least ``log n_eff``. ``bias_scale`` is the leading-order gap. Cost: ``n_outer * N``
     evaluations of the term. Takes one slice (map worlds with ``eqx.filter_vmap``).
 
     With ``batch_size`` the outer draws run one at a time and the stored draws are

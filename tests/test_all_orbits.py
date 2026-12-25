@@ -7,6 +7,7 @@ camera has a test of its own at the end.
 
 from dataclasses import replace
 from functools import partial
+from types import SimpleNamespace
 
 import equinox as eqx
 import jax
@@ -32,7 +33,7 @@ from test_visit_fit import telescope
 from photomancy import all_orbits as search
 from photomancy.all_orbits import all_orbits
 from photomancy.infer._anneal import anneal
-from photomancy.points import PointEvidence, _map_lattice, _points
+from photomancy.points import _MAP_STEP, PointEvidence, _lattice, _points
 from photomancy.records import Astrometer, Images, Positions
 from photomancy.visit_fit import Fit, Free, FreeOrbit, Point
 from photomancy.viz import plot_orbit_groups
@@ -118,7 +119,7 @@ def _written(date_d, *planets, noise=1.0, mask_lod=0.0, reach=REACH):
     A planet of contrast ``CONTRAST`` has a significance of 10 / ``noise`` outside of a
     round mask, whose transmission rises over ``mask_lod``.
     """
-    lattice = _map_lattice(2 / LOD, reach)
+    lattice = _lattice(2 / LOD, reach, _MAP_STEP)
     points = _points(lattice)
     seen = np.ones(len(points))
     if mask_lod:
@@ -265,6 +266,51 @@ def test_the_error_of_a_share_is_not_small_by_chance():
     assert search._parts(told[0], group, own, 8)[1][1] > 0.3 * 0.5
 
 
+def test_a_camera_that_agrees_changes_no_share(monkeypatch):
+    """Fails if an error shrinks by a camera that says what the maps say.
+
+    Two groups have a share of 0.5 each, and the populations scatter by 0.6 in the log
+    of each. The camera here says 5 less than the maps for every draw of theirs, or
+    nothing for some of the second group. That is no reason to prefer this group.
+    """
+    group, own = np.tile([0, 1], 512), np.repeat(np.arange(8), 128)
+    log_w = 0.6 * np.random.default_rng(0).normal(size=(8, 2))[own, group]
+    lost, scored = [], SimpleNamespace(misfit=jnp.zeros(()), status=0, reason="")
+    without = SimpleNamespace(log_prob=0.0), None
+    monkeypatch.setattr(search, "_explained", lambda *_: without)
+
+    def camera(fit, x, *_):
+        return jnp.full(len(x), -5.0).at[jnp.array(lost, int)].set(jnp.nan)
+
+    monkeypatch.setattr(search, "_camera", camera)
+    shares, errors = search._parts(log_w, group, own, 8)
+    for some in ([], [40, 41, 42]):
+        lost[:] = some
+        rest = 64, scored, None, False, (), jax.random.key(0)
+        zero = jnp.zeros(1024)
+        told = search._weighed(
+            _fit(), jnp.zeros((1024, 7)), log_w, zero, group, own, *rest
+        )
+        np.testing.assert_allclose(told[1], shares, rtol=1e-12)
+        np.testing.assert_allclose(told[2], errors, rtol=1e-9)
+        evidence = told[0].draws.evidence
+        np.testing.assert_allclose(evidence, np.log(np.mean(np.exp(log_w))) - 5)
+
+
+@pytest.mark.parametrize("dimensions", [2, 4])
+def test_two_hills_are_one_above_the_stated_valley(dimensions):
+    """Draw two normal hills whose valley is 0.65 or 0.1 of a top, and split at 0.25.
+
+    Fails if the number of dimensions, a power of the density, is told too large.
+    """
+    rng = np.random.default_rng(0)
+    for apart, count in ((3.0, 1), (4.9, 2)):
+        points = rng.normal(size=(3000, dimensions))
+        points[:, 0] += apart / 2 * rng.choice([-1, 1], 3000)
+        _, sizes = np.unique(search._hills(points, 20, 0.25), return_counts=True)
+        assert np.sum(sizes > 300) == count
+
+
 @pytest.mark.medium(reason="a search over two positions")
 def test_an_orbit_and_its_reflection_have_equal_shares():
     """Fails if one side is lost, or a search only ever swaps the two sides.
@@ -386,6 +432,8 @@ def test_groups_have_the_share_of_a_sum_over_the_prior(missed):
     fates, _ = search._fates(visits, places, light)
     weight = np.exp(log_w - log_w.max())
     shown = np.array([weight @ (fates[:, 0, 1] == f) / weight.sum() for f in range(4)])
+    chart = first.maps[0]  # and beyond its reach it says nothing
+    assert not np.any(chart.read(0.8 * chart.reach_arcsec * jnp.ones(2)))
     if missed:
         assert shown[0] < 0.1  # the frames would show it
         blind = eqx.tree_at(lambda v: v.maps[0].reach_arcsec, second, 0.0)
@@ -411,8 +459,8 @@ def test_two_planets_that_can_change_places_are_both_ways_there():
     x, log_w, _ = _searched(fit, visits)
     dates = jnp.linspace(*DATES_D, 16)
     own = np.repeat(np.arange(8), 1024)
-    top = x[np.argmax(log_w)]
-    x = search._named(fit, x, top, names, dates)
+    top, told = x[np.argmax(log_w)], search._reads(fit, visits, x)
+    x = search._named(fit, visits, x, told, top, names, dates)
     places = np.asarray(search._sightings(fit, visits, x)[0])
     # The source that each planet is at each visit: 0, 1, or 9 for none.
     taken = np.full(places.shape[:3], 9)
@@ -477,6 +525,51 @@ def test_planets_that_change_names_keep_their_orbits():
     np.testing.assert_allclose(both[1], both[0][::-1], atol=1e-10)
     twice = search._exchanged(fit, order, search._exchanged(fit, order, y))
     np.testing.assert_allclose(twice, y, atol=1e-12)
+
+
+@pytest.mark.parametrize("known", ["nothing", "radius", "positions"])
+def test_a_planet_keeps_its_name_where_the_data_know_it(known):
+    """Fails if a draw changes its likelihood with the names of its planets.
+
+    Two planets have the same priors. The data tell them apart if their radii differ,
+    or if positions were measured of one of them.
+    """
+    scene = _scene(2)
+    if known == "radius":
+        scene = eqx.tree_at(
+            lambda s: s.planets[0].Rp_Rearth,
+            scene,
+            replace_fn=lambda r: r / np.array([1.0, 2.0]),
+        )
+    fit = _fit(planets=2, sky={"star": scene})
+    if known == "positions":
+        dates = np.array(DATES_D)
+        offsets = jnp.stack(scene.ephemeris(dates).offset_arcsec(1, 0), axis=-1)
+        measured = Positions("star", "camera", dates, 0, offsets, 9e-4 * np.eye(2))
+        observers = {**fit.observers, "camera": Astrometer()}
+        fit = replace(fit, observers=observers, data=(*fit.data, measured))
+    both = (0.0, 0.13, 7.0), (0.0, -0.13, 7.0)
+    visits = tuple(_visit(2, date, *both) for date in DATES_D)
+    x = jax.random.normal(jax.random.key(0), (64, 14))
+    told, names = search._reads(fit, visits, x), search._exchanges(fit)
+    dates = jnp.linspace(*DATES_D, 5)
+    named = search._named(fit, visits, x, told, x[0], names, dates)
+    np.testing.assert_allclose(search._reads(fit, visits, named), told, atol=1e-3)
+    changed = np.any(np.asarray(named != x), axis=1)
+    assert 10 < changed.sum() < 54 if known == "nothing" else not changed.any()
+
+
+def test_the_light_of_a_planet_in_another_group_changes_no_names():
+    """Fails if a planet is looked for in a group of planets that it is not in."""
+    scene = _scene(2)
+    alone = [
+        jax.tree.map(lambda leaf, i=i: leaf[i : i + 1], scene.planets[0])
+        for i in (0, 1)
+    ]
+    scene = eqx.tree_at(lambda s: s.planets, scene, tuple(alone))
+    light = Free("light", lambda sky, _: sky["star"].planets[1].flux_scale, LIGHT)
+    free = [*(FreeOrbit(name, "star", i, LAW) for i, name in enumerate("bc")), light]
+    assert search._exchanges(_fit(planets=2, free=free, sky={"star": scene})) == ()
 
 
 def test_values_that_no_map_knows_are_refused():

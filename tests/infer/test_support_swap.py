@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 from hwoutils.constants import two_pi
 from orbix.equations.orbit import mean_motion
-from orbix.system import EccentricityVectorChart
+from orbix.system import EccentricityVectorChart, FrameChart
 from orbix.system.core import enclosed_mu
 from priorities import Beta, LogUniform, Uniform
 from skyscapes.population import OrbitLaw
@@ -285,6 +285,26 @@ def test_a_chart_change_is_refused_by_name(narrow_prior_cloud):
     other = _block(_law(0.8, 3.0), chart=EccentricityVectorChart())
     with pytest.raises(ValueError, match="same layout"):
         narrow_prior_cloud.with_priors({KEY: other}, **GATE)
+
+
+@pytest.mark.medium(reason="one swap through another map of an orbit")
+def test_a_swap_keeps_what_a_chart_holds_beside_the_orbit():
+    """A FrameChart writes the orientation with four numbers, of which three are felt.
+
+    A flat law of e to 0.9 is cut at 0.8. Both laws are normalized, so without data
+    the evidence stays 1. Fails if the coordinates are read back from the orbit, which
+    has lost the length of the four numbers: the change of volume is then zero. A law
+    of e from 0.1 has the same map, and keeps the coordinates.
+    """
+    law = [
+        OrbitLaw(Uniform(*e), a_AU=LogUniform(0.5, 6.0)) for e in ((0, 0.9), (0, 0.8))
+    ]
+    old, new = (_block(one, chart=FrameChart()) for one in law)
+    out = _cloud(Fit(_scene(), {KEY: old})).with_priors({KEY: new}, **GATE)
+    error = float(out.log_evidence_se)
+    assert error < 0.03 and abs(float(out.log_evidence)) < 5 * error
+    ring = OrbitLaw(Uniform(0.1, 0.9), a_AU=LogUniform(0.5, 6.0))
+    assert old.same_map(_block(ring, chart=FrameChart())) and not old.same_map(new)
 
 
 def test_an_identity_swap_changes_nothing(wide_posterior):

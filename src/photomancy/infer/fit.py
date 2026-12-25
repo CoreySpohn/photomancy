@@ -318,7 +318,11 @@ class AbstractTerm(eqx.Module):
         raise NotImplementedError(f"{type(self).__name__} integrates nothing to state")
 
     misfit_limit: ClassVar[float] = 3.0
-    """A number of ``misfits`` above this, in standard deviations, stands out."""
+    """A number of ``misfits`` above this, in standard deviations, stands out.
+
+    Noise alone brings one number in 740 above 3. What passes is not small: a fault
+    whose own S/N is 5.4 reads 3 in 30 data, and one of 6.9 in 100.
+    """
 
     def remarks(self, problem, found, numbers, sampled=False) -> tuple[str, ...]:
         """Say what else stands out at the end of a climb, one sentence each.
@@ -2251,7 +2255,7 @@ class Fit(eqx.Module):
             unknown: Its name, as the term has it (:meth:`AbstractTerm.integrates`).
 
         Raises:
-            ValueError: If no term integrates it.
+            ValueError: If no term integrates it, or it is free already.
         """
         known = {}
         for i, term in enumerate(self.terms):
@@ -2260,6 +2264,8 @@ class Fit(eqx.Module):
             raise ValueError(f"no term integrates {unknown!r}, only {sorted(known)}")
         i = known[unknown]
         term, model, block = self.terms[i].expose(unknown, self.model)
+        if block.owns in self.free:
+            raise ValueError(f"{block.owns!r} is free already, with a law of its own")
         terms = (*self.terms[:i], term, *self.terms[i + 1 :])
         return Fit(model, {**self.free, block.owns: block}, terms, held=self.held)
 
@@ -2302,10 +2308,11 @@ class Fit(eqx.Module):
         return Fit(self.model, self.free, terms, self._walls, held=self.held)
 
     def digest(self) -> str:
-        """Hash of the free keys, prior records, term kinds, held paths and model.
+        """Hash of the free keys, prior records, terms with their data, and model.
 
-        Evaluated on the host from concrete arrays. Equal for fits that share a
-        density, so a stored result can be checked against the fit it targets.
+        Evaluated on the host from concrete arrays. Two fits with one digest share a
+        density, so a stored result can be checked against the fit it targets. The
+        value that a free leaf has in the model is no part of a density, nor of this.
 
         Returns:
             Hexadecimal SHA-256 digest.
@@ -2325,11 +2332,37 @@ class Fit(eqx.Module):
                 f"{key}={type(entry).__module__}.{type(entry).__qualname__}".encode()
             )
             feed("entry", entry)
+
+        # The text of a function has an address in it, which another process changes.
+        def feed_shape(tree):
+            text = str(jax.tree.structure(tree))
+            h.update(re.sub(r" at 0x[0-9a-f]+", "", text).encode())
+
+        def feed_values(tree, skip=frozenset()):
+            for path, leaf in jax.tree_util.tree_leaves_with_path(tree):
+                if id(leaf) in skip:
+                    continue
+                h.update(jax.tree_util.keystr(path).encode())
+                if not eqx.is_array_like(leaf):
+                    h.update(
+                        getattr(leaf, "__qualname__", type(leaf).__name__).encode()
+                    )
+                    continue
+                if jnp.issubdtype(jnp.asarray(leaf).dtype, jax.dtypes.prng_key):
+                    leaf = jax.random.key_data(leaf)
+                arr = np.asarray(leaf)
+                h.update(f"{arr.dtype}{arr.shape}".encode())
+                h.update(arr.tobytes())
+
         for term in self.terms:
             h.update(f"term={type(term).__module__}.{type(term).__qualname__}".encode())
-        if self.held:  # a fit with nothing held keeps its earlier digest
+            feed_shape(term)
+            feed_values(term)
+        if self.held:
             h.update(f"held={self.held}".encode())
-        h.update(str(jax.tree.structure(self.model)).encode())
+        feed_shape(self.model)
+        free = (resolve(self.model, path) for path in self.leaf_laws)
+        feed_values(self.model, {id(leaf) for leaf in jax.tree.leaves(tuple(free))})
         return h.hexdigest()
 
 

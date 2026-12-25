@@ -178,7 +178,11 @@ def test_aperture_validity_even_box_matches_convolution():
 
 @pytest.mark.parametrize("size", [4, 5])
 def test_gaussian_reflected_validity_grid(size):
-    """NumPy reflected window counts give the exact mask on the convolution grid."""
+    """NumPy reflected window counts give the exact mask on the convolution grid.
+
+    A ramp filtered with a symmetric kernel is the same ramp, also between pixels,
+    and its mean over an annulus around the star is its value at the star.
+    """
     from photomancy.postproc import AnnulusSampler, AnnulusSigmaTest, DetectionEstimator
 
     image = _test_image(n=33)
@@ -196,6 +200,13 @@ def test_gaussian_reflected_validity_grid(size):
     estimator = DetectionEstimator(filt, AnnulusSampler(3.0), AnnulusSigmaTest())
     result = estimator(image, jnp.array([[16.0, 25.0]]), jnp.asarray(valid))
     assert np.isfinite(result.statistic[0])
+    ramp = filt.prepare(jnp.broadcast_to(jnp.arange(33.0), image.shape))
+    at, star = jnp.array([8.0, 12.25]), jnp.array([16.0, 16.0])
+    np.testing.assert_allclose(filt.evaluate(ramp, at), at[1], rtol=1e-14)
+    samples, mask, _ = estimator.sampler(
+        ramp, star.at[0].set(8.0), filt, jnp.ones(ramp.shape), star
+    )
+    np.testing.assert_allclose(samples[mask].mean(), star[1], rtol=1e-14)
 
 
 def test_integer_candidate_coordinates():

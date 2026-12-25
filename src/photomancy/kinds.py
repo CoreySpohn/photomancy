@@ -78,6 +78,8 @@ class Path(NamedTuple):
             anchor.
         value: What a population of the kind is a density of, by name.
         log_reference: Log density of this population there.
+        number: Sources of the sky that a drawn one stands for, for each one that is in
+            the field at one visit. More are met where a field moves on the sky.
     """
 
     place: Array
@@ -85,6 +87,7 @@ class Path(NamedTuple):
     log_density: Array
     value: dict[str, Array]
     log_reference: Array
+    number: Array
 
 
 class AbstractKind(eqx.Module):
@@ -240,7 +243,8 @@ class Planets(AbstractKind):
             contrast, radius = self._light(position, free, sky.bands)
             value, log_reference = self._value(orbit, radius)
             place = position[:, :2] / self.dist_pc
-            return Path(place, contrast, log_reference, value, log_reference)
+            single = jnp.ones(())
+            return Path(place, contrast, log_reference, value, log_reference, single)
 
         return jax.vmap(one)(orbit, free)
 
@@ -304,8 +308,8 @@ class Planets(AbstractKind):
         log_density = log_density + 2 * jnp.log(self.dist_pc)
         log_density = log_density + _log_normal(u) + _log_normal(free)
         log_density = jnp.where(bound, log_density, -jnp.inf)
-        place = position[:, :2] / self.dist_pc
-        return Path(place, contrast, log_density, value, log_reference)
+        place, one = position[:, :2] / self.dist_pc, jnp.ones(())
+        return Path(place, contrast, log_density, value, log_reference, one)
 
     def precision(self, sky):
         """Return the inverse variance of each value, roughly."""
@@ -370,9 +374,20 @@ class _Still(AbstractKind):
         inner, outer = sky.field_arcsec
         return jnp.log(jnp.pi * (outer**2 - inner**2))
 
+    def _inside(self, places, sky) -> Array:
+        """Return at which visits a source is in the field."""
+        inner, outer = sky.field_arcsec
+        r = jnp.hypot(*places.T)
+        return (r >= inner) & (r <= outer)
+
     def sample(self, key, sky, n):
-        """Draw ``n`` sources over the field, as it is at the first visit."""
-        keys = jax.random.split(key, 4)
+        """Draw ``n`` sources that are in the field at one visit or more.
+
+        The sky is even, and a field that moves on it meets new sources. So each is
+        drawn over the field of some visit. One that many visits have in their field is
+        drawn more often, and stands for fewer.
+        """
+        keys = jax.random.split(key, 5)
         inner, outer = sky.field_arcsec
         r = jnp.sqrt(
             jax.random.uniform(keys[0], (n,), minval=inner**2, maxval=outer**2)
@@ -381,13 +396,17 @@ class _Still(AbstractKind):
         place = jnp.stack((r * jnp.sin(turn), r * jnp.cos(turn)), axis=-1)
         motion = jax.random.normal(keys[2], (n, 2))
         free = jax.random.normal(keys[3], (n, len(sky.bands)))
+        count = sky.time_d.size
+        visit = jax.random.randint(keys[4], (n,), 0, count)
 
-        def one(place, motion, free):
-            places, contrast, value = self._follow(place, 0, motion, free, sky)
+        def one(place, visit, motion, free):
+            places, contrast, value = self._follow(place, visit, motion, free, sky)
             log_reference = self.brightness.log_prob(value["contrast"])
-            return Path(places, contrast, log_reference, value, log_reference)
+            inside = self._inside(places, sky).at[visit].set(True)  # but for roundoff
+            number = count / jnp.sum(inside)
+            return Path(places, contrast, log_reference, value, log_reference, number)
 
-        return jax.vmap(one)(place, motion, free)
+        return jax.vmap(one)(place, visit, motion, free)
 
     def start(self, key, sky, anchor):
         """Draw a source near the anchor, with any brightness."""
@@ -400,13 +419,12 @@ class _Still(AbstractKind):
         u, motion, free = values[:2], values[2:4], values[4:]
         place = anchor.place + anchor.root @ u
         places, contrast, value = self._follow(place, anchor.visit, motion, free, sky)
-        inner, outer = sky.field_arcsec
-        r = jnp.hypot(*places[0])
-        inside = (r >= inner) & (r <= outer)
+        inside = jnp.any(self._inside(places, sky))
         log_density = _log_normal(values) - self._log_area(sky)
         log_density = jnp.where(inside, log_density, -jnp.inf)
         log_reference = self.brightness.log_prob(value["contrast"])
-        return Path(places, contrast, log_density, value, log_reference)
+        one = jnp.ones(())
+        return Path(places, contrast, log_density, value, log_reference, one)
 
     def precision(self, sky):
         """Return the inverse variance of each value."""
@@ -417,7 +435,7 @@ class Background(_Still):
     """Stars and galaxies behind the star, spread evenly over the field.
 
     Attributes:
-        rate: Expected number in the field that was searched.
+        rate: Expected number in the field that was searched, at any one visit.
         track_arcsec: Where a distant source that stands still appears at each visit,
             less where it appears at the first: the motion of the star on the sky,
             backwards, shape (V, 2). ``Scene.field_offsets`` gives it.

@@ -263,6 +263,11 @@ class NUTS(AbstractBackend):
             log_target = _after(before.log_target, log_target, n_chains)
             gradients = old.gradients + gradients
         count = log_target.shape[0]
+        log_weights = jnp.zeros(count)
+        if before is not None:
+            # In compiled code nothing can be raised where the fits differ.
+            same = eqx.tree_equal(before.fit, fit)
+            log_weights = jnp.where(same, log_weights, jnp.nan)
         info = NUTSInfo(
             chain=jnp.repeat(jnp.arange(n_chains), count // n_chains),
             step_size=state.step_size,
@@ -274,7 +279,7 @@ class NUTS(AbstractBackend):
         return BackendDraws(
             samples=samples,
             log_target=log_target,
-            log_weights=jnp.zeros(count),
+            log_weights=log_weights,
             log_evidence=jnp.asarray(jnp.nan),
             log_evidence_se=jnp.asarray(jnp.nan),
             info=info,

@@ -18,7 +18,7 @@ import pytest
 from hwoutils.epoch import Epoch
 from hwoutils.testing import ulps
 from optixstuff.spectral import Band, Quadrature, Transmission
-from priorities import LogUniform
+from priorities import LogNormal, LogUniform
 from scipy.special import log_ndtr
 from skyscapes.physical_model import LambertianPhysicalModel
 from skyscapes.population import OrbitLaw, kipping_eccentricity
@@ -194,8 +194,12 @@ def test_unproposed_free_entries_are_refused_by_name():
     A completion has no way to draw such a leaf, and scale-and-rotate draws only the
     orbit block; both refusals name the leaf. Fails also if a second ``SheetSum`` over
     the orbit row is accepted (a product of two sheet sums); the refusal names the
-    sheet.
+    sheet. A leaf whose law has no upper end is refused before its weights are NaN.
     """
+    whole = build_fit()
+    endless = Fit(whole.model, {**whole.free, LEAF: LogNormal(0.0, 0.3)}, whole.terms)
+    with pytest.raises(ValueError, match="has no upper end"):
+        Completion.from_fit(endless)
     bare = build_fit(report_term(leaf=None))
     with pytest.raises(ValueError, match=r"planets\[0\]\.Rp_Rearth"):
         Completion.from_fit(bare)

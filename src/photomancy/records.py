@@ -55,7 +55,7 @@ from jax.scipy.linalg import solve_triangular
 from jax.scipy.special import ndtr, ndtri
 from orbix.observatory import AbstractObserver
 from orbix.system import System, sky_design
-from priorities import Normal
+from priorities import Normal, chi_square_sd
 from skyscapes.scene import Scene, SpotLaw
 
 from photomancy.drift import DriftBlock, history_during
@@ -71,7 +71,6 @@ from photomancy.infer.expansion import (
     AGAINST,
     TermExpansion,
     disagreement,
-    in_sigmas,
 )
 from photomancy.infer.fit import (
     AbstractLinearGaussianTerm,
@@ -384,7 +383,9 @@ class Images(AbstractTerm):
                 "knows of the drift and of the shared values goes together. Give the "
                 "fit all exposures in one entry"
             )
-        block = DriftBlock.during(self._telescope, sky, observatory, self.exposures)
+        block = DriftBlock.during(
+            self._telescope, sky, observatory, self.exposures, state
+        )
         model = assign(model, f"{self._telescope}.drift", None)
         history = block.forward({"x": jnp.zeros(block.unit_size)}, model)
         model = assign(model, block.owns, history[block.owns])
@@ -1121,7 +1122,8 @@ def _information(rows, x: Array) -> Array:
     """Return the information of rows about some values, ``(n, n)``.
 
     It is that of Gauss and Newton, and that of Fisher for what a value does to the
-    covariance: a free noise, or a number of the law of the spots.
+    covariance: a free noise, the width of a constant, or a number of the law of the
+    spots.
 
     Args:
         rows: Returns what is not predicted, its variance, the columns of the constants
@@ -1133,8 +1135,9 @@ def _information(rows, x: Array) -> Array:
     inverse = _precision(variance, basis, spots)
 
     def covariance(x):
-        _, variance, _, spots = rows(x)
-        return jnp.diag(variance) + (0.0 if spots is None else spots)
+        _, variance, basis, spots = rows(x)
+        shared = basis @ basis.T + (0.0 if spots is None else spots)
+        return jnp.diag(variance) + shared
 
     bends = jnp.einsum("ab,bci->aci", inverse, jax.jacfwd(covariance)(x))
     return slopes.T @ slopes + 0.5 * jnp.einsum("abi,baj->ij", bends, bends)
@@ -1190,7 +1193,9 @@ def _questions(rows: tuple, slopes: Array, curvature: Array, observers) -> dict:
         # The covariance that ``z`` should have, and the chi square of its size.
         spread = jnp.diag(1.0 * said[mine]) - q @ q.T - turned @ known @ turned.T
         square = jnp.sum(spread**2)
-        out[name] = in_sigmas(z @ z, jnp.trace(spread), 2 * square, square > 0.1)
+        asked = square > 0.1
+        wide = jnp.where(asked, 2 * square, 0.0)
+        out[name] = chi_square_sd(z @ z, jnp.trace(spread), wide), asked
 
         one = 2 * ndtr(-jnp.max(each[mine]))
         # That any of them is as far off.
@@ -1385,8 +1390,13 @@ class RowsTerm(AbstractLinearGaussianTerm):
             if law is not None and not isinstance(one, Positions):
                 widths[f"spots:{star}"] = law.strength
             if isinstance(one, Velocities):
-                widths[f"slope:{star}"] = one.slope_sd_m_per_s_per_yr
-                widths[f"bend:{star}"] = one.bend_sd_m_per_s_per_yr2
+                # One entry that states the width gives it to all, as in the density.
+                for name, sd in (
+                    ("slope", one.slope_sd_m_per_s_per_yr),
+                    ("bend", one.bend_sd_m_per_s_per_yr2),
+                ):
+                    name = f"{name}:{star}"
+                    widths[name] = sd if widths.get(name) is None else widths[name]
             elif isinstance(one, Positions):
                 camera = observers[one.observer]
                 widths[f"north:{one.observer}"] = camera.north_sd_deg

@@ -12,9 +12,10 @@ what the visit would have done with it, so a :class:`Visit` holds both::
     Detections((first, second, third))  # what photomancy.objects sorts into objects
 
 **One threshold for all.** The rule reports a dot if its significance is at least
-``threshold``: the brightness over the error that it has at this place. The chance that
-an object is reported, that it is missed, the density of its report and the number of
-false reports all follow from it.
+``threshold``: the brightness over the error that noise alone gives it at this place.
+The chance that an object is reported, that it is missed, the density of its report and
+the number of false reports all follow from it. The light of the object has noise too,
+which scatters its significance and does not move the threshold.
 
 **A source beside a brighter dot is no miss.** Of two sources closer than about one
 lambda/D a search reports the brighter one. So an object that would stand that close to
@@ -90,15 +91,14 @@ class PlaceErrors(eqx.Module):
         Returns:
             The matrix at the points of the table, less an edge that serves the reads.
         """
-        lattice, half = table.lattice, table.lattice.half
-        images = table.images.reshape(-1, *lattice.grid.shape)
-        inner = tuple(slice(half, n - half) for n in lattice.grid.shape)
+        lattice, margin = table.lattice, table.lattice.margin
+        inner = tuple(slice(margin, n - margin) for n in lattice.grid.shape)
         x, y = lattice.grid.coordinates()
         places = jnp.stack((x[inner].ravel(), y[inner].ravel()), axis=-1)
 
         def one(place):
             def image(at):
-                return lattice.read(images, at[None])[0][:, 0]
+                return jnp.ravel(lattice.at(table.filtered, at[None])[0])
 
             h, slope = image(place), jax.jacfwd(image)(place)
             power, along = h @ h, slope.T @ h
@@ -108,7 +108,7 @@ class PlaceErrors(eqx.Module):
             return jnp.where(seen, power * jnp.linalg.inv(left), _LOST * jnp.eye(2))
 
         found = jax.lax.map(one, places, batch_size=64)
-        shape = tuple(n - 2 * half for n in lattice.grid.shape)
+        shape = tuple(n - 2 * margin for n in lattice.grid.shape)
         step = np.hypot(*np.asarray(lattice.grid.basis))[0]
         sky = 1 / ready.magnified(1.0)
         matrix = sky**2 * found.reshape(*shape, 2, 2)
@@ -306,18 +306,15 @@ class Depth(eqx.Module):
         near = jnp.hypot(*at.T) <= maps.reach_arcsec
         if numbers and maps.b is None:
             raise ValueError("there are no frames yet, so there are no numbers in them")
-        values = [maps.A[0, 0], maps.own[0], *([maps.b[0]] if numbers else [])]
 
-        @eqx.filter_jit
-        def read(places):
-            return maps.lattice.read(jnp.stack(values), places)[0].T
+        def read(place):
+            A, own, b, _ = maps._read(place[None])
+            return jnp.stack((A[0, 0, 0], own[0, 0], *(b[0] if numbers else ())))
 
-        fields = jax.lax.map(
-            lambda one: read(one[None])[0], jnp.where(near[:, None], at, 0.0),
-            batch_size=_BATCH,
-        )  # fmt: skip
+        at = jnp.where(near[:, None], at, 0.0)
+        fields = jax.lax.map(read, at, batch_size=_BATCH)
         fields = jnp.where(near[:, None], fields, 0.0).T
-        fields = fields.reshape(len(values), len(axis), len(axis))
+        fields = fields.reshape(-1, len(axis), len(axis))
         information = jnp.maximum(fields[0], 0.0)
         some = information > _BLIND * jnp.max(information)
         own = jnp.where(some, fields[1] / jnp.where(some, information, 1.0), 0.0)
@@ -608,18 +605,18 @@ class Visit(eqx.Module):
         """Return the quoted errors over those that the depth gives, shape (n, 2).
 
         For the place, by the root of the mean variance along two axes, and for the
-        first contrast at a known place. Ones for a list without contrasts, which cannot
-        be compared.
+        first contrast at a known place, as the rule compares it. Ones for a list
+        without contrasts, which cannot be compared.
         """
         if self.contrast is None or not self.count:
             return np.ones((self.count, 2))
         depth, bright = self.depth, self.contrast[:, 0]
         root, own, *_ = _bilinear(depth._fields, self.offset_arcsec, depth.step_arcsec)
-        error = jnp.sqrt(1 + bright * own) / jnp.maximum(root, 1e-300)
+        error = 1 / jnp.maximum(root, 1e-300)
         quoted = bright / self.significance
         matrix = depth.places.at(self.offset_arcsec, self.roll_deg)
         place = jnp.trace(self.covariance[:, :2, :2], axis1=1, axis2=2)
-        place = place / jnp.trace(matrix, axis1=1, axis2=2)
+        place = place / jnp.trace(matrix, axis1=1, axis2=2) / (1 + bright * own)
         ratios = jnp.sqrt(place) * bright / quoted, quoted / error
         return np.asarray(jnp.stack(ratios, axis=1))
 
@@ -821,7 +818,9 @@ class _Table(eqx.Module):
         snr, shared = self.expected(place, contrast)
         width = 1 - jnp.minimum(shared, 1 - 1e-9) + (self.variability * snr) ** 2
         width = jnp.sqrt(width)
-        above = (snr + jnp.sqrt(shared) * common - self.threshold) / width
+        # The rule knows the noise without the object, and ``snr`` has that with it.
+        threshold = self.threshold / jnp.sqrt(1 + jnp.maximum(bright, 0.0) * fields[1])
+        above = (snr + jnp.sqrt(shared) * common - threshold) / width
         # The measured place decides whether a dot is in the region.
         error = jnp.sqrt(self.spread) / jnp.maximum(snr, self.threshold)
         r2 = jnp.sum(place**2)
@@ -909,8 +908,11 @@ def _dots(visit, bands, number: int, size: int, variability, wander_arcsec) -> d
             bright = visit.contrast[d, 0]
             shared = float(_snr(fields, bright, depth._floor)[1])
             error[d] = math.sqrt(covariance[2, 2])
-            shift[d] = math.sqrt(shared * covariance[2, 2])
-            covariance[2, 2] *= 1 - shared
+            # A share of the noise is common, and none of what a place or weather adds.
+            noise = float(bright / visit.significance[d]) ** 2
+            common = shared * noise * (1 + float(jnp.maximum(bright, 0.0) * fields[1]))
+            shift[d] = math.sqrt(common)
+            covariance[2, 2] -= common
         lower = np.linalg.cholesky(covariance)
         root[d][np.ix_(used, used)] = np.linalg.inv(lower)
         log_norm[d] = -np.log(np.diag(lower)).sum() - len(used) / 2 * math.log(

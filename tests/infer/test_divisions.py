@@ -126,6 +126,9 @@ def test_derivatives_hold_where_a_factor_is_zero():
     np.testing.assert_allclose(jax.grad(total)(0.0), 5 / 6, rtol=1e-13)
     np.testing.assert_allclose(jax.hessian(total)(0.0), -25 / 36, rtol=1e-13)
     check_grads(total, (0.7,), order=2, modes=("fwd", "rev"), eps=1e-4)
+    # However much such a set would weigh.
+    heavy = Divisions(jnp.array([0.0, 800.0]), np.ones((2, 1)), jnp.array([1.0, 0.0]))
+    assert float(heavy.log_total) == 0.0
 
 
 def test_too_many_things_are_refused():

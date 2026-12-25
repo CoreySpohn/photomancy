@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 from jax.experimental import checkify
 
+from photomancy.postproc import DetectionEstimator
 from photomancy.postproc.core.detection.significance import (
     AnnulusSigmaTest,
     TwoSampleTTest,
@@ -76,7 +77,7 @@ class TestTwoSampleTTest:
 
 
 class TestAnnulusSigmaTest:
-    """Gaussian sigma test with the matched-filter fallbacks."""
+    """Gaussian sigma test over an annulus."""
 
     def test_matches_fused_core_ops(self):
         """Statistic reproduces the v1.1.1 matched-filter op sequence."""
@@ -95,12 +96,19 @@ class TestAnnulusSigmaTest:
         np.testing.assert_array_equal(np.asarray(statistic), np.asarray(expected))
         assert jnp.isinf(dof)
 
-    def test_empty_mask_fallbacks(self):
-        """Empty annulus reproduces the nan_to_num(0, 1) fallback statistic."""
+    def test_an_empty_annulus_has_no_statistic(self):
+        """Fails if a response in counts is told in sigma, as at the star of a map.
+
+        An image of 1000 with noise of 5 reads as 1000 sigma there, with a chance of
+        zero, where no pixel has an annulus to compare to.
+        """
         samples = jnp.zeros(6)
         mask = jnp.zeros(6, dtype=bool)
-        statistic, _fpf, _dof = AnnulusSigmaTest()(jnp.asarray(2.0), samples, mask)
-        np.testing.assert_allclose(float(statistic), 2.0, rtol=1e-6)
+        statistic, fpf, _dof = AnnulusSigmaTest()(jnp.asarray(2.0), samples, mask)
+        assert jnp.isnan(statistic) and jnp.isnan(fpf)
+        noise = np.random.default_rng(0).normal(1000.0, 5.0, size=(41, 41))
+        found = DetectionEstimator.matched_filter(4.0).map(jnp.asarray(noise))
+        assert float(jnp.nanmax(found)) < 6.0
 
     def test_fpf_is_gaussian_tail(self):
         """FPF equals the standard normal survival function."""

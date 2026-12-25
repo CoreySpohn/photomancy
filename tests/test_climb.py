@@ -12,7 +12,7 @@ from coronagraphoto.frames import simulate
 from coronagraphoto.observation import collect
 from hwoutils.files import difference, load
 from hwoutils.leaves import is_concrete
-from hwoutils.model_paths import resolve
+from hwoutils.model_paths import assign, resolve
 from hwoutils.status import is_unknown
 from orbix.system import FrameOrbit
 from orbix.system.charts import EccentricityVectorChart
@@ -38,6 +38,7 @@ from photomancy.infer.climb import compiled
 from photomancy.infer.likelihoods import gaussian_loglike
 from photomancy.infer.place import at_model
 from photomancy.orbit import OrbitBlock, SheetSum, ThieleInnesBlock
+from photomancy.orbit.blocks import at_epoch
 from photomancy.records import Images, Positions, RowsTerm, World
 
 pytestmark = pytest.mark.float64_only(reason="log densities of millions of electrons")
@@ -118,6 +119,15 @@ def test_the_usual_top_is_that_of_the_quantiles():
     size, error = usual.of(lambda world: world.sky["a"].dynamics.orbits.a_AU[0])
     assert abs(size - 2.2) < 4 * error and 0.005 < error < 0.03
 
+    # The same end in a fit whose model states the orbit at another epoch.
+    orbit = resolve(fit.model, ORBITS)
+    later = assign(fit.model, ORBITS, at_epoch(orbit, orbit.epoch_d + 200.0))
+    other = Fit(later, fit.free, fit.terms)
+    found = other.from_flat(usual.place_in(other)[0])[0]
+    np.testing.assert_allclose(
+        other.log_likelihood(found), fit.log_likelihood(usual.mean), rtol=1e-6
+    )
+
 
 @pytest.mark.medium(reason="three climbs of one program, and two of their files")
 def test_a_climb_goes_on_from_its_file_to_the_last_bit(tmp_path):
@@ -135,6 +145,10 @@ def test_a_climb_goes_on_from_its_file_to_the_last_bit(tmp_path):
     assert difference(maximize(fit, start, file=file, save_every=3), whole) is None
     assert difference(load(file), whole) is None
     assert difference(maximize(fit, cut), whole) is None
+    # One that has ended goes on if less is asked to be left than it left.
+    rough = maximize(fit, start, tol=1.0)
+    fine = maximize(fit, rough, tol=1e-7)
+    assert rough.converged and fine.converged and fine.state.left < 1e-7
 
     wider = Fit(fit.model, {**fit.free, MASS: LogUniform(1e-6, 1e-1)}, fit.terms)
     with pytest.raises(ValueError, match=r"another fit: \.free\[.*mass_Msun"):
@@ -255,6 +269,27 @@ def test_a_start_without_density_is_named():
         maximize(fit, {MASS: jnp.array([1.0])})
     with pytest.raises(ValueError, match="nothing is free"):
         maximize(Fit(fit.model, {}, fit.terms))
+
+
+class Even(eqx.Module):
+    """A number that does not tell a sign, and is flat where the light is zero."""
+
+    def __call__(self, model):
+        """Return the square of the light of the planet."""
+        return model.sky["a"].planets[0].flux_scale ** 2
+
+
+def test_a_climb_that_rests_in_a_dip_does_not_call_it_a_top():
+    """Fails if a slope of zero is enough to have converged.
+
+    The data say that a square is 1 +- 0.1. At zero their density is least and flat.
+    """
+    entry = ForwardTerm(Even(), gaussian_loglike(jnp.ones(1), 0.1))
+    fit = Fit(World(sky(), OBSERVERS), {FLUX: Normal(0.0, 1.0)}, (entry,))
+    dip = maximize(fit, {FLUX: 0.0})
+    assert not dip.converged and dip.reason == "the probability still curves upward"
+    beside = maximize(fit, {FLUX: 1e-3})
+    assert beside.converged and abs(abs(beside.mean[FLUX][0]) - 1) < 0.01
 
 
 STAR, FLUX = "sky[a].star.flux_scale", "sky[a].planets[0].flux_scale"

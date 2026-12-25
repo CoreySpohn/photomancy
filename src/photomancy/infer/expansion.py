@@ -22,6 +22,7 @@ import jax
 import jax.numpy as jnp
 from hwoutils.linalg import eigh
 from jax import Array
+from priorities import chi_square_sd
 
 __all__ = ["AbstractExpansion", "AbstractProblem", "Line", "TermExpansion"]
 
@@ -176,8 +177,9 @@ class AbstractExpansion(eqx.Module):
                 error, which is far for data that know a value much better.
 
         Returns:
-            By name the number of :func:`in_sigmas`, and whether that can
-            be asked. Empty for an entry that knows no such number.
+            By name how rare a chi square is, in standard deviations
+            (``priorities.chi_square_sd``), and whether that can be asked. Empty for an
+            entry that knows no such number.
         """
         return {}
 
@@ -191,29 +193,6 @@ class AbstractExpansion(eqx.Module):
         ``AbstractTerm.refusal`` puts them into words.
         """
         return None
-
-
-def in_sigmas(chi, mean, variance, asked) -> tuple[Array, Array]:
-    """Return how rare a chi square is, said in standard deviations of a normal number.
-
-    The cube root of a chi square is close to a normal number (Wilson and Hilferty
-    1931). Its degrees of freedom are read from its mean and variance. So a 5 has about
-    the same small chance for 5 data as for 50,000, where a chi square less its mean
-    over its scatter is above 5 much more often when the data are few.
-
-    Args:
-        chi: The chi square.
-        mean: What it is expected to be.
-        variance: Its variance.
-        asked: Whether anything is left to ask about. Where not, the number is zero.
-
-    Returns:
-        The number, and ``asked``.
-    """
-    mean = jnp.where(asked, mean, 1.0)
-    part = jnp.where(asked, variance, 1.0) / (3 * mean) ** 2
-    value = (jnp.cbrt(chi / mean) - 1 + part) / jnp.sqrt(part)
-    return jnp.where(asked, value, 0.0), asked
 
 
 def disagreement(pull: Array, spread: Array) -> tuple[Array, Array]:
@@ -237,7 +216,7 @@ def disagreement(pull: Array, spread: Array) -> tuple[Array, Array]:
     along = vectors.T @ (pull * share)
     chi = jnp.sum(jnp.where(said, along**2 / jnp.where(said, values, 1.0), 0.0))
     count = jnp.sum(said)
-    return in_sigmas(chi, 1.0 * count, 2.0 * count, count > 0)
+    return chi_square_sd(chi, 1.0 * count, 2.0 * count), count > 0
 
 
 def against_the_rest(near, curvature: Array, step: Array) -> tuple[Array, Array]:
@@ -331,8 +310,10 @@ class TermExpansion(AbstractExpansion):
     def misfits(self, curvature, step):
         """Return the chi square of the data, and the term against the rest.
 
-        The degrees of freedom of the chi square are the data, less the share of them
-        that the free values take. A term without a residual has no chi square.
+        The mean of the chi square is the number of data, less the share of them that
+        the free values take. What is left of a datum that they take in part is smaller
+        and still one normal number, so the variance is less than twice the mean. A term
+        without a residual has no chi square.
         """
         name = type(self.term).__name__
         out = {name + AGAINST: against_the_rest(self, curvature, step)}
@@ -341,10 +322,12 @@ class TermExpansion(AbstractExpansion):
             slope = jax.jacfwd(self._left)(self.place)
             slope = jnp.where(known[:, None], slope, 0.0)
             z = jnp.where(known, left, 0.0)
-            count = jnp.sum(known) - jnp.sum(
-                slope.T * jnp.linalg.solve(curvature, slope.T)
-            )
-            out[own] = in_sigmas(z @ z, count, 2 * count, count > 0.1)
+            taken = jnp.linalg.solve(curvature, slope.T @ slope)
+            count = jnp.sum(known) - jnp.trace(taken)
+            square = count - jnp.trace(taken) + jnp.sum(taken * taken.T)
+            asked = count > 0.1
+            variance = jnp.where(asked, 2 * square, 0.0)
+            out[own] = chi_square_sd(z @ z, count, variance), asked
         return out
 
     def _left(self, place) -> Array:

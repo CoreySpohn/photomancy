@@ -16,6 +16,7 @@ import pytest
 from hwoutils.constants import GM_SUN_AU3_PER_D2
 from hwoutils.model_paths import resolve  # noqa: F401
 from orbix.system import System
+from orbix.system.charts import disk_to_plane
 from orbix.system.core import Body, SkyFrame
 from priorities import LogUniform, Normal, Uniform
 from skyscapes.population import OrbitLaw, kipping_eccentricity
@@ -40,6 +41,8 @@ from photomancy.orbit.completion import (
 from photomancy.orbit.proposals import (
     ScaleRotateProposal,
     ShapePriorProposal,
+    eccentricity_table,
+    log_density_e,
     log_rate_bounds,
 )
 from photomancy.records import Astrometer, Positions, RowsTerm
@@ -180,6 +183,37 @@ def test_completed_weight_is_the_generic_weight(fit):
     np.testing.assert_allclose(lw, lw_ref, rtol=1e-12, atol=0)
     np.testing.assert_allclose(z_c, z_ref, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(z, z_ref, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.medium(reason="two densities of a proposal, run eagerly")
+def test_no_proposal_reaches_beyond_the_eccentricities_of_the_law():
+    """A law of e from 0.2 to 0.6, asked at a circle, below it and inside it.
+
+    Fails if a proposal gives an orbit density where it draws none, or an infinite one
+    at a circle.
+    """
+    law = OrbitLaw(period_d=LogUniform(50.0, 5000.0), eccentricity=Uniform(0.2, 0.6))
+    block = ThieleInnesBlock(law, Uniform(0.9, 1.1), rows=(0,), system="")
+    fit = Fit(_system(), {"orbits": block}, (_term(),))
+    e = jnp.array([0.0, 0.1, 0.3])
+    np.testing.assert_allclose(
+        log_density_e(e.at[0].set(0.7), eccentricity_table(block)),
+        [-jnp.inf, -jnp.inf, -jnp.log(0.4)],
+        rtol=1e-6,
+    )
+    x = fit.sample_prior(KEY)["orbits"]
+    support = block.chart_support(fit.model)
+    chart = jnp.stack([x[name] for name in block.coordinate_names], -1)
+    chart, _ = block.chart.constrain(chart, support)
+    plane = disk_to_plane(jnp.stack([e, 0 * e], -1))
+    chart = jnp.tile(chart, (3, 1)).at[:, 1:3].set(plane)
+    y = block.chart.unconstrain(chart, support)
+    shape = ShapePriorProposal().log_prob(y[:, :3], Completion.from_fit(fit))
+    whole = {k: y[:, i, None] for i, k in enumerate(block.coordinate_names)}
+    turned = ScaleRotateProposal().log_prob(fit.to_flat({"orbits": whole}), fit)
+    for log_q in (shape, turned):
+        np.testing.assert_array_equal(jnp.isneginf(log_q), [True, True, False])
+        assert jnp.isfinite(log_q[2])
 
 
 class _MassTerm(AbstractTerm):

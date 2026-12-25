@@ -70,7 +70,7 @@ REASONS = (
     "the score is refused",
     "too many steps",
     "the volume of the drift does not settle",
-    "the probability still curves upward along the drift",
+    "the probability still curves upward",
 )
 """Why a climb ended, in the order of ``Peak.stop``."""
 
@@ -506,7 +506,12 @@ class Peak(eqx.Module):
     @property
     def stop(self) -> Array:
         """Why the climb ended, a place in ``REASONS``."""
-        return unsettled(self.state)
+        stop = unsettled(self.state)
+        if self.curvature is None:
+            return stop
+        # A slope is zero on a saddle and in a dip too, where no error can be quoted.
+        root = jnp.linalg.cholesky(self.curvature)
+        return jnp.where((stop == 1) & ~jnp.all(jnp.isfinite(root)), 6, stop)
 
     @property
     def converged(self) -> Array:
@@ -514,7 +519,7 @@ class Peak(eqx.Module):
 
         That is a maximum, and maybe not the largest.
         """
-        return self.state.stop == 1
+        return self.stop == 1
 
     @property
     def reason(self) -> str:
@@ -576,6 +581,17 @@ class Peak(eqx.Module):
         """
         return self._known(lambda place: function(self.problem.model_at(place)))
 
+    def _means_the_same(self, fit: Fit) -> bool:
+        """Say whether the values of this end write the same into another fit.
+
+        The angles of an orbit are those at an epoch, which the model of a fit states.
+        """
+        paths = [path for one in fit.blocks.values() for path in one.writes]
+        models = [one.model_at(self.mean) for one in (self.climbed, fit)]
+        mine, theirs = ([resolve(one, path) for path in paths] for one in models)
+        same = eqx.tree_equal(mine, theirs)
+        return not is_concrete(same) or bool(same)
+
     def place_in(self, fit: Fit) -> tuple[Array, Array]:
         """Return where this end is in another fit of the same values, and how wide.
 
@@ -603,7 +619,7 @@ class Peak(eqx.Module):
             raise ValueError(f"nothing to start from: {self.reason}")
         place, root = self.state.place, self.root
         same = eqx.tree_equal(self.climbed.free, fit.free)
-        if is_concrete(same) and bool(same):
+        if is_concrete(same) and bool(same) and self._means_the_same(fit):
             # No coordinate is lost, as some are on the way through a model.
             flat = lambda place: fit.to_flat(self.problem.walk(place)[0])  # noqa: E731
             middle, push = jax.linearize(flat, place)
@@ -672,10 +688,12 @@ def placed(fit: Fit, model_at, point: Array, root: Array) -> tuple[Array, Array]
             f"{still} did not move in this fit, so it does not know their widths. "
             "Free them here too, or hold them there"
         )
-    if svd(root / width[:, None])[1][-1] < _TIED:
+    fewer = root.shape[1] < root.shape[0]
+    if fewer or svd(root / width[:, None])[1][-1] < _TIED:
         raise ValueError(
             "some values of the other fit went together here, as size and period "
-            "do where a mass is held, so their widths are not known one by one"
+            "do where a mass is held, or the four numbers of one rotation in a "
+            "FrameChart, so their widths are not known one by one"
         )
     return middle, root
 
@@ -770,7 +788,11 @@ def maximize(
             save(file, before)
     problem, state = before.problem, before.state
     if before.curvature is not None and is_concrete(state):
-        if int(state.stop) or int(state.steps) >= max_steps:
+        if int(state.stop) == 1 and float(state.left) > tol:
+            # It has ended for a larger ``tol`` than this one.
+            on = jnp.zeros_like(state.stop), jnp.zeros_like(state.quiet)
+            state = replace(state, stop=on[0], quiet=on[1])
+        elif int(state.stop) or int(state.steps) >= max_steps:
             return before
     while True:
         until = max_steps

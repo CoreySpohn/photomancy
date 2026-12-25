@@ -8,16 +8,16 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from coronagraphoto.exposure import Frame
-from orbix.system.charts import EccentricityVectorChart
-from priorities import LogUniform, Normal, Uniform
+from orbix.system.charts import EccentricityVectorChart, FrameChart
+from priorities import LogUniform, Normal, Uniform, chi_square_sd
 from scipy.stats import norm
 from skyscapes.population import OrbitLaw
 from skyscapes.scene import FlatStar, Planet, Scene
 from system_helpers import with_empty_rows
-from test_visit_fit import EXPOSURES, telescope, with_frames
+from test_visit_fit import EXPOSURES, TWO_ROLLS, telescope, with_frames
 
+from photomancy.frames import misfits_of
 from photomancy.infer import Fit as GeneralFit
-from photomancy.infer.expansion import in_sigmas
 from photomancy.orbit import OrbitBlock
 from photomancy.posterior import combined_parents
 from photomancy.records import (
@@ -122,6 +122,7 @@ def test_the_sky_predicts_what_keplers_laws_say():
     velocities = replace(velocities, velocity_m_per_s=clean_v + 5.0)
     positions = replace(positions, offset_arcsec=clean_p)
     fit = Fit(sky(circle=True), OBSERVERS, [velocities, positions], [FLUX])
+    assert fit.images is None and fit.time_bins is None
     z, _, _ = fit._row_white(fit.x0)
     # The constant of 5 m/s is integrated out and nothing else is left.
     np.testing.assert_allclose(z[:40], 0, atol=1e-3)
@@ -320,6 +321,10 @@ def test_a_climb_says_where_it_ended_in_another_fit():
     heavy = {**free, f"{path}.star.mass_Msun": Normal(1.0, 0.05)}
     with pytest.raises(ValueError, match=r"star.mass_Msun'\] did not move"):
         end.place_in(GeneralFit(other.model, heavy, (rows,)))
+    # Four numbers write one rotation there, of which the climb moved three.
+    turned = OrbitBlock(FrameChart(), ORBIT.law, (0,), path)
+    with pytest.raises(ValueError, match="went together"):
+        end.place_in(GeneralFit(other.model, {**free, block.owns: turned}, (rows,)))
     short = maximize(end.linear.fit, end.belief.mean * 1.001, max_steps=1)
     with pytest.raises(ValueError, match="nothing to start from: too many steps"):
         short.place_in(other)
@@ -411,7 +416,7 @@ def dense_questions(fit, x, curvature, name, observers):
     good = values > 1e-9
     along = vectors[:, good].T @ (says @ ahead / unit)
     chi, count = np.sum(along**2 / values[good]), 1.0 * good.sum()
-    rest, _ = in_sigmas(chi, count, 2 * count, True)
+    rest = chi_square_sd(chi, count, 2 * count)
     each = []
     for i in np.flatnonzero(mine):
         others = np.arange(len(data)) != i
@@ -532,6 +537,46 @@ def test_what_rows_cannot_be_is_refused():
         Fit(sky(), OBSERVERS, [kept], [ORBIT, MASS])
     with pytest.raises(ValueError, match="needs data"):
         Fit(sky(), OBSERVERS, [], [ORBIT, MASS])
+
+
+@pytest.mark.medium(reason="one law of two frames beside rows, compiled")
+def test_frames_are_not_asked_with_what_rows_know():
+    """Rows that know the orbit and the mass far better than two frames of 25 pixels.
+
+    Then the fit takes nothing from the frames, and their chi square counts all pixels.
+    Fails if the free values count as fitted to the frames, or if a planet without any
+    light is asked at a hot pixel in the corner, where no planet is.
+    """
+    observatory = telescope((), 5, order=24, nodes=1)
+    observers = {**OBSERVERS, "camera": observatory}
+    blank = [Frame(e.identity, jnp.zeros((5, 5)), 0) for e in TWO_ROLLS]
+    rows = drawn(noise=1e-3)
+    fit = Fit(
+        sky(), observers, [Images("camera", TWO_ROLLS, blank), *rows], [ORBIT, MASS]
+    )
+    fit = with_frames(fit, fit.x0, jax.random.key(0))
+
+    @eqx.filter_jit
+    def asked(fit):
+        """The frames at the start of the fit, their noise, and what is asked there."""
+        linear = fit._linearize(*fit._start(fit.x0))
+        near = linear.frames
+        miss = near.frames.misfit(near.groups, near.pixels)
+        return miss, near.pixels.noise, misfits_of(near, linear.curvature())
+
+    miss, noise, told = asked(fit)
+    # Each pixel is a Poisson count and read noise by itself. No drift, no star image.
+    fourth = noise.before / noise.variance**2
+    chi = jnp.sum(miss**2 / noise.variance)
+    expected = chi_square_sd(chi, 50.0, jnp.sum(2 + fourth))
+    np.testing.assert_allclose(told["camera"][0], expected, atol=0.01)
+
+    dark = eqx.tree_at(lambda f: f.sky["a"].planets[0].flux_scale, fit, jnp.zeros(1))
+    first, second = dark.frames
+    hot = replace(first, data=first.data.at[0, 0].add(300.0))
+    dark = eqx.tree_at(lambda f: f.data[0].frames, dark, (hot, second))
+    *_, told = asked(dark)
+    assert float(told["camera"][0]) > 8 and not bool(told["camera planet a.0"][1])
 
 
 @pytest.mark.medium(reason="a fit of frames, velocities and positions")

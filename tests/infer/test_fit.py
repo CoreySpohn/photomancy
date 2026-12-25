@@ -39,7 +39,7 @@ from term_utils import NamedElement, named_model
 from photomancy import PhotometryTerm
 from photomancy.infer import AbstractTerm, Fit, ForwardTerm, Laplace, run
 from photomancy.infer.blocks import AbstractBlock, Tie
-from photomancy.infer.likelihoods import gaussian_loglike
+from photomancy.infer.likelihoods import gaussian_loglike, student_t_loglike
 from photomancy.measurements import PhotometryData
 from photomancy.orbit import OrbitBlock
 from photomancy.records import RowsTerm
@@ -1641,7 +1641,7 @@ def test_a_digest_is_the_same_in_every_process():
     fit = Fit(named_model(), {"els[0].x": Normal(0.0, 1.0)})
     assert (
         fit.digest()
-        == "7dcb5c79ce2b87679d1c1a632df56c8aabd9dde73c952436af1593560fe4faa6"
+        == "218d79c91fbc6bfa0608c69206f7a1c71e57cf190305fad693f9308a88b69288"
     )
     assert fit.digest() != Fit(named_model(), {"els[0].x": Normal(0.0, 2.0)}).digest()
 
@@ -1731,6 +1731,25 @@ def test_no_way_to_build_a_fit_counts_a_datum_twice():
     assert both.replace_term(0, again).terms == (again, two)
 
 
+class _Integrating(_ReadsNothing):
+    def integrates(self, model):
+        return {"a of its own": None}
+
+    def expose(self, unknown, model):
+        return _ReadsNothing(), model, _FloatWritingBlock()
+
+
+def test_expose_adds_an_entry_and_replaces_none():
+    """Fails if a law that is there gives way to that of the term without a word."""
+    model = _Written(*jnp.arange(3.0))
+    fit = Fit(model, {}, (_Integrating(),))
+    freed = fit.expose("a of its own")
+    assert list(freed.free) == ["a"] and not freed.terms[0].integrates(model)
+    fit = Fit(model, {"a": _FloatWritingBlock()}, (_Integrating(),))
+    with pytest.raises(ValueError, match="'a' is free already"):
+        fit.expose("a of its own")
+
+
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")
 def test_block_forward_respects_instance_write_paths():
     """Only descendants of the first element may change, with no alias duplicates."""
@@ -1789,8 +1808,9 @@ def test_hold_records_paths_that_survive_every_edit():
     Truth source: the definitions (the edits keep every other field; a held path is a
     path absent from ``free``); ``entries_at`` inverts ``model_at`` on a tie block.
     Tolerance basis: exact (bitwise round trip).
-    Fails if: an edit drops ``held``, the digest ignores it, a held path may
-    overlap a block's write, or ``entries_at`` misreads a block.
+    Fails if: an edit drops ``held``, the digest ignores it, the data, the law of the
+    noise or a held value, a held path may overlap a block's write, or ``entries_at``
+    misreads a block.
     """
     term = ForwardTerm(_Sum(), gaussian_loglike(jnp.zeros(2), 1.0))
     fit = Fit(
@@ -1807,7 +1827,23 @@ def test_hold_records_paths_that_survive_every_edit():
         dataclasses.replace(held),
     ):
         assert edited.held == ("n",)
-    assert held.digest() != Fit(fit.model, held.free, fit.terms).digest()
+    seen = Fit(fit.model, held.free, fit.terms).digest()
+    assert held.digest() != seen
+    # Other data, noise or another held value is another density, another start is not.
+    for noise in (
+        gaussian_loglike(jnp.ones(2), 1.0),
+        student_t_loglike(jnp.zeros(2), 1.0),
+        student_t_loglike(jnp.zeros(2), 1.0, nu=5.0),
+    ):
+        other = held.replace_term(0, ForwardTerm(_Sum(), noise)).digest()
+        assert other not in (held.digest(), seen)
+        seen = other
+    elsewhere, start = _Pair(0.0, 0.7), _Pair(1.0, 0.5)
+    values = [
+        dataclasses.replace(held, model=jax.tree.map(jnp.asarray, model))
+        for model in (elsewhere, start)
+    ]
+    assert values[0].digest() != held.digest() == values[1].digest()
 
     tie = {"a": Tie("a", ("n",), Normal(0.0, 1.0))}
     pair = Fit(_Pair(jnp.asarray(0.3), jnp.asarray(0.3)), tie)

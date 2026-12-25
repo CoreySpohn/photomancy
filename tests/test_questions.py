@@ -7,7 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from priorities import Normal
+from priorities import LogUniform, Normal, chi_square_sd
 from scipy.stats import chi2, norm
 from system_helpers import with_empty_rows
 from test_climb import SYSTEM, orbit_fit
@@ -25,7 +25,7 @@ from photomancy.infer import (
     residuals,
     run,
 )
-from photomancy.infer.expansion import disagreement, in_sigmas
+from photomancy.infer.expansion import disagreement
 from photomancy.infer.likelihoods import gaussian_loglike
 from photomancy.records import RowsTerm
 
@@ -75,23 +75,6 @@ class ByHand:
         # An angle has a uniform law, and no slope before the data.
         lines = [not name.endswith("_rad") for name in self.peak.problem.names]
         return -0.5 * (miss @ self.inverse @ miss + np.sum(place[np.array(lines)] ** 2))
-
-
-def test_a_five_means_the_same_for_few_data_and_for_many():
-    """Fails if a number of misfits says more or less than its chance.
-
-    The same chances for 5, 40 and 50,000 data. A chi square less its mean over its
-    scatter reads 10.6 for five data where the chance is that of a 5.
-    """
-    count = np.array([[5.0], [40.0], [50_000.0]])
-    true = np.array([-2.0, 0.0, 2.0, 4.0, 5.0])
-    chi = chi2.isf(norm.sf(true), count)
-    found, _ = in_sigmas(chi, count, 2 * count, True)
-    np.testing.assert_allclose(found, np.broadcast_to(true, chi.shape), atol=0.2)
-    # Twice the chi square in the same unit, as where a count has a skew.
-    scaled, _ = in_sigmas(2 * chi, 2 * count, 8 * count, True)
-    np.testing.assert_allclose(scaled, found, atol=1e-6)
-    assert in_sigmas(chi[0, 0], 0.0, 0.0, False)[0] == 0
 
 
 def test_what_rounding_leaves_is_no_datum():
@@ -250,7 +233,8 @@ def test_any_term_is_asked():
 
     Twelve and five data, straight in three numbers. So the shares that these take, and
     what each set says against the other one, are matrices. In the second fit the sets
-    contradict each other, and each by itself fits well.
+    contradict each other, and each by itself fits well. Fails too if a datum that is
+    taken in part counts as part of a normal number, which hides a fault of few data.
     """
     draw = np.random.default_rng(3)
     slopes = [draw.normal(size=(12, 3)), draw.normal(size=(5, 3))]
@@ -270,8 +254,8 @@ def test_any_term_is_asked():
         best = known @ both.T @ np.concatenate(data)
         for i, (a, d) in enumerate(zip(slopes, data, strict=True)):
             left = d - a @ best
-            count = len(d) - np.trace(a @ known @ a.T)
-            expected, _ = in_sigmas(left @ left, count, 2 * count, True)
+            cover = np.eye(len(d)) - a @ known @ a.T
+            expected = chi_square_sd(left @ left, np.trace(cover), 2 * np.sum(cover**2))
             found = numbers[f"ForwardTerm (terms[{i}])"]
             np.testing.assert_allclose(found, expected, atol=1e-3)
             # What this set says by itself, and what the other one and the prior say.
@@ -280,6 +264,25 @@ def test_any_term_is_asked():
             apart = own @ a.T @ d - rest @ b.T @ e
             chi = apart @ np.linalg.solve(own + rest, apart)
             found = numbers[f"ForwardTerm: against the rest (terms[{i}])"]
-            expected, _ = in_sigmas(chi, 3.0, 6.0, True)
+            expected = chi_square_sd(chi, 3.0, 6.0)
             np.testing.assert_allclose(found, expected, atol=1e-3)
         assert any("against" in one for one in remarks(end)) == (shift > 0)
+
+
+@pytest.mark.medium(reason="a climb and draws of three numbers")
+def test_draws_and_a_climb_name_the_same_that_only_the_prior_knows():
+    """Fails if the prior is looked at in one draw, where it may be next to flat.
+
+    One of three numbers is measured. All have a law that is even in their logarithm, so
+    the most probable draw has the other two at the low end of it.
+    """
+    one = ForwardTerm(
+        Straight(jnp.array([[1.0, 0.0, 0.0]])), gaussian_loglike(jnp.ones(1), 0.01)
+    )
+    fit = Fit(Three(jnp.ones(3)), {"x": LogUniform(1e-3, 1e1)}, (one,))
+    peak = maximize(fit)
+    draws = run(fit, Laplace(n_draws=4000, init=peak), jax.random.key(0))
+    for end in (peak, draws):
+        directions = held_by_prior(end)
+        assert len(directions) == 2
+        assert {name for one in directions for name in one} == {"x[1]", "x[2]"}

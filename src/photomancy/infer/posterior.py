@@ -32,6 +32,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from hwoutils.constants import two_pi
 from hwoutils.leaves import as_float_leaf, is_traced
 from hwoutils.precision import PrecisionError
 from hwoutils.status import as_status, is_unknown
@@ -40,7 +41,7 @@ from priorities import AbstractDistribution, Mixture, MultivariateNormal
 
 from photomancy.infer._precision import _as_wide
 from photomancy.infer.blocks import AbstractBlock
-from photomancy.infer.diagnostics import kish_ess, mc_se, pareto_khat, weighted_mean
+from photomancy.infer.diagnostics import kish_ess, pareto_khat
 from photomancy.infer.evidence import importance_evidence
 from photomancy.infer.fit import Fit, _check_draws, _wide_coordinates, _write_block
 from photomancy.infer.particles import (
@@ -139,13 +140,18 @@ def _reweight_slice(log_weights, log_ratio, min_n_eff, max_khat):
     """Reweight one slice by ``log_ratio`` and gate on the combined weights.
 
     Returns the new normalized log weights (all NaN on refusal), the log evidence
-    increment and the standard error of that increment (both NaN on refusal), and the
-    :class:`ReweightInfo` of the gate, whose ``log_mass_ratio`` is the increment
-    before the decision. The increment is the self-normalized mean of the ratio under
-    the old weights, so its error is the delta-method error of that mean; it is zero for
-    a ratio of one. A draw with zero old weight (dead, with NaN coordinates after a
-    support swap) cannot refuse the slice: the gate counts NaN and ``+inf`` at live
-    draws only.
+    increment (NaN on refusal), the change of the variance of the log evidence with
+    the least that this variance can be, and the :class:`ReweightInfo` of the gate,
+    whose ``log_mass_ratio`` is the increment before the decision.
+
+    The evidence and its increment come from the same draws, so their errors go
+    together. With normalized weights ``u`` before and ``v`` after, the delta-method
+    variance of the log evidence is ``sum (u - 1/n)^2`` before and ``sum (v - 1/n)^2``
+    after. The change is ``sum (v - u)(v + u)``: zero for a ratio of one, and that of an
+    independent factor where ``u`` is uniform, as after a resampling.
+
+    A draw with zero old weight (dead, with NaN coordinates after a support swap) cannot
+    refuse the slice: the gate counts NaN and ``+inf`` at live draws only.
     """
     lw = _as_wide(log_weights)
     ratio = _as_wide(log_ratio)
@@ -158,18 +164,19 @@ def _reweight_slice(log_weights, log_ratio, min_n_eff, max_khat):
     log_total = log_z_new + jnp.log(lw.shape[-1])
     no_support = ~jnp.isfinite(log_total)
     new = jnp.where(bad | no_support, -jnp.inf, combined - log_total)
-    top = jnp.max(jnp.where(live, ratio, -jnp.inf))
-    scaled = jnp.exp(ratio - jnp.where(jnp.isfinite(top), top, 0.0))
-    increment_se = mc_se(lw, scaled) / weighted_mean(lw, scaled)
+    n_draws = lw.shape[-1]
+    before, after = jnp.exp(lw - log_z_old - jnp.log(n_draws)), jnp.exp(new)
+    change = jnp.sum((after - before) * (after + before))
+    least = jnp.sum((after - 1 / n_draws) ** 2)
     n_eff = kish_ess(new)
     khat = pareto_khat(new)
-    khat_fails = jnp.isfinite(max_khat) & ~(khat <= max_khat)
+    khat_fails = (max_khat != jnp.inf) & ~(khat <= max_khat)
     refuse = bad | no_support | ~(n_eff >= min_n_eff) | khat_fails
     nan = _as_wide(jnp.nan)
     return (
         jnp.where(refuse, nan, new),
         jnp.where(refuse, nan, log_z_new - log_z_old),
-        jnp.where(refuse, nan, increment_se),
+        (jnp.where(refuse, nan, change), least),
         ReweightInfo(n_eff, khat, refuse, jnp.asarray(True), log_z_new - log_z_old),
     )
 
@@ -310,8 +317,8 @@ def _support_swap(old_fit, new_fit, moved):
     coordinates); ``log_ratio`` adds the log Jacobian of the old-to-new coordinate map,
     the weight factor of a draw whose cloud density lives in the old coordinates. Both
     are ``-inf`` where the new support does not hold the draw; such a draw keeps the
-    NaN coordinates of ``new_block.inverse`` so that it is visibly dead in every later
-    use.
+    NaN coordinates that the new block gives it, so that it is visibly dead in every
+    later use.
     """
 
     def one(x):
@@ -322,13 +329,19 @@ def _support_swap(old_fit, new_fit, moved):
         finite = jnp.asarray(True)
         for key in moved:
             old_block, new_block = old_fit.free[key], new_fit.free[key]
-            x_new[key] = _wide_coordinates(new_block.inverse(model))
             flat, unravel = ravel_pytree(x[key])
 
-            def to_new(v, old_block=old_block, new_block=new_block, unravel=unravel):
-                mapped = _write_block(model, old_block.forward(unravel(v), model))
-                return ravel_pytree(_wide_coordinates(new_block.inverse(mapped)))[0]
+            def at_new(v, old_block=old_block, new_block=new_block, unravel=unravel):
+                told = new_block.restated(old_block, unravel(v), model)
+                if told is None:
+                    mapped = _write_block(model, old_block.forward(unravel(v), model))
+                    told = new_block.inverse(mapped)
+                return _wide_coordinates(told)
 
+            def to_new(v, at_new=at_new):
+                return ravel_pytree(at_new(v))[0]
+
+            x_new[key] = at_new(flat)
             logdet = logdet + jnp.linalg.slogdet(jax.jacfwd(to_new)(flat))[1]
             finite = finite & jnp.all(jnp.isfinite(ravel_pytree(x_new[key])[0]))
         new = new_fit._log_prior_one(x_new)
@@ -573,7 +586,7 @@ class Posterior(eqx.Module):
         quadrature = self.kind == "quadrature"
         lo = 0.0 if quadrature else min_n_eff
         hi = jnp.inf if quadrature else max_khat
-        new_lw, increment, increment_se, info = _reweight_slice(
+        new_lw, increment, (change, least), info = _reweight_slice(
             self.log_weights, log_ratio, lo, hi
         )
         if support_covered is not None:
@@ -581,7 +594,7 @@ class Posterior(eqx.Module):
             nan = _as_wide(jnp.nan)
             new_lw = jnp.where(covered, new_lw, nan)
             increment = jnp.where(covered, increment, nan)
-            increment_se = jnp.where(covered, increment_se, nan)
+            change = jnp.where(covered, change, nan)
             info = ReweightInfo(
                 info.n_eff,
                 info.khat,
@@ -591,7 +604,7 @@ class Posterior(eqx.Module):
             )
         if quadrature:
             refused = jnp.any(jnp.isnan(new_lw))
-            increment_se = jnp.where(refused, jnp.nan, 0.0)
+            change, least = jnp.where(refused, jnp.nan, 0.0), 0.0
             nan = _as_wide(jnp.nan)
             info = ReweightInfo(
                 nan, nan, refused, info.support_covered, info.log_mass_ratio
@@ -602,7 +615,9 @@ class Posterior(eqx.Module):
             log_weights=new_lw,
             log_target=_as_wide(self.log_target) + target_ratio,
             log_evidence=self.log_evidence + increment,
-            log_evidence_se=jnp.sqrt(self.log_evidence_se**2 + increment_se**2),
+            log_evidence_se=jnp.sqrt(
+                jnp.maximum(self.log_evidence_se**2 + change, least)
+            ),
             fit=new_fit,
             info=info,
             kind=self.kind,
@@ -615,10 +630,11 @@ class Posterior(eqx.Module):
         The new ``Fit`` comes from ``fit.with_priors(priors)`` (which refuses a
         changed free set and a block with another map). Weights become
         ``log_weights + log pi_new - log pi_old`` and ``log_target`` follows; the
-        evidence gains ``log sum w pi_new / pi_old``. Its standard error is the old
-        error and the delta-method error of that self-normalized mean under the old
-        weights, added in quadrature, so an identity swap leaves both unchanged. Exact
-        in expectation only for normalized priors.
+        evidence gains ``log sum w pi_new / pi_old``. Its standard error is that of
+        the new weights: the errors of the old evidence and of the gain come from the
+        same draws and are not independent, so the new error can be the smaller one. An
+        identity swap leaves both unchanged. Exact in expectation only for normalized
+        priors.
 
         The gate runs on the combined reweighted weights (``log_weights`` plus the
         log ratio), never the ratio alone, so it also re-gates the input cloud's own
@@ -752,22 +768,29 @@ class Posterior(eqx.Module):
     def _term_ratio(self, term, old, batch_size):
         """Per-draw ``term(model) - old(model)`` (just ``term`` when ``old`` is None).
 
-        Both terms read the same model.
+        Both terms read the same model. The second value says whether the cloud has
+        weight wherever the new posterior has some: a draw inside the priors that the
+        old term made impossible and ``term`` allows shows that it has not.
         """
         fit = self.fit
 
         def one(x):
-            model = fit.model_at(x)
-            ratio = _as_wide(fit._terms_at((term,), model))
+            model, prior = fit._walk(x)
+            new = _as_wide(fit._terms_at((term,), model))
             if old is None:
-                return ratio
-            return ratio - _as_wide(fit._terms_at((old,), model))
+                return new, jnp.asarray(True)
+            was = _as_wide(fit._terms_at((old,), model))
+            opened = jnp.isneginf(was) & jnp.isfinite(new) & jnp.isfinite(prior)
+            return new - was, ~opened
 
         dead = jnp.isneginf(self.log_weights)
-        ratio = fit._over_batch(
-            one, _live_draws(self.samples, self.log_weights), batch_size
+        # A draw without weight is asked too, unless a swap has made it NaN.
+        numbers = jax.vmap(lambda x: jnp.all(jnp.isfinite(ravel_pytree(x)[0])))
+        usable = jnp.where(dead & ~numbers(self.samples), -jnp.inf, 0.0)
+        ratio, covered = fit._over_batch(
+            one, _live_draws(self.samples, usable), batch_size
         )
-        return jnp.where(dead, -jnp.inf, ratio)
+        return jnp.where(dead, -jnp.inf, ratio), jnp.all(covered)
 
     def append_term(self, term, *, min_n_eff, max_khat, batch_size=None):
         """Add one observation by importance reweighting; no old term is evaluated.
@@ -804,7 +827,7 @@ class Posterior(eqx.Module):
         """
         self._require_slice("append_term")
         new_fit = self.fit.append_term(term)
-        ratio = self._term_ratio(term, None, batch_size)
+        ratio, _ = self._term_ratio(term, None, batch_size)
         return self._reweighted(new_fit, ratio, min_n_eff, max_khat)
 
     def replace_term(self, index, term, *, min_n_eff, max_khat, batch_size=None):
@@ -821,8 +844,9 @@ class Posterior(eqx.Module):
         The use is a padded row: the old term holds the row as invalid padding and the
         new term the same data with the row valid. The structure is unchanged, so a
         stack of worlds does not recompile, and the result equals ``append_term`` of
-        that row on an unpadded fit. A draw where both terms are ``-inf`` gives a NaN
-        ratio and refuses the slice. ``index`` is a static Python integer.
+        that row on an unpadded fit. A stored draw that the old term made impossible and
+        the new one allows refuses the slice, for no weight can be given back. Where a
+        sampler never went no draw says so. ``index`` is a static Python integer.
 
         Args:
             index: Position of the term to replace in ``fit.terms``.
@@ -841,8 +865,10 @@ class Posterior(eqx.Module):
         """
         self._require_slice("replace_term")
         new_fit = self.fit.replace_term(index, term)
-        ratio = self._term_ratio(term, self.fit.terms[index], batch_size)
-        return self._reweighted(new_fit, ratio, min_n_eff, max_khat)
+        ratio, covered = self._term_ratio(term, self.fit.terms[index], batch_size)
+        return self._reweighted(
+            new_fit, ratio, min_n_eff, max_khat, support_covered=covered
+        )
 
     # ----- reading the draws through the fit -------------------------------------
 
@@ -1031,7 +1057,10 @@ def cluster_to_mixture(
         diff = a - b
         return jnp.where(period > 0, diff - safe * jnp.round(diff / safe), diff)
 
-    mean = w @ x
+    # A mean of the numbers themselves is half a period off for a mode on the seam.
+    turn = two_pi * x / safe
+    round_mean = safe / two_pi * jnp.arctan2(w @ jnp.sin(turn), w @ jnp.cos(turn))
+    mean = jnp.where(period > 0, round_mean, w @ x)
     sd = jnp.sqrt(w @ offset(x, mean) ** 2)
     scale = jnp.where(sd > 0, sd, 1.0)
     if init is None:
@@ -1102,6 +1131,9 @@ def cluster_to_mixture(
     state = (centers, covs0, mass0)
     (centers, covs, mass), _ = jax.lax.scan(step, state, jnp.arange(n_steps))
     means, covs, mass = moments(centers, assign(centers, covs, mass))
+    # The floor of the rounds keeps an assignment stable. It is a hundredth of the
+    # whole cloud, which can be many widths of a mode, so the law does without it.
+    covs = covs - jnp.diag(floor - (1e-6 * scale) ** 2)
     covs = covs + cov_floor * jnp.eye(d)[None]
     log_mass = jnp.log(jnp.maximum(mass, 1e-30))
     return Mixture(log_mass, MultivariateNormal(means, jnp.linalg.cholesky(covs)))

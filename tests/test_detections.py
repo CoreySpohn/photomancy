@@ -24,10 +24,18 @@ from optixstuff import Pointing
 from optixstuff.aperture_table import IdealCircle
 from optixstuff.grids import Frame, PixelGrid
 from scipy.special import erf
+from scipy.stats import multivariate_normal
 from test_points import BAND, EXPOSURES, LOD, REACH, Setting, _skies
 
 from photomancy import point_evidence
-from photomancy.detections import Depth, Detections, PlaceErrors, Visit, find_dots
+from photomancy.detections import (
+    Depth,
+    Detections,
+    PlaceErrors,
+    Visit,
+    _Table,
+    find_dots,
+)
 
 pytestmark = pytest.mark.float64_only(reason="log densities")
 
@@ -94,6 +102,31 @@ def test_the_density_of_a_report_adds_up_to_the_chance_of_one():
     np.testing.assert_allclose(both, 1.0, rtol=1e-12)
 
 
+def test_the_photons_of_an_object_do_not_move_the_threshold():
+    """Draw the brightness that a search finds, for objects whose own photons count.
+
+    The noise without an object is SEEN, and each of these adds half, the same or twice
+    that variance. The rule compares with the noise that is there without them.
+
+    Fails if an object is held against a threshold that its own photons raise, or if a
+    dot that such a search quotes is said to have other errors than the depth.
+    """
+    places, bright = PlaceErrors.even(0.03, 0.8, 1.0, 0.6), 7 * SEEN
+    drawn = np.random.default_rng(0).normal(size=100_000)
+    for more in (0.5, 1.0, 2.0):
+        depth = replace(_depth(), own=jnp.full_like(_depth().own, more / bright))
+        told = jnp.exp(_visit(depth).trial([0.2, 0.1], bright).log_shown)
+        found = bright + math.sqrt(1 + more) * SEEN * drawn
+        np.testing.assert_allclose(told, np.mean(found / SEEN >= 5), atol=0.005)
+        covariance = np.zeros((1, 3, 3))
+        matrix = np.asarray(places.at(np.array([0.2, 0.1]), 0.0))
+        covariance[0, :2, :2] = (1 + more) * matrix / 7**2
+        covariance[0, 2, 2] = (1 + more) * SEEN**2
+        dot = {"offset_arcsec": [[0.2, 0.1]], "contrast": [bright]}
+        seen = _visit(depth, covariance=covariance, significance=[7.0], **dot)
+        np.testing.assert_allclose(seen.quoted_over_stated(), 1.0, rtol=1e-3)
+
+
 def test_an_object_at_the_edge_of_the_region_is_reported_half_of_the_time():
     """Put a bright object on the outer edge of the region, and some errors beyond it.
 
@@ -123,6 +156,43 @@ def test_visits_with_a_common_error_miss_together(share, true):
     weight = np.exp(-0.5 * x**2) / math.sqrt(2 * math.pi) * (x[1] - x[0])
     np.testing.assert_allclose(weight @ np.exp(missed), _phi(-1.0), rtol=1e-6)
     np.testing.assert_allclose(weight @ np.exp(4 * missed), true, rtol=5e-3)
+
+
+@pytest.mark.parametrize("weather", [0.0, 0.3])
+def test_reports_with_a_common_error_and_weather_are_one_normal_law(weather):
+    """Sum two reports of one source over the error that both visits have in common.
+
+    Half of the noise is common. The brightness of the source changes by its weather
+    from visit to visit, which is ten times the noise here in variance. SciPy gives the
+    density of the two reports.
+
+    Fails if a part of the weather is taken as common.
+    """
+    place, bright = np.array([0.2, 0.1]), 10 * SEEN
+    seen = np.array([12.5, 7.5]) * SEEN
+    visits = [
+        _visit(
+            _depth(common=0.5),
+            name,
+            offset_arcsec=[place],
+            contrast=[one],
+            covariance=np.diag([9e-6, 9e-6, SEEN**2])[None],
+        )
+        for name, one in zip("ab", seen, strict=True)
+    ]
+    table = _Table.of(Detections(visits), weather)
+    x = jnp.linspace(-8, 8, 1601)
+
+    def both(common):
+        rest = 0, jnp.asarray(place), jnp.array([bright]), common
+        return jnp.sum(jax.vmap(lambda one: one.density(*rest))(table))
+
+    told = jnp.sum(jnp.exp(jax.vmap(both)(x) - 0.5 * x**2)) * (x[1] - x[0])
+    covariance = 0.5 * SEEN**2 * (np.ones((2, 2)) + np.eye(2))
+    covariance += np.diag((weather * seen) ** 2)
+    exact = multivariate_normal([bright, bright], covariance).pdf(seen)
+    exact *= math.sqrt(2 * math.pi) / (2 * math.pi * 9e-6) ** 2
+    np.testing.assert_allclose(told, exact, rtol=1e-6)
 
 
 def test_false_reports_follow_the_peaks_of_noise():
@@ -248,7 +318,10 @@ def test_a_depth_from_counts_is_that_of_the_camera(quiet):
         width = math.sqrt(1 - 0.5 * float(lasting / variance))
         q = float(depth.snr(place, flux))
         shown = float(jnp.exp(seen.trial(place, flux).log_shown))
-        np.testing.assert_allclose(shown, _phi((q - 5) / width), atol=0.02)
+        # The rule compares with the noise that is there without the planet.
+        _, dark = here.moments(0 * around.star_flux, seconds)
+        threshold = 5 * math.sqrt(float(dark / variance))
+        np.testing.assert_allclose(shown, _phi((q - threshold) / width), atol=0.02)
         checked += width < 0.97
     assert checked > 3
 
