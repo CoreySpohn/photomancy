@@ -800,10 +800,13 @@ def test_a_search_from_frames_to_groups():
     assert abs(gain) < 4 * np.hypot(found.evidence_error, again.evidence_error) + 0.1
     with pytest.raises(ValueError, match="different light"):
         gain_over(again, replace(found, fit=fit))
-    # The images know the probability without a planet, but for the drift.
-    dark = eqx.tree_at(lambda w: w.sky, world, search._without(world.sky, asked.orbits))
+    # The rest of the evidence is the density of the frames without a planet.
+    hwo, dark = world.observers["hwo"], search._without(world.sky, asked.orbits)
+    alone = law(dark, hwo, exposures, noise_charge=images.noise_charge, squares=True)
+    alone = alone.given(frames)[0].log_prob
+    # tol: physical, a line in the drift is 0.9 off its squares here
     without = found.log_evidence - found.draws.evidence
-    np.testing.assert_allclose(without, images(dark), atol=1.0)
+    np.testing.assert_allclose(without, alone, atol=2.0)
     assert "group(s) of orbits" in str(found)
     # A climb can start from the best orbit of a group.
     best = found.start(0).sky["star"].dynamics.orbits
