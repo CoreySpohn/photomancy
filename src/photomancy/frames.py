@@ -958,7 +958,8 @@ def _frame_offsets(noise: GridNoise) -> tuple[GridNoise, Array]:
         return noise, jnp.zeros((exposures, *frame, 0), noise.after.dtype)
     count = offsets.count(tuple(frame))
     places = np.arange(exposures * offsets.integrations * count).reshape(-1, count)
-    kept = places[:, sum(frame) :].ravel()  # behind the rows and the columns
+    # Behind the rows and the columns, and before what parts of rows share.
+    kept = places[:, sum(frame) :][:, : 1 + (offsets.level is not None)].ravel()
     units = jnp.zeros((places.size, len(kept)), noise.after.dtype)
     units = units.at[kept, np.arange(len(kept))].set(1.0)
     lines = replace(offsets, alternating=0 * offsets.alternating, level=None)
