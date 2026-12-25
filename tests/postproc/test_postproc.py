@@ -164,4 +164,5 @@ def test_an_aperture_that_is_nowhere_is_not_dark():
 
     image = jnp.ones((9, 9))
     assert aperture_photometry(image, (4.0, 4.0), 2.0) == 13
-    assert jnp.isnan(aperture_photometry(image, (jnp.nan, 4.0), 2.0))
+    for place in ((jnp.nan, 4.0), (4.0, 40.0)):
+        assert jnp.isnan(aperture_photometry(image, place, 2.0))
