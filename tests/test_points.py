@@ -1082,7 +1082,13 @@ def test_draws_of_a_found_planet(drifting, drifting_maps):
     assert offsets.shape == (2000, 2) and fluxes.shape == (2000,)
     away = np.hypot(*(np.asarray(offsets) - drifting.place).T)
     step = float(np.hypot(*np.asarray(drifting_maps.lattice.grid.basis))[0])
-    assert away.max() <= 0.45 * LOD + step / 4
+    assert away.max() <= 0.45 * LOD
+    # Even the jitter of a single cell must stay inside the stated disk.
+    radius = step / 32
+    tiny, _ = drifting_maps.measure(
+        jax.random.key(0), drifting.place, radius, draws=128
+    )
+    assert np.max(np.linalg.norm(tiny - drifting.place, axis=1)) <= radius
     best = float(fluxes.mean())
     assert abs(best - 1.0) < 4 * float(fluxes.std())
 

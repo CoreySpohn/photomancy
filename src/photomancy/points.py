@@ -670,12 +670,12 @@ class PointEvidence(eqx.Module):
             raise ValueError(
                 "there are no frames yet, so there is no planet to measure"
             )
-        spacing = _step(self.lattice) / 4
-        n = math.ceil(radius_arcsec / spacing)
-        axis = np.arange(-n, n + 1) * spacing
-        cells = np.stack(np.meshgrid(axis, axis), axis=-1).reshape(-1, 2)
-        cells = cells[np.hypot(*cells.T) <= radius_arcsec]
-        places = jnp.asarray(center_arcsec) + cells
+        # Equal cells of a square become equal parts of the disk.
+        n = math.ceil(math.pi**0.5 * radius_arcsec / (_step(self.lattice) / 4))
+        axis = (2 * np.arange(n) + 1) / n - 1
+        cells = jnp.stack(jnp.meshgrid(axis, axis), axis=-1).reshape(-1, 2)
+        center = jnp.asarray(center_arcsec)
+        places = center + radius_arcsec * _to_disk(cells)
         b, A, status = self.at(places)
         known = ~is_unknown(status)
         unit = jnp.eye(len(self.fluxes))
@@ -690,13 +690,26 @@ class PointEvidence(eqx.Module):
         extra = jnp.clip(mean[best], 0) * own * jnp.diagonal(covariance[best]) ** 2
         where, jitter, noise = jax.random.split(key, 3)
         at = jax.random.categorical(where, weight, shape=(draws,))
-        offsets = places[at] + spacing * jax.random.uniform(
-            jitter, (draws, 2), minval=-0.5, maxval=0.5
-        )
+        beside = jax.random.uniform(jitter, (draws, 2), minval=-1, maxval=1) / n
+        offsets = center + radius_arcsec * _to_disk(cells[at] + beside)
         root = jnp.linalg.cholesky(covariance[at] + jnp.diag(extra))
         z = jax.random.normal(noise, mean[at].shape)
         fluxes = mean[at] + jnp.einsum("sfg,sg->sf", root, z)
         return offsets, fluxes[:, 0] if len(self.fluxes) == 1 else fluxes
+
+
+def _to_disk(square) -> Array:
+    """Map places (..., 2) of the square from -1 to 1 onto the unit disk.
+
+    Equal areas stay equal: a ring of the square becomes a ring of the disk, and the
+    way along a side the angle (Shirley and Chiu 1997).
+    """
+    x, y = jnp.moveaxis(square, -1, 0)
+    wide = jnp.abs(x) >= jnp.abs(y)
+    far, near = jnp.where(wide, x, y), jnp.where(wide, y, x)
+    turn = jnp.pi / 4 * near / jnp.where(far == 0, 1.0, far)
+    along, across = far * jnp.cos(turn), far * jnp.sin(turn)
+    return jnp.where(wide, jnp.stack((along, across)), jnp.stack((across, along))).T
 
 
 def _unknowns(law: FrameLaw) -> tuple[str, ...]:
