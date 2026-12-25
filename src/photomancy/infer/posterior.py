@@ -33,7 +33,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.constants import two_pi
-from hwoutils.leaves import as_float_leaf, is_traced
+from hwoutils.leaves import as_float_leaf, is_traced, require_index
 from hwoutils.precision import PrecisionError
 from hwoutils.status import as_status, is_unknown
 from jax.flatten_util import ravel_pytree
@@ -887,6 +887,7 @@ class Posterior(eqx.Module):
             The base model with the free entries of draw ``i`` written.
         """
         self._require_slice("model_at")
+        require_index("a draw", i, self.log_weights.shape[-1])
         x = jax.tree.map(lambda a: jnp.take(a, i, axis=0), self.samples)
         return self.fit.model_at(x)
 
