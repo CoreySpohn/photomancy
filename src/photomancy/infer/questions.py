@@ -18,6 +18,7 @@ the most probable draw. :func:`held_by_prior` reads what is known from the covar
 the draws.
 """
 
+import weakref
 from collections import Counter
 from dataclasses import replace
 
@@ -59,6 +60,7 @@ __all__ = [
 _LOW = -5.0  # tol: statistical, standard deviations by which data scatter too little
 _AGAIN = 3  # tol: algorithm, times that an entry is expanded about what it finds
 _PRIOR_DRAWS = 4096  # tol: statistical, widths of the prior to about a per cent
+_last = [lambda: None, None]  # the end that was asked last, and its answer
 _NEAREST = 1 / 64  # tol: algorithm, least share of the way at which a reach is asked
 
 
@@ -181,7 +183,13 @@ def fits(end: Peak | Posterior) -> Array:
 
 
 def _numbers(end) -> tuple[dict, object, object]:
-    """Return the numbers with their limits, the density, and the place."""
+    """Return the numbers with their limits, the density, and the place.
+
+    An end never changes, and with frames each number costs an image for every free
+    value. So the answer for the last end is kept while that end lives.
+    """
+    if _last[0]() is end:
+        return _last[1]
     problem, state, curvature = _place_of(end)
     if isinstance(end, Posterior):
         # What one set of data adds is a difference of two curvatures. That of draws is
@@ -190,7 +198,10 @@ def _numbers(end) -> tuple[dict, object, object]:
     each = compiled(_misfits, problem, state, curvature)
     if isinstance(end, Posterior):
         each = _by_themselves(each)
-    return told(each, problem.terms), problem, state.place
+    out = told(each, problem.terms), problem, state.place
+    if is_concrete((end, out)):
+        _last[:] = weakref.ref(end, lambda _: _last.__setitem__(1, None)), out
+    return out
 
 
 def _bend(problem, state) -> Array:
