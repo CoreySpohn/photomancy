@@ -235,7 +235,7 @@ Each panel is one way to fit, and the line is the truth.
   still right, and less than half as large.
 
 Twelve stars tell a wrong error from a right one, and no more than that. In a test with 2,000 stars
-of this kind and a known orbit, the real errors were 3.7, 2.1, 1.0 and 1.0 times the quoted ones. In
+of this kind and a known orbit, the real errors were 3.9, 2.7, 1.0 and 1.0 times the quoted ones. In
 runs of nights, extra noise is therefore no stand-in for the spots. It nearly is where the 30
 velocities are spread over four years: there it was 1.1.
 
