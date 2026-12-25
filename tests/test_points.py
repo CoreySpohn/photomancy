@@ -464,7 +464,7 @@ def test_a_place_says_when_its_error_does_not_hold(drifting):
     ]
     moved = np.asarray(b - wild.maps().at(places)[0])[:, 0]
     width = np.sqrt(np.asarray(A)[:, 0, 0])
-    seen = maps.lattice.read(maps.moved, places)[0][0]
+    seen = maps._read(places)[3][:, 0]
     np.testing.assert_allclose(seen, moved, rtol=0, atol=1e-6 * width.max())
     marked = (np.abs(moved) > width) | bool(maps.misfit > 5)
     np.testing.assert_array_equal(status, np.where(marked, MISFIT_LEFT_OUT, 0))
@@ -567,9 +567,8 @@ def test_a_found_planet_has_the_error_that_it_is_given(drifting):
     with_planet = drifting.law(flux, noise_charge=whole.charge)
     x, y = maps.lattice.grid.coordinates()
     points = np.stack((np.ravel(x), np.ravel(y)), axis=-1)
-    # The places that the maps were made at. A read takes 16 points on each side.
-    step = float(x[0, 1] - x[0, 0])
-    near = np.hypot(*points.T) <= REACH + 16 * np.sqrt(2) * step
+    # The places that the maps were made at.
+    near = maps.lattice.disk(REACH).ravel()
     h = []
     for exposure in EXPOSURES:
         ready = drifting.prepared.get(exposure.identity)
@@ -591,7 +590,7 @@ def test_a_found_planet_has_the_error_that_it_is_given(drifting):
 
     def draws_of(b_near):
         full = jnp.zeros(maps.b.size).at[rows].set(b_near).reshape(maps.b.shape)
-        one = eqx.tree_at(lambda m: m.b, maps, full)
+        one = dataclasses.replace(maps, b=full)
         _, fluxes = one.measure(
             jax.random.key(1), drifting.place, 0.45 * LOD, draws=1000
         )

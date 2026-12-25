@@ -32,7 +32,7 @@ from test_visit_fit import telescope
 from photomancy import all_orbits as search
 from photomancy.all_orbits import all_orbits
 from photomancy.infer._anneal import anneal
-from photomancy.points import PointEvidence, _map_lattice, _points
+from photomancy.points import _MAP_STEP, PointEvidence, _lattice, _points
 from photomancy.records import Astrometer, Images, Positions
 from photomancy.visit_fit import Fit, Free, FreeOrbit, Point
 from photomancy.viz import plot_orbit_groups
@@ -118,7 +118,7 @@ def _written(date_d, *planets, noise=1.0, mask_lod=0.0, reach=REACH):
     A planet of contrast ``CONTRAST`` has a significance of 10 / ``noise`` outside of a
     round mask, whose transmission rises over ``mask_lod``.
     """
-    lattice = _map_lattice(2 / LOD, reach)
+    lattice = _lattice(2 / LOD, reach, _MAP_STEP)
     points = _points(lattice)
     seen = np.ones(len(points))
     if mask_lod:

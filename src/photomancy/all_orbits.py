@@ -57,7 +57,6 @@ from hwoutils.precision import require_float64
 from hwoutils.status import MISFIT_LEFT_OUT, is_unknown, status_names
 from jax import Array
 from jax.scipy.special import logsumexp, ndtr, ndtri
-from optixstuff import PixelGrid
 from optixstuff.light import Lattice
 from orbix.system import FrameOrbit
 from priorities import AbstractDistribution, Gaussian
@@ -80,8 +79,7 @@ from photomancy.visit_fit import Draws, Fit, FreeOrbit
 
 __all__ = ["OrbitGroup", "Orbits", "all_orbits"]
 
-_FINER = 4  # points of a map that the search reads, for each that it was made on
-_SIDE = 3  # points on each side of a place that such a read takes
+_POINTS = 8  # points of a map along each axis that a read of the search weighs
 _SEEN = 3.0  # tol: statistical, expected significance from which a planet would show
 _COMPARED = 16  # dates on which the paths of orbits are compared
 _FEW = 3000  # draws among which hills are looked for
@@ -103,60 +101,37 @@ _GAP_D = 1.0  # tol: physical, days without an exposure that end a visit
 
 
 class _Map(eqx.Module):
-    """The maps of one visit on closer points, which a few of them give in between.
+    """The maps of one visit, for the many reads of a search.
+
+    A read weighs 8 points along each axis and not 10 as that of the evidence, which
+    takes half of the time. It is right to MAPERR of the largest value.
 
     Attributes:
         values: ``b``, ``A`` and ``own`` of a :class:`~photomancy.points.PointEvidence`,
-            shape (3, Y, X).
-        low_arcsec: Place of the first point along each axis.
-        step_arcsec: Distance of the points.
+            shape (3, Y, X), filtered for reads.
+        largest: Largest information on the points.
+        lattice: Places (east, north) of the points.
         reach_arcsec: Distance from the star up to which places are answered.
     """
 
     values: Array = eqx.field(converter=as_float_leaf)
-    low_arcsec: Array = eqx.field(converter=as_float_leaf)
-    step_arcsec: Array = eqx.field(converter=as_float_leaf)
+    largest: Array = eqx.field(converter=as_float_leaf)
+    lattice: Lattice
     reach_arcsec: Array = eqx.field(converter=as_float_leaf)
 
     @classmethod
     def of(cls, maps: PointEvidence) -> "_Map":
-        """Read maps of one flux on closer points."""
-        old, count = maps.lattice, maps.lattice.grid.shape[1]
-        step = float(np.hypot(*np.asarray(old.grid.basis))[0])
-        side = math.ceil(maps.reach_arcsec * _FINER / step) + _SIDE
-        at = np.arange(-side, side + 1) * step / _FINER
-        # The weights along one axis are those of a strip as wide as a read.
-        strip = PixelGrid.regular((2 * old.half + 1, count), step, "arcsec")
-        ones = jnp.broadcast_to(jnp.eye(count)[:, None], (count, *strip.shape))
-        along, _ = Lattice(strip, old.cutoff, old.half).read(
-            ones, np.stack((at, np.zeros_like(at)), axis=-1)
-        )
+        """Filter maps of one flux for a read from fewer points."""
+        lattice = replace(maps.lattice, points=_POINTS)
         values = jnp.stack((maps.b[0], maps.A[0, 0], maps.own[0]))
-        values = along.T @ values @ along
-        return cls(
-            values,
-            at[0],
-            step / _FINER,
-            maps.reach_arcsec,
-        )
+        values = lattice.filtered(values, lattice.disk(maps.reach_arcsec))
+        return cls(values, jnp.max(maps.A[0, 0]), lattice, maps.reach_arcsec)
 
     def read(self, place) -> Array:
         """Return ``b``, ``A`` and ``own`` at one place (east, north), or zeros."""
         near = jnp.hypot(*place) <= self.reach_arcsec
-        at = (jnp.where(near, place, 0.0) - self.low_arcsec) / self.step_arcsec
-        first = jnp.floor(at).astype(int) - _SIDE + 1
-        # The polynomial through the points around the place, along each axis.
-        points = np.arange(2 * _SIDE)
-        away = (at - first)[:, None] - points
-        weights = []
-        for k in points:
-            others = points[points != k]
-            weights.append(jnp.prod(away[:, others], axis=1) / np.prod(k - others))
-        weights = jnp.stack(weights)
-        columns, rows = first[0] + points, first[1] + points
-        some = self.values[:, rows[:, None], columns[None, :]]
-        values = jnp.einsum("vyx,y,x->v", some, weights[:, 1], weights[:, 0])
-        return jnp.where(near, values.at[1].max(0.0), 0.0)
+        values, _ = self.lattice.at(self.values, jnp.where(near, place, 0.0)[None])
+        return jnp.where(near, values[:, 0].at[1].max(0.0), 0.0)
 
 
 def _log_ratio(b, A, own, flux, largest) -> Array:
@@ -204,7 +179,7 @@ class _Visit(eqx.Module):
 
     Attributes:
         maps: One for each free planet.
-        exact: The maps that these were made from, one for each free planet.
+        exact: The evidence that these were made from, one for each free planet.
         time_d: Middle of the exposures that see the planets.
         nodes_nm: Wavelengths at which the light of a planet is read.
         weights: Share of the light of the star at each. They add to one.
@@ -225,7 +200,7 @@ class _Visit(eqx.Module):
         Args:
             places: Places (east, north) of the free planets, shape (K, 2).
             fluxes: Their contrasts, shape (K,).
-            exact: Read the maps that the closer points were made from.
+            exact: Read the evidence itself, which takes longer.
         """
         if exact:
             reads = [_exactly(m, p) for m, p in zip(self.exact, places, strict=True)]
@@ -237,7 +212,7 @@ class _Visit(eqx.Module):
         for (i, j), shared in zip(pairs, self.shared, strict=True):
             both = shared.read(places[i], places[j])
             A = A.at[i, j].set(both).at[j, i].set(both)
-        largest = jnp.stack([jnp.max(one.values[1]) for one in self.maps])
+        largest = jnp.stack([one.largest for one in self.maps])
         return _log_ratio(b, A, own, jnp.asarray(fluxes), largest)
 
 
@@ -247,10 +222,10 @@ def _exactly(maps: PointEvidence, place) -> Array:
     ``PointEvidence.at`` calls a place unknown where ``A`` is below a floor. Here it
     counts for what it is: see :func:`_log_ratio`.
     """
-    values = jnp.stack((maps.b[0], maps.A[0, 0], maps.own[0]))
     near = jnp.hypot(*place) <= maps.reach_arcsec
-    read = maps.lattice.read(values, jnp.where(near, place, 0.0)[None])[0][:, 0]
-    return jnp.where(near, read.at[1].max(0.0), 0.0)
+    A, own, b, _ = maps._read(jnp.where(near, place, 0.0)[None])
+    read = jnp.stack((b[0, 0], jnp.maximum(A[0, 0, 0], 0.0), own[0, 0]))
+    return jnp.where(near, read, 0.0)
 
 
 def _without(sky: Mapping, orbits: Iterable[FreeOrbit]) -> dict:
@@ -480,7 +455,9 @@ def _visits(fit: Fit, reach_arcsec, gap_d, tables, about, squares, light=None) -
             for each in seen.values():
                 key = _key(each)
                 if not any(eqx.tree_equal(t.key, key) and fits(t) for t in tables):
-                    tables.append(Responses.tabulate(each, spectrum, reach))
+                    tables.append(
+                        Responses.tabulate(each, spectrum, reach, pairs=len(orbits) > 1)
+                    )
             used = [table for table in tables if fits(table)]
             made = point_evidence(null, used, seen, records, reach_arcsec=reach)
             if light is not None:
@@ -1448,10 +1425,10 @@ def _fates(visits, places, light) -> tuple[np.ndarray, np.ndarray]:
     for v, visit in enumerate(visits):
         for k, maps in enumerate(visit.maps):
             b, A, own = np.asarray(_read_many(maps, places[:, k, v])).T
-            flux, some = light[:, k, v], A > _FLOOR * float(jnp.max(maps.values[1]))
+            flux, some = light[:, k, v], A > _FLOOR * float(maps.largest)
             noise = 1 + np.where(some, flux * own / np.where(some, A, 1.0), 0.0)
             expected = flux * np.sqrt(A / np.maximum(noise, 1.0))
-            best = flux * math.sqrt(float(jnp.max(maps.values[1])))
+            best = flux * math.sqrt(float(maps.largest))
             fate = np.where(expected >= _SEEN, 0, np.where(best >= _SEEN, 1, 2))
             beyond = np.hypot(*places[:, k, v].T) > float(maps.reach_arcsec)
             fates[:, k, v] = np.where(beyond, 3, fate)
