@@ -56,7 +56,13 @@ from hwoutils.constants import d2s, mas2arcsec
 from hwoutils.leaves import as_array_leaf, as_float_leaf
 from hwoutils.model_paths import assign, resolve
 from hwoutils.precision import require_float64
-from hwoutils.status import MISFIT_LEFT_OUT, is_unknown, status_names
+from hwoutils.status import (
+    MISFIT_LEFT_OUT,
+    SOURCE_LEFT_OUT,
+    SOURCE_UNKNOWN,
+    is_unknown,
+    status_names,
+)
 from jax import Array
 from jax.scipy.special import logsumexp, ndtr, ndtri
 from optixstuff.light import Lattice
@@ -77,6 +83,7 @@ from photomancy.points import (
     Responses,
     SharedLight,
     _key,
+    _rim,
     point_evidence,
     shared_light,
 )
@@ -103,6 +110,9 @@ _LOST = (
 )
 _ROUGH = 0.2  # tol: statistical, error of an evidence that is told
 _GAP_D = 1.0  # tol: physical, days without an exposure that end a visit
+_LEFT = 0.25  # tol: statistical, log likelihood of a planet beyond the maps
+_RINGS = 8  # tol: algorithm, most lambda/D that maps go on beyond the detector
+_AROUND = 24  # directions in which that is asked
 _ALIKE = 1e-3  # tol: statistical, change of a log likelihood that tells nothing
 
 
@@ -527,31 +537,63 @@ def _spectrum(scene, planet, ready) -> tuple[Array, Array, Array]:
     return star * contrast / jnp.sum(weights * contrast), nodes_nm, weights
 
 
-def _corner(ready, spectrum) -> float:
-    """Return the distance from the star at which a planet leaves the pixels.
+def _farthest(square, pairs, ready, spectrum, off_arcsec) -> float:
+    """Return how far from the star a planet still counts in some frames.
 
-    That is the farthest corner of the detector, and one lambda/D more.
+    Beyond the pixels a planet has the light of its wings in them. This is at least one
+    lambda/D beyond the farthest corner, and as far as a planet that the frames can show
+    adds more than ``_LEFT`` to the log likelihood, by the squares of its light in all
+    pixels as if their noise was even. It is less where the optic has no image.
+
+    Args:
+        square: Square of the significance of all light that the frames show.
+        pairs: Whether two planets are looked for.
+        ready: An exposure of the visit.
+        spectrum: Light of a planet.
+        off_arcsec: Largest distance by which an exposure points away from the star.
     """
     _, cutoff = place_responses(ready, jnp.zeros((1, 2)), spectrum)
     grid = ready.detector.grid
     (ny, nx), basis = grid.shape, np.asarray(grid.basis)
     corners = np.array([[x, y] for x in (-0.5, nx - 0.5) for y in (-0.5, ny - 0.5)])
-    away = (corners - [grid.center_x, grid.center_y]) @ basis.T
-    far = np.hypot(*away.T).max() + 1 / cutoff
-    if ready.pointing.offset_mas is not None:
-        far += float(jnp.hypot(*ready.pointing.offset_mas)) * mas2arcsec
+    corner = np.hypot(*((corners - [grid.center_x, grid.center_y]) @ basis.T).T).max()
+
+    def ask(places) -> tuple[np.ndarray, np.ndarray]:
+        """Return the light of planets in all pixels, and whether they have an image."""
+        images, _ = place_responses(ready, places, spectrum)
+        lost = np.asarray(images.status) & (SOURCE_LEFT_OUT | SOURCE_UNKNOWN) != 0
+        light = np.sum(np.where(lost, 0.0, images.data) ** 2, axis=(1, 2))
+        return light, ~lost.all(axis=(1, 2))
+
+    # Rings one lambda/D apart, from the star outward.
+    inside = math.floor(corner * cutoff)
+    rings = corner + np.arange(-inside, _RINGS + 1) / cutoff
+    turn = np.arange(_AROUND) * 2 * np.pi / _AROUND
+    places = rings[:, None, None] * np.stack((np.sin(turn), np.cos(turn)), axis=-1)
+    light = ask(places.reshape(-1, 2))[0].reshape(-1, _AROUND).max(axis=1)
+    counts = 0.5 * square * light / light.max() > _LEFT
+    counts[-1] = False
+    first = inside + 1  # one lambda/D beyond the corner
+    far = rings[first + np.argmin(counts[first:])] + off_arcsec
+
+    def legal(reach) -> bool:
+        """Say whether the optic has all images of a table for maps of some reach."""
+        return bool(ask(_rim(cutoff, reach + off_arcsec, pairs))[1].all())
+
+    step = 0.25 / cutoff
+    while far > step and not legal(far):
+        far -= step
     return float(far / ready.magnified(1.0))
 
 
-def _visits(
-    fit: _Asked, reach_arcsec, gap_d, tables, about, squares, light=None
-) -> tuple:
+def _visits(fit: _Asked, reach, gap_d, tables, about, squares, light=None) -> tuple:
     """Return the maps of each visit, and all tables of images that they were read of.
 
     Args:
         fit: The fit.
-        reach_arcsec: As for :func:`all_orbits`.
-        gap_d: As there.
+        reach: Gives the distance from the star up to which places are answered, for an
+            exposure, the light of a planet, and how far exposures point away.
+        gap_d: As for :func:`all_orbits`.
         tables: Tables that the caller has.
         about: Drift that the frames show.
         squares: As for :func:`all_orbits`.
@@ -591,12 +633,14 @@ def _visits(
             if images.exposures[i].target == orbits[0].target
         }
         first = next(iter(seen.values()))
+        away = [one.pointing.offset_mas for one in seen.values()]
+        away = [float(jnp.hypot(*one)) for one in away if one is not None]
+        off_arcsec = max(away, default=0.0) * mas2arcsec
         records = [frames[name] for name in names]
         # Planets of one color have the same maps, and share the same light.
-        colors, color, reach = [], [], reach_arcsec
+        colors, color, pairs = [], [], len(orbits) > 1
         for one in orbits:
             spectrum, nodes_nm, weights = _spectrum(scene, one.planet, first)
-            reach = _corner(first, spectrum) if reach is None else reach
 
             def fits(table, spectrum=spectrum):
                 same = table.spectrum.shape == spectrum.shape
@@ -608,14 +652,16 @@ def _visits(
             if known:
                 color.append(known[0])
                 continue
+            far = reach(first, spectrum, off_arcsec)
+            wide = far + off_arcsec
             for each in seen.values():
                 key = _key(each)
-                if not any(eqx.tree_equal(t.key, key) and fits(t) for t in tables):
-                    tables.append(
-                        Responses.tabulate(each, spectrum, reach, pairs=len(orbits) > 1)
-                    )
+                same = [t for t in tables if eqx.tree_equal(t.key, key) and fits(t)]
+                if not any(t.serves(each, wide, pairs=pairs) for t in same):
+                    tables = [t for t in tables if not any(t is s for s in same)]
+                    tables.append(Responses.tabulate(each, spectrum, wide, pairs=pairs))
             used = [table for table in tables if fits(table)]
-            made = point_evidence(null, used, seen, records, reach_arcsec=reach)
+            made = point_evidence(null, used, seen, records, reach_arcsec=far)
             if light is not None:
                 made = replace(made, own=jnp.zeros_like(made.own))
             color.append(len(colors))
@@ -1384,9 +1430,11 @@ def _check(fit: Fit) -> None:
         raise ValueError(
             f"these are orbits of several stars, {list(free)}: ask of each"
         )
-    [(path, block)] = free.items()
+    [(path_of_orbits, block)] = free.items()
     if not isinstance(block, OrbitBlock) or block.law.unit_size is None:
-        raise ValueError(f"{path!r} needs an OrbitBlock with a law that has a unit map")
+        raise ValueError(
+            f"{path_of_orbits!r} needs an OrbitBlock with a law that has a unit map"
+        )
     images = _one_images(fit.terms)
     if images is None:
         return
@@ -1405,6 +1453,22 @@ def _check(fit: Fit) -> None:
                 "coronagraphoto.visit.Shared of the state of the images, and it is "
                 "integrated out"
             )
+    star = path_of_orbits[len("sky[") : path_of_orbits.index("]")]
+    searched = [list(sky[star].body_index).index(row) for row in block.rows]
+    for target, scene in sky.items():
+        first = 0
+        for group in scene.planets:
+            here = range(first, first + group.n_planets)
+            held = [n for n in here if target != star or n not in searched]
+            first, leaves = first + group.n_planets, jax.tree.leaves(group)
+            for path in fit.leaf_laws:
+                value = resolve(fit.model, path)
+                if held and any(value is leaf for leaf in leaves):
+                    raise ValueError(
+                        f"{path!r} is a value of planet {held[0]} of {target!r} too, "
+                        "whose orbit is held, and the maps hold its light still. Free "
+                        "its orbit, or give the planet a group of its own"
+                    )
 
 
 @eqx.filter_jit
@@ -1743,6 +1807,35 @@ def _fates(visits, places, light) -> tuple[np.ndarray, np.ndarray]:
     return fates, shown
 
 
+def _at_the_edge(visits, places, light, log_w) -> list[tuple[float, float, float]]:
+    """Say what orbits lose that leave the maps of each visit.
+
+    Args:
+        visits: The visits.
+        places: Shape (draws, K, V, 2).
+        light: Contrasts, shape (draws, K, V).
+        log_w: Log weight of every draw.
+
+    Returns:
+        For each visit the reach of its maps in arcsec, the share of the orbits that go
+        beyond it, and what a planet of theirs adds to the log likelihood just there.
+    """
+    weight, out = np.exp(log_w - np.max(log_w)), []
+    weight, turn = weight / weight.sum(), np.arange(_AROUND) * 2 * np.pi / _AROUND
+    for v, visit in enumerate(visits):
+        reach = float(visit.maps[0].reach_arcsec)
+        ring = reach * (1 - 1e-9) * np.stack((np.sin(turn), np.cos(turn)), axis=-1)
+        gone = weight[:, None] * (
+            np.hypot(*np.moveaxis(places[:, :, v], -1, 0)) > reach
+        )
+        most = [np.asarray(_read_many(maps, ring))[:, 1].max() for maps in visit.maps]
+        adds = 0.5 * np.sum(gone * light[:, :, v] ** 2 * np.array(most), axis=0)
+        share = gone.sum(axis=0)
+        adds = np.where(share > 0, adds / np.where(share > 0, share, 1.0), 0.0)
+        out.append((reach, share.max(), adds.max()))
+    return out
+
+
 def _described(
     fit, sights, turned, values, height, log_w, group, own, k, shares, errors
 ) -> OrbitGroup:
@@ -1849,7 +1942,7 @@ def _marked(result: Orbits, visits) -> np.ndarray:
 
 
 def _remarked(
-    result: Orbits, visits, size: int, settled: bool, given: bool
+    result: Orbits, visits, edges, size: int, settled: bool, given: bool
 ) -> tuple[str, ...]:
     """Say what a reader has to know before the numbers of a result are used."""
     out, populations = [], int(result.population[-1]) + 1
@@ -1876,6 +1969,13 @@ def _remarked(
             "formed with, so shares are rough"
             + (". Take the images of the search that finds more" if given else "")
         )
+    for v, (reach, share, adds) in enumerate(edges):
+        if share > 0.01 and adds > 2 * _LEFT:
+            out.append(
+                f"at visit {v + 1}, {share:.0%} of the orbits are beyond {reach:.3g} "
+                "arcsec, where the maps end, and count as not looked at. A planet just "
+                f"there still changes the log likelihood by about {adds:.1f}"
+            )
     for v, visit in enumerate(visits):
         apart = 1 / visit.exact[0].lattice.cutoff  # half a lambda/D
         for k, planet in enumerate(result.groups[0].planets):
@@ -2009,8 +2109,9 @@ def all_orbits(
         camera: Number of draws that the camera weighs, about one law of all frames
             each. Zero leaves the maps as they are.
         reach_arcsec: Distance from the star up to which a planet is looked for in the
-            images, or None for all of the detector. An orbit that is farther out at a
-            visit counts as not looked at then.
+            images. None goes on beyond the detector as far as the wings of a planet
+            that the frames can show still count, and the optic has an image. An orbit
+            that is farther out at a visit counts as not looked at then.
         gap_d: Days without an exposure that end a visit. A planet is taken to stand
             still in a visit, and the drift to forget between two.
         valley: Two groups are one if the density of draws between them stays above
@@ -2025,7 +2126,8 @@ def all_orbits(
 
     Raises:
         ValueError: If no orbit is free, if those of several stars are, or if a value is
-            free that no map knows, such as the light of the star.
+            free that no map knows, such as the light of the star, or of a planet whose
+            orbit is held.
     """
     require_float64("a search for all orbits")
     if populations < 2 or size < 2 * _NEIGHBORS or size % 2:
@@ -2040,8 +2142,12 @@ def all_orbits(
     visits, about = (), None
     if fit.images is not None:
         dark = _without(fit.sky, fit.orbits)
-        _, about = _explained(fit, dark, None, squares)
-        visits, tables = _visits(fit, reach_arcsec, gap_d, tables, about, squares)
+        scored, about = _explained(fit, dark, None, squares)
+        shown = max(float(scored.chi_square - scored.chi_square_mean), 0.0)
+        reach = partial(_farthest, shown, len(fit.orbits) > 1)
+        if reach_arcsec is not None:
+            reach = lambda *_: float(reach_arcsec)  # noqa: E731
+        visits, tables = _visits(fit, reach, gap_d, tables, about, squares)
     lights = tuple(_own_light(fit, one) for one in fit.orbits)
     exchanges = _exchanges(fit)
     circle, dates_d = fit.problem.circles, _span(fit, visits)
@@ -2050,7 +2156,7 @@ def all_orbits(
     light = tuple(fit.images.noise_charge) if given else ()
     maps, checked, settled, sights = visits, None, True, None
     if given:
-        maps, _ = _visits(fit, reach_arcsec, gap_d, tables, about, squares, light)
+        maps, _ = _visits(fit, reach, gap_d, tables, about, squares, light)
     for turn in range(_TURNS):
         found = _search(
             fit,
@@ -2078,7 +2184,7 @@ def all_orbits(
             break
         if not given:
             light = tuple(map(jnp.maximum, seen, light)) if light else seen
-        maps, _ = _visits(fit, reach_arcsec, gap_d, tables, about, squares, light)
+        maps, _ = _visits(fit, reach, gap_d, tables, about, squares, light)
     shares, errors = _parts(log_w, group, own, populations)
     if camera and visits:
         checked, shares, errors, log_w = _weighed(
@@ -2108,8 +2214,10 @@ def all_orbits(
         )
     values = np.asarray(fit.values(x))
     values = np.where(circle, np.mod(values, 2 * np.pi), values)
+    edges = []
     if visits:
         places, fluxes, away = sights
+        edges = _at_the_edge(visits, places, fluxes, log_w)
         sights = places, *_fates(visits, places, fluxes), away
     turned = tuple(map(np.asarray, _motions(fit, x, dates_d)))
     groups = tuple(
@@ -2140,5 +2248,5 @@ def all_orbits(
         x,
         (),
     )
-    remarks = _remarked(result, visits, size, settled, given)
+    remarks = _remarked(result, visits, edges, size, settled, given)
     return replace(result, _remarks=remarks, fit=lit)
