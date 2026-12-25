@@ -63,13 +63,14 @@ coordinate is then a valid orbit, so a sampler or an optimizer never meets a wal
 density gains the log derivative of the map.
 
 The next two, `ux` and `uy`, are the eccentricity vector mapped from the unit disk onto
-the plane, `(ex, ey) = u / sqrt(1 + |u|^2)`. The eccentricity vector
-`(ex, ey) = e (cos w, sin w)` is used instead of the pair `(e, w)` because of the circular
-limit. As `e` goes to zero the argument of periapsis loses its meaning, a posterior
-develops a ridge over it, and the map from `(ex, ey)` back to `(e, w)` passes through a
+the plane, `(ex, ey) = u / sqrt(1 + |u|^2)`. The eccentricity vector points to the
+periapsis, `(ex, ey) = e (cos M0, -sin M0)`, seen from the direction of the mean longitude at
+the epoch, where the mean anomaly is `M0`. It is used instead of `e` and an angle because of
+the circular limit. As `e` goes to zero the angle loses its meaning, a posterior develops a
+ridge over it, and the map from `(ex, ey)` back to `e` and the angle passes through a
 square root and an `atan2` that are not differentiable at the origin. The Jacobian of that
-map has a condition number that grows as `2 / e`. A Hessian evaluated in `(e, w)` at a
-circular mode is undefined, and a Gaussian pushed into `(e, w)` near the circular limit
+map has a condition number that grows as `1 / e`. A Hessian evaluated in `e` and the angle at a
+circular mode is undefined, and a Gaussian pushed into them near the circular limit
 manufactures uncertainty that is not in the data. In the eccentricity vector the circular
 orbit is an ordinary interior point, which is the reparameterization long recommended for
 orbit sampling (Ford 2006).
@@ -110,8 +111,9 @@ constants can be drawn from their exact conditional at each proposed shape.
 `few_epoch` uses the scale-and-rotate move of Blunt et al. (2017). Each draw takes the
 eccentricity, the inclination, the argument of periapsis and the phase from the prior,
 draws a sky position near one measured epoch, and then solves for the size and the node
-that put the orbit through that position. The draws are exact in the prior, so with one
-epoch every weight is equal, and the engine costs about a quarter of `any_epoch`. As more
+that put the orbit through that position. The draws are exact in the prior. So with one
+epoch the weights are nearly equal, with a scatter of twice the relative error of the
+separation, and the engine costs a few times less than `any_epoch`. As more
 epochs arrive the draws spread over orbits that the later epochs rule out, the weights
 concentrate on a few draws, and the evidence is refused under the contract of
 [Fits and posteriors](fit-and-posterior). A fit with a free entry other than the orbit
@@ -161,8 +163,8 @@ cannot see the sheet, such as relative astrometry, stay outside it.
 
 The coordinates are chosen for the search, not for reading. `classical_elements` draws
 from a posterior, builds the model of each draw through the fit, and returns the classical
-elements of one planet under the keys `period_d`, `a_AU`, `e`, `cos_i`, `W_rad` and
-`M0_rad`. The [orbit fitting example](../examples/orbit_fitting) runs both engines on
+elements of one planet under the keys `period_d`, `a_AU`, `e`, `cos_i`, `W_rad`,
+`w_rad` and `M0_rad`. The [orbit fitting example](../examples/orbit_fitting) runs both engines on
 synthetic data and reads the result this way.
 
 ## Other charts

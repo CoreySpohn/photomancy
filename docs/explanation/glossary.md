@@ -113,8 +113,7 @@ Domain
    A packaged set of pieces, a {term}`forward model`, {term}`terms <term>`, and sensible
    priors, for one kind of problem. The orbit, disk, and atmosphere domains, built on
    [orbix](https://github.com/CoreySpohn/orbix) geometry and
-   [skyscapes](https://github.com/CoreySpohn/skyscapes) scenes, let a typical fit call one
-   helper rather than wiring the pieces by hand.
+   [skyscapes](https://github.com/CoreySpohn/skyscapes) scenes.
 ```
 
 ## Running a fit
@@ -164,7 +163,7 @@ Mixture
 Evidence
    $\log Z$. The log marginal likelihood, the probability of the data under a model with its
    parameters integrated out. It rewards fit and penalizes unnecessary flexibility, the
-   built-in Occam factor, and every {term}`posterior` carries it as `evidence`.
+   built-in Occam factor, and every {term}`posterior` carries it as `log_evidence`.
 
 Bayes factor
    $\log Z_1 - \log Z_0$. The difference of the log evidences of two competing models. It is
@@ -201,8 +200,8 @@ The libraries photomancy builds on, for the terms borrowed from them:
   transformations the engine runs on them.
 - [Equinox](https://docs.kidger.site/equinox/all-of-equinox/) -- modules, and the filtering
   that partitions a scene into fitted and static parts.
-- [BlackJAX](https://blackjax-devs.github.io/blackjax/) -- the No-U-Turn and sequential
-  Monte Carlo samplers behind those backends.
+- [BlackJAX](https://blackjax-devs.github.io/blackjax/) -- the No-U-Turn sampler and
+  microcanonical Langevin dynamics.
 - [jaxns](https://jaxns.readthedocs.io/en/latest/) -- nested sampling and the evidence it
   integrates.
 - [orbix](https://github.com/CoreySpohn/orbix) -- the orbital geometry behind the orbit

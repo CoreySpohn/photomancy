@@ -377,8 +377,6 @@ class AbstractTerm(eqx.Module):
     def resolved_footprint(self, model) -> tuple[str, ...]:
         """Footprint paths that need the model to name; the static ones by default.
 
-        ``Fit`` calls this where it used to read :attr:`footprint_paths`.
-
         Args:
             model: The model the paths are read on.
 

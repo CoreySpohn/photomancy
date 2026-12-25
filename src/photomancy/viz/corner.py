@@ -3,8 +3,7 @@
 photomancy supplies what eyepiece cannot know: how a fitted posterior turns
 into a physical-sample dict (``classical_elements``), which parameters are
 worth showing by default (and that ``ll_total`` never is), the axis-label
-vocabulary, and per-parameter axis ranges -- the one feature whose absence
-kept a third hand-rolled corner implementation alive. The triangle itself
+vocabulary, and per-parameter axis ranges. The triangle itself
 is ``eyepiece.plot.corner`` / ``eyepiece.plot.corner_overlay``.
 """
 

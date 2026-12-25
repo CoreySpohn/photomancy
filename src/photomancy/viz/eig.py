@@ -1,7 +1,6 @@
 """The expected-information-gain decision panel.
 
-One shape, reimplemented at every scheduling call site: the EIG
-decomposition against candidate epoch, existing epochs as reference
+The parts of the EIG against candidate epoch, existing epochs as reference
 lines, and the chosen next epoch marked. The input is the ``LinearizedEIG``
 that ``eig_linearized`` returns, or the ``AstrometryEIG`` of ``eig_astrometry``,
 so the panel keys off the library's own vocabulary (``total``, ``alias``,

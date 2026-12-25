@@ -390,8 +390,9 @@ class Posterior(eqx.Module):
                later gate passed (``with_priors``, ``append_term``, ``replace_term``).
 
             A refused run keeps its draws and weights; only the evidence and its
-            standard error are NaN. The contract has one limit that no check can
-            detect: a fit that misses a mode entirely gives a finite evidence that is
+            standard error are NaN. A later gate that fails makes the weights NaN
+            too. No check can see what no draw has reached: a fit
+            that misses a mode, or a long tail, gives a finite evidence that is
             wrong. ``log_evidence_se`` follows the same rule.
         log_evidence_se: Standard error of ``log_evidence`` ``(*batch,)``, float64, NaN
             when the backend has none.
@@ -648,7 +649,7 @@ class Posterior(eqx.Module):
         max_khat)`` so NaN refuses, zero total weight, a NaN ratio) comes back with
         all-NaN ``log_weights``, evidence and standard error; the caller decides per
         world with ``jnp.isnan``. ``max_khat=jnp.inf`` skips the k-hat test and
-        ``min_n_eff=0`` the size test. Clouds under about 25 draws always fail a
+        ``min_n_eff=0`` the size test. Clouds of 20 draws or fewer always fail a
         k-hat gate (fewer than five tail draws). The size is the plain Kish size:
         multiply by a chain efficiency yourself for correlated draws. The reading of
         the gate (that Kish size, that k-hat and the decision) comes back in ``info``
@@ -1045,7 +1046,8 @@ def cluster_to_mixture(posterior, n_modes, key, *, keys=None, init=None, n_steps
         A :class:`priorities.Mixture` of :class:`priorities.MultivariateNormal`.
 
     Raises:
-        ValueError: If a mode has no more draws than there are coordinates.
+        ValueError: If the posterior is batched, or ``init`` does not fit.
+        RuntimeError: If a mode has draws, but no more than there are coordinates.
     """
     if jnp.ndim(posterior.log_weights) != 1:
         raise ValueError("cluster_to_mixture takes one slice; map it over a batch")

@@ -310,7 +310,7 @@ class PointEvidence(eqx.Module):
 
     **The error of a flux.** ``A^-1/2`` is the error at a place that is known. Where the
     place comes from the same frames, the error is that of flux and place together,
-    about twice as large near a mask, and ``b / A`` at the best place with ``A^-1/2``
+    several times as large near a mask, and ``b / A`` at the best place with ``A^-1/2``
     understates it by that much. ``measure`` gives the flux of a planet that was found.
     Whether there is one is asked of ``b / sqrt(A)``, and not of that flux over its
     error: half its square is the gain in log likelihood.
@@ -660,7 +660,8 @@ class PointEvidence(eqx.Module):
             Root mean square of ``b / sqrt(A)`` over the places where it is known.
 
         Raises:
-            ValueError: Before there are frames, or if nothing is known at any place.
+            ValueError: Before there are frames.
+            RuntimeError: If nothing is known at any place.
         """
         if self.b is None:
             raise ValueError("there are no frames yet, so no light was seen")
@@ -695,7 +696,8 @@ class PointEvidence(eqx.Module):
             Places of shape (draws, 2), and fluxes of shape (draws,), or (draws, F).
 
         Raises:
-            ValueError: Before there are frames, or if nothing is known in the region.
+            ValueError: Before there are frames.
+            RuntimeError: If nothing is known in the region.
         """
         if self.b is None:
             raise ValueError(
