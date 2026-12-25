@@ -238,6 +238,7 @@ noise.
 evidences. Both have to be told at one noise, for the reason that the next section gives. So
 search for more planets first, and give the light that this search found to the other one:
 
+% Not run: two more searches would double the time of this page.
 ```python notest
 two = all_orbits(fit_of_two, key)
 one = all_orbits(fit_of_one, key, noise_charge=two.draws.noise_charge)
