@@ -172,3 +172,7 @@ def test_the_contrast_curve_decides_each_report(one_mode):
     assert jnp.all(deep.eig.total > 0.0)
     np.testing.assert_array_equal(shallow.eig.detectability, jnp.zeros((2, 1)))
     np.testing.assert_array_equal(shallow.eig.total, jnp.zeros(2))
+    # Read from its far end, the deep curve would report nothing.
+    falling = covering[::-1], jnp.full(2, 50.0)
+    with pytest.raises(ValueError, match="increasing"):
+        _score.__wrapped__(one_mode, epochs, falling)
