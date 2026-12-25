@@ -119,7 +119,7 @@ def test_a_draw_far_out_in_the_tail_is_still_a_number():
     """
     fit = blank_fit([Free("flux", PLANET[0].where, LogNormal(0.0, 0.5))])
     far, near = fit.values(jnp.array([[9.0], [8.0]]))[:, 0]
-    assert near < far < jnp.exp(0.5 * 9.0)
+    np.testing.assert_allclose([near, far], np.exp([4.0, 4.5]), rtol=1e-13)
 
 
 def test_a_prior_that_is_a_law_starts_at_the_sky():

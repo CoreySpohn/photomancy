@@ -666,7 +666,10 @@ class Fit(eqx.Module):
                 parts.append(one.law.elements(one.cube(self.sky, own)))
                 continue
             normal = _center_width(one, next(leaves))
-            if normal is None:
+            if isinstance(one.prior, LogNormal):
+                # The normal quantile cancels exactly before exponentiation.
+                out = jnp.exp(one.prior.loc + one.prior.scale * own)
+            elif normal is None:
                 # Above 8.2 the cube rounds to 1, where a law without an end is inf.
                 cube = ndtr(own)
                 cube = jnp.minimum(cube, 1 - jnp.finfo(cube.dtype).epsneg)
