@@ -306,36 +306,35 @@ back about as much light as the spots take. The star then dims little while its 
 lot. A fit that reads the brightness and does not know of these regions sees small spots, and
 quotes an error 1.3 to 1.8 times too small.
 
-## Quote the draws, and see what they are worth
+## Then quote a sampler, and not the climb
 
 The error that a climb quotes is that of a normal law about the best values. It holds the law of the
-spots at its best numbers, and where these are free that is too good. `Laplace` takes values
-about the end, the numbers of the spots included, and weights each by how well it explains the data.
+spots at its best numbers, and where these are free that is too good. A sampler moves all values
+together, the numbers of the spots included. It starts where the climb ended, and
+[Sample a visit](sample-a-visit) says how to read whether its chains agree.
 
 ```{code-cell} ipython3
-from photomancy.infer import Laplace, kish_ess, run, weighted_quantile
+from photomancy.infer import NUTS, run
 
-draws = run(peak.fit, Laplace(n_draws=4000, init=peak), jax.random.key(0))
-masses = draws.samples[PLANET][:, 0] / MASS
-points = weighted_quantile(draws.log_weights, masses, jnp.array([0.16, 0.5, 0.84]))
-low, middle, high = map(float, points)
-print(f"normal law: {value:.2f} +- {sd:.2f}")
-print(f"draws:      {middle:.2f}, 68 percent from {low:.2f} to {high:.2f}")
-print(f"worth {float(kish_ess(draws.log_weights)):.0f} of {masses.size} draws")
+draws = run(peak.fit, NUTS(start=peak, n_warmup=300, n_draws=2500), jax.random.key(0))
+print(draws.reason)
+masses = np.asarray(draws.samples[PLANET]).ravel() / MASS
+low, middle, high = np.percentile(masses, [16, 50, 84])
+print(f"climb:   {value:.2f} +- {sd:.2f}")
+print(f"sampler: {middle:.2f}, 68 percent from {low:.2f} to {high:.2f}")
+
+fig, ax = plt.subplots(figsize=(7, 3), layout="constrained")
+ax.hist(masses, np.linspace(0, 2, 60), density=True, color="0.8", label="sampler")
+x = np.linspace(0, 2, 200)
+normal = np.exp(-0.5 * ((x - value) / sd) ** 2) / (sd * np.sqrt(2 * np.pi))
+ax.plot(x, normal, color="C1", label="normal law of the climb")
+ax.axvline(1.0, color="k", lw=0.8)
+ax.set(xlabel="mass over the true mass", ylabel="density")
+ax.legend(frameon=False)
+plt.show()
 ```
 
-**Look at the last number before you quote anything.** In a test with 100 stars of this kind, the real
-errors of the mass were 1.3 times those of the normal law. By the draws they were right, and the
-draws were worth some 800 of 4,000. With strong bright regions and `faculae` free too, the
-real errors were 1.6 times those of the normal law and still 1.25 times those of the draws, which
-were worth only 65. So a mass error can be too small by a quarter where the draws are worth some
-tens. Then go on with a sampler, as in [Sample a visit](sample-a-visit):
-
-```python
-from photomancy.infer import NUTS
-
-samples = run(peak.fit, NUTS(start=peak, n_draws=4000), jax.random.key(1))
-```
+SAMPLED
 
 ## What the misfits see, and what they miss
 

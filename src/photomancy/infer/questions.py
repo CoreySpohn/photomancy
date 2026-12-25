@@ -118,7 +118,9 @@ def misfits(end: Peak | Posterior) -> dict[str, Array]:
     **Where several sets of data meet,** each has ``<name>: against the rest``. It holds
     what the set says of the free values against what all else says of them, the prior
     included. Two instruments that contradict each other can each fit well by itself.
-    It holds at a top only, so draws are not asked it: ask ``maximize(fit)``.
+    It holds at a top only, so draws are not asked it: ask ``maximize(fit)``. For frames
+    beside rows it is cautious: in 200 fits of four frames beside velocities, brightness
+    and positions, without a fault, it was 1.2 too low on the average and at most 2.2.
 
     **A number above 5, or above 3 for rows and for one set against the rest,** says
     that the climb sits on a wrong top, or that the data hold something that the model
@@ -275,6 +277,10 @@ def reach(end: Peak, function=None, *, out_to: float = 5.0):
     data are asked. Where the log probability differs from that of the normal law by
     0.5, the reach ends. The difference is taken to grow as the cube of the distance.
     Beyond a reach of 1 or 2, quote the widths of draws.
+
+    **A short reach does not say that a quoted error is wrong.** In 12 fits of two
+    planets, of a kind whose errors held over 200 skies, six to ten of the values had a
+    reach below 1.5: along a curved ridge the widths can still be right.
 
     Args:
         end: The end of a climb. Draws have the shape that the density has.
