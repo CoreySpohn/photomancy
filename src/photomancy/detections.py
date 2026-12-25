@@ -12,9 +12,10 @@ what the visit would have done with it, so a :class:`Visit` holds both::
     Detections((first, second, third))  # what photomancy.objects sorts into objects
 
 **One threshold for all.** The rule reports a dot if its significance is at least
-``threshold``: the brightness over the error that it has at this place. The chance that
-an object is reported, that it is missed, the density of its report and the number of
-false reports all follow from it.
+``threshold``: the brightness over the error that noise alone gives it at this place.
+The chance that an object is reported, that it is missed, the density of its report and
+the number of false reports all follow from it. The light of the object has noise too,
+which scatters its significance and does not move the threshold.
 
 **A source beside a brighter dot is no miss.** Of two sources closer than about one
 lambda/D a search reports the brighter one. So an object that would stand that close to
@@ -608,18 +609,18 @@ class Visit(eqx.Module):
         """Return the quoted errors over those that the depth gives, shape (n, 2).
 
         For the place, by the root of the mean variance along two axes, and for the
-        first contrast at a known place. Ones for a list without contrasts, which cannot
-        be compared.
+        first contrast at a known place, as the rule compares it. Ones for a list
+        without contrasts, which cannot be compared.
         """
         if self.contrast is None or not self.count:
             return np.ones((self.count, 2))
         depth, bright = self.depth, self.contrast[:, 0]
         root, own, *_ = _bilinear(depth._fields, self.offset_arcsec, depth.step_arcsec)
-        error = jnp.sqrt(1 + bright * own) / jnp.maximum(root, 1e-300)
+        error = 1 / jnp.maximum(root, 1e-300)
         quoted = bright / self.significance
         matrix = depth.places.at(self.offset_arcsec, self.roll_deg)
         place = jnp.trace(self.covariance[:, :2, :2], axis1=1, axis2=2)
-        place = place / jnp.trace(matrix, axis1=1, axis2=2)
+        place = place / jnp.trace(matrix, axis1=1, axis2=2) / (1 + bright * own)
         ratios = jnp.sqrt(place) * bright / quoted, quoted / error
         return np.asarray(jnp.stack(ratios, axis=1))
 
@@ -821,7 +822,9 @@ class _Table(eqx.Module):
         snr, shared = self.expected(place, contrast)
         width = 1 - jnp.minimum(shared, 1 - 1e-9) + (self.variability * snr) ** 2
         width = jnp.sqrt(width)
-        above = (snr + jnp.sqrt(shared) * common - self.threshold) / width
+        # The rule knows the noise without the object, and ``snr`` has that with it.
+        threshold = self.threshold / jnp.sqrt(1 + jnp.maximum(bright, 0.0) * fields[1])
+        above = (snr + jnp.sqrt(shared) * common - threshold) / width
         # The measured place decides whether a dot is in the region.
         error = jnp.sqrt(self.spread) / jnp.maximum(snr, self.threshold)
         r2 = jnp.sum(place**2)
@@ -910,7 +913,8 @@ def _dots(visit, bands, number: int, size: int, variability, wander_arcsec) -> d
             shared = float(_snr(fields, bright, depth._floor)[1])
             error[d] = math.sqrt(covariance[2, 2])
             # A share of the noise is common, and none of what a place or weather adds.
-            common = shared * float(bright / visit.significance[d]) ** 2
+            noise = float(bright / visit.significance[d]) ** 2
+            common = shared * noise * (1 + float(jnp.maximum(bright, 0.0) * fields[1]))
             shift[d] = math.sqrt(common)
             covariance[2, 2] -= common
         lower = np.linalg.cholesky(covariance)
