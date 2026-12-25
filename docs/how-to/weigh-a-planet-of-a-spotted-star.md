@@ -370,10 +370,11 @@ print("remarks:", *remarks(peak))
 The remark is that of the section above: the numbers of the spots are free here, so quote the
 sampler. The misfits find a zero that jumps, a bad night or a second planet of some weeks, nearly
 always when these spoil the mass by three of its errors, and about half of the time when they
-spoil it by one or two. **They do not find a planet with a period longer than the
-velocities span.** Its pull is a slow drift, and the planet that you weigh takes it up. In a test
-with 48 stars, such a planet put the mass off by 2.9 quoted errors, and the misfits told of it in
-10 percent of them. So test for it yourself. Free a slope and a bend of the velocities, which any
+spoil it by one or two. **They can miss a planet with a period longer than the velocities
+span.** Its pull is a slow drift, and the planet that you weigh takes it up. In a test with 48
+stars, a planet of 12 years that put the mass off by 8 quoted errors was told of every time. With a
+third of that pull it still put the mass off by 2.9 errors, and the misfits told of it in only 10
+percent of the cases. So test for it yourself. Free a slope and a bend of the velocities, which any
 slow drift is made of, and compare the two masses:
 
 ```{code-cell} ipython3
