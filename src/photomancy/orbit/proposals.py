@@ -57,10 +57,9 @@ def log_rate_bounds(block, model):
     """
     bounds = block.chart_support(model).get("ln_size")
     if bounds is None:
-        (near, far), (light, heavy) = (
-            block.law.support()["a_AU"],
-            block.star_mass_Msun.support(),
-        )
+        # A period without an end has no bounds in the chart either.
+        near, far = block.law.edges().get("a_AU", (0.0, jnp.inf))
+        light, heavy = block.star_mass_Msun.support()
         inner = block._inner_mass(model)
 
         def log_rate(mass, a):
