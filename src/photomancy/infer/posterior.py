@@ -1008,9 +1008,7 @@ def _flat_periods(posterior, keys):
     return tuple(out)
 
 
-def cluster_to_mixture(
-    posterior, n_modes, key, *, keys=None, init=None, n_steps=25, cov_floor=1e-6
-):
+def cluster_to_mixture(posterior, n_modes, key, *, keys=None, init=None, n_steps=25):
     """Cluster a posterior into an ``n_modes``-mode Gaussian ``priorities.Mixture``.
 
     The draws, flattened by :func:`ravel_samples`, are assigned to ``n_modes`` clusters
@@ -1042,7 +1040,6 @@ def cluster_to_mixture(
             coordinates (every leaf has a leading axis of length ``n_modes``, entries
             as ``keys``).
         n_steps: Clustering iterations.
-        cov_floor: Diagonal added to every covariance.
 
     Returns:
         A :class:`priorities.Mixture` of :class:`priorities.MultivariateNormal`.
@@ -1148,8 +1145,7 @@ def cluster_to_mixture(
     )
     means, covs, mass = moments(centers, each)
     # The floor of the rounds keeps an assignment stable. It is a hundredth of the
-    # whole cloud, which can be many widths of a mode, so the law does without it.
+    # whole cloud, which can be many widths of a mode, so the law has a millionth.
     covs = covs - jnp.diag(floor - (1e-6 * scale) ** 2)
-    covs = covs + cov_floor * jnp.eye(d)[None]
     log_mass = jnp.log(jnp.maximum(mass, 1e-30))
     return Mixture(log_mass, MultivariateNormal(means, jnp.linalg.cholesky(covs)))
