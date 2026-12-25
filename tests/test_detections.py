@@ -141,6 +141,27 @@ def test_an_object_at_the_edge_of_the_region_is_reported_half_of_the_time():
         np.testing.assert_allclose(jnp.exp(found.log_shown), _phi(-away), rtol=0.01)
 
 
+def test_places_alone_add_up_to_the_chance_at_the_edge_too():
+    """Integrate the density of a place over the region, for a list without brightness.
+
+    The object has ten times the noise, and stands some errors within the region, on its
+    edge, and beyond it.
+
+    Fails if the chance that the dot is in the region is taken twice.
+    """
+    error = 0.03 * math.sqrt((0.8**2 + 1) / 2) / 10
+    steps = (np.arange(60) - 29.5) * 0.2 * error  # the edge runs between two cells
+    for away in (-3.0, 0.0, 1.0):
+        place = np.array([0.0, 0.5 + away * error])
+        dots = place + np.stack(np.meshgrid(steps, steps), axis=-1).reshape(-1, 2)
+        dots = dots[np.hypot(*dots.T) <= 0.5]
+        errors = np.broadcast_to(error**2 * np.eye(2), (len(dots), 2, 2))
+        seen = _visit(offset_arcsec=dots, covariance=errors)
+        found = seen.trial(place, 10 * SEEN)
+        total = np.exp(found.log_density).sum() * (steps[1] - steps[0]) ** 2
+        np.testing.assert_allclose(total, jnp.exp(found.log_shown), rtol=0.02)
+
+
 @pytest.mark.parametrize(("share", "true"), [(0.5, 0.0214), (0.9, 0.0868)])
 def test_visits_with_a_common_error_miss_together(share, true):
     """Miss an object of six times the noise at four visits with a threshold of five.

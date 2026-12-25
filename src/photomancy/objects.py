@@ -41,7 +41,7 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.precision import require_float64
 from jax import Array
-from jax.scipy.special import logsumexp
+from jax.scipy.special import log_ndtr, logsumexp
 
 from photomancy.detections import Detections, _Table
 from photomancy.infer._carry import Point, carry, spread
@@ -97,7 +97,8 @@ def _look(kind, sky, table, one: _Set, nodes, values):
 
     def visit(table, dot, place, contrast):
         def at(common):
-            shown, missed = table.chances(place, contrast, common)
+            _, missed = table.chances(place, contrast, common)
+            shown = log_ndtr(table.above(place, contrast, common))
             off, _ = table.miss(dot, place, contrast, common)
             density = table.log_norm[dot] - 0.5 * jnp.sum(off**2)
             return density + jnp.where(table.bright[dot], 0.0, shown), missed

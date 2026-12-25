@@ -816,16 +816,25 @@ class _Table(eqx.Module):
         fields = _bilinear(self.fields, place, self.step_arcsec)
         return _snr(fields, contrast[self.band], self.floor)
 
+    def above(self, place, contrast, common) -> Array:
+        """Return how far a source is above the threshold of one visit, in its errors.
+
+        The normal distribution function of it is the chance of a report at any place.
+        """
+        fields = _bilinear(self.fields, place, self.step_arcsec)
+        snr, shared = self.expected(place, contrast)
+        width = 1 - jnp.minimum(shared, 1 - 1e-9) + (self.variability * snr) ** 2
+        # The rule knows the noise without the object, and ``snr`` has that with it.
+        bright = jnp.maximum(contrast[self.band], 0.0)
+        threshold = self.threshold / jnp.sqrt(1 + bright * fields[1])
+        return (snr + jnp.sqrt(shared) * common - threshold) / jnp.sqrt(width)
+
     def chances(self, place, contrast, common) -> tuple[Array, Array]:
         """Return the log chance to be shown, and of a miss, in one visit."""
         fields = _bilinear(self.fields, place, self.step_arcsec)
         bright = contrast[self.band]
-        snr, shared = self.expected(place, contrast)
-        width = 1 - jnp.minimum(shared, 1 - 1e-9) + (self.variability * snr) ** 2
-        width = jnp.sqrt(width)
-        # The rule knows the noise without the object, and ``snr`` has that with it.
-        threshold = self.threshold / jnp.sqrt(1 + jnp.maximum(bright, 0.0) * fields[1])
-        above = (snr + jnp.sqrt(shared) * common - threshold) / width
+        snr, _ = self.expected(place, contrast)
+        above = self.above(place, contrast, common)
         # The measured place decides whether a dot is in the region.
         error = jnp.sqrt(self.spread) / jnp.maximum(snr, self.threshold)
         r2 = jnp.sum(place**2)
@@ -862,7 +871,8 @@ class _Table(eqx.Module):
         """Return the log density of one report of one visit."""
         miss, _ = self.miss(dot, place, contrast, common)
         value = self.log_norm[dot] - 0.5 * jnp.sum(miss**2)
-        shown, _ = self.chances(place, contrast, common)
+        # A report has its place, which is in the region: only its height is left.
+        shown = log_ndtr(self.above(place, contrast, common))
         value = value + jnp.where(self.bright[dot], 0.0, shown)
         return jnp.where(self.exists[dot], value, -jnp.inf)
 
