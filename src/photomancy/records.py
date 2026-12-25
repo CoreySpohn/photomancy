@@ -1120,7 +1120,8 @@ def _information(rows, x: Array) -> Array:
     """Return the information of rows about some values, ``(n, n)``.
 
     It is that of Gauss and Newton, and that of Fisher for what a value does to the
-    covariance: a free noise, or a number of the law of the spots.
+    covariance: a free noise, the width of a constant, or a number of the law of the
+    spots.
 
     Args:
         rows: Returns what is not predicted, its variance, the columns of the constants
@@ -1132,8 +1133,9 @@ def _information(rows, x: Array) -> Array:
     inverse = _precision(variance, basis, spots)
 
     def covariance(x):
-        _, variance, _, spots = rows(x)
-        return jnp.diag(variance) + (0.0 if spots is None else spots)
+        _, variance, basis, spots = rows(x)
+        shared = basis @ basis.T + (0.0 if spots is None else spots)
+        return jnp.diag(variance) + shared
 
     bends = jnp.einsum("ab,bci->aci", inverse, jax.jacfwd(covariance)(x))
     return slopes.T @ slopes + 0.5 * jnp.einsum("abi,baj->ij", bends, bends)

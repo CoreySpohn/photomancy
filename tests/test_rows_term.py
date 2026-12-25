@@ -14,6 +14,7 @@ from photomancy.records import (
     RowsTerm,
     Velocimeter,
     Velocities,
+    _information,
     _row_observers,
     _row_places,
 )
@@ -108,3 +109,36 @@ def test_a_fit_takes_no_row_twice():
     ):
         with pytest.raises(ValueError, match=f"{what}.* would count twice"):
             fit.append_term(again)
+
+
+def test_the_width_of_the_north_of_a_camera_is_told_by_its_positions():
+    """Compare with the mean curvature of the normal density of two positions.
+
+    A width of the direction of north, and one of the scale, are free. All positions of
+    the camera share both, so they say something of these widths, and it is in the
+    covariance alone.
+
+    Fails if a climb takes such a width as one of which the rows say nothing.
+    """
+    offsets = np.array([[0.3, 0.1], [-0.2, 0.25], [0.1, -0.3]])
+    places = Positions(
+        "star", "camera", [0.0, 90.0, 200.0], 0, offsets, 1e-6 * np.eye(2)
+    )
+
+    def rows(widths):
+        return RowsTerm((places,), {"camera": Astrometer(*widths)})._rows(_system())
+
+    widths = jnp.array([1.0, 0.02])
+
+    def covariance(widths):
+        turned = np.stack((offsets[:, 1], -offsets[:, 0]), axis=-1).ravel()
+        turned = turned * jnp.deg2rad(widths[0])
+        grown = offsets.ravel() * widths[1]
+        return 1e-6 * jnp.eye(6) + jnp.outer(turned, turned) + jnp.outer(grown, grown)
+
+    inverse = np.linalg.inv(covariance(widths))
+    bends = np.moveaxis(np.asarray(jax.jacfwd(covariance)(widths)), -1, 0)
+    expected = [
+        [0.5 * np.trace(inverse @ a @ inverse @ b) for a in bends] for b in bends
+    ]
+    np.testing.assert_allclose(_information(rows, widths), expected, 1e-6, 1e-9)
