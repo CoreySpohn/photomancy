@@ -180,6 +180,12 @@ def _photograph(item, modes, options):
     return record.data, record.status, charge.data
 
 
+def _steering(ready):
+    """Return a prepared exposure with the optics for light that only steers."""
+    optics = ready.instrument.optics.quick()
+    return replace(ready, instrument=replace(ready.instrument, optics=optics))
+
+
 def _least(charge) -> Array | tuple[Array, ...]:
     """Return the least charge that forms the noise where the model has this one."""
     return jax.tree.map(lambda image: jnp.minimum(image, _FAINT_E), charge)
@@ -297,6 +303,7 @@ class Frames(eqx.Module):
         drift_nm: Array,
         nodes: int | None = None,
         groups: tuple[tuple[int, ...], ...] | None = None,
+        quick: bool = False,
     ) -> tuple:
         """Return the record at a place, its status, and its charge, from the camera.
 
@@ -309,6 +316,7 @@ class Frames(eqx.Module):
             nodes: Wavelength nodes, for a preconditioner. None takes all of them.
             groups: The ``groups`` of a law of these exposures: the places of the
                 exposures of each. None for one group of all of them.
+            quick: Whether to take the optics for light that only steers.
 
         Returns:
             Record and status arranged as that law takes data, and the charge of the
@@ -316,6 +324,8 @@ class Frames(eqx.Module):
         """
         exposures = self.images.exposures
         prepared = prepare_all(*self.scene(place), exposures)
+        if quick:
+            prepared = [_steering(one) for one in prepared]
         means = drift_nm.reshape(len(prepared), len(self.states))
         wavefronts_nm = means[:, : len(self.modes)]
         items = list(zip(prepared, wavefronts_nm, strict=True))
@@ -535,35 +545,36 @@ class FrameExpansion(AbstractExpansion):
         size = len(self.pixels.belief.names)
         return slice(size - len(self.frames.windows), size)
 
-    def camera(self, place, drift_nm, nodes: int | None = None) -> tuple:
+    def camera(self, place, drift_nm, nodes: int | None = None, quick=False) -> tuple:
         """Return the camera's record, status and charge."""
-        return self.frames.camera(place, drift_nm, nodes, self.groups)
+        return self.frames.camera(place, drift_nm, nodes, self.groups, quick)
 
-    def _record(self, nodes: int | None = None):
+    def _record(self, nodes: int | None = None, quick: bool = False):
         """Return the record as a function of the place alone."""
-        return lambda place: self.camera(place, self.state.drift_nm, nodes)[0]
+        return lambda place: self.camera(place, self.state.drift_nm, nodes, quick)[0]
 
-    def push(self, step: Array, nodes: int | None = None) -> Array:
+    def push(self, step: Array, nodes: int | None = None, quick=False) -> Array:
         """Return the change of the records along a change of the free values.
 
         Args:
             step: Change of the place, ``(n,)``.
             nodes: Wavelength nodes, or None for all.
+            quick: As for :meth:`Frames.camera`.
         """
-        return jax.jvp(self._record(nodes), (self.place,), (step,))[1]
+        return jax.jvp(self._record(nodes, quick), (self.place,), (step,))[1]
 
     def pull(self, images: Array) -> Array:
         """Apply the transpose of :meth:`push` to images of the shape of the records."""
         return jax.vjp(self._record(), self.place)[1](images)[0]
 
-    def linearized(self) -> tuple:
+    def linearized(self, quick: bool = False) -> tuple:
         """Return :meth:`push` and its transpose, with the images here drawn once.
 
         What the camera needs again for each product stays in memory, for all exposures
         at every wavelength, so a solve that asks for many products draws no image
         twice.
         """
-        _, push = jax.linearize(self._record(), self.place)
+        _, push = jax.linearize(self._record(quick=quick), self.place)
         transposed = jax.linear_transpose(push, self.place)
         return push, lambda images: transposed(images)[0]
 
@@ -573,7 +584,8 @@ class FrameExpansion(AbstractExpansion):
         Args:
             nodes: Wavelength nodes, or None for all.
         """
-        return columns(partial(self.push, nodes=nodes), self.place.size)
+        push = partial(self.push, nodes=nodes, quick=self.frames.problem.quick)
+        return columns(push, self.place.size)
 
     def form(self, coarse: bool) -> Array:
         """Form the information about the free values, with the drift integrated out."""
@@ -653,7 +665,10 @@ class FrameExpansion(AbstractExpansion):
             lambda: self.scored.rescore(tight, data, status),
         )
         back = solve(scored, self.frames.misfit(self.groups, tight))
-        push, pull = self.linearized()
+        # The slope says where the top is, and all else only how to get there.
+        quick = self.frames.problem.quick
+        push, pull = self.linearized(quick)
+        slope = self.pull(back) if quick else pull(back)
 
         def product(step):
             return pull(solve(scored, push(step)))
@@ -672,7 +687,7 @@ class FrameExpansion(AbstractExpansion):
             gain += damping * (prior.log_prob(prior.mean) - prior.log_prob(moved))
             return replace(self.state, drift_nm=drift_nm), gain
 
-        return Line(pull(back) + self.state.tilt, product, follow)
+        return Line(slope + self.state.tilt, product, follow)
 
     @property
     def can_bend(self) -> bool:
