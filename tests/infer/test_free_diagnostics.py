@@ -1,6 +1,7 @@
 """Free diagnostics: khat against a reference fit, mc_se, batching, quantiles."""
 
 import math
+from functools import partial
 from pathlib import Path
 
 import jax
@@ -307,7 +308,10 @@ def test_weighted_quantile_of_whole_numbers_and_a_level_in_percent():
 
 
 def test_weighted_moments_match_numpy_and_offsets():
-    """Weighted mean and covariance match NumPy at a large weight offset."""
+    """Weighted mean and covariance match NumPy at a large weight offset.
+
+    Fails also if one weight counts for all draws, whose sum is then the mean.
+    """
     rng = np.random.default_rng(4)
     values = rng.normal(size=(50, 3))
     w = rng.uniform(size=50)
@@ -318,6 +322,9 @@ def test_weighted_moments_match_numpy_and_offsets():
     np.testing.assert_allclose(weighted_mean(log_w, values), mean, rtol=1e-9)
     np.testing.assert_allclose(weighted_cov(log_w, values), cov, rtol=1e-10)
     np.testing.assert_allclose(weighted_cov(log_w, values[:, 0]), cov[0, 0], rtol=1e-10)
+    for take in (weighted_mean, weighted_cov, partial(weighted_quantile, q=0.5)):
+        with pytest.raises(ValueError, match="one weight for each"):
+            take(log_w[:, None], values)
 
 
 def test_no_support_gives_nan_and_zero_weight_values_are_ignored():

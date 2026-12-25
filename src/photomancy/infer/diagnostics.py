@@ -264,7 +264,17 @@ def pareto_khat(log_weights):
     return _over_batch(_khat, log_weights)
 
 
+def _require_one_weight_each(log_weights, values):
+    """Refuse draws and weights that do not pair: one weight would count for all."""
+    if values.shape[:1] != log_weights.shape:
+        raise ValueError(
+            f"values of shape {values.shape} need one weight for each entry of the "
+            f"first axis (after those of the batch), got weights {log_weights.shape}"
+        )
+
+
 def _prepare(log_weights, values):
+    _require_one_weight_each(log_weights, values)
     normalized, _, no_support = _normalize(log_weights)
     weights = jnp.exp(normalized)
     return weights, no_support, values
@@ -332,6 +342,7 @@ def weighted_cov(log_weights, values):
 
 
 def _quantile(log_weights, values, *, q):
+    _require_one_weight_each(log_weights, values)
     # Keep equal masses exactly one until after the cumulative sum.
     shifted, _, no_support = _shift_log_weights(log_weights)
     weights = jnp.exp(shifted)
