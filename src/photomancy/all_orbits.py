@@ -528,7 +528,8 @@ def _spectrum(scene, planet, ready) -> tuple[Array, Array, Array]:
         of the light of the star that is counted.
     """
     passband = ready.passband
-    star = sources(scene, passband, ready.start_s, ready.stop_s).flux[0]
+    observer = ready.telescope.observer
+    star = sources(scene, passband, ready.start_s, ready.stop_s, observer).flux[0]
     nodes_nm = jnp.asarray(passband.nodes_nm)
     counted = passband.weights_nm * passband.response * star
     weights = counted / jnp.sum(counted)

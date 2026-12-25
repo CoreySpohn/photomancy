@@ -28,6 +28,7 @@ from skyscapes.scene import FieldSources, FlatStar
 from test_frames_climb import FLUX, system, telescope, visit
 
 from photomancy import Responses, point_evidence
+from photomancy.all_orbits import _spectrum
 from photomancy.infer import Fit, fits, held_by_prior, maximize
 from photomancy.infer.climb import expand
 from photomancy.points import log_ratio_of_visits
@@ -137,6 +138,15 @@ def test_a_fit_frees_one_star_behind_beside_a_planet():
     unknown = {name for direction in held_by_prior(best) for name in direction}
     assert {names[i] for i in empty} <= unknown
     assert not unknown & {names[i] for i in known}
+
+
+def test_the_search_for_orbits_reads_a_sky_with_stars_behind():
+    """Fails if the color of a planet needs a sky that is empty behind its star."""
+    empty = dated(system(STAR, 1e-2))
+    full = behind(empty, np.array([[0.12, -0.13]]), [200.0])
+    [ready] = prepare_all({"a": empty}, seen_from_earth(), [on(3.0, "first", 70)])
+    alone, among = (_spectrum(scene, 0, ready) for scene in (empty, full))
+    np.testing.assert_allclose(among[0], alone[0], rtol=1e-12)
 
 
 ROLLS = {"seen": (90.0, 340), "hidden": (20.0, -3)}
