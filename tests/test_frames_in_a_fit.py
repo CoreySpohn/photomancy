@@ -36,7 +36,7 @@ from test_visit_fit_rows import sky as tilted_system
 
 from photomancy import Responses, point_evidence
 from photomancy.drift import DriftBlock
-from photomancy.frames import radius_pix
+from photomancy.frames import _Question, _skew, radius_pix
 from photomancy.infer import NUTS, AbstractTerm, Fit, misfits, run
 from photomancy.infer import maximize as maximize_any
 from photomancy.infer.blocks import AbstractBlock
@@ -625,3 +625,20 @@ def test_a_map_of_another_visit_joins_the_frames(star):
     assert size.std() < 0.6 * width[end.belief.names.index("planet.a_AU")]
     assert abs(flux.mean() - 1) < 3.5 * flux.std()
     assert abs(size.mean() - 2.2) < 3.5 * size.std()
+
+
+def test_photon_noise_of_a_difference_after_fitting_one_exposure():
+    """Fails if differencing precedes the fit in the fourth moment.
+
+    A fitted first exposure keeps 0.19 of each count. The second keeps all.
+    Their normalized difference has fourth cumulant (0.19**4 + 1)/4.
+    """
+    unit = jnp.ones((2, 1, 1))
+    maps = jnp.eye(2)[:, None, None, :]
+    fitted = 0.9 * maps[..., :1]
+    raw = _Question([unit], [fitted], [maps], [0 * fitted], [unit > 0])
+    difference = raw.without([unit / jnp.sqrt(2.0)])
+    got = _skew(difference, 1, [unit])
+    np.testing.assert_array_max_ulp(
+        np.asarray(got), np.asarray((0.19**4 + 1) / 4), maxulp=16
+    )

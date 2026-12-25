@@ -957,6 +957,8 @@ class _Question(NamedTuple):
     light: list  # what each pattern of leftover light adds, (E, ny, nx, M)
     mask: list  # the pixels asked about, (E, ny, nx)
 
+    original: tuple | None = None  # maps and fitted columns before differencing
+
     def without(self, even: list) -> "_Question":
         """Take out of each pixel what lies along a unit vector of its exposures."""
 
@@ -968,7 +970,7 @@ class _Question(NamedTuple):
 
         left = [x[..., 0] for x in rest([x[..., None] for x in self.left])]
         parts = map(rest, (self.columns, self.maps, self.light))
-        return _Question(left, *parts, self.mask)
+        return _Question(left, *parts, self.mask, (self.maps, self.columns))
 
 
 def _skew(question: _Question, kept: int, counts: list) -> Array:
@@ -986,10 +988,14 @@ def _skew(question: _Question, kept: int, counts: list) -> Array:
     columns = [x[..., :kept] for x in question.columns]
     masked = [x * m[..., None] for x, m in zip(columns, question.mask, strict=True)]
     inner, total = _products(masked, masked), 0.0
-    groups = zip(columns, masked, question.maps, question.mask, counts, strict=True)
-    for own, some, b, m, kappa in groups:
+    maps, fitted = question.original or (question.maps, question.columns)
+    groups = zip(
+        fitted, maps, masked, question.maps, question.mask, counts, strict=True
+    )
+    for own, original, some, b, m, kappa in groups:
         # The exposures of a pixel share the leftover light, so the diagonal sums them.
-        h = jnp.einsum("fyxe,fyxr->eyxr", b, own)
+        # Fit the original exposures first. Only their residuals are differenced.
+        h = jnp.einsum("fyxe,fyxr->eyxr", original, own[..., :kept])
         hm = jnp.einsum("fyxe,fyxr->eyxr", b, some)
         diagonal = jnp.einsum("fyxe,fyx->eyx", b**2, m.astype(b.dtype))
         diagonal += jnp.sum((h @ inner - 2 * hm) * h, axis=-1)
@@ -1013,7 +1019,7 @@ def _moments(question: _Question, middle: Array, ties: list, squares: Array) -> 
         squares: Sum of the squares of the covariances between two pixels.
     """
     columns, moved, size = [], [], 0.0
-    groups = zip(*question[1:], ties, strict=True)
+    groups = zip(*question[1:5], ties, strict=True)
     for c, b, light, m, tie in groups:
         c, b, light = (x * m[..., None] for x in (c, b, light))
         own = jnp.concatenate((b, light), axis=-1)
