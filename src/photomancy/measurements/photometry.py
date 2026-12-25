@@ -98,7 +98,8 @@ class DMagData(eqx.Module):
         if not is_concrete(self):
             return
         valid = np.asarray(self.valid)
-        error = np.where(valid & self.is_detected, self.dmag_err, 1.0)
+        seen = valid & np.asarray(self.is_detected)
+        error = np.where(seen, self.dmag_err, 1.0)
         require_range("dmag_err of a detection", error, 0.0, open_low=True)
         real = np.isfinite(self.dmag0_grid)
         tail = np.cumsum(real[..., ::-1], axis=-1)[..., ::-1] == 0

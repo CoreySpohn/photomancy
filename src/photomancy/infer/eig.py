@@ -58,7 +58,8 @@ def _require_shares(**shares):
     for name, value in shares.items():
         if is_concrete(value):
             require_range(name, value, 0.0)
-            total = np.sum(value, axis=-1)
+            # On the host: inside a compiled function a sum of JAX's is traced.
+            total = np.sum(np.asarray(value), axis=-1)
             if np.any(np.abs(total - 1) > _ADDS_UP):
                 raise ValueError(f"{name} must add to one, got a sum of {total}")
 
