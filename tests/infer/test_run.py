@@ -321,6 +321,15 @@ def test_a_mode_has_its_own_width_on_the_seam_and_beside_another(split_cloud, mi
     np.testing.assert_allclose(widths, 0.001, rtol=1e-4)
 
 
+def test_a_mode_of_one_draw_has_no_width(split_cloud):
+    """Fails if one draw far from the others is a mode that is known exactly."""
+    x = split_cloud.samples[KEY].at[0].set(50.0)
+    lonely = replace(split_cloud, samples={KEY: x})
+    centers = {KEY: jnp.array([[1.0], [50.0]])}
+    with pytest.raises(Exception, match="too few draws"):
+        cluster_to_mixture(lonely, 2, jax.random.key(3), init=centers)
+
+
 def test_an_angle_without_data_has_the_evidence_of_its_law():
     """The law of the angle is normalized and there is no term, so the evidence is one.
 

@@ -1046,6 +1046,9 @@ def cluster_to_mixture(
 
     Returns:
         A :class:`priorities.Mixture` of :class:`priorities.MultivariateNormal`.
+
+    Raises:
+        ValueError: If a mode has no more draws than there are coordinates.
     """
     if jnp.ndim(posterior.log_weights) != 1:
         raise ValueError("cluster_to_mixture takes one slice; map it over a batch")
@@ -1135,7 +1138,15 @@ def cluster_to_mixture(
 
     state = (centers, covs0, mass0)
     (centers, covs, mass), _ = jax.lax.scan(step, state, jnp.arange(n_steps))
-    means, covs, mass = moments(centers, assign(centers, covs, mass))
+    each = assign(centers, covs, mass)
+    count = jnp.sum(each > 0, axis=0)
+    each = eqx.error_if(
+        each,
+        jnp.any((count > 0) & (count <= d)),
+        f"a mode has too few draws for its widths along {d} coordinates, and would be "
+        "taken for known where nothing is: ask for fewer modes, or take more draws",
+    )
+    means, covs, mass = moments(centers, each)
     # The floor of the rounds keeps an assignment stable. It is a hundredth of the
     # whole cloud, which can be many widths of a mode, so the law does without it.
     covs = covs - jnp.diag(floor - (1e-6 * scale) ** 2)
