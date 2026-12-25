@@ -527,8 +527,14 @@ def _places_and_light(fit: Fit, visits, x) -> tuple[Array, Array]:
     places = scene.positions(time_d, ephemeris=ephemeris)[:, planets]
     light = []
     for v, visit in enumerate(visits):
-        cube = scene.contrast_cube(visit.nodes_nm, time_d, ephemeris=ephemeris)
-        light.append(visit.weights @ cube[:, planets, v])
+        # Only its own date: all dates for every visit would grow as their square.
+        now = eqx.tree_at(
+            lambda e: (e.position_AU, e.velocity_AU_per_d),
+            ephemeris,
+            replace_fn=lambda states, v=v: states[:, v : v + 1],
+        )
+        cube = scene.contrast_cube(visit.nodes_nm, time_d[v : v + 1], ephemeris=now)
+        light.append(visit.weights @ cube[:, planets, 0])
     return jnp.moveaxis(places, 0, -1), jnp.stack(light, axis=-1)
 
 

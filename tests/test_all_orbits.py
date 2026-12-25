@@ -204,6 +204,33 @@ def _of_prior(fit, visits, count, seed=1):
     return jnp.asarray(x[equal]), np.log(w.sum() / size) + top, error
 
 
+def test_a_visit_sees_the_light_of_its_own_date():
+    """Fails if a planet has the light of another date, or its slope is lost.
+
+    By hand, a Lambert sphere reflects ``A (R / r)^2 (sin a + (pi - a) cos a) / pi`` at
+    a distance ``r``, where the star and the observer are an angle ``a`` apart. The
+    slopes in the elements of both orbits and in the light are those of central
+    differences, whose error is below 1e-7.
+    """
+    fit, dates_d = _fit(2), (0.0, 130.0, 410.0)
+    visits = tuple(_visit(2, date) for date in dates_d)
+    x = 0.4 * jax.random.normal(jax.random.key(0), (search._circles(fit).size,))
+    light = eqx.filter_jit(lambda x: search._places_and_light(fit, visits, x)[1])
+    sky = fit._filled(x)[0]["star"]
+    at = np.asarray(sky.ephemeris(jnp.array(dates_d)).position_AU)
+    away = at[1:] - at[:1]
+    r = np.linalg.norm(away, axis=-1)
+    angle = np.arccos(away[..., 2] / r)
+    due = 0.3 * (0.018 / r) ** 2 / np.pi
+    due *= np.sin(angle) + (np.pi - angle) * np.cos(angle)
+    due *= np.asarray(sky.planets[0].flux_scale)[:, None]
+    np.testing.assert_allclose(light(x), due, rtol=1e-12)
+    along = jax.random.normal(jax.random.key(1), x.shape)
+    slope = eqx.filter_jit(jax.jvp)(light, (x,), (along,))[1]
+    difference = (light(x + 1e-5 * along) - light(x - 1e-5 * along)) / 2e-5
+    np.testing.assert_allclose(slope, difference, rtol=1e-7)
+
+
 @pytest.mark.medium(reason="each step in both directions through a scene")
 def test_steps_keep_the_planet_where_they_say():
     """Fails if a reflection or the step around a place moves what it should keep."""
