@@ -172,6 +172,8 @@ def test_weights_that_do_not_add_to_one_are_refused():
         eig_detectability(counts, seen)
     with pytest.raises(ValueError, match="class_probs must add to one"):
         eig_detection_class(counts / 10, seen, counts[None] * jnp.ones((2, 1)))
+    with pytest.raises(ValueError, match="one row for each of 2 modes"):
+        eig_detectability(counts / 10, seen[:1])
     with pytest.raises(ValueError, match="one row for each"):
         eig_geometric(jnp.eye(2), jnp.array([1.0, 0.0]), 0.5)
 

@@ -63,6 +63,16 @@ def _require_shares(**shares):
                 raise ValueError(f"{name} must add to one, got a sum of {total}")
 
 
+def _require_modes(weights, **arrays):
+    """Refuse arrays without one row for each mode, which would be taken for all."""
+    for name, value in arrays.items():
+        if value.ndim < 1 or value.shape[0] != weights.size:
+            raise ValueError(
+                f"{name} needs one row for each of {weights.size} modes, got shape "
+                f"{value.shape}"
+            )
+
+
 def _information_inputs(what, *arrays):
     """Require float64 owners and bring host inputs into the float64 calculation."""
     require_float64(what, *arrays)
@@ -302,6 +312,7 @@ def eig_detectability(weights, det_weights):
         "eig_detectability", weights, det_weights
     )
     _require_shares(weights=weights)
+    _require_modes(weights, det_weights=det_weights)
     p_det = jnp.sum(weights * det_weights)
     # A softmax can sum to just over one when every mode reports.
     p_det = jnp.clip(p_det, 0.0, 1.0)
@@ -328,6 +339,7 @@ def eig_detection_class(weights, det_weights, class_probs):
         "eig_detection_class", weights, det_weights, class_probs
     )
     _require_shares(weights=weights, class_probs=class_probs)
+    _require_modes(weights, det_weights=det_weights, class_probs=class_probs)
     p_det = jnp.sum(weights * det_weights)
     tiny = jnp.finfo(jnp.result_type(p_det)).tiny
     q_prior = weights @ class_probs
@@ -373,6 +385,7 @@ def eig_class(weights, class_probs, y_preds, obs_variance, *, key, n_samples=64)
         "eig_class", weights, class_probs, y_preds, obs_variance
     )
     _require_shares(weights=weights, class_probs=class_probs)
+    _require_modes(weights, class_probs=class_probs, y_preds=y_preds)
     pred_var = jnp.broadcast_to(obs_variance, y_preds.shape)
     pred_sd = jnp.sqrt(pred_var)
     log_w = jnp.where(
@@ -559,6 +572,7 @@ def eig_detection_channel(weights, means, covs, a, b, n_nodes=32):
         "eig_detection_channel", weights, means, covs, a, b
     )
     _require_shares(weights=weights)
+    _require_modes(weights, means=means, covs=covs)
     a_arr = jnp.broadcast_to(jnp.asarray(a), weights.shape)
     b_arr = jnp.broadcast_to(jnp.asarray(b), means.shape)
     m_u = a_arr + jnp.einsum("kd,kd->k", b_arr, means)
