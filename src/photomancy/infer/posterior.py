@@ -648,7 +648,7 @@ class Posterior(eqx.Module):
         max_khat)`` so NaN refuses, zero total weight, a NaN ratio) comes back with
         all-NaN ``log_weights``, evidence and standard error; the caller decides per
         world with ``jnp.isnan``. ``max_khat=jnp.inf`` skips the k-hat test and
-        ``min_n_eff=0`` the size test. Clouds under about 25 draws always fail a
+        ``min_n_eff=0`` the size test. Clouds of 20 draws or fewer always fail a
         k-hat gate (fewer than five tail draws). The size is the plain Kish size:
         multiply by a chain efficiency yourself for correlated draws. The reading of
         the gate (that Kish size, that k-hat and the decision) comes back in ``info``

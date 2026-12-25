@@ -269,8 +269,7 @@ def eig_detectability(weights, det_weights):
     """Exact detection-channel mutual information ``I(D; M)`` (nats).
 
     ``I(D; M) = H_b(sum_k w_k d_k) - sum_k w_k H_b(d_k)`` for the binary detection
-    outcome ``D`` -- closed form, saturating at ``min(H_b(p_det), H(w))``. (The former
-    variance surrogate ``0.5*log(1 + Var_w(d)/0.25)`` undercounted by up to 2x.)
+    outcome ``D``, in closed form and at most ``min(H_b(p_det), H(w))``.
 
     Args:
         weights: Mode weights. Shape ``(K,)``.
