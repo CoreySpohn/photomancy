@@ -22,15 +22,16 @@ from hwoutils.constants import GM_SUN_AU3_PER_D2
 from hwoutils.epoch import Epoch
 from jax.scipy.ndimage import map_coordinates
 from orbix.observatory import GeocentricObserver
-from priorities import LogUniform, Uniform
+from priorities import LogUniform, Normal, Uniform
 from skyscapes.population import OrbitLaw
 from skyscapes.scene import FieldSources, FlatStar
-from test_visit_fit import system, telescope, visit
+from test_frames_climb import FLUX, system, telescope, visit
 
 from photomancy import Responses, point_evidence
+from photomancy.infer import Fit, fits, held_by_prior, maximize
+from photomancy.infer.climb import expand
 from photomancy.points import log_ratio_of_visits
-from photomancy.records import Images
-from photomancy.visit_fit import Fit, Free, maximize
+from photomancy.records import Images, World
 
 pytestmark = pytest.mark.float64_only(reason="log densities of millions of electrons")
 PLACE = np.array([0.0, 0.22])  # of the planet at the epoch, 2 lambda/D due north
@@ -97,51 +98,45 @@ def test_a_fit_frees_one_star_behind_beside_a_planet():
     exposures = (on(0.0, "first", 70), on(40.0, "second", 110))
     frames = simulate(sky, observatory, exposures, jax.random.key(0), windows=2)
 
-    def stars(sky):
-        return sky["a"].field_sources
-
-    free = [
-        Free("planet", lambda sky, _: sky["a"].planets[0].flux_scale, 1.0),
-        Free(
-            "light",
-            lambda sky, _: stars(sky).spectrum.flux_scale,
-            jnp.array([1.0, held, 1.0]),
-        ),
-        Free(
-            "east",
-            lambda sky, _: stars(sky).east_arcsec,
-            jnp.array([0.05, held, 0.05]),
-        ),
-        Free(
-            "north",
-            lambda sky, _: stars(sky).north_arcsec,
-            jnp.array([0.05, held, held]),
-        ),
-    ]
-    images = Images("hwo", exposures, frames)
-    fit = Fit(sky, {"hwo": observatory}, [images], free)
-    start = {"light[0]": 0.6, "east[0]": float(stars(sky).east_arcsec[0]) + 0.02}
-    best = maximize(fit, start, nodes=1)
-    belief = best.belief
-    off = np.asarray(belief.mean - fit.center)
+    stars, behind_it = sky["a"].field_sources, "sky[a].field_sources"
+    light, east, north = (
+        f"{behind_it}.{name}"
+        for name in ("spectrum.flux_scale", "east_arcsec", "north_arcsec")
+    )
+    free = {
+        FLUX: Normal(jnp.ones(1), 1.0),
+        light: Normal(stars.spectrum.flux_scale, jnp.array([1.0, held, 1.0])),
+        east: Normal(stars.east_arcsec, jnp.array([0.05, held, 0.05])),
+        north: Normal(stars.north_arcsec, jnp.array([0.05, held, held])),
+    }
+    images = Images("hwo", exposures, frames, coarse_nodes=1)
+    fit = Fit(World(sky, {"hwo": observatory}), free, (images,))
+    start = {
+        light: stars.spectrum.flux_scale.at[0].set(0.6),
+        east: stars.east_arcsec.at[0].add(0.02),
+    }
+    best = maximize(fit, start)
+    assert best.reason == "converged" and fits(best)
+    names, belief = list(best.problem.names), best.belief
+    centers = {path: law.loc for path, law in free.items()}
+    off = np.concatenate([np.ravel(best.mean[p] - centers[p]) for p in sorted(free)])
     width = np.asarray(jnp.linalg.norm(belief.root, axis=1))
-    assert best.reason == "converged" and best.fits
-    names = list(fit.names)
-    fitted = [names.index(n) for n in ("planet[0]", "light[0]", "east[0]", "north[0]")]
-    assert np.abs(off / width)[fitted].max() < 3, off / width
-    assert np.all(width[fitted] < [0.1, 0.1, 2e-3, 2e-3])
-    others = [names.index(n) for n in ("light[1]", "east[1]", "north[1]")]
+    known = [f"{FLUX}[0]", f"{light}[0]", f"{east}[0]", f"{north}[0]"]
+    known = [names.index(name) for name in known]
+    assert np.abs(off / width)[known].max() < 3, off / width
+    assert np.all(width[known] < [0.1, 0.1, 2e-3, 2e-3])
+    others = [names.index(f"{path}[1]") for path in (light, east, north)]
     assert np.abs(off)[others].max() < 1e-7
-    empty = [names.index(n) for n in ("light[2]", "east[2]")]
+    empty = [names.index(f"{path}[2]") for path in (light, east)]
     np.testing.assert_array_equal(off[empty], 0.0)
     np.testing.assert_allclose(width[empty], [1.0, 0.05], rtol=1e-9)
-    slopes = np.asarray(best.linear.frames.slopes())
+    [near] = eqx.filter_jit(expand)(best.problem, best.state)
+    slopes = np.asarray(near.slopes())
     assert not slopes[empty].any()
-    assert np.all(slopes[fitted].any(axis=(1, 2, 3)))
-    unknown = {name for direction in best.held_by_prior() for name in direction}
-    assert {"light[2]", "east[2]"} <= unknown and not unknown & {
-        names[i] for i in fitted
-    }
+    assert np.all(slopes[known].any(axis=(1, 2, 3)))
+    unknown = {name for direction in held_by_prior(best) for name in direction}
+    assert {names[i] for i in empty} <= unknown
+    assert not unknown & {names[i] for i in known}
 
 
 ROLLS = {"seen": (90.0, 340), "hidden": (20.0, -3)}

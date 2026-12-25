@@ -1825,6 +1825,12 @@ def test_hold_records_paths_that_survive_every_edit():
         for model in (elsewhere, start)
     ]
     assert values[0].digest() != held.digest() == values[1].digest()
+    # One array may stand at the free place and at the held one.
+    alike = [
+        dataclasses.replace(held, model=_Pair(one, one))
+        for one in (jnp.zeros(()) + 0.5, jnp.zeros(()) + 0.7)
+    ]
+    assert alike[0].digest() == held.digest() != alike[1].digest()
 
     tie = {"a": Tie("a", ("n",), Normal(0.0, 1.0))}
     pair = Fit(_Pair(jnp.asarray(0.3), jnp.asarray(0.3)), tie)

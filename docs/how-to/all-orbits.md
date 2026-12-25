@@ -20,7 +20,7 @@ planet is a seventh. So two images cannot fix the orbit. They allow a whole fami
 orbits, and often several families that have nothing to do with each other: the planet
 may go around one way or the other, or be on our side of the star or behind it.
 
-A fit that climbs to the best orbit, like `photomancy.visit_fit.maximize`, returns one
+A fit that climbs to the best orbit, like `photomancy.infer.maximize`, returns one
 member of one family. This page asks for all of them, with the probability of each.
 
 ## What is known
@@ -54,14 +54,16 @@ from optixstuff import FramePlan, Pointing
 from optixstuff.light import BandRule
 from optixstuff.spectral import Band, Transmission
 from optixstuff.toy_optics import ToyCoronagraph
+from orbix.system.charts import EccentricityVectorChart
 from priorities import LogUniform, Process, Uniform
 from skyscapes.physical_model import LambertianPhysicalModel
 from skyscapes.population import OrbitLaw
 from skyscapes.scene import FlatStar, Planet, Scene
 
 from photomancy.all_orbits import all_orbits
-from photomancy.records import Images
-from photomancy.visit_fit import Fit, Free, FreeOrbit
+from photomancy.infer import Fit
+from photomancy.orbit import OrbitBlock
+from photomancy.records import Images, World
 from photomancy.viz import plot_orbit_groups
 
 jax.config.update("jax_enable_x64", True)
@@ -134,25 +136,21 @@ frames = simulate({"star": star}, observatory, exposures, jax.random.key(0), win
 
 ## Ask for all orbits
 
-The question is a `Fit`, the same that `maximize` takes: the sky, who observed it, the
-data, and what is free. Here the orbit is free with its prior, and so is the brightness
-of the planet, as a factor on that of the planet in the sky. The planet that stands in
-the sky is **not** used as a guess.
+The question is a `Fit`, the same that `maximize` takes: a `World` with the sky and who
+observed it, what is free, and the data. Here the orbit is free with its prior, and so is
+the brightness of the planet, as a factor on that of the planet in the sky. The planet that
+stands in the sky is **not** used as a guess.
 
 ```{code-cell} ipython3
 law = OrbitLaw(Uniform(0.0, 0.5), a_AU=LogUniform(1.0, 4.0))
+orbit = OrbitBlock(EccentricityVectorChart(), law, (0,), "sky[star].dynamics")
 fit = Fit(
-    {"star": star},
-    {"telescope": observatory},
+    World({"star": star}, {"telescope": observatory}),
+    {
+        "sky[star].dynamics.orbits": orbit,
+        "sky[star].planets[0].flux_scale": LogUniform(0.2, 5.0),
+    },
     [Images("telescope", exposures, frames)],
-    [
-        FreeOrbit("b", "star", 0, law),
-        Free(
-            "light",
-            lambda sky, _: sky["star"].planets[0].flux_scale,
-            LogUniform(0.2, 5.0),
-        ),
-    ],
 )
 found = all_orbits(fit, jax.random.key(1), size=1024)
 print(found)
@@ -175,8 +173,8 @@ two groups have no such way between them. For each group you read:
   the inclination: 1 or -1 for an orbit seen from above, 0 for one seen from its edge.
   `node_rad` is the direction on the sky of the line in which the orbit crosses the plane
   of the sky, from north through east. `longitude_rad` says where on the orbit the planet
-  is on day zero, and `peri_rad` where its nearest point to the star is. `light` is the
-  factor on the brightness.
+  is on day zero, and `peri_rad` where its nearest point to the star is.
+  `planets[0].flux_scale[0]` is the factor on the brightness.
 - **How the planet goes around.** Counterclockwise is from north through east, as you see
   it on the sky. The share says on how many orbits of the group it does so. Near a half
   the images do not tell, and the two senses are one group because orbits seen from their
@@ -209,7 +207,7 @@ come with weights, and a weighted mean of a yes or no is a probability:
 
 ```{code-cell} ipython3
 names = found.draws.names
-size = np.asarray(found.draws.values[:, names.index("b.a_AU")])
+size = np.asarray(found.draws.values[:, names.index("sky[star].dynamics.orbits.a_AU")])
 weight = np.asarray(found.draws.weights)
 print(f"probability of a size within 0.3 AU of the truth: "
       f"{weight[abs(size - 2.1) < 0.3].sum():.2f}")
@@ -275,13 +273,14 @@ about the orbit, like the one on its size above, does not depend on this choice.
 
 ## Next steps
 
-- Velocities of the star and measured positions go into the same list of data
+- Velocities of the star and measured positions are one more entry of the data, a `RowsTerm`
   ([Fit a scene](fit-a-scene)). Velocities tell which side of the star the planet is on.
-- If two planets may be there, free two orbits. If their priors are the same, nothing
-  tells which is which, and the search lists each way to join the sources of the two
-  images as a group. The light of the two may overlap in the images: that is part of the
-  search. So this is also what to do where `find_objects` says that two planets may be
-  one dot (`found.blended`). It holds dots and no images, so make the `Fit` from the
-  frames of all visits, with one free orbit for each planet.
-- When enough images fix the orbit, `maximize(fit, found.groups[0].best)` climbs to the
-  top of the first group with the full camera.
+- If two planets may be there, free two orbits, `OrbitBlock(..., (0, 1), ...)`, with a law whose
+  numbers may be one for each, in the order of the orbits from the inside out. If their priors
+  are the same, nothing tells which is which, and the search lists each way to join the sources
+  of the two images as a group. The light of the two may overlap in the images: that is part of
+  the search. So this is also what to do where `find_objects` says that two planets may be one
+  dot (`found.blended`). It holds dots and no images, so make the `Fit` from the frames of all
+  visits, with one free orbit for each planet.
+- When enough images fix the orbit, `maximize(fit, found.start(0))` climbs to the top of
+  the first group with the full camera.

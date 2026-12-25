@@ -148,6 +148,9 @@ class _Narrow(AbstractTerm):
 
     middle: jax.Array
     root: jax.Array
+    unknown: jax.Array = eqx.field(
+        default_factory=lambda: jnp.asarray(np.full(1, np.nan))
+    )
     reads = ()
 
     def __call__(self, model):
@@ -169,7 +172,8 @@ def test_chains_start_from_a_peak_and_go_on_from_where_they_stand():
     The widths differ by 1e7, and chains that adapt from the prior would not find them
     in 60 steps. What goes on keeps the old draws of each chain in front of its new
     ones, and in compiled code draws of two fits weigh NaN. With a step of almost
-    nothing the new ones stand where the old ones ended.
+    nothing the new ones stand where the old ones ended. The data hold a NaN, as frames
+    with an unknown pixel do.
     """
     middle = jnp.array([1.0, -50.0])
     root = jnp.array([[1e-4, 0.0], [600.0, 800.0]])

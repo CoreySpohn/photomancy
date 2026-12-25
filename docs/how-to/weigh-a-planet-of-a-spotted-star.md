@@ -351,7 +351,9 @@ the same planet of that kind.
 **`Laplace` is no shortcut here.** It draws from the normal law of the climb and weights each draw.
 On the same 100 stars its errors were as wrong as those of the climb, 1.6 times too small, although
 half of the runs were worth about 300 independent draws or more. No draw had reached the tail, and
-nothing in the result says so.
+nothing in the result says so. A law with longer tails about the climb, `Importance` with
+`StudentProposal.about(peak, peak.fit)`, was 1.3 to 1.5 times too small, by the random numbers that
+it got, and eight times as many draws did not mend it.
 
 ## What the misfits see, and what they miss
 

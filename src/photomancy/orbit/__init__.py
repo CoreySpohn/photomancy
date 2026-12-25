@@ -9,7 +9,9 @@ line-of-sight sheets of a planet orbit apart. ``classical_elements`` reads the o
 a ``Posterior`` in classical elements and ``eig_astrometry`` scores the next
 astrometric epoch. Data and terms live in ``photomancy.measurements``; the geometry is
 orbix (``orbix.system``). ``OrbitBlock``, ``ThieleInnesBlock`` and ``SkyPositionBlock``
-free an orbit in a fit, with a law of ``skyscapes.population``.
+free an orbit in a fit, with a law of ``skyscapes.population``. ``at_mean_date`` states
+the orbits of a fit amid their data, and ``other_tilt`` asks the end of a climb for the
+orbit that is tilted the other way.
 """
 
 from photomancy.orbit.backends import any_epoch, few_epoch
@@ -19,19 +21,23 @@ from photomancy.orbit.diagnostics import classical_elements
 from photomancy.orbit.eig import AstrometryEIG, eig_astrometry
 from photomancy.orbit.proposals import ScaleRotateProposal, ShapePriorProposal
 from photomancy.orbit.sheets import SheetSum
+from photomancy.orbit.tilt import OtherTilt, at_mean_date, other_tilt
 
 __all__ = [
     "AstrometryEIG",
     "CompletedProposal",
     "Completion",
     "OrbitBlock",
+    "OtherTilt",
     "ScaleRotateProposal",
     "ShapePriorProposal",
     "SheetSum",
     "SkyPositionBlock",
     "ThieleInnesBlock",
     "any_epoch",
+    "at_mean_date",
     "classical_elements",
     "eig_astrometry",
     "few_epoch",
+    "other_tilt",
 ]

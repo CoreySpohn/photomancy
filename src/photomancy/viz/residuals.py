@@ -2,14 +2,17 @@
 
 import numpy as np
 
+from photomancy.infer import residuals
+from photomancy.visit_fit import Fitted
 from photomancy.viz._require import eyepiece
 
 
-def plot_residuals(fitted, *, vmax=5.0, ncols=4, **kwargs):
+def plot_residuals(end, *, vmax=5.0, ncols=4, **kwargs):
     """Draw what a fit leaves of each frame, in standard deviations of a pixel.
 
     Args:
-        fitted: A ``visit_fit.Fitted`` of a fit with images.
+        end: The end of a climb, or the draws of a sampler, of a fit with images, or a
+            ``visit_fit.Fitted``. What it leaves of rows is not drawn.
         vmax: The color scale runs from ``-vmax`` to ``vmax``.
         ncols: Panels in a row.
         **kwargs: Passed to ``eyepiece.plot.compare_grid``.
@@ -18,7 +21,9 @@ def plot_residuals(fitted, *, vmax=5.0, ncols=4, **kwargs):
         The ``eyepiece.MosaicResult``, one panel for each exposure.
     """
     ep = eyepiece()
-    frames = {name: np.asarray(z) for name, z in fitted.residuals().items()}
+    left = end.residuals() if isinstance(end, Fitted) else residuals(end)
+    frames = {name: np.asarray(z) for name, z in left.items()}
+    frames = {name: z for name, z in frames.items() if z.ndim == 2}
     names, images = list(frames), list(frames.values())
     starts = range(0, len(names), ncols)
     kwargs.setdefault("cbar_label", "standard deviations")

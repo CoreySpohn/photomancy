@@ -10,7 +10,7 @@ from jax.scipy.special import logsumexp
 from photomancy.infer._precision import _as_wide
 from photomancy.infer.backends.base import AbstractBackend
 from photomancy.infer.chains import check_chains, warn_of_chains
-from photomancy.infer.fit import Fit, _wide_coordinates
+from photomancy.infer.fit import Fit, _built_in, _wide_coordinates
 from photomancy.infer.posterior import Posterior
 
 __all__ = ["run"]
@@ -73,10 +73,11 @@ def run(
         PrecisionError: If float64 is unavailable.
     """
     require_float64("run")
-    draws = backend._run(fit, key, batch_size=batch_size)
+    scored = _built_in(fit)
+    draws = backend._run(scored, key, batch_size=batch_size)
     samples = _wide_coordinates(draws.samples)
     log_target = (
-        fit.log_density(samples, batch_size=batch_size)
+        scored.log_density(samples, batch_size=batch_size)
         if draws.log_target is None
         else draws.log_target
     )

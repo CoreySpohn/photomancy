@@ -39,9 +39,10 @@ import numpy as np
 from hwoutils.leaves import require_range
 from jax.flatten_util import ravel_pytree
 from jax.scipy.linalg import solve_triangular
-from jax.scipy.special import logsumexp
+from jax.scipy.special import gammaln, logsumexp
 
 from photomancy.infer._precision import _as_wide
+from photomancy.infer.fit import _built_in
 from photomancy.infer.particles import systematic_indices
 
 __all__ = [
@@ -50,6 +51,7 @@ __all__ = [
     "DefensiveProposal",
     "MixtureProposal",
     "PriorProposal",
+    "StudentProposal",
 ]
 
 # Target 32 MiB for the main row-dependent density arrays in float64.
@@ -309,7 +311,7 @@ class MixtureProposal(AbstractDensityProposal):
 
     With one covariance shared by every component (``from_cloud``) the density takes a
     fast path: the draws and centers are whitened once and the squared distances come
-    from a matrix product. The cost is ``n * K * S * d`` for ``n`` draws, ``K``
+    from their differences. The cost is ``n * K * S * d`` for ``n`` draws, ``K``
     components and ``S = (2 n_images + 1) ** p`` images of ``p`` periodic coordinates,
     evaluated in blocks of draws so memory stays bounded.
 
@@ -450,18 +452,18 @@ class MixtureProposal(AbstractDensityProposal):
                 - jnp.sum(jnp.log(jnp.diag(chol)))
                 - 0.5 * d * math.log(2.0 * math.pi)
             )
-            # From one center: squares of numbers far from zero lose the distances.
             centers = (means - means[0]) @ inv.T
-            c2 = jnp.sum(centers**2, axis=-1)
             white_shifts = shifts @ inv.T
 
             def block(rows):
                 y = ((rows - means[0]) @ inv.T)[:, None, :] + white_shifts[None]
-                d2 = (
-                    jnp.sum(y**2, axis=-1)[..., None]
-                    + c2
-                    - 2.0 * jnp.einsum("bsd,kd->bsk", y, centers)
-                )
+
+                # Even after centering, two modes may be many widths apart.
+                # Accumulate one coordinate at a time to bound the temporary.
+                def add(i, total):
+                    return total + (y[..., i, None] - centers[:, i]) ** 2
+
+                d2 = jax.lax.fori_loop(0, d, add, jnp.zeros((*y.shape[:2], k), y.dtype))
                 return logsumexp(-0.5 * d2 + const, axis=(1, 2))
 
         else:
@@ -510,6 +512,119 @@ class MixtureProposal(AbstractDensityProposal):
         else:
             offsets = jnp.einsum("nij,nj->ni", self.chols[comp], eps)
         z = self._reduced_means(periods)[comp] + offsets
+        z = _wrap_cell(z, periods)
+        return z, self.log_prob(z, fit)
+
+
+@eqx.filter_jit
+def _real_log_prob(fit, z):
+    return fit.real_log_prob(fit.unravel(z))
+
+
+class StudentProposal(AbstractDensityProposal):
+    """A Student law about the end of a climb, for weighted draws of what is there.
+
+    ::
+
+        proposal = StudentProposal.about(peak, peak.fit)
+        draws = run(peak.fit, Importance(proposal, 1000), key, batch_size=16)
+
+    The weights give the draws the shape that the density has, curved or not, so their
+    widths are the ones to quote where ``reach`` says that the normal law of the climb
+    fails. Its tails are wider than those of that law, so a posterior with a longer
+    tail does not hang on one draw. Look at the number that the draws are worth
+    (``kish_ess``): with hundreds of unknowns no such law covers them, and it says so.
+    A second top that no draw reaches is unseen.
+
+    Attributes:
+        means: Middle of each component in the flat vector, ``(K, d)``.
+        chol: Cholesky factor of the covariance of the climb, ``(d, d)``.
+        log_pi: Normalized log weights of the components, ``(K,)``.
+        degrees: Degrees of freedom.
+        wider: How much wider than the climb says.
+        n_images: Images on each side of every periodic coordinate.
+    """
+
+    means: jax.Array
+    chol: jax.Array
+    log_pi: jax.Array
+    degrees: float = eqx.field(static=True, default=7.0)
+    wider: float = eqx.field(static=True, default=1.05)
+    n_images: int = eqx.field(static=True, default=2)
+
+    @classmethod
+    def about(cls, peak, fit, **settings) -> "StudentProposal":
+        """Return the law about the end of a climb, in the flat vector of a fit.
+
+        Where a block has a twin (``AbstractBlock.twin``), such as a drift of the other
+        sign, a component stands there too, with the weight that the density has there.
+
+        Args:
+            peak: The end of a climb (``AbstractPlace``).
+            fit: The fit that is drawn from: ``peak.fit``, or that fit with something
+                free that the climb integrated (``Fit.expose``).
+            **settings: Other attributes.
+        """
+        middle, root = peak.place_in(fit)
+        x, places = fit.from_flat(middle)[0], [middle]
+        for key, block in fit.blocks.items():
+            if (twin := block.twin(x[key])) is not None:
+                places += [
+                    fit.to_flat({**fit.from_flat(place)[0], key: twin})
+                    for place in tuple(places)
+                ]
+        means, log_pi = jnp.stack(places), jnp.zeros(1)
+        if len(places) > 1:
+            known = _built_in(fit)
+            log_pi = jnp.stack([_real_log_prob(known, place) for place in places])
+        chol = jnp.linalg.cholesky(root @ root.T)
+        return cls(means, chol, log_pi - logsumexp(log_pi), **settings)
+
+    def log_prob(self, z, fit):
+        """Return the log density, summed over the images of angles.
+
+        Args:
+            z: Points in the flat vector, shape ``(n, d)``.
+            fit: The fit, which supplies the periods of the coordinates.
+        """
+        periods, (k, d) = fit.periods(), self.means.shape
+        shifts = _image_shifts(periods, self.n_images)
+        means, nu = _wrap_cell(self.means, periods), self.degrees
+        scale = self.wider * self.chol
+        constant = (
+            gammaln((nu + d) / 2)
+            - gammaln(nu / 2)
+            - d / 2 * math.log(nu * math.pi)
+            - jnp.sum(jnp.log(jnp.diagonal(scale)))
+        )
+
+        def block(rows):
+            away = rows[:, None, None] + shifts[None, :, None] - means
+            y = solve_triangular(scale, away.reshape(-1, d).T, lower=True)
+            size = jnp.sum(y**2, axis=0).reshape(away.shape[:-1])
+            log_q = constant - (nu + d) / 2 * jnp.log1p(size / nu)
+            return logsumexp(log_q + self.log_pi, axis=(1, 2))
+
+        return _blockwise(block, _wrap_cell(z, periods), 3 * len(shifts) * k * d)
+
+    def sample(self, key, fit, n):
+        """Draw ``n`` points about the components, each as often as it weighs.
+
+        Args:
+            key: PRNG key.
+            fit: The fit, which supplies the periods of the coordinates.
+            n: Number of draws.
+        """
+        periods, (k, d) = fit.periods(), self.means.shape
+        which, normal, spread = jax.random.split(key, 3)
+        step = jax.random.normal(normal, (n, d))
+        nu = self.degrees
+        step *= jnp.sqrt(nu / jax.random.chisquare(spread, nu, (n, 1)))
+        # As many draws of each as its weight says, and not a random number.
+        edges = jnp.cumsum(jnp.exp(self.log_pi))
+        place = (jnp.arange(n) + jax.random.uniform(which)) / n
+        of = jnp.minimum(jnp.searchsorted(edges, place), k - 1)
+        z = _wrap_cell(self.means, periods)[of] + self.wider * step @ self.chol.T
         z = _wrap_cell(z, periods)
         return z, self.log_prob(z, fit)
 

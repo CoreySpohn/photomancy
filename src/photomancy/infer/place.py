@@ -24,6 +24,7 @@ The samplers walk on the flat vector (``Fit.to_flat``), and so does ``Laplace``.
 """
 
 import math
+from itertools import pairwise
 
 import equinox as eqx
 import jax
@@ -39,10 +40,11 @@ from priorities import Normal, from_real, to_real
 from photomancy.infer.expansion import AbstractProblem
 from photomancy.infer.fit import Fit, _sum_leaf, _wide_coordinates, _write_block
 
-__all__ = ["FitProblem", "Unit", "at_model"]
+__all__ = ["TURN", "FitProblem", "Unit", "at_model"]
 
 _EDGE = 1e-4  # tol: algorithm, a start is this share of its law from the law's ends
-_TURN = 1 / math.sqrt(2 * math.pi)  # turns in one unit: the slope of Phi at zero
+TURN = 1 / math.sqrt(2 * math.pi)
+"""Turns in one unit of an angle in a place: the slope of ``Phi`` at zero."""
 
 
 class Unit(eqx.Module):
@@ -105,11 +107,55 @@ class FitProblem(AbstractProblem):
             names += [key + one for one in each]
         return tuple(names)
 
+    @property
+    def spans(self) -> dict[str, slice]:
+        """Where the values of each entry are in a place, in the order of the place."""
+        keys = sorted(self.units)
+        ends = np.cumsum([0, *(self.units[key].center.size for key in keys)]).tolist()
+        return {k: slice(*at) for k, at in zip(keys, pairwise(ends), strict=True)}
+
+    @property
+    def log_volume(self) -> Array:
+        """What :meth:`log_prior` lacks to integrate to one, for a wide range of places.
+
+        With the log of the volume of a standard normal law it is zero for a value in
+        its quantiles, and for an angle, whose turn has that length. A value in its own
+        coordinates adds the log of its width, and of that volume.
+        """
+        own = [unit.width for unit in self.units.values() if unit.kind == "own"]
+        if not own:
+            return jnp.zeros(())
+        width = jnp.concatenate(own)
+        return jnp.sum(jnp.log(width)) + 0.5 * width.size * jnp.log(2 * jnp.pi)
+
+    @property
+    def circles(self) -> np.ndarray:
+        """Whether each value of a place is an angle, counted in turns."""
+        out = np.zeros(sum(unit.center.size for unit in self.units.values()), bool)
+        for key, at in self.spans.items():
+            if key in self.fit.blocks and self.units[key].kind == "quantile":
+                out[at] = self.fit.blocks[key].unit_circles
+        return out
+
+    def values(self, place: Array) -> Array:
+        """Return the free values in their own units, in the order of :attr:`names`.
+
+        An orbit has the elements of its law here and not the coordinates of its chart,
+        an angle in radians that is not wrapped.
+        """
+        x, parts = self.walk(place)[0], []
+        for key, at in self.spans.items():
+            if key in self.fit.blocks and self.units[key].kind == "quantile":
+                block, unit = self.fit.blocks[key], self.units[key]
+                parts.append(block.unit_values(_cube(block, unit, place[at])))
+            else:
+                parts.append(ravel_pytree(x[key])[0])
+        return jnp.concatenate(parts)
+
     def walk(self, place: Array) -> tuple[dict, object, Array]:
         """Return the entries of a place, their model, and the density of the priors."""
-        keys, fit = sorted(self.units), self.fit
-        ends = np.cumsum([self.units[key].center.size for key in keys])
-        parts = dict(zip(keys, jnp.split(place, ends[:-1]), strict=True))
+        fit = self.fit
+        parts = {key: place[at] for key, at in self.spans.items()}
         x, total = {}, jnp.zeros(())
         for key, law in fit.leaf_laws.items():
             shape = jnp.shape(resolve(fit.model, key))
@@ -133,23 +179,26 @@ class FitProblem(AbstractProblem):
 
     def precision(self, place):
         """Return the curvature of the priors, with one for each angle."""
-        circles = [
-            np.array(self.fit.blocks[key].unit_circles)
-            if key in self.fit.blocks and self.units[key].kind == "quantile"
-            else np.zeros(self.units[key].center.size)
-            for key in sorted(self.units)
-        ]
-        return super().precision(place) + jnp.diag(np.concatenate(circles) * 1.0)
+        return super().precision(place) + jnp.diag(self.circles * 1.0)
 
 
 def _standard(part: Array) -> Array:
     return -0.5 * part @ part
 
 
+def _quantile(part: Array) -> Array:
+    """Return the share of a normal law below a place, always less than one.
+
+    Above 8.2 the share rounds to one, where a law without an end is infinite.
+    """
+    share = ndtr(part)
+    return jnp.minimum(share, 1 - jnp.finfo(share.dtype).epsneg)
+
+
 def _of_law(law, unit: Unit, part: Array, shape) -> tuple[Array, Array]:
     """Return the value of a leaf with a law, and its log density."""
     if unit.kind == "quantile":
-        value = law.icdf(ndtr(part.reshape(shape)))
+        value = law.icdf(_quantile(part.reshape(shape)))
         return _wide_coordinates(value), _standard(part)
     value = (unit.center + unit.width * part).reshape(shape)
     if unit.kind == "normal":
@@ -159,11 +208,16 @@ def _of_law(law, unit: Unit, part: Array, shape) -> tuple[Array, Array]:
     return value, total + _sum_leaf(volume, len(shape), law)
 
 
+def _cube(block, unit: Unit, part: Array) -> Array:
+    """Return the point of the unit cube of a block, angles not wrapped."""
+    circle = np.array(block.unit_circles)
+    return jnp.where(circle, unit.center + TURN * part, _quantile(part))
+
+
 def _of_block(block, unit: Unit, part: Array, model) -> tuple[dict, dict, Array]:
     """Return the coordinates of a block, what it writes, and their log density."""
     if unit.kind == "quantile":
-        circle = np.array(block.unit_circles)
-        cube = jnp.where(circle, unit.center + _TURN * part, ndtr(part))
+        circle, cube = np.array(block.unit_circles), _cube(block, unit, part)
         x = _wide_coordinates(block.from_unit(cube, model))
         density = _standard(jnp.where(circle, 0.0, part))
         return x, block.forward_unit(cube, model), density

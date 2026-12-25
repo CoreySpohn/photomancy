@@ -300,6 +300,15 @@ class AbstractTerm(eqx.Module):
         """
         return False
 
+    def with_numbers(self, model, known):
+        """Return a model with the numbers that :meth:`needs_numbers` is about.
+
+        Args:
+            model: The model to score, whose leaves a program may trace.
+            known: The model of the fit, whose leaves are numbers.
+        """
+        return model
+
     def stated(self, state) -> Self:
         """Return the term with what a climb found stated, for samplers and evidence.
 
@@ -307,6 +316,14 @@ class AbstractTerm(eqx.Module):
             state: The state of the term at the end.
         """
         return self
+
+    @property
+    def noise_at(self) -> object:
+        """Where the noise of the data is stated to be formed, as arrays, or None.
+
+        The evidences of two fits compare only if this is the same in both.
+        """
+        return None
 
     def written(self, model, integrated):
         """Return a model that states what the term integrated.
@@ -323,6 +340,10 @@ class AbstractTerm(eqx.Module):
     Noise alone brings one number in 740 above 3. What passes is not small: a fault
     whose own S/N is 5.4 reads 3 in 30 data, and one of 6.9 in 100.
     """
+
+    def counts(self, numbers) -> bool:
+        """Say whether any datum counts, from the names of ``misfits``."""
+        return True
 
     def remarks(self, problem, found, numbers, sampled=False) -> tuple[str, ...]:
         """Say what else stands out at the end of a climb, one sentence each.
@@ -2338,10 +2359,8 @@ class Fit(eqx.Module):
             text = str(jax.tree.structure(tree))
             h.update(re.sub(r" at 0x[0-9a-f]+", "", text).encode())
 
-        def feed_values(tree, skip=frozenset()):
+        def feed_values(tree):
             for path, leaf in jax.tree_util.tree_leaves_with_path(tree):
-                if id(leaf) in skip:
-                    continue
                 h.update(jax.tree_util.keystr(path).encode())
                 if not eqx.is_array_like(leaf):
                     h.update(
@@ -2361,8 +2380,11 @@ class Fit(eqx.Module):
         if self.held:
             h.update(f"held={self.held}".encode())
         feed_shape(self.model)
-        free = (resolve(self.model, path) for path in self.leaf_laws)
-        feed_values(self.model, {id(leaf) for leaf in jax.tree.leaves(tuple(free))})
+        # By its path, since one array can stand at a held place too.
+        model = self.model
+        for path in self.leaf_laws:
+            model = assign(model, path, None)
+        feed_values(model)
         return h.hexdigest()
 
 
@@ -2373,3 +2395,47 @@ def _block_walls(free) -> tuple[tuple[str, tuple[str, ...]], ...]:
         for key, entry in free.items()
         if isinstance(entry, AbstractBlock) and (walls := entry.walls)
     )
+
+
+class _Held:
+    """An entry of the data that a program knows as numbers. It equals itself only.
+
+    Attributes:
+        term: The entry.
+        model: The model of the fit.
+    """
+
+    def __init__(self, term, model):
+        self.term, self.model = term, model
+
+
+class _KnownTerm(AbstractTerm):
+    """An entry that is built into every program that scores it."""
+
+    held: _Held = eqx.field(static=True)
+    reads = ()
+    forward_fields = ()
+
+    def __call__(self, model):
+        """Return the log density of the entry."""
+        term = self.held.term
+        return term(term.with_numbers(model, self.held.model))
+
+    def draw(self, key, model):
+        """Return the entry with data drawn at a model."""
+        term = self.held.term
+        return term.draw(key, term.with_numbers(model, self.held.model))
+
+
+def _built_in(fit: Fit) -> Fit:
+    """Return the fit with the entries built in that need it to be scored.
+
+    A program that knows its numbers serves one fit, so each call compiles.
+    """
+    if not any(term.needs_numbers(fit.model) for term in fit.terms):
+        return fit
+    terms = tuple(
+        _KnownTerm(_Held(term, fit.model)) if term.needs_numbers(fit.model) else term
+        for term in fit.terms
+    )
+    return eqx.tree_at(lambda fit: fit.terms, fit, terms)

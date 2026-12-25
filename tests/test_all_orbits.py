@@ -21,27 +21,33 @@ from coronagraphoto.frames import simulate
 from coronagraphoto.visit import law
 from hwoutils.constants import Rearth2AU
 from hwoutils.epoch import Epoch
+from jax.scipy.special import ndtr
 from optixstuff import FramePlan, Pointing
-from priorities import LogUniform, Uniform
+from orbix.system.charts import EccentricityVectorChart
+from priorities import LogUniform, Normal, Uniform
 from scipy.stats import kstest, multivariate_normal
 from skyscapes.physical_model import LambertianPhysicalModel
 from skyscapes.population import OrbitLaw
 from skyscapes.scene import FlatStar, Planet, Scene
 from system_helpers import with_empty_rows
-from test_visit_fit import telescope
+from test_frames_climb import refilled, telescope
 
 from photomancy import all_orbits as search
 from photomancy.all_orbits import all_orbits
+from photomancy.frames import Frames
+from photomancy.infer import Fit
 from photomancy.infer._anneal import anneal
+from photomancy.infer.place import TURN
+from photomancy.orbit import OrbitBlock
 from photomancy.points import _MAP_STEP, PointEvidence, _lattice, _points
-from photomancy.records import Astrometer, Images, Positions
-from photomancy.visit_fit import Fit, Free, FreeOrbit, Point
+from photomancy.records import Astrometer, Images, Positions, RowsTerm, World
 from photomancy.viz import plot_orbit_groups
 
 matplotlib.use("Agg")
 pytestmark = pytest.mark.float64_only(reason="orbits, and light of 1e-10")
 LAW = OrbitLaw(Uniform(0.0, 0.5), a_AU=LogUniform(1.0, 4.0))
-LIGHT = LogUniform(0.2, 5.0)
+LIGHT = {"sky[star].planets[0].flux_scale": LogUniform(0.2, 5.0)}
+ORBITS = "sky[star].dynamics.orbits"
 LOD, REACH, DATES_D = 0.105, 0.45, (0.0, 150.0)
 CONTRAST = 0.3 * (0.018 / 2.0) ** 2  # of the planet at 2 AU, full
 
@@ -67,7 +73,14 @@ def _scene(planets=1):
     )
 
 
-def _fit(planets=1, free=None, sky=None):
+def _orbits(planets=1, law=LAW, star="star"):
+    """The orbits of some planets of a star, free with one law."""
+    rows, system = tuple(range(planets)), f"sky[{star}].dynamics"
+    block = OrbitBlock(EccentricityVectorChart(), law, rows, system)
+    return {block.owns: block}
+
+
+def _fit(planets=1, free=None, sky=None, observatory=None):
     """A fit of two visits, with frames of nothing."""
     exposures = [
         Exposure(
@@ -82,16 +95,16 @@ def _fit(planets=1, free=None, sky=None):
         for i, roll in enumerate((70, 110))
     ]
     frames = [Frame(e.identity, jnp.zeros((9, 9)), 0) for e in exposures]
-    if free is None:
-        free = [
-            FreeOrbit(name, "star", i, LAW) for i, name in enumerate("bc"[:planets])
-        ]
-        light = Free("light", lambda sky, _: sky["star"].planets[0].flux_scale, LIGHT)
-        free.append(light)
+    free = {**_orbits(planets), **LIGHT} if free is None else free
     sky = {"star": _scene(planets)} if sky is None else sky
-    return Fit(
-        sky, {"hwo": telescope(order=66)}, [Images("hwo", exposures, frames)], free
-    )
+    observatory = telescope(order=66) if observatory is None else observatory
+    images = Images("hwo", exposures, frames)
+    return Fit(World(sky, {"hwo": observatory}), free, (images,))
+
+
+def _asked(*args, **parts):
+    """The same as the search reads it."""
+    return search._Asked.of(_fit(*args, **parts))
 
 
 class _Alike(eqx.Module):
@@ -165,12 +178,12 @@ def _visit(planets, date_d, *seen, **rules):
 
 def _searched(fit, visits, size=1024, populations=8):
     """Return the draws of a search as ``x``, with their populations and weights."""
-    lights = tuple(search._own_light(fit, one) for one in fit._orbits)
+    lights = tuple(search._own_light(fit, one) for one in fit.orbits)
     names = search._exchanges(fit)
     found = search._search(
         fit, visits, jax.random.key(0), populations, size, lights, names
     )
-    circle = search._circles(fit)
+    circle = fit.problem.circles
     x = jax.vmap(lambda y: search._as_x(circle, y))(
         found.values.reshape(-1, circle.size)
     )
@@ -183,11 +196,12 @@ def _of_prior(fit, visits, count, seed=1):
     Returns:
         Equal draws of the posterior as ``x``, the log evidence and its relative error.
     """
-    circle = search._circles(fit)
+    circle = fit.problem.circles
 
     @eqx.filter_jit
     def part(key):
         x = jax.random.normal(key, (2**14, circle.size))
+        x = jnp.where(circle, (ndtr(x) - 0.5) / TURN, x)
         ell = jax.vmap(lambda x: jnp.sum(search._log_ratios(fit, visits, x)))(x)
         return x, ell
 
@@ -234,16 +248,16 @@ def test_a_visit_sees_the_light_of_its_own_date():
 @pytest.mark.medium(reason="each step in both directions through a scene")
 def test_steps_keep_the_planet_where_they_say():
     """Fails if a reflection or the step around a place moves what it should keep."""
-    fit = _fit()
+    fit = _asked()
     visits = tuple(_visit(1, date) for date in DATES_D)
-    circle = search._circles(fit)
+    circle = fit.problem.circles
     y = jax.random.uniform(jax.random.key(0), (7,)) * 0.8 + 0.1
     sky, planet, around = search._steps(fit, visits, (6,), ())
 
     def seen(y):
         x = search._as_x(circle, jnp.where(circle, y % 1, y))
         places, light = search._places_and_light(fit, visits, x)
-        away = fit._filled(x)[0]["star"].ephemeris(search._dates(visits)).position_AU
+        away = fit.chain_at(x)[0].ephemeris(search._dates(visits)).position_AU
         return np.asarray(places[0]), np.asarray(light[0]), np.asarray(away[1, :, 2])
 
     places, light, away = seen(y)
@@ -316,12 +330,22 @@ def test_a_camera_that_agrees_changes_no_share(monkeypatch):
         rest = 64, scored, None, False, (), jax.random.key(0)
         zero = jnp.zeros(1024)
         told = search._weighed(
-            _fit(), jnp.zeros((1024, 7)), log_w, zero, group, own, *rest
+            _asked(), jnp.zeros((1024, 7)), log_w, zero, group, own, *rest
         )
         np.testing.assert_allclose(told[1], shares, rtol=1e-12)
         np.testing.assert_allclose(told[2], errors, rtol=1e-9)
         evidence = told[0].draws.evidence
         np.testing.assert_allclose(evidence, np.log(np.mean(np.exp(log_w))) - 5)
+
+    # A group down by 700 nats on the maps gains 750 with the camera.
+    # The other group still has a finite weight to describe its orbits.
+    monkeypatch.setattr(search, "_camera", lambda fit, x, *_: 750.0 * x[:, 0])
+    samples = jnp.zeros((len(group), 7)).at[:, 0].set(group)
+    _, corrected, _, weights = search._weighed(
+        _asked(), samples, -700.0 * group, zero, group, own, *rest
+    )
+    np.testing.assert_allclose(corrected[0], np.exp(-50.0), rtol=1e-12, atol=0.0)
+    np.testing.assert_array_equal(weights[group == 0], 0.0)
 
 
 @pytest.mark.parametrize("dimensions", [2, 4])
@@ -352,8 +376,8 @@ def test_an_orbit_and_its_reflection_have_equal_shares():
     offsets = jnp.stack(sky["star"].ephemeris(dates).offset_arcsec(1, 0), axis=-1)
     measured = Positions("star", "camera", dates, 0, offsets, 9e-6 * np.eye(2))
     measured = with_empty_rows(measured)
-    orbit = FreeOrbit("b", "star", 0, LAW)
-    fit = Fit(sky, {"camera": Astrometer()}, [measured], [orbit])
+    world = World(sky, {"camera": Astrometer()})
+    fit = search._Asked.of(Fit(world, _orbits(), (RowsTerm([measured]),)))
     span = search._span(fit, ())
     np.testing.assert_allclose((span[0], span[-1]), (min(dates), max(dates)))
     x, log_w, _ = _searched(fit, (), 512)
@@ -362,13 +386,14 @@ def test_an_orbit_and_its_reflection_have_equal_shares():
     shares, errors = search._parts(log_w, beyond, np.repeat(np.arange(8), 512), 8)
     assert errors[1] < 0.02
     assert abs(shares[1] - 0.5) < 4 * max(errors[1], 0.005)
-    # Half of the populations found next to nothing: the others have the say.
+    # Half of the populations found next to nothing: the others have the say. Their few
+    # draws leave gaps, which make 2 to 7 groups.
     log_w = np.where(np.repeat(np.arange(8), 512) < 4, log_w, -2000.0)
     dates = jnp.asarray(dates)
     group = search._groups(
         fit, x, log_w, np.repeat(np.arange(8), 512), dates, 0.25, jax.random.key(0)
     )
-    assert len(np.unique(group[:2048])) <= 4
+    assert len(np.unique(group[:2048])) <= 10
 
 
 @pytest.mark.medium(reason="steps of 16 thousand draws")
@@ -381,10 +406,9 @@ def test_steps_leave_the_prior_as_it_is(size):
     Without data every step has to give draws of the prior back.
     """
     law = OrbitLaw(Uniform(0.0, 0.5), **size)
-    fit = _fit()
-    fit = replace(fit, free=(FreeOrbit("b", "star", 0, law), fit.free[1]))
+    fit = _asked(free={**_orbits(law=law), **LIGHT})
     visits = tuple(_visit(1, date) for date in DATES_D)
-    circle = search._circles(fit)
+    circle = fit.problem.circles
     steps = search._steps(fit, visits, (6,), ())
 
     @jax.jit
@@ -423,7 +447,7 @@ def test_groups_have_the_share_of_a_sum_over_the_prior(missed):
     the star, or shows none, with a mask of 1.2 lambda/D. The noise is such that a few
     hundred of 4 million draws of the prior are right.
     """
-    fit = _fit()
+    fit = _asked()
     first = _visit(
         1, DATES_D[0], (0.12, 0.10, 4.0 if missed else 3.5), noise=3.0, mask_lod=1.2
     )
@@ -477,7 +501,7 @@ def test_two_planets_that_can_change_places_are_both_ways_there():
     turn apart. Seen in a mirror, one way to join them is the other, and the priors know
     no side. So each way has half of the probability. One source is not both planets.
     """
-    fit = _fit(planets=2)
+    fit = _asked(planets=2)
     names = search._exchanges(fit)
     assert names == ((6, 7, 8, 9, 10, 11, 0, 1, 2, 3, 4, 5, 13, 12),)
     sources = (0.0, 0.13, 7.0), (0.0, -0.13, 7.0)
@@ -540,8 +564,8 @@ def test_a_bright_planet_behind_the_mask_is_not_unknown():
 
 def test_planets_that_change_names_keep_their_orbits():
     """Fails if the angles of one planet are read in the chart of the other."""
-    fit = _fit(planets=2)
-    circle = search._circles(fit)
+    fit = _asked(planets=2)
+    circle = fit.problem.circles
     y = jax.random.uniform(jax.random.key(0), (14,)) * 0.8 + 0.1
     (order,) = search._exchanges(fit)
     dates = jnp.linspace(*DATES_D, 5)
@@ -573,11 +597,14 @@ def test_a_planet_keeps_its_name_where_the_data_know_it(known):
         dates = np.array(DATES_D)
         offsets = jnp.stack(scene.ephemeris(dates).offset_arcsec(1, 0), axis=-1)
         measured = Positions("star", "camera", dates, 0, offsets, 9e-4 * np.eye(2))
-        observers = {**fit.observers, "camera": Astrometer()}
-        fit = replace(fit, observers=observers, data=(*fit.data, measured))
+        observers = {**fit.model.observers, "camera": Astrometer()}
+        world = World(fit.model.sky, observers)
+        fit = Fit(world, fit.free, (*fit.terms, RowsTerm([measured])))
+    fit = search._Asked.of(fit)
     both = (0.0, 0.13, 7.0), (0.0, -0.13, 7.0)
     visits = tuple(_visit(2, date, *both) for date in DATES_D)
     x = jax.random.normal(jax.random.key(0), (64, 14))
+    x = jnp.where(fit.problem.circles, (ndtr(x) - 0.5) / TURN, x)
     told, names = search._reads(fit, visits, x), search._exchanges(fit)
     dates = jnp.linspace(*DATES_D, 5)
     named = search._named(fit, visits, x, told, x[0], names, dates)
@@ -594,31 +621,35 @@ def test_the_light_of_a_planet_in_another_group_changes_no_names():
         for i in (0, 1)
     ]
     scene = eqx.tree_at(lambda s: s.planets, scene, tuple(alone))
-    light = Free("light", lambda sky, _: sky["star"].planets[1].flux_scale, LIGHT)
-    free = [*(FreeOrbit(name, "star", i, LAW) for i, name in enumerate("bc")), light]
-    assert search._exchanges(_fit(planets=2, free=free, sky={"star": scene})) == ()
+    light = {"sky[star].planets[1].flux_scale": LogUniform(0.2, 5.0)}
+    assert search._exchanges(_asked(2, {**_orbits(2), **light}, {"star": scene})) == ()
 
 
 def test_values_that_no_map_knows_are_refused():
     """Fails if the light of the star, or orbits of two stars, are searched."""
-    star = Free("star", lambda sky, _: sky["star"].star.flux_scale, 0.1)
-    orbit = FreeOrbit("b", "star", 0, LAW)
+    star = {"sky[star].star.flux_scale": Normal(3e5, 0.1)}
     with pytest.raises(ValueError, match="Shared"):
-        all_orbits(_fit(free=[orbit, star]), jax.random.key(0))
+        all_orbits(_fit(free={**_orbits(), **star}), jax.random.key(0))
     with pytest.raises(ValueError, match="no orbit is free"):
-        all_orbits(_fit(free=[star]), jax.random.key(0))
+        all_orbits(_fit(free=star), jax.random.key(0))
     sky = {"star": _scene(), "other": _scene()}
-    both = [orbit, FreeOrbit("c", "other", 0, LAW)]
+    both = {**_orbits(), **_orbits(star="other")}
     with pytest.raises(ValueError, match="several stars"):
         all_orbits(_fit(free=both, sky=sky), jax.random.key(0))
 
 
 def test_planets_with_different_priors_keep_their_names():
     """Fails if two planets are exchanged that the priors tell apart."""
-    other = replace(LAW, a_AU=LogUniform(1.0, 3.0))
-    light = Free("light", lambda sky, _: sky["star"].planets[0].flux_scale, LIGHT)
-    free = [FreeOrbit("b", "star", 0, LAW), FreeOrbit("c", "star", 1, other), light]
-    assert search._exchanges(_fit(planets=2, free=free)) == ()
+    for sizes, ways in (([4.0, 3.0], 0), ([4.0, 4.0], 1)):
+        law = replace(LAW, a_AU=LogUniform(1.0, jnp.array(sizes)))
+        fit = _asked(2, {**_orbits(2, law), **LIGHT})
+        assert len(search._exchanges(fit)) == ways
+
+
+def _records(fit, x):
+    """The record of the camera at some draws, for a telescope without a drift."""
+    frames = Frames(fit.images, fit.problem)
+    return [np.asarray(frames.camera(one, jnp.zeros(0))[0]) for one in x]
 
 
 @pytest.mark.medium(reason="maps and laws of four frames")
@@ -630,13 +661,14 @@ def test_all_orbits_are_weighed_at_the_noise_of_one_light():
     pixels. Two sources lie opposite to each other, and the one planet can be either.
     They are mirror images, so neither may win because the noise knows only the other.
     """
-    fit = replace(_fit(), observers={"hwo": telescope(modes=(), order=66)})
-    images, circle = fit.images, search._circles(fit)
+    whole = _fit(observatory=telescope(modes=(), order=66))
+    fit = search._Asked.of(whole)
+    images, circle = fit.images, fit.problem.circles
     y = jnp.full(7, 0.5).at[4].set(0.25).at[6].set(0.7)
     x = [search._as_x(circle, one) for one in (y, y.at[4].set(0.75))]
     x = jnp.stack((*x, x[0].at[6].set(1.2)))  # one source, the other, too much light
-    records = [np.asarray(fit._camera(Point(one, jnp.zeros(0)))[0]) for one in x]
-    dark = search._without(fit.sky, fit._orbits)
+    records = _records(fit, x)
+    dark = search._without(fit.sky, fit.orbits)
     dark_law = partial(law, dark, fit.observatory, images.exposures, images.state)
     nothing = np.asarray(dark_law().pixels.center)
     board = np.where(np.add.outer(np.arange(9), np.arange(9)) % 2, 1.0, -1.0)
@@ -645,7 +677,7 @@ def test_all_orbits_are_weighed_at_the_noise_of_one_light():
         replace(frame, data=jnp.asarray(one))
         for frame, one in zip(images.frames, data, strict=True)
     ]
-    fit = eqx.tree_at(lambda fit: fit.data[0].frames, fit, frames)
+    fit = search._Asked.of(refilled(whole, frames))
 
     light = search._light(fit, x[:2, None], None, False)
     without, about = search._explained(fit, dark, None, False, light)
@@ -706,21 +738,24 @@ def test_bright_planets_of_one_image_are_weighed_as_the_camera_does():
     They are 1.0 lambda/D apart in the first visit and 2.5 in the second. The frames
     show them without noise, and the numbers expected are sums over the pixels.
     """
-    fit = replace(_fit(planets=2), observers={"hwo": telescope(modes=(), order=66)})
+    whole = _fit(planets=2, observatory=telescope(modes=(), order=66))
+    fit = search._Asked.of(whole)
     orbits = [0.43, 1.35, 2.75, 0.17, 1.13, 0.73, 2.65, -0.1, -0.46, -1.66, 0.41, -0.05]
     # Their light, and orbits with other light in the places of the same two.
     lights = [-1.5, -1.0], [-1.4, -1.2], [-3.0, -1.0], [-1.5, -3.0]
     x = jnp.array([[*orbits, *light] for light in lights])
+    # The angles are stated as normal numbers here, of the same quantiles.
+    x = jnp.where(fit.problem.circles, (ndtr(x) - 0.5) / TURN, x)
     images = fit.images
-    records = [np.asarray(fit._camera(Point(one, jnp.zeros(0)))[0]) for one in x]
-    dark = search._without(fit.sky, fit._orbits)
+    records = _records(fit, x)
+    dark = search._without(fit.sky, fit.orbits)
     dark_law = partial(law, dark, fit.observatory, images.exposures, images.state)
     nothing = np.asarray(dark_law().pixels.center)
     frames = [
         replace(frame, data=jnp.asarray(one))
         for frame, one in zip(images.frames, records[0], strict=True)
     ]
-    fit = eqx.tree_at(lambda fit: fit.data[0].frames, fit, frames)
+    fit = search._Asked.of(refilled(whole, frames))
     light = search._light(fit, x[:1, None], None, False)
     noise = np.asarray(dark_law(noise_charge=light).pixels.noise.variance)
     chi = [np.sum((records[0] - one) ** 2 / noise) for one in (*records, nothing)]
@@ -735,9 +770,13 @@ def test_bright_planets_of_one_image_are_weighed_as_the_camera_does():
 def test_a_search_from_frames_to_groups():
     """Fails if the camera and the maps disagree, or a result does not add up."""
     fit = _fit()
-    truth = jnp.zeros(len(fit.names))
-    frames = simulate(*fit._model(truth), fit.exposures, jax.random.key(0), windows=4)
-    fit = eqx.tree_at(lambda fit: fit.data[0].frames, fit, frames)
+    asked = search._Asked.of(fit)
+    # The middle of each prior, and the angles of the orbit in the sky.
+    world = asked.problem.model_at(jnp.zeros(len(asked.names)))
+    exposures = fit.terms[0].exposures
+    frames = simulate(world.sky, world.observers["hwo"], exposures,
+                      jax.random.key(0), windows=4)  # fmt: skip
+    fit = refilled(fit, frames)
     found = all_orbits(fit, jax.random.key(0), size=512, camera=24, populations=4)
     shares = np.array([float(group.share) for group in found.groups])
     np.testing.assert_allclose(shares.sum(), 1, rtol=1e-12)
@@ -755,6 +794,10 @@ def test_a_search_from_frames_to_groups():
         found.camera.draws.evidence, found.draws.evidence, atol=1e-9
     )
     assert "group(s) of orbits" in str(found)
+    # A climb can start from the best orbit of a group.
+    best = found.start(0).sky["star"].dynamics.orbits
+    size = found.groups[0].best[found.draws.names.index(f"{ORBITS}.a_AU")]
+    np.testing.assert_allclose(best.a_AU, size)
     turns, places = found.tracks(0, 5)
     assert turns.shape == (5, 1, 181, 2) and places.shape == (5, 1, 2, 2)
     # A turn starts at the first visit, and the picture has a panel for each group.

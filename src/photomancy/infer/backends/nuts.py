@@ -266,7 +266,7 @@ class NUTS(AbstractBackend):
         log_weights = jnp.zeros(count)
         if before is not None:
             # In compiled code nothing can be raised where the fits differ.
-            same = eqx.tree_equal(before.fit, fit)
+            same = _alike(before.fit, fit)
             log_weights = jnp.where(same, log_weights, jnp.nan)
         info = NUTSInfo(
             chain=jnp.repeat(jnp.arange(n_chains), count // n_chains),
@@ -293,6 +293,15 @@ def _after(old, new, n_chains):
     return jnp.concatenate((old, new), axis=1).reshape(-1, *old.shape[2:])
 
 
+def _alike(one, other) -> jax.Array:
+    """Say whether two fits are equal. An unknown pixel is NaN, and equals itself."""
+    if jax.tree.structure(one) != jax.tree.structure(other):
+        return jnp.zeros((), bool)
+    both = zip(jax.tree.leaves(one), jax.tree.leaves(other), strict=True)
+    alike = [jnp.array_equal(*leaves, equal_nan=True) for leaves in both]
+    return jnp.all(jnp.array([True, *alike]))
+
+
 def _state_of(posterior, fit, thin) -> ChainState:
     """Return where the chains of a result stand, if they can go on in this fit."""
     state = getattr(posterior.info, "state", None)
@@ -304,7 +313,7 @@ def _state_of(posterior, fit, thin) -> ChainState:
         )
     if posterior.info.thin != thin:
         raise ValueError(f"these chains kept every {posterior.info.thin}-th step")
-    same = eqx.tree_equal(posterior.fit, fit)
+    same = _alike(posterior.fit, fit)
     if is_concrete(same) and not bool(same):
         raise ValueError(
             "these chains walked on another fit, and draws of two densities are no "

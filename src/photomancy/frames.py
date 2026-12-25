@@ -131,11 +131,18 @@ def _changed(pixels: SetLaw | GroupedLaw, **fields) -> SetLaw | GroupedLaw:
     return GroupedLaw(laws, pixels.belief)
 
 
-def _images(pixels: SetLaw | GroupedLaw):
-    """Return the star image of each group, as ``_changed`` takes it."""
-    if not isinstance(pixels, GroupedLaw):
-        return pixels.image
-    return tuple(law.image for law in pixels.groups)
+def light_of_image(joint: FrameLaw):
+    """Return how strong a law takes the star image to be, in each group of pixels."""
+    if not isinstance(joint.pixels, GroupedLaw):
+        return joint.pixels.image
+    return tuple(law.image for law in joint.pixels.groups)
+
+
+def with_light_of_image(joint: FrameLaw, light) -> FrameLaw:
+    """Return a law that takes the star image to be this strong, None for as it is."""
+    if light is None:
+        return joint
+    return replace(joint, pixels=_changed(joint.pixels, image=light))
 
 
 def solve(scored: Scored, images):
@@ -183,6 +190,19 @@ def gain_of(one, charge: Array) -> tuple:
     record, pull = jax.vjp(partial(one.detector.read_out, plan=one.plan), charge)
     # The response is one of the record, and an electron may add less than one.
     return jnp.max(pull(jnp.ones_like(record))[0]), pull
+
+
+def _electrons_of(size: Array, one, gain: Array, pull) -> tuple[Array, Array]:
+    """Return light of the record in electrons, and what one adds to each pixel.
+
+    A pixel that counts photons adds less the fuller it is, and leftover light is stated
+    with that.
+    """
+    adds = gain
+    if not one.detector.gaussian_reads:
+        adds = pull(jnp.ones_like(size))[0]
+    some = adds > 0
+    return jnp.where(some, size / jnp.where(some, adds, 1.0), 0.0), adds
 
 
 def form(slopes, scored: Scored) -> Array:
@@ -260,7 +280,7 @@ class Frames(eqx.Module):
         if state is not None:
             about = Gaussian(self.windows, state.drift_nm, state.spread_nm)
             charge = state.charge
-        return law(
+        joint = law(
             *self.scene(place),
             self.images.exposures,
             self.images.state,
@@ -269,6 +289,7 @@ class Frames(eqx.Module):
             noise_charge=charge,
             time_bins=self.images.time_bins,
         )
+        return with_light_of_image(joint, self.images.image_light)
 
     def camera(
         self,
@@ -324,7 +345,7 @@ class Frames(eqx.Module):
         return FrameState(
             drift_nm,
             charge,
-            _images(joint.pixels),
+            light_of_image(joint),
             joint.belief.root[rows],
             jnp.zeros_like(place),
             jnp.zeros_like(joint.belief.mean),
@@ -348,8 +369,8 @@ class Frames(eqx.Module):
         prepared = prepare_all(*self.scene(place), self.images.exposures)
         words = each_of(pixels, self.data(groups)[1])
         seen = [jnp.zeros_like(image) for image in charge]
-        each = zip(laws_of(pixels), groups, backs, words, strict=True)
-        for each_law, places, back, word in each:
+        all_groups = zip(laws_of(pixels), groups, backs, words, strict=True)
+        for each_law, places, back, word in all_groups:
             if each_law.image is None:
                 continue
             if not each_law.image.is_one:
@@ -358,7 +379,10 @@ class Frames(eqx.Module):
                 gains, pulls = zip(
                     *(gain_of(prepared[i], charge[i]) for i in places), strict=True
                 )
-                size = each_law.image.size / jnp.stack(gains)[:, None, None]
+                each = zip(each_law.image.size, places, gains, pulls, strict=True)
+                size = jnp.stack(
+                    [_electrons_of(x, prepared[i], *more)[0] for x, i, *more in each]
+                )
                 image = replace(each_law.image, size=size, free=None)
                 own = [pull(back[k])[0] for k, pull in enumerate(pulls)]
                 shown = image.shine(image.collect(jnp.stack(own)[..., None]))
@@ -370,9 +394,11 @@ class Frames(eqx.Module):
             light, shown, known = [], [], []
             for k, i in enumerate(places):
                 gain, pull = gain_of(prepared[i], charge[i])
-                light.append(each_law.image.size[k] / gain)
-                shown.append(light[-1] * pull(back[k])[0])
-                known.append(light[-1] ** 2 * gain * pull(weight[k])[0])
+                size = each_law.image.size[k]
+                size, adds = _electrons_of(size, prepared[i], gain, pull)
+                light.append(size)
+                shown.append(size * pull(back[k])[0])
+                known.append(size**2 * adds * pull(weight[k])[0])
             # The image in its prior widths, from all frames and then without each.
             mean, information = sum(shown), 1.0 + sum(known)
             for i, image, own, knows in zip(places, light, shown, known, strict=True):
@@ -485,11 +511,16 @@ class FrameExpansion(AbstractExpansion):
         pixels = _changed(pixels, status=words)
         scored = scored.rescore(pixels, *frames.data(joint.groups))
         scatter = jax.tree.map(jnp.subtract, joint.charge, charge)
-        fresh = replace(state, image=_images(joint.pixels), tilt=tilt, shift=shift)
+        fresh = replace(state, image=light_of_image(joint), tilt=tilt, shift=shift)
         value, groups = scored.log_prob, joint.groups
         out = cls(frames, place, fresh, pixels, scored, record, scatter, value, groups)
         here = scored.rescore(out.restate(), *out.data)
         return replace(out, value=out.density(here, place, state.drift_nm))
+
+    @property
+    def log_prob(self) -> Array:
+        """Log density of the frames, with the drift integrated out."""
+        return self.scored.log_prob
 
     @property
     def lags(self) -> bool:
@@ -807,7 +838,7 @@ def law_with(images, end, centers, state: FrameState, shared) -> FrameLaw:
     drift = end[1].telescope.drift
     states = () if drift is None else drift.states
     windows = tuple(f"{e.identity}:{s}" for e in images.exposures for s in states)
-    return law(
+    joint = law(
         *end,
         images.exposures,
         before,
@@ -816,6 +847,7 @@ def law_with(images, end, centers, state: FrameState, shared) -> FrameLaw:
         noise_charge=state.charge,
         time_bins=images.time_bins,
     )
+    return with_light_of_image(joint, images.image_light)
 
 
 def said_of(faults, exposures) -> str:
@@ -957,6 +989,8 @@ class _Question(NamedTuple):
     light: list  # what each pattern of leftover light adds, (E, ny, nx, M)
     mask: list  # the pixels asked about, (E, ny, nx)
 
+    original: tuple | None = None  # maps and fitted columns before differencing
+
     def without(self, even: list) -> "_Question":
         """Take out of each pixel what lies along a unit vector of its exposures."""
 
@@ -968,7 +1002,7 @@ class _Question(NamedTuple):
 
         left = [x[..., 0] for x in rest([x[..., None] for x in self.left])]
         parts = map(rest, (self.columns, self.maps, self.light))
-        return _Question(left, *parts, self.mask)
+        return _Question(left, *parts, self.mask, (self.maps, self.columns))
 
 
 def _skew(question: _Question, kept: int, counts: list) -> Array:
@@ -986,10 +1020,14 @@ def _skew(question: _Question, kept: int, counts: list) -> Array:
     columns = [x[..., :kept] for x in question.columns]
     masked = [x * m[..., None] for x, m in zip(columns, question.mask, strict=True)]
     inner, total = _products(masked, masked), 0.0
-    groups = zip(columns, masked, question.maps, question.mask, counts, strict=True)
-    for own, some, b, m, kappa in groups:
+    maps, fitted = question.original or (question.maps, question.columns)
+    groups = zip(
+        fitted, maps, masked, question.maps, question.mask, counts, strict=True
+    )
+    for own, original, some, b, m, kappa in groups:
         # The exposures of a pixel share the leftover light, so the diagonal sums them.
-        h = jnp.einsum("fyxe,fyxr->eyxr", b, own)
+        # Fit the original exposures first. Only their residuals are differenced.
+        h = jnp.einsum("fyxe,fyxr->eyxr", original, own[..., :kept])
         hm = jnp.einsum("fyxe,fyxr->eyxr", b, some)
         diagonal = jnp.einsum("fyxe,fyx->eyx", b**2, m.astype(b.dtype))
         diagonal += jnp.sum((h @ inner - 2 * hm) * h, axis=-1)
@@ -1013,7 +1051,7 @@ def _moments(question: _Question, middle: Array, ties: list, squares: Array) -> 
         squares: Sum of the squares of the covariances between two pixels.
     """
     columns, moved, size = [], [], 0.0
-    groups = zip(*question[1:], ties, strict=True)
+    groups = zip(*question[1:5], ties, strict=True)
     for c, b, light, m, tie in groups:
         c, b, light = (x * m[..., None] for x in (c, b, light))
         own = jnp.concatenate((b, light), axis=-1)

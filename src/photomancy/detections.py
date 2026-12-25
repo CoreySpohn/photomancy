@@ -942,7 +942,9 @@ def _dots(visit, bands, number: int, size: int, variability, wander_arcsec) -> d
             error[d] = math.hypot(math.sqrt(covariance[2, 2]), variability * bright)
             # A share of the noise is common, and none of what a place adds.
             noise = float(bright / visit.significance[d]) ** 2
-            common = shared * noise * (1 + float(jnp.maximum(bright, 0.0) * fields[1]))
+            whole = noise * (1 + float(jnp.maximum(bright, 0.0) * fields[1]))
+            # Without a stated significance the noise is that of the dot's light too.
+            common = shared * min(whole, covariance[2, 2])
             shift[d] = math.sqrt(common)
             covariance[2, 2] -= common
         lower = np.linalg.cholesky(covariance)

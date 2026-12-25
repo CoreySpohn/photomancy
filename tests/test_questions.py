@@ -11,7 +11,7 @@ from priorities import LogUniform, Normal, chi_square_sd
 from scipy.stats import chi2, norm
 from system_helpers import with_empty_rows
 from test_climb import SYSTEM, orbit_fit
-from test_visit_fit_rows import NOISE_ARCSEC, NOISE_M_PER_S, ORBIT, drawn
+from test_rows_in_a_climb import NOISE_ARCSEC, NOISE_M_PER_S, ORBIT, drawn
 
 from photomancy.infer import (
     Fit,
