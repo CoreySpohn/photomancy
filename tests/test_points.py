@@ -683,6 +683,14 @@ def test_the_chance_of_a_planet_is_that_of_its_electrons(faint):
     np.testing.assert_allclose(report.anywhere, report.chance, rtol=1e-12)
     np.testing.assert_array_equal(maps.report(np.array([3.0, 0.0])).chance, 1.0)
 
+    # The slope in the place, on a line of the map: two of the four points around such a
+    # place have no share.
+    def seen(north):
+        return maps.detection_chance(jnp.array([0.0, north]), 1.0, 5.0)
+
+    slope = (seen(0.217 + 1e-6) - seen(0.217 - 1e-6)) / 2e-6
+    np.testing.assert_allclose(jax.grad(seen)(0.217), slope, rtol=1e-6)
+
 
 @pytest.mark.medium(reason="a table and maps of another detector")
 @pytest.mark.parametrize("kind", ("coupled", "counting"))

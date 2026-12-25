@@ -600,11 +600,15 @@ class PointEvidence(eqx.Module):
         size = ratios * _safe_sqrt(power)
         size = jnp.where(size.any(), size, 1.0)
         size = (size / jnp.linalg.norm(size))[:, None, None]
+        weights, share = law.weights * size[..., None], share[..., None]
+        # One noise for all reads. A root of each share has no slope on the lines of the
+        # lattice, where two of the points have none.
+        read = jnp.sqrt(jnp.sum((weights * law.read_e) ** 2 * share))
         whole = WeightedCounts(
-            (law.weights * size[..., None]).ravel(),
-            (law.mean_e * share[..., None]).ravel(),
-            (law.read_e * jnp.sqrt(share)[..., None]).ravel(),
-            jnp.sum(law.offset * share * size),
+            jnp.append(weights, 1.0),
+            jnp.append(law.mean_e * share, 0.0),
+            jnp.append(jnp.zeros_like(weights), read),
+            jnp.sum(law.offset * share[..., 0] * size),
         )
         return whole.condensed(_KINDS)
 
