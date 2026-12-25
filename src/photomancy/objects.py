@@ -290,7 +290,8 @@ class Objects(eqx.Module):
         evidence_error: Relative standard error of each.
         above: Whether an evidence is only an upper bound, shape (K, kinds).
         log_noise: Log density of a false report at each dot, shape (D,).
-        shown: Chance that a source of each kind is reported at least once, (kinds,).
+        shown: Expected number of sources of each kind that are reported at least once,
+            for a rate of one, (kinds,). For planets it is a chance.
         probability: Probability that a set is one source, by kind, shape (K, kinds).
         origin: Probability of what each dot is, shape (D, origins).
         together: Probability that two dots are one source, shape (D, D).
@@ -750,7 +751,8 @@ def _collect(engine, key) -> Objects:
         )
     ]
     # The chance to be shown, for each value of the common error and each kind.
-    shown = jnp.stack([jnp.mean(-jnp.expm1(m), axis=0) for _, m in kept], axis=1)
+    seen = [-jnp.expm1(m) * jnp.reshape(path.number, (-1, 1)) for path, m in kept]
+    shown = jnp.stack([jnp.mean(one, axis=0) for one in seen], axis=1)
     evidence = jnp.moveaxis(engine.log_evidence[..., None] + engine.tilt, -1, 0)
     known = jnp.where(engine.above, -jnp.inf, evidence)
     log_noise = jnp.asarray(engine.log_noise)
@@ -795,7 +797,7 @@ def _collect(engine, key) -> Objects:
         weight = np.exp(row.log_weight - row.log_weight.max())
         snr[g] = weight @ row.snr / weight.sum()
     # The chance to be shown is a mean over draws too.
-    spread = jnp.stack([jnp.std(-jnp.expm1(m[:, middle])) for _, m in kept])
+    spread = jnp.stack([jnp.std(one[:, middle]) for one in seen])
     errors = jnp.sum((by_kind * engine.error) ** 2)
     errors = errors + jnp.sum((rates * spread) ** 2) / _REACH
     return Objects(
