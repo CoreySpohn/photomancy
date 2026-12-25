@@ -23,7 +23,7 @@ from coronagraphoto.observation import place_responses
 from optixstuff import Pointing
 from optixstuff.aperture_table import IdealCircle
 from optixstuff.grids import Frame, PixelGrid
-from scipy.special import erf
+from scipy.special import erf, logsumexp
 from scipy.stats import multivariate_normal
 from test_points import BAND, EXPOSURES, LOD, REACH, Setting, _skies
 
@@ -179,41 +179,41 @@ def test_visits_with_a_common_error_miss_together(share, true):
     np.testing.assert_allclose(weight @ np.exp(4 * missed), true, rtol=5e-3)
 
 
-@pytest.mark.parametrize("weather", [0.0, 0.3])
-def test_reports_with_a_common_error_and_weather_are_one_normal_law(weather):
-    """Sum two reports of one source over the error that both visits have in common.
+def test_visits_share_their_noise_and_not_the_weather():
+    """Compare two reports of one source with a normal law of both, written by hand.
 
-    Half of the noise is common. The brightness of the source changes by its weather
-    from visit to visit, which is ten times the noise here in variance. SciPy gives the
-    density of the two reports.
+    Their errors have 0.6 of the variance in common, and the source changes by a fifth
+    from visit to visit, which is twice the noise. They are off to one side, or to two.
 
-    Fails if a part of the weather is taken as common.
+    Fails if a part of the weather is the same at both visits, or if a dot that came out
+    faint is taken for a source with little of it.
     """
-    place, bright = np.array([0.2, 0.1]), 10 * SEEN
-    seen = np.array([12.5, 7.5]) * SEEN
-    visits = [
-        _visit(
-            _depth(common=0.5),
-            name,
-            offset_arcsec=[place],
-            contrast=[one],
-            covariance=np.diag([9e-6, 9e-6, SEEN**2])[None],
-        )
-        for name, one in zip("ab", seen, strict=True)
-    ]
-    table = _Table.of(Detections(visits), weather)
-    x = jnp.linspace(-8, 8, 1601)
+    x = np.linspace(-8, 8, 321)
+    log_node = -0.5 * x**2 - 0.5 * math.log(2 * math.pi) + math.log(x[1] - x[0])
+    for off in ([4.0, 4.0], [6.0, -4.0]):
+        bright = (10 + np.array(off)) * SEEN
+        both = [
+            _visit(
+                _depth(common=0.6),
+                name=str(k),
+                offset_arcsec=[[0.2, 0.1]],
+                contrast=[[one]],
+                covariance=np.diag([1e-6, 1e-6, SEEN**2])[None],
+            )
+            for k, one in enumerate(bright)
+        ]
+        table = _Table.of(Detections(both), variability=0.2)
 
-    def both(common):
-        rest = 0, jnp.asarray(place), jnp.array([bright]), common
-        return jnp.sum(jax.vmap(lambda one: one.density(*rest))(table))
+        def reports(common, table=table):
+            place, contrast = jnp.array([0.2, 0.1]), jnp.array([10 * SEEN])
+            read = jax.vmap(lambda each: each.density(0, place, contrast, common))
+            return jnp.sum(read(table))
 
-    told = jnp.sum(jnp.exp(jax.vmap(both)(x) - 0.5 * x**2)) * (x[1] - x[0])
-    covariance = 0.5 * SEEN**2 * (np.ones((2, 2)) + np.eye(2))
-    covariance += np.diag((weather * seen) ** 2)
-    exact = multivariate_normal([bright, bright], covariance).pdf(seen)
-    exact *= math.sqrt(2 * math.pi) / (2 * math.pi * 9e-6) ** 2
-    np.testing.assert_allclose(told, exact, rtol=1e-6)
+        found = logsumexp(jax.vmap(reports)(x) + log_node)
+        shared = SEEN**2 * (0.4 * np.eye(2) + 0.6 + 2.0**2 * np.eye(2))
+        exact = multivariate_normal(np.zeros(2), shared).logpdf(np.array(off) * SEEN)
+        exact -= 2 * math.log(2 * math.pi * 1e-6)
+        np.testing.assert_allclose(found, exact, atol=1e-6)
 
 
 def test_false_reports_follow_the_peaks_of_noise():

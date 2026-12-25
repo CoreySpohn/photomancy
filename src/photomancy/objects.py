@@ -99,8 +99,8 @@ def _look(kind, sky, table, one: _Set, nodes, values):
         def at(common):
             _, missed = table.chances(place, contrast, common)
             shown = log_ndtr(table.above(place, contrast, common))
-            off, _ = table.miss(dot, place, contrast, common)
-            density = table.log_norm[dot] - 0.5 * jnp.sum(off**2)
+            off, lower = table.miss(dot, place, contrast, common)
+            density = table.log_norm[dot] + lower - 0.5 * jnp.sum(off**2)
             return density + jnp.where(table.bright[dot], 0.0, shown), missed
 
         return jax.vmap(at)(nodes)

@@ -735,7 +735,8 @@ class _Table(eqx.Module):
         place: Shape (V, n, 2).
         contrast: Shape (V, n, B), zero where none was measured.
         bright: Whether the contrasts of a dot count, shape (V, n).
-        root: Inverse root of the covariance of a dot without the common part, shape
+        root: Inverse root of the covariance of a dot without the common part and
+            without the scatter of the source between visits, shape
             (V, n, 2 + B, 2 + B), zero for what was not measured.
         log_norm: Log of the largest density of the report of a dot, shape (V, n).
         shift: Change of the first contrast for one unit of the common error, (V, n).
@@ -869,20 +870,37 @@ class _Table(eqx.Module):
 
     def density(self, dot, place, contrast, common) -> Array:
         """Return the log density of one report of one visit."""
-        miss, _ = self.miss(dot, place, contrast, common)
-        value = self.log_norm[dot] - 0.5 * jnp.sum(miss**2)
+        miss, lower = self.miss(dot, place, contrast, common)
+        value = self.log_norm[dot] + lower - 0.5 * jnp.sum(miss**2)
         # A report has its place, which is in the region: only its height is left.
         shown = log_ndtr(self.above(place, contrast, common))
         value = value + jnp.where(self.bright[dot], 0.0, shown)
         return jnp.where(self.exists[dot], value, -jnp.inf)
 
     def miss(self, dot, place, contrast, common) -> tuple[Array, Array]:
-        """Return how far a report is from an object, in units of its errors."""
+        """Return how far a report is from an object, in units of its errors.
+
+        The scatter between visits is a share of the light of the object, and not of
+        what was measured, which may be low by chance. It widens the errors of the noise
+        and is no part of what visits have in common.
+
+        Returns:
+            The distances, and the log of how much smaller the largest density is than
+            ``log_norm``.
+        """
         shift = jnp.zeros_like(contrast).at[self.band].set(self.shift[dot] * common)
         away = jnp.concatenate(
             (self.place[dot] - place, self.contrast[dot] - contrast - shift)
         )
-        return self.root[dot] @ away, away
+        root, lower = self.root[dot], 0.0
+        for k in range(contrast.size):
+            along = root[:, 2 + k] * self.variability * contrast[k]
+            square = along @ along
+            wider = jnp.sqrt(1 + square)
+            part = (1 - 1 / wider) / jnp.where(square > 0, square, 1.0)
+            root = root - part * jnp.outer(along, along @ root)
+            lower = lower - jnp.log(wider)
+        return root @ away, lower
 
 
 def _log_ratio(fields, contrast, floor) -> Array:
@@ -916,14 +934,12 @@ def _dots(visit, bands, number: int, size: int, variability, wander_arcsec) -> d
         covariance = np.array(visit.covariance[d])
         covariance[:2, :2] += wander_arcsec**2 * np.eye(2)
         if visit.contrast is not None:
-            weather = variability * np.asarray(visit.contrast[d])
-            covariance[2:, 2:] += np.diag(weather**2)
             depth = visit.depth
             fields = _bilinear(depth._fields, visit.offset_arcsec[d], depth.step_arcsec)
             bright = visit.contrast[d, 0]
             shared = float(_snr(fields, bright, depth._floor)[1])
-            error[d] = math.sqrt(covariance[2, 2])
-            # A share of the noise is common, and none of what a place or weather adds.
+            error[d] = math.hypot(math.sqrt(covariance[2, 2]), variability * bright)
+            # A share of the noise is common, and none of what a place adds.
             noise = float(bright / visit.significance[d]) ** 2
             common = shared * noise * (1 + float(jnp.maximum(bright, 0.0) * fields[1]))
             shift[d] = math.sqrt(common)
