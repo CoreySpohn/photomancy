@@ -271,6 +271,27 @@ def test_a_start_without_density_is_named():
         maximize(Fit(fit.model, {}, fit.terms))
 
 
+class Even(eqx.Module):
+    """A number that does not tell a sign, and is flat where the light is zero."""
+
+    def __call__(self, model):
+        """Return the square of the light of the planet."""
+        return model.sky["a"].planets[0].flux_scale ** 2
+
+
+def test_a_climb_that_rests_in_a_dip_does_not_call_it_a_top():
+    """Fails if a slope of zero is enough to have converged.
+
+    The data say that a square is 1 +- 0.1. At zero their density is least and flat.
+    """
+    entry = ForwardTerm(Even(), gaussian_loglike(jnp.ones(1), 0.1))
+    fit = Fit(World(sky(), OBSERVERS), {FLUX: Normal(0.0, 1.0)}, (entry,))
+    dip = maximize(fit, {FLUX: 0.0})
+    assert not dip.converged and dip.reason == "the probability still curves upward"
+    beside = maximize(fit, {FLUX: 1e-3})
+    assert beside.converged and abs(abs(beside.mean[FLUX][0]) - 1) < 0.01
+
+
 STAR, FLUX = "sky[a].star.flux_scale", "sky[a].planets[0].flux_scale"
 OFFSET = "observers[one].detectors[array].offset_e"
 

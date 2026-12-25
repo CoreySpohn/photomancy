@@ -70,7 +70,7 @@ REASONS = (
     "the score is refused",
     "too many steps",
     "the volume of the drift does not settle",
-    "the probability still curves upward along the drift",
+    "the probability still curves upward",
 )
 """Why a climb ended, in the order of ``Peak.stop``."""
 
@@ -506,7 +506,12 @@ class Peak(eqx.Module):
     @property
     def stop(self) -> Array:
         """Why the climb ended, a place in ``REASONS``."""
-        return unsettled(self.state)
+        stop = unsettled(self.state)
+        if self.curvature is None:
+            return stop
+        # A slope is zero on a saddle and in a dip too, where no error can be quoted.
+        root = jnp.linalg.cholesky(self.curvature)
+        return jnp.where((stop == 1) & ~jnp.all(jnp.isfinite(root)), 6, stop)
 
     @property
     def converged(self) -> Array:
@@ -514,7 +519,7 @@ class Peak(eqx.Module):
 
         That is a maximum, and maybe not the largest.
         """
-        return self.state.stop == 1
+        return self.stop == 1
 
     @property
     def reason(self) -> str:
