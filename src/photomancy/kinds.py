@@ -527,7 +527,9 @@ class Background(_Still):
         rate: Expected number in the field that was searched, at any one visit.
         track_arcsec: Where a distant source that stands still appears at each visit,
             less where it appears at the first: the motion of the star on the sky,
-            backwards, shape (V, 2). ``Scene.field_offsets`` gives it.
+            backwards, shape (V, 2). For a scene that holds such a source it is
+            ``scene.field_offsets(time_d, observer)[:, 0].T``. Without the ``.T`` two
+            visits have the right shape and a wrong track.
         own_motion_arcsec_per_d: Scatter of the sources' own motion, along each axis.
     """
 
