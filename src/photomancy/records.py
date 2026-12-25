@@ -1542,6 +1542,30 @@ class RowsTerm(AbstractLinearGaussianTerm):
         known = _information(lambda place: self._rows(problem.model_at(place)), place)
         return RowsExpansion.of(self, problem, place, known)
 
+    def positions_of(self, model, system: str, row: int) -> list[Positions]:
+        """Return the positions of the planet whose orbit stands in a row of a chain.
+
+        Args:
+            model: The model.
+            system: Path of the orbits' ``System``.
+            row: The row there. The planets of a scene may have another order.
+        """
+        sky, _, paths = self._seen(model)
+
+        def chain(one):
+            star = sky[one.target]
+            bare = isinstance(star, System)
+            return one.planet if bare else star.body_index[one.planet]
+
+        measured = [one for one in self.data if isinstance(one, Positions)]
+        return [
+            one
+            for one in measured
+            if one.planet is not None
+            and system.startswith(paths[one.target])
+            and chain(one) == row
+        ]
+
     def dates_at(self, model, system: str) -> tuple[Array, Array]:
         """Return when a star and its planets were measured, without its brightness.
 

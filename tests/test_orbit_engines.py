@@ -19,7 +19,9 @@ from orbix.system import System
 from orbix.system.charts import disk_to_plane
 from orbix.system.core import Body, SkyFrame
 from priorities import LogUniform, Normal, Uniform
+from skyscapes.physical_model import LambertianPhysicalModel
 from skyscapes.population import OrbitLaw, kipping_eccentricity
+from skyscapes.scene import FlatStar, Planet, Scene
 from system_helpers import WHO, with_empty_rows
 
 from photomancy.infer import (
@@ -364,6 +366,40 @@ def test_scale_rotate_density_is_normalized_and_matches_the_draws(scale_rotate_r
     se_prior = w.std() / np.sqrt(n)
     band = 4 * np.hypot(se_draws, se_prior)
     assert abs(w.mean() - p_draws) < band
+
+
+@pytest.mark.medium(reason="one proposal on a scene of two planets")
+def test_scale_rotate_takes_the_positions_of_its_own_planet():
+    """Fails if a planet of a scene is taken for the one in the same row of the chain.
+
+    The scene lists the outer planet first, and both were measured. The orbit of the
+    inner one is free, so every draw stands within the error at the place of the second.
+    """
+    scene = Scene.from_classical(
+        FlatStar(1.0, 0.001),
+        Planet(jnp.ones(2), LambertianPhysicalModel(jnp.full(2, 0.3))),
+        star_mass_Msun=1.0,
+        planet_mass_Msun=0.0,
+        dist_pc=10.0,
+        a_AU=jnp.array([4.0, 1.0]),
+        e=0.1,
+        i_rad=1.0,
+        W_rad=1.0,
+        w_rad=2.0,
+        M0_rad=jnp.array([0.2, 1.0]),
+        dust_free=True,
+    )
+    places = {0: [0.31, -0.22], 1: [-0.04, 0.09]}
+    rows = [
+        Positions("s", "ccd", TIMES[:1], planet, [place], 1e-6 * jnp.eye(2))
+        for planet, place in places.items()
+    ]
+    fit = Fit(scene, {"dynamics.orbits": _block("dynamics")}, (RowsTerm(rows, WHO),))
+    z, _ = ScaleRotateProposal().sample(KEY, fit, 16)
+    x, _ = fit.from_flat(z[jnp.all(jnp.isfinite(z), axis=1)][:4])
+    models = eqx.filter_vmap(fit.model_at)(x)
+    seen = eqx.filter_vmap(lambda m: m.positions(TIMES[:1])[:, 1, 0])(models)
+    np.testing.assert_allclose(seen, np.tile(places[1], (4, 1)), rtol=0, atol=5e-3)
 
 
 @pytest.mark.slow(

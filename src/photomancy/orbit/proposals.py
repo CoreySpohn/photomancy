@@ -30,7 +30,7 @@ from photomancy.infer import (
     MixtureProposal,
 )
 from photomancy.orbit.completion import _block_of
-from photomancy.records import Positions, RowsTerm
+from photomancy.records import RowsTerm
 
 __all__ = ["ScaleRotateProposal", "ShapePriorProposal"]
 
@@ -290,13 +290,16 @@ class ScaleRotateProposal(AbstractDensityProposal):
                 f"ScaleRotateProposal draws only the orbit block {key!r}; the free "
                 f"entries {others} need a proposal that completes them (any_epoch)"
             )
-        rows = [one for t in fit.terms if isinstance(t, RowsTerm) for one in t.data]
-        mine = [one for one in rows if isinstance(one, Positions)]
-        mine = [one for one in mine if one.planet == block.rows[0]]
+        mine = [
+            one
+            for term in fit.terms
+            if isinstance(term, RowsTerm)
+            for one in term.positions_of(fit.model, block.system, block.rows[0])
+        ]
         if not mine:
             raise ValueError(
-                "ScaleRotateProposal needs a RowsTerm with Positions of planet "
-                f"{block.rows[0]}"
+                "ScaleRotateProposal needs a RowsTerm with Positions of the planet in "
+                f"row {block.rows[0]} of {block.system!r}"
             )
         one = mine[0]
         row = jnp.argmax(one.known) if self.anchor is None else self.anchor
