@@ -84,6 +84,8 @@ _PLACES = 1024  # places at which they are read together
 _KINDS = 4  # tol: algorithm, kinds of counts that stand for those of all pixels
 _READ = 0.05  # tol: statistical, least normal noise of b, over its error
 _ASKED = 512  # places whose chances are found together
+_STEPS = 64  # tol: algorithm, steps of the integral of a chance
+_FINE = 16  # tol: algorithm, times as many where a chance needs more
 
 
 def _lattice(cutoff, reach_arcsec, step=_STEP, **read) -> Lattice:
@@ -458,8 +460,8 @@ class PointEvidence(eqx.Module):
         image it was within 1 percent of draws at one place, and up to 6 percent off
         near the mask, where the noise changes between the points of the map. A detector
         that counts photons has no read noise in its record. It gets a little here, and
-        the chance was 1.05 times too high at 0.04 electrons in a frame, and 1.4 times
-        at 0.4.
+        the chance was within 5 percent of draws for 0.02 to 2 electrons in a pixel. In
+        frames with 0.4 electrons each it was 1.4 times too high.
 
         Args:
             offset_arcsec: Places (east, north), shape (..., 2).
@@ -547,7 +549,7 @@ class PointEvidence(eqx.Module):
         places = places.reshape(-1, 2)
         count = len(places)
 
-        def one(entry):
+        def one(entry, steps):
             place, ratios, power, value, step, photons, shift = entry
             law = self._noise_near(place, ratios, power)
             law = WeightedCounts(
@@ -556,12 +558,22 @@ class PointEvidence(eqx.Module):
                 jnp.append(law.read_e, 0.0),
                 law.offset + shift,
             )
-            return law.log_chance_above(value)
+            return law.log_chance_above(value, steps)
 
         power = jnp.diagonal(A, axis1=-2, axis2=-1)
-        entries = [x.reshape(count, -1) for x in (ratios, power)]
+        entries = [places, *(x.reshape(count, -1) for x in (ratios, power))]
         entries += [x.reshape(count) for x in (value, step, photons, shift)]
-        found = jax.lax.map(one, (places, *entries), batch_size=_ASKED)
+
+        def every(finer):
+            each = partial(one, steps=_STEPS * finer)
+            return jax.lax.map(each, tuple(entries), batch_size=_ASKED // finer)
+
+        found = every(1)
+        # A sum of one or two electrons lies in narrow heaps, which take more steps.
+        lost = jnp.isnan(found)
+        found = jax.lax.cond(
+            jnp.any(lost), lambda: jnp.where(lost, every(_FINE), found), lambda: found
+        )
         return found.reshape(jnp.shape(value))
 
     def _noise_near(self, place, ratios, power) -> WeightedCounts:

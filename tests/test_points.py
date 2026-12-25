@@ -32,10 +32,10 @@ from optixstuff.light import BandRule
 from optixstuff.spectral import Band, Transmission
 from optixstuff.toy_optics import ToyCoronagraph
 from orbix.system import Body, ClassicalChart, SkyFrame, System
-from priorities import Process
+from priorities import Process, WeightedCounts
 from scipy.ndimage import convolve
 from scipy.optimize import brentq
-from scipy.stats import chi2
+from scipy.stats import chi2, poisson
 from skyscapes.light import sources
 from skyscapes.physical_model import LambertianPhysicalModel
 from skyscapes.scene import FlatStar, Planet, Scene
@@ -755,6 +755,19 @@ def test_a_chance_comes_up_as_often_as_it_says(faint):
     assert abs(passed.mean(axis=0) - chance).max() < 4 * np.sqrt(chance / visits)
     share = passed.any(axis=1).mean()
     assert share < report.anywhere[best] < 2.5 * share
+
+    # With 0.2 electrons in all, each worth 2.2 standard deviations, the values lie in
+    # heaps: the sum over the counts of Poisson, at 5 standard deviations.
+    size, read = np.sqrt((1 - 0.05**2) / 0.2), 0.05
+    shape = (*empty.own.shape, 1)
+    heaps = WeightedCounts(
+        np.full(shape, size), 0.2, read / size, np.full(shape[:-1], -0.2 * size)
+    )
+    rare = dataclasses.replace(empty, noise=heaps)
+    counts = np.arange(30)
+    known = poisson.pmf(counts, 0.2) @ norm.cdf((size * (counts - 0.2) - 5) / read)
+    said = rare.detection_chance(places[:3], 0.0, 5.0)
+    np.testing.assert_allclose(said, known, rtol=1e-6)
 
     # A planet of 20 electrons, whose own photons scatter too.
     flux = 20 / images[:, best].sum()
