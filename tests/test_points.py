@@ -152,7 +152,7 @@ class Setting:
         )
         self.spectrum = light.flux[1]
         self.place = np.asarray(light.offset_arcsec[1])
-        self.table = Responses.tabulate(self.ready[0], self.spectrum, REACH)
+        self.table = Responses.tabulate(self.ready[0], self.spectrum, REACH, pairs=True)
         self.null = self.law(0.0)
         self.frames = simulate(
             _skies(1.0),
@@ -483,7 +483,7 @@ def test_a_place_says_when_its_error_does_not_hold(drifting):
     ]
     moved = np.asarray(b - wild.maps().at(places)[0])[:, 0]
     width = np.sqrt(np.asarray(A)[:, 0, 0])
-    seen = maps.lattice.read(maps.moved, places)[0][0]
+    seen = maps._read(places)[3][:, 0]
     np.testing.assert_allclose(seen, moved, rtol=0, atol=1e-6 * width.max())
     marked = (np.abs(moved) > width) | bool(maps.misfit > 5)
     np.testing.assert_array_equal(status, np.where(marked, MISFIT_LEFT_OUT, 0))
@@ -687,7 +687,7 @@ def test_counts_of_a_chip_that_couples_or_counts(kind):
     """
     faint = Faint(kind)
     maps = faint.maps()
-    row, column = 45, 32
+    row, column = 45, 29  # near the planet
     east, north = maps.lattice.grid.coordinates()
     place = np.array([[east[row, column], north[row, column]]])
     h = faint.images(place).reshape(2, 15, 15)
@@ -811,9 +811,8 @@ def test_a_found_planet_has_the_error_that_it_is_given(drifting):
     with_planet = drifting.law(flux, noise_charge=whole.charge)
     x, y = maps.lattice.grid.coordinates()
     points = np.stack((np.ravel(x), np.ravel(y)), axis=-1)
-    # The places that the maps were made at. A read takes 16 points on each side.
-    step = float(x[0, 1] - x[0, 0])
-    near = np.hypot(*points.T) <= REACH + 16 * np.sqrt(2) * step
+    # The places that the maps were made at.
+    near = maps.lattice.disk(REACH).ravel()
     h = []
     for exposure in EXPOSURES:
         ready = drifting.prepared.get(exposure.identity)
@@ -835,7 +834,7 @@ def test_a_found_planet_has_the_error_that_it_is_given(drifting):
 
     def draws_of(b_near):
         full = jnp.zeros(maps.b.size).at[rows].set(b_near).reshape(maps.b.shape)
-        one = eqx.tree_at(lambda m: m.b, maps, full)
+        one = dataclasses.replace(maps, b=full)
         _, fluxes = one.measure(
             jax.random.key(1), drifting.place, 0.45 * LOD, draws=1000
         )
@@ -911,15 +910,7 @@ def test_visits_that_share_an_unknown_are_not_added(drifting):
 
     # Without frames the maps cannot be summed, so give them a b of nothing.
     def seen(visits):
-        return [
-            eqx.tree_at(
-                lambda m: m.b,
-                m,
-                jnp.zeros(m.A.shape[1:]),
-                is_leaf=lambda x: x is None,
-            )
-            for m in visits
-        ]
+        return [dataclasses.replace(m, b=jnp.zeros(m.A.shape[1:])) for m in visits]
 
     places = np.tile(drifting.place, (2, 1))
     both = seen(maps(4e-8, drifting.observatory))

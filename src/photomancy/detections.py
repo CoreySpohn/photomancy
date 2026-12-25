@@ -91,15 +91,14 @@ class PlaceErrors(eqx.Module):
         Returns:
             The matrix at the points of the table, less an edge that serves the reads.
         """
-        lattice, half = table.lattice, table.lattice.half
-        images = table.images.reshape(-1, *lattice.grid.shape)
-        inner = tuple(slice(half, n - half) for n in lattice.grid.shape)
+        lattice, margin = table.lattice, table.lattice.margin
+        inner = tuple(slice(margin, n - margin) for n in lattice.grid.shape)
         x, y = lattice.grid.coordinates()
         places = jnp.stack((x[inner].ravel(), y[inner].ravel()), axis=-1)
 
         def one(place):
             def image(at):
-                return lattice.read(images, at[None])[0][:, 0]
+                return jnp.ravel(lattice.at(table.filtered, at[None])[0])
 
             h, slope = image(place), jax.jacfwd(image)(place)
             power, along = h @ h, slope.T @ h
@@ -109,7 +108,7 @@ class PlaceErrors(eqx.Module):
             return jnp.where(seen, power * jnp.linalg.inv(left), _LOST * jnp.eye(2))
 
         found = jax.lax.map(one, places, batch_size=64)
-        shape = tuple(n - 2 * half for n in lattice.grid.shape)
+        shape = tuple(n - 2 * margin for n in lattice.grid.shape)
         step = np.hypot(*np.asarray(lattice.grid.basis))[0]
         sky = 1 / ready.magnified(1.0)
         matrix = sky**2 * found.reshape(*shape, 2, 2)
@@ -307,18 +306,15 @@ class Depth(eqx.Module):
         near = jnp.hypot(*at.T) <= maps.reach_arcsec
         if numbers and maps.b is None:
             raise ValueError("there are no frames yet, so there are no numbers in them")
-        values = [maps.A[0, 0], maps.own[0], *([maps.b[0]] if numbers else [])]
 
-        @eqx.filter_jit
-        def read(places):
-            return maps.lattice.read(jnp.stack(values), places)[0].T
+        def read(place):
+            A, own, b, _ = maps._read(place[None])
+            return jnp.stack((A[0, 0, 0], own[0, 0], *(b[0] if numbers else ())))
 
-        fields = jax.lax.map(
-            lambda one: read(one[None])[0], jnp.where(near[:, None], at, 0.0),
-            batch_size=_BATCH,
-        )  # fmt: skip
+        at = jnp.where(near[:, None], at, 0.0)
+        fields = jax.lax.map(read, at, batch_size=_BATCH)
         fields = jnp.where(near[:, None], fields, 0.0).T
-        fields = fields.reshape(len(values), len(axis), len(axis))
+        fields = fields.reshape(-1, len(axis), len(axis))
         information = jnp.maximum(fields[0], 0.0)
         some = information > _BLIND * jnp.max(information)
         own = jnp.where(some, fields[1] / jnp.where(some, information, 1.0), 0.0)
