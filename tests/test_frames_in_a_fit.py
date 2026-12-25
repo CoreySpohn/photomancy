@@ -538,7 +538,7 @@ class MapOfAVisit(AbstractTerm):
 
     def __call__(self, model):
         """Return the log likelihood ratio of the planet."""
-        scene, day = model.sky["a"], self.maps.windows_s.mean() / 86400.0
+        scene, day = model.sky["a"], self.maps.time_s / 86400.0
         place = sky_positions(scene, day[None])[:, 0, 0]
         return self.maps.log_ratio(place, scene.planets[0].flux_scale[0])
 

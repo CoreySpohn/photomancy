@@ -372,6 +372,15 @@ class PointEvidence(eqx.Module):
         known = self.lattice.disk(self.reach_arcsec)
         self._filtered = self.lattice.filtered(maps, known)
 
+    @property
+    def time_s(self) -> Array:
+        """Mean time at which the planet was seen, in seconds from ``epoch``.
+
+        Each exposure counts by its length, so it says the same as its parts.
+        """
+        length_s = self.windows_s[:, 1] - self.windows_s[:, 0]
+        return length_s @ self.windows_s.mean(axis=1) / jnp.sum(length_s)
+
     def _read(self, places) -> tuple[Array | None, ...]:
         """Return ``A``, ``own``, ``b`` and ``moved`` with the places as first axis."""
         count = len(self.fluxes)

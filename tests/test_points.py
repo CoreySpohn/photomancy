@@ -1058,6 +1058,15 @@ def test_an_orbit_reads_each_visit_at_its_own_place(steady):
         log_ratio_of_visits(visits, predicted, contrast),
         rtol=1e-12,
     )
+    # A visit has one place, however its exposures are cut. A plain mean over them put
+    # the planet 5 days ahead of its light in the first of these.
+    placed = []
+    for edges_d in ([0.0, 30.0, 40.0], [0.0, 10.0, 20.0, 30.0, 40.0]):
+        edges_s = 86400.0 * jnp.array(edges_d)
+        windows_s = jnp.stack((edges_s[:-1], edges_s[1:]), axis=1)
+        cut = dataclasses.replace(visits[0], windows_s=windows_s)
+        placed.append(PointEvidenceTerm((cut,)).predict(model)[0])
+    np.testing.assert_allclose(placed[1], placed[0], rtol=1e-12)
     # Both visits see the planet where the orbit has it.
     for visit, place in zip(visits, predicted, strict=True):
         assert int(visit.at(place)[2]) == 0
