@@ -390,7 +390,8 @@ class Posterior(eqx.Module):
                later gate passed (``with_priors``, ``append_term``, ``replace_term``).
 
             A refused run keeps its draws and weights; only the evidence and its
-            standard error are NaN. No check can see what no draw has reached: a fit
+            standard error are NaN. A later gate that fails makes the weights NaN
+            too. No check can see what no draw has reached: a fit
             that misses a mode, or a long tail, gives a finite evidence that is
             wrong. ``log_evidence_se`` follows the same rule.
         log_evidence_se: Standard error of ``log_evidence`` ``(*batch,)``, float64, NaN
