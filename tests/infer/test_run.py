@@ -1394,20 +1394,21 @@ def test_a_ladder_that_stops_short_of_one_refuses_the_slice():
     """An adaptive run whose last proposal was fitted below temperature one is NaN.
 
     Truth source: ``_exact_log_z`` for the one-leaf fit. With 2000 draws per round and
-    16 centers, a rung needs a Kish size of 1000 and the full step to temperature one
-    leaves about 380: two rounds stop at a temperature below one (NaN evidence, standard
-    error and weights, ``reached_target`` false, the rung on record); eight rounds reach
-    one and the evidence is within 3 standard errors. Fails if a short ladder returns
-    weights from a proposal fitted at a lower temperature, whose Kish size and k-hat
-    look healthy.
+    300 centers, a rung needs a Kish size of 600, two draws for each, and the full step
+    to temperature one leaves about 380: two rounds stop at a temperature below one (NaN
+    evidence, standard error and weights, ``reached_target`` false, the rung on record).
+    Eight rounds with 16 centers reach one and the evidence is within 3 standard errors.
+    Fails if a short ladder returns weights from a proposal fitted at a lower
+    temperature, whose Kish size and k-hat look healthy, or if a rung leaves fewer draws
+    than its kernels need.
     """
     fit = _leaf_fit()
-    settings = {"n_draws": 2000, "n_adapt_draws": 2000, "n_centers": 16}
+    settings = {"n_draws": 2000, "n_adapt_draws": 2000}
+    few = {"n_rounds": 2, "n_centers": 300, "target_cess": 0.05}
     short = run(
-        fit,
-        AdaptiveImportance(PriorProposal(), n_rounds=2, **settings),
-        jax.random.key(0),
+        fit, AdaptiveImportance(PriorProposal(), **few, **settings), jax.random.key(0)
     )
+    np.testing.assert_allclose(short.info.n_eff_per_round[0], 600, rtol=1e-3)
     assert not bool(short.info.reached_target)
     assert 0.0 < float(short.info.temperatures[0]) < 1.0
     assert float(short.info.temperatures[-1]) == 1.0
@@ -1416,7 +1417,7 @@ def test_a_ladder_that_stops_short_of_one_refuses_the_slice():
     assert np.isnan(np.asarray(short.log_weights)).all()
     full = run(
         fit,
-        AdaptiveImportance(PriorProposal(), n_rounds=8, **settings),
+        AdaptiveImportance(PriorProposal(), n_rounds=8, n_centers=16, **settings),
         jax.random.key(0),
     )
     assert bool(full.info.reached_target)
