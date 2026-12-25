@@ -957,8 +957,8 @@ class PointEvidenceTerm(AbstractTerm):
             ValueError: If the system counts time from another day than the maps.
         """
         system = resolve(model, self.system_path)
-        epoch = getattr(system, "epoch", None)
-        if epoch is not None and any(v.epoch != epoch for v in self.visits):
+        epoch = (system if isinstance(system, System) else system.dynamics).frame.epoch
+        if any(v.epoch != epoch for v in self.visits):
             raise ValueError(f"the maps count time from another day than {epoch}")
         time_d = jnp.stack([v.windows_s.mean() for v in self.visits]) / 86400.0
         _, dmag = system_separation_dmag(

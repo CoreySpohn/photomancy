@@ -1020,7 +1020,8 @@ def test_visits_that_share_an_unknown_are_not_added(drifting):
 def test_an_orbit_reads_each_visit_at_its_own_place(steady):
     """Fails if the term of an orbit fit reads a visit where the planet is not then.
 
-    Fails also if a fit takes the maps of one visit in two terms.
+    Fails also if a fit takes the maps of one visit in two terms, or if a system without
+    a scene may count time from another day than the maps.
     """
     exposures = (_visit("v1", 0.0, 70), _visit("v2", 80 * 86400.0, 134))
     orbit = dict(a_AU=2.2, star_mass=1.0)
@@ -1049,6 +1050,9 @@ def test_an_orbit_reads_each_visit_at_its_own_place(steady):
         star, planet = light.flux[0], light.flux[1]
         contrasts.append(float(planet[0] / star[0]))
     predicted, contrast = term.predict(model)
+    frame = dataclasses.replace(model.dynamics.frame, epoch=Epoch(2461000.5))
+    with pytest.raises(ValueError, match="another day"):
+        term.predict(dataclasses.replace(model.dynamics, frame=frame))
     assert np.hypot(*(places[1] - places[0])) > 0.3 * LOD
     # tol: physical, the planet moves by 1e-4 of the way within an exposure
     np.testing.assert_allclose(predicted, places, rtol=0, atol=1e-3 * LOD)
