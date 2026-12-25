@@ -15,10 +15,10 @@ marks its empty rows that way, and nobody else has to think of it.
 together. Its spots are one unknown of all rows of that star, integrated out too: they
 make its velocities and its brightness have something in common, near dates more than
 far ones. The numbers of the law, such as the period of the rotation, can be free. Then
-quote the widths of draws and not those about the top of the density, which hold the
-law at its best numbers: over 100 drawn stars the real errors of a mass were 1.3 to 1.6
-times these. Look at how many draws they are worth, too. Where those of a climb are
-worth only some tens they fall short as well, by 1.2 times, and a sampler has to go on.
+quote percentiles of a sampler, ``NUTS(start=peak)``, and not the errors about the top
+of the density, which hold the law at its best numbers: over 100 drawn stars the real
+errors of a mass were 1.3 to 1.6 times these. Weighted draws about the top (``Laplace``)
+fell as short, and what they are worth did not show it.
 
 All of them also go to any sampler of ``photomancy.infer``. :class:`Images` is an entry
 of ``photomancy.infer.Fit`` as it stands, on a model that holds the sky and the

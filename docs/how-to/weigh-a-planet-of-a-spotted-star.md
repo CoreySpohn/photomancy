@@ -339,7 +339,14 @@ spots, these explain more of the velocities and the planet explains less.
 
 In a test with 100 stars of this kind, the real errors of the mass were 1.3 times those of the
 climb. With strong bright regions and `faculae` free too, they were 1.6 times those of the climb and
-1.15 times those of the sampler. CALIBRATED The sampler took about two minutes a star on one core.
+1.15 times those of the sampler. The sampler took about two minutes a star on one core.
+
+That 1.15 is no fault of the sampler. In another test the numbers of the spots and the mass were
+themselves drawn from their priors. There the truth lay inside the middle 68, 90 and 95 percent of
+the sampler for 71, 87 and 96 percent of 68 stars, and inside those of the climb for 54, 75 and 81.
+The prior here calls every size of the mass equally likely, a third of the Earth as much as
+Jupiter. Where the data know a mass to a third only, that pulls it down, and the 100 stars all had
+the same planet of that kind.
 
 **`Laplace` is no shortcut here.** It draws from the normal law of the climb and weights each draw.
 On the same 100 stars its errors were as wrong as those of the climb, 1.6 times too small, although
