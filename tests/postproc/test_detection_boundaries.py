@@ -65,12 +65,16 @@ class TestGeometryBoundary:
         assert float(stats.dof[0]) == expected_refs - 1
 
     def test_candidate_inside_one_fwhm_is_nan(self):
-        """A candidate at r < fwhm fails the gate: statistic and fpf NaN."""
+        """A candidate at r < fwhm fails the gate: statistic and fpf NaN.
+
+        So does one on a pixel that is excluded.
+        """
         image = jax.random.normal(jax.random.PRNGKey(0), (101, 101))
-        positions = jnp.array([[50.0, 50.0 + 0.9 * FWHM]])
-        stats = _mawet()(image, positions)
-        assert np.isnan(float(stats.statistic[0]))
-        assert np.isnan(float(stats.fpf[0]))
+        positions = jnp.array([[50.0, 50.0 + 0.9 * FWHM], [50.0, 75.0], [75.0, 50.0]])
+        usable = jnp.ones((101, 101)).at[50, 75].set(0.0)
+        stats = _mawet()(image, positions, usable)
+        np.testing.assert_array_equal(np.isnan(stats.statistic), [True, True, False])
+        np.testing.assert_array_equal(np.isnan(stats.fpf), [True, True, False])
 
 
 class TestOffChipApertures:

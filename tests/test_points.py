@@ -1042,6 +1042,12 @@ def test_an_orbit_reads_each_visit_at_its_own_place(steady):
     )
     term = PointEvidenceTerm(visits)
     model = truth["a"]
+    other = dataclasses.replace(visits[1], epoch=Epoch(2451545.0))
+    with pytest.raises(ValueError, match="time from another day"):
+        PointEvidenceTerm((visits[0], other)).predict(model)
+    photons = dataclasses.replace(visits[0], fluxes=("contrast", "photons"))
+    with pytest.raises(ValueError, match="this term knows contrasts"):
+        PointEvidenceTerm((photons,))
     places, contrasts = [], []
     for one in ready:
         light = sources(model, one.passband, one.start_s, one.stop_s)

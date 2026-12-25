@@ -157,7 +157,7 @@ def test_plot_corner_overlay_names_and_ranges():
     reason="measured 6 s of setup and call on the CI runner, compile excluded"
 )
 def test_classical_elements_refuses_a_planet_outside_the_orbit_rows(orbit_posterior):
-    """Planet 1 of a one-row orbit block raises instead of clamping to row 0.
+    """Planets 1 and -1 of a one-row orbit block raise instead of clamping to row 0.
 
     A traced ``planet`` is not range checked and does not raise.
     Fails if: the extractor indexes with JAX gather semantics and returns row 0, or
@@ -166,10 +166,15 @@ def test_classical_elements_refuses_a_planet_outside_the_orbit_rows(orbit_poster
     from photomancy.orbit import classical_elements
 
     posterior = orbit_posterior
-    with pytest.raises(ValueError, match="planet 1"):
-        classical_elements(
-            posterior, jax.random.key(1), 4, orbit_path="dynamics.orbits", planet=1
-        )
+    for planet in (1, -1):
+        with pytest.raises(ValueError, match=f"planet {planet} is outside"):
+            classical_elements(
+                posterior,
+                jax.random.key(1),
+                4,
+                orbit_path="dynamics.orbits",
+                planet=planet,
+            )
     traced = jax.jit(
         lambda p: classical_elements(
             posterior, jax.random.key(1), 4, orbit_path="dynamics.orbits", planet=p

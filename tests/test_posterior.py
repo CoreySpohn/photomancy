@@ -1059,6 +1059,39 @@ def test_stacking_changes_neither_errors_nor_admission():
     np.testing.assert_array_equal(found.status, [0, 0])
 
 
+def test_a_stack_keeps_what_each_star_states():
+    """Stack a star that holds for small offsets, and one that has a pair as a bound.
+
+    Fails if a range or a bound of one star is lost among the others, or if stars that
+    count their numbers in two ways, or some without a reach, are stacked.
+    """
+    small = Validity({"offset": (-0.01, 0.01)}, seen_fixed=True, misfit_included=True)
+    plain, narrow, bound = (
+        star(STARS["pair"], n) for n in ("plain", "narrow", "bound")
+    )
+    narrow = eqx.tree_at(lambda p: p.validity, narrow, small)
+    bound = eqx.tree_at(lambda p: p.above, bound, jnp.arange(3) == 2)
+    stars, shared = [plain, narrow, bound], {"offset": OFFSET}
+
+    def ask(one):
+        return one.evidence(
+            population(CENTER), shared, rate=RATE, max_left_out=9.0, **GRID
+        )
+
+    alone, together = map(ask, stars), eqx.filter_vmap(ask)(stack(stars))
+    for i, one in enumerate(alone):
+        assert int(together.status[i]) == int(one.status)
+        np.testing.assert_allclose(together.log_prob[i], one.log_prob, rtol=1e-9)
+        np.testing.assert_allclose(together.left_out[i], one.left_out, atol=1e-12)
+    assert int(together.status[1]) == OUTSIDE_RANGE and together.left_out[2] > 0.01
+    with pytest.raises(ValueError, match="a reach, or none"):
+        stack([plain, orbit_sample()])
+    reach = Reach(plain.reach.draws, plain.reach.seen, from_images=True)
+    images = eqx.tree_at(lambda p: p.reach, narrow, reach)
+    with pytest.raises(ValueError, match="numbers in their images"):
+        stack([plain, images])
+
+
 def test_image_reach_error_counts_the_sign_of_each_draw():
     """Fails if opposite image scores cancel in the error as well as the sum.
 

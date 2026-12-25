@@ -765,6 +765,11 @@ def test_a_two_row_block_is_the_sum_of_its_rows(model):
     draw = both.sample(KEY, model)
     assert all(v.shape == (2,) for v in draw.values())
     assert np.isfinite(both.log_prob(draw, model))
+    # Values of one row are not those of both, and an unknown name is no coordinate.
+    with pytest.raises(ValueError, match="trailing axis of 2 rows"):
+        both.log_prob({name: value[:1] for name, value in draw.items()}, model)
+    with pytest.raises(ValueError, match="must be exactly"):
+        both.log_prob({**draw, "a_AU": jnp.ones(2)}, model)
 
 
 def test_a_fit_takes_the_orbit_law_of_the_population_it_draws_from():
@@ -947,6 +952,10 @@ def test_same_map_compares_the_support_and_nothing_else_of_the_law():
     wide = OrbitLaw(E_LAW, a_AU=priorities.LogUniform(0.5, 6.0))
     assert not base.same_map(_block(ClassicalChart(), (0,), wide))
     assert not base.same_map(_block(FrameChart(), (0,)))
+    less_round = OrbitLaw(priorities.Uniform(0.05, 0.9), a_AU=A_LAW.a_AU)
+    same_end = OrbitLaw(priorities.Uniform(0.0, 0.9), a_AU=A_LAW.a_AU)
+    bounded = _block(ClassicalChart(), (0,), less_round)
+    assert not bounded.same_map(_block(ClassicalChart(), (0,), same_end))
     assert not base.same_map(_block(ClassicalChart(), (1,)))
     assert not base.same_map(_block(ClassicalChart(), (0,), system="other"))
     assert not base.same_map(_ti_block())

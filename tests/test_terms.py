@@ -206,6 +206,8 @@ def test_contrast_detection_and_limits():
         jnp.array([False, True, True]),
         jnp.ones(3, dtype=bool),
     )
+    with pytest.raises(ValueError, match="one transmission per quadrature band"):
+        PhotometryTerm(data, rule, ())
     for i in range(3):
         row = jax.tree.map(lambda x, i=i: x[i : i + 1], data)
         value, prediction = _jit_both(PhotometryTerm(row, rule, (band,)), system)

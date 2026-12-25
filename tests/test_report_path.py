@@ -194,12 +194,17 @@ def test_unproposed_free_entries_are_refused_by_name():
     A completion has no way to draw such a leaf, and scale-and-rotate draws only the
     orbit block; both refusals name the leaf. Fails also if a second ``SheetSum`` over
     the orbit row is accepted (a product of two sheet sums); the refusal names the
-    sheet. A leaf whose law has no upper end is refused before its weights are NaN.
+    sheet. A leaf whose law has no upper end is refused before its weights are NaN, and
+    so are two terms that propose one leaf, whose density would count twice.
     """
     whole = build_fit()
     endless = Fit(whole.model, {**whole.free, LEAF: LogNormal(0.0, 0.3)}, whole.terms)
     with pytest.raises(ValueError, match="has no upper end"):
         Completion.from_fit(endless)
+    later = report_term(rows(epochs=REP_EPOCHS + 1.0))
+    twice = Fit(whole.model, whole.free, (*whole.terms, later))
+    with pytest.raises(ValueError, match="two terms propose the leaf"):
+        Completion.from_fit(twice)
     bare = build_fit(report_term(leaf=None))
     with pytest.raises(ValueError, match=r"planets\[0\]\.Rp_Rearth"):
         Completion.from_fit(bare)
@@ -489,6 +494,8 @@ def test_sheet_sum_requires_a_resolvable_path_and_counts_the_last_axis():
 
     model = scene()
     good = report_term(leaf=None)
+    with pytest.raises(ValueError, match="at most one term"):
+        SheetSum((report_term(), report_term()), ORBITS, 0)
     for path in ("dynamics.orbit", "planets[99].orbits"):
         with pytest.raises(ValueError, match="does not resolve"):
             SheetSum((good,), path, 0).check(model)
