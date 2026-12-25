@@ -909,8 +909,10 @@ def _dots(visit, bands, number: int, size: int, variability, wander_arcsec) -> d
             bright = visit.contrast[d, 0]
             shared = float(_snr(fields, bright, depth._floor)[1])
             error[d] = math.sqrt(covariance[2, 2])
-            shift[d] = math.sqrt(shared * covariance[2, 2])
-            covariance[2, 2] *= 1 - shared
+            # A share of the noise is common, and none of what a place or weather adds.
+            common = shared * float(bright / visit.significance[d]) ** 2
+            shift[d] = math.sqrt(common)
+            covariance[2, 2] -= common
         lower = np.linalg.cholesky(covariance)
         root[d][np.ix_(used, used)] = np.linalg.inv(lower)
         log_norm[d] = -np.log(np.diag(lower)).sum() - len(used) / 2 * math.log(

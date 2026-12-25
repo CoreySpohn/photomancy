@@ -24,10 +24,18 @@ from optixstuff import Pointing
 from optixstuff.aperture_table import IdealCircle
 from optixstuff.grids import Frame, PixelGrid
 from scipy.special import erf
+from scipy.stats import multivariate_normal
 from test_points import BAND, EXPOSURES, LOD, REACH, Setting, _skies
 
 from photomancy import point_evidence
-from photomancy.detections import Depth, Detections, PlaceErrors, Visit, find_dots
+from photomancy.detections import (
+    Depth,
+    Detections,
+    PlaceErrors,
+    Visit,
+    _Table,
+    find_dots,
+)
 
 pytestmark = pytest.mark.float64_only(reason="log densities")
 
@@ -123,6 +131,43 @@ def test_visits_with_a_common_error_miss_together(share, true):
     weight = np.exp(-0.5 * x**2) / math.sqrt(2 * math.pi) * (x[1] - x[0])
     np.testing.assert_allclose(weight @ np.exp(missed), _phi(-1.0), rtol=1e-6)
     np.testing.assert_allclose(weight @ np.exp(4 * missed), true, rtol=5e-3)
+
+
+@pytest.mark.parametrize("weather", [0.0, 0.3])
+def test_reports_with_a_common_error_and_weather_are_one_normal_law(weather):
+    """Sum two reports of one source over the error that both visits have in common.
+
+    Half of the noise is common. The brightness of the source changes by its weather
+    from visit to visit, which is ten times the noise here in variance. SciPy gives the
+    density of the two reports.
+
+    Fails if a part of the weather is taken as common.
+    """
+    place, bright = np.array([0.2, 0.1]), 10 * SEEN
+    seen = np.array([12.5, 7.5]) * SEEN
+    visits = [
+        _visit(
+            _depth(common=0.5),
+            name,
+            offset_arcsec=[place],
+            contrast=[one],
+            covariance=np.diag([9e-6, 9e-6, SEEN**2])[None],
+        )
+        for name, one in zip("ab", seen, strict=True)
+    ]
+    table = _Table.of(Detections(visits), weather)
+    x = jnp.linspace(-8, 8, 1601)
+
+    def both(common):
+        rest = 0, jnp.asarray(place), jnp.array([bright]), common
+        return jnp.sum(jax.vmap(lambda one: one.density(*rest))(table))
+
+    told = jnp.sum(jnp.exp(jax.vmap(both)(x) - 0.5 * x**2)) * (x[1] - x[0])
+    covariance = 0.5 * SEEN**2 * (np.ones((2, 2)) + np.eye(2))
+    covariance += np.diag((weather * seen) ** 2)
+    exact = multivariate_normal([bright, bright], covariance).pdf(seen)
+    exact *= math.sqrt(2 * math.pi) / (2 * math.pi * 9e-6) ** 2
+    np.testing.assert_allclose(told, exact, rtol=1e-6)
 
 
 def test_false_reports_follow_the_peaks_of_noise():
