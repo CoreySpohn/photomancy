@@ -60,6 +60,7 @@ from priorities import (
     Patterns,
     Scored,
     SetLaw,
+    chi_square_sd,
     pixel_root,
 )
 
@@ -70,7 +71,6 @@ from photomancy.infer.expansion import (
     Line,
     against_the_rest,
     columns,
-    in_sigmas,
 )
 
 _FAINT_E = 1.0  # tol: physical, electrons, least light that forms the noise of a pixel
@@ -929,7 +929,7 @@ def _number(u, columns, maps, mask, even, counts, whole=None) -> tuple[Array, Ar
     # Below this, less than a tenth of one pixel is left free of what was fitted. A
     # NaN is a fault, and stays.
     asked = ~(spread <= 0.02)
-    return in_sigmas(chi, size - trace, spread, asked)
+    return chi_square_sd(chi, size - trace, jnp.where(asked, spread, 0.0)), asked
 
 
 def _recorded(charge: Array | None, record: Array) -> Array | None:

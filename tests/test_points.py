@@ -30,6 +30,7 @@ from optixstuff.spectral import Band, Transmission
 from optixstuff.toy_optics import ToyCoronagraph
 from orbix.system import Body, ClassicalChart, SkyFrame, System
 from priorities import Process
+from scipy.stats import chi2
 from skyscapes.light import sources
 from skyscapes.physical_model import LambertianPhysicalModel
 from skyscapes.scene import FlatStar, Planet, Scene
@@ -439,8 +440,10 @@ def test_a_place_says_when_its_error_does_not_hold(drifting):
 
     The part of b that comes from the light that the law leaves out is compared with
     the maps of frames without that light. A planet of any brightness is no misfit,
-    because the maps are for one planet. At 25 nm the drift moves the significance by 9
-    to 15 at some places, while the chi square of the frames shows nothing.
+    because the maps are for one planet: the misfit is the chance, from SciPy, of the
+    chi square less what the best planet gains. At 25 nm the drift moves the
+    significance by 9 to 15 at some places, while the chi square of the frames shows
+    nothing.
     """
     # Away from east and west, where the mask is dark.
     turn = np.radians([40, 65, 90, 115, 140, 220, 245, 270, 295, 320])
@@ -451,7 +454,13 @@ def test_a_place_says_when_its_error_does_not_hold(drifting):
     calm = point_evidence(
         drifting.null, drifting.table, drifting.prepared, bright, reach_arcsec=REACH
     )
-    assert calm.misfit < 5 < drifting.null.given(bright)[0].misfit
+    score, _ = drifting.null.given(bright)
+    assert calm.misfit < 5 < score.misfit
+    known = calm.A[0, 0] > 1e-4 * calm.A.max()
+    left = score.chi_square - np.max(calm.b[0][known] ** 2 / calm.A[0, 0][known])
+    unit = score.chi_square_variance / (2 * score.chi_square_mean)
+    expected = norm.isf(chi2.sf(left / unit, score.chi_square_mean / unit))
+    np.testing.assert_allclose(calm.misfit, expected, atol=0.05)
     b, A, status = calm.at(places)
     assert np.max(b[:, 0] / np.sqrt(A[:, 0, 0])) > 20 and not np.any(status)
 

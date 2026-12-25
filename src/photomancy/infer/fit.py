@@ -322,7 +322,11 @@ class AbstractTerm(eqx.Module):
         raise NotImplementedError(f"{type(self).__name__} integrates nothing to state")
 
     misfit_limit: ClassVar[float] = 3.0
-    """A number of ``misfits`` above this, in standard deviations, stands out."""
+    """A number of ``misfits`` above this, in standard deviations, stands out.
+
+    Noise alone brings one number in 740 above 3. What passes is not small: a fault
+    whose own S/N is 5.4 reads 3 in 30 data, and one of 6.9 in 100.
+    """
 
     def remarks(self, problem, found, numbers) -> tuple[str, ...]:
         """Say what else stands out at the end of a climb, one sentence each.

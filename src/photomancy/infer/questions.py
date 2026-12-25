@@ -122,8 +122,10 @@ def misfits(end: Peak | Posterior) -> dict[str, Array]:
     **A number above 5, or above 3 for rows and for one set against the rest,** says
     that the climb sits on a wrong top, or that the data hold something that the model
     lacks, or less noise than they are said to: then the free values can be anywhere.
-    :func:`remarks` knows the limits. **No such number does not mean that nothing is
-    missing.** A planet that the sky lacks can pass unseen in frames, and a companion
+    :func:`remarks` knows the limits. Noise alone brings one number in 740 above 3, and
+    about one in a million above 5. **No such number does not mean that nothing is
+    missing.** In a sum of 10,000 pixels a planet that the sky lacks reads 5 only when
+    its own S/N is 27, less what the free values take up of its light. A companion
     with a period longer than the velocities span can spoil a mass and stay unseen. A
     second top that fits as well passes too. A number below -5 says that the data
     scatter less than their law allows, and nothing about the errors of the free values.
