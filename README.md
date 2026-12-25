@@ -172,9 +172,7 @@ and works through
 
 Orbit fitting is implemented across radial-velocity, astrometry, photometry and
 detection-report data, and coronagraph frames are fitted and mapped against the
-coronagraphoto camera. Disk fitting and atmospheric retrieval are in progress. On
-the backend side, a stochastic variational backend with a normalizing-flow guide is
-planned.
+coronagraphoto camera. Disk fitting and atmospheric retrieval are in progress.
 
 ## License
 

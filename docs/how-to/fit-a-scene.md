@@ -206,7 +206,7 @@ plt.show()
 `misfits` asks the frames in three ways: all of them, what differs between the exposures, and
 the pixels around the planet. Each number says how rare such a chi square is, in standard
 deviations, so a 5 means the same for a few data as for many. Noise alone brings one number in
-740 above 3, and about one in a million above 5. What is left of the frames looks
+740 above 3, and one in 3.5 million above 5. What is left of the frames looks
 like noise, and no number stands out. `remarks` puts those that do into words: above 5 for
 frames, and above 3 for velocities, positions and brightness. With several sets of data each is
 also held `against the rest`: two instruments that contradict each other can each fit well by

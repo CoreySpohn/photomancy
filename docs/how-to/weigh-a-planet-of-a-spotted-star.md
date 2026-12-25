@@ -21,7 +21,7 @@ known, and which faults it does not see.
 ## A star, its spots and a planet
 
 The star is like the Sun and 10 pc away. Its planet has 33 times the mass of the Earth and an
-orbit of 1.5 AU, and moves the star by 2.4 m/s either way.
+orbit of 1.5 AU, and changes the velocity of the star that we see by 2.2 m/s either way.
 
 `SpotLaw` states what is known of the spots before any data. They cover the star irregularly,
 come and go, and turn with it. The law has six numbers and two angles:

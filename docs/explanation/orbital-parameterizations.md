@@ -161,8 +161,8 @@ cannot see the sheet, such as relative astrometry, stay outside it.
 
 The coordinates are chosen for the search, not for reading. `classical_elements` draws
 from a posterior, builds the model of each draw through the fit, and returns the classical
-elements of one planet under the keys `period_d`, `a_AU`, `e`, `cos_i`, `W_rad` and
-`M0_rad`. The [orbit fitting example](../examples/orbit_fitting) runs both engines on
+elements of one planet under the keys `period_d`, `a_AU`, `e`, `cos_i`, `W_rad`,
+`w_rad` and `M0_rad`. The [orbit fitting example](../examples/orbit_fitting) runs both engines on
 synthetic data and reads the result this way.
 
 ## Other charts

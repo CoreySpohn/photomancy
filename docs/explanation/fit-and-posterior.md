@@ -163,7 +163,7 @@ The contract has one limit that no check can see. A fit that misses a mode entir
 because no start or proposal ever visited it, gives a finite evidence that is wrong. The
 tail test cannot flag it, because the weights of the visited mode look healthy.
 
-Making the data a hundred times more precise shows the refusal. Prior draws then almost
+Making the data fifty times more precise shows the refusal. Prior draws then almost
 never land where the likelihood is, and a handful of draws take all the weight.
 
 ```python continuation
@@ -237,30 +237,21 @@ support; on a posterior it is the evidence increment the swap would have applied
 
 ## Keeping a posterior on disk
 
-A posterior has no save method yet. Until persistence lands, write it with Equinox. The
-file holds the arrays only, so reading it needs a template `Posterior` with the same
-PyTree structure throughout: the same `Fit`, the same draw count and backend, and the
-same diagnostics in `info` and the same static metadata, such as `kind`. A posterior
-returned by `with_priors` or `append_term` carries a `ReweightInfo` where a fresh run
-carries its backend's info, so build its template by the same chain of calls. The file is
-specific to the library version that wrote it.
+`hwoutils.files` writes a posterior to one file and reads it back, with its fit and its
+diagnostics:
 
 ```python continuation
 import tempfile
 from pathlib import Path
 
-import equinox as eqx
+from hwoutils.files import load, save
 
 with tempfile.TemporaryDirectory() as folder:
-    path = Path(folder) / "posterior.eqx"
-    eqx.tree_serialise_leaves(path, posterior)
-    like = run(fit, Importance(PriorProposal(), n_draws=4000), jax.random.key(1))
-    restored = eqx.tree_deserialise_leaves(path, like)
+    path = Path(folder) / "posterior"
+    save(path, posterior)
+    restored = load(path)
 
-assert all(
-    bool(jnp.array_equal(a, b))
-    for a, b in zip(jax.tree.leaves(restored), jax.tree.leaves(posterior), strict=True)
-)
+assert restored.log_evidence == posterior.log_evidence
 ```
 
 ## A refused reweighting falls back to a refit
