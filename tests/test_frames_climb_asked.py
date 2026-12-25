@@ -1,6 +1,7 @@
 """What a climb answers at its end: a map for one more planet, and what it leaves."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from types import SimpleNamespace
 
 import equinox as eqx
 import jax
@@ -34,7 +35,15 @@ from test_frames_climb import (
     telescope,
 )
 
-from photomancy.frames import Frames, _frame_offsets, _precision_diagonal, solve
+from photomancy import frames as climbed_frames
+from photomancy.frames import (
+    FrameExpansion,
+    Frames,
+    _asked,
+    _frame_offsets,
+    _precision_diagonal,
+    solve,
+)
 from photomancy.infer import Fit, fits, maximize, misfits, remarks, residuals
 from photomancy.points import Responses, point_evidence
 from photomancy.records import Images, World, law_at
@@ -243,6 +252,89 @@ def test_a_wide_star_image_does_not_make_a_residual_small(pixels):
     assert seen.sum() >= 25 and exact.max() < 1e-3
     ratio = np.sqrt(got[seen] / exact[seen])
     np.testing.assert_allclose(ratio, 1.0, atol=6 / np.sqrt(2 * 1024))
+
+
+def test_a_trial_hands_on_the_light_that_the_drift_scatters():
+    """Fails if the noise after a step is that of a wavefront that holds still."""
+
+    @dataclass
+    class Fields:
+        """What a trial replaces in its state and in its law."""
+
+        status: object = 0
+        drift_nm: object = 0.0
+        charge: object = 0.0
+        spread_nm: object = 0.0
+
+    near = SimpleNamespace(
+        camera=lambda *_: (jnp.ones(2), jnp.zeros(2, int), jnp.array([7.0, 9.0])),
+        record=jnp.ones(2),
+        scatter=jnp.array([1.0, 2.0]),
+        restate=lambda *_: Fields(status=jnp.zeros(2, int)),
+        scored=SimpleNamespace(
+            rescore=lambda *_: SimpleNamespace(belief=SimpleNamespace(root=jnp.eye(1)))
+        ),
+        frames=SimpleNamespace(seen=lambda *given: given[-1]),
+        density=lambda *_: 0.0,
+        **{"data": (), "groups": None, "state": Fields(), "at_end": slice(0, 1)},
+    )
+    _, fresh = FrameExpansion.trial(near, None, Fields())
+    np.testing.assert_array_equal(fresh.charge, [8.0, 11.0])
+
+
+def test_a_share_read_from_random_signs_is_good_to_their_number(monkeypatch):
+    """Read 0.02 of a pixel beside what 1122 pixels have in common.
+
+    One reading scatters by 0.018 about it, and 1024 by 0.0006. Fails if the share is
+    called as uncertain as one reading, and is then told to be 0.05.
+    """
+    shape = (1, 33, 34)
+    size = np.prod(shape)
+
+    def solve(scored, images):
+        return 0.02 * images + 0.6 * jnp.mean(images)
+
+    monkeypatch.setattr(climbed_frames, "solve", solve)
+    share = _precision_diagonal(None, jnp.ones(shape))
+    np.testing.assert_allclose(share, 0.02 + 0.6 / size, rtol=0.2)
+
+
+def test_a_climb_knows_its_frames_by_name_and_says_what_it_lost(monkeypatch):
+    """Fails if frames in another order are taken for those of other exposures.
+
+    Or if pixels that no frame has count among those that the law lost, if one that the
+    law lost has a residual, or if a misfit that is no number is left out as one that
+    cannot be asked.
+    """
+    frames = [
+        Frame(one.identity, jnp.full((2, 2), 1.0 * k), jnp.zeros((2, 2), int))
+        for k, one in enumerate(EXPOSURES)
+    ]
+    data, _ = Frames(Images("hwo", EXPOSURES, frames[::-1]), None).data(None)
+    np.testing.assert_array_equal(data[:, 0, 0], np.arange(len(EXPOSURES)))
+
+    recorded = PIXEL_UNKNOWN * np.array([[[0, 1], [0, 1]], [[0, 0], [0, 0]]])
+    lawful = PIXEL_UNKNOWN * np.array([[[0, 1], [1, 0]], [[1, 1], [0, 0]]])
+    images = SimpleNamespace(exposures=EXPOSURES[:2])
+    near = SimpleNamespace(
+        frames=SimpleNamespace(images=images),
+        pixels=SimpleNamespace(status=lawful),
+        data=(None, recorded),
+        groups=((0, 1),),
+        scored=SimpleNamespace(status=0),
+    )
+    np.testing.assert_array_equal(FrameExpansion.faults(near)[1], [1, 2])
+    ones, noise = jnp.ones((2, 2, 2)), SimpleNamespace(variance=jnp.ones((2, 2, 2)))
+    near.restate = lambda: SimpleNamespace(status=lawful, noise=noise)
+    near.frames.misfit = lambda *_: ones
+    for name in ("solve", "_precision_diagonal"):
+        monkeypatch.setattr(climbed_frames, name, lambda *_: ones)
+    left = np.stack(list(climbed_frames.residuals_of(near).values()))
+    np.testing.assert_array_equal(np.isnan(left), (recorded | lawful) != 0)
+
+    value, can = _asked(2.0, 1.0, jnp.array([0.5, 0.01, jnp.nan]))
+    np.testing.assert_array_equal(can, [True, False, True])
+    assert jnp.isnan(value[2]) and jnp.isfinite(value[0])
 
 
 @pytest.mark.medium(reason="one law of two frames, compiled")

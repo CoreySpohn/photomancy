@@ -36,8 +36,9 @@ def test_detection_stats_rejects_bad_positions_shape():
 
 def test_detection_stats_rejects_mismatched_lengths():
     """Test that per-candidate arrays of wrong length raise ValueError."""
-    with pytest.raises(ValueError, match="statistic"):
-        make_stats(statistic=jnp.ones((3,)))
+    for name in ("statistic", "fpf", "dof"):
+        with pytest.raises(ValueError, match=name):
+            make_stats(**{name: jnp.ones((3,))})
 
 
 def test_detection_stats_statistic_kind_is_static():

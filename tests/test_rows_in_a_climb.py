@@ -1,6 +1,8 @@
 """Climbs of velocities and positions, alone and beside images."""
 
+import math
 from dataclasses import replace
+from types import SimpleNamespace
 
 import equinox as eqx
 import jax
@@ -29,7 +31,7 @@ from photomancy.infer import (
 )
 from photomancy.infer.climb import _curvature, _entries_at, begin, expand
 from photomancy.infer.place import at_model
-from photomancy.orbit import OrbitBlock, at_mean_date, other_tilt
+from photomancy.orbit import OrbitBlock, at_mean_date, other_tilt, tilt
 from photomancy.posterior import combined_parents, handed_on
 from photomancy.records import (
     Astrometer,
@@ -362,6 +364,42 @@ def test_one_position_allows_a_second_orbit_and_five_do_not():
     assert float(other_tilt(five).second) < 1e-3 and five.reason == "converged"
 
 
+def test_a_second_orbit_is_one_that_differs_and_was_found(monkeypatch):
+    """Hand a second orbit to the comparison, with a tilt, an evidence and a reason.
+
+    The first one has ``cos_i`` 0.1 with an error of 0.1. Fails if nearly the same orbit
+    seen edge on counts as another, if a climb that did not end has a share, or if the
+    better of the two is told to have the smaller one.
+    """
+    names = ["sky[a].dynamics.orbits.node_rad[0]", "sky[a].dynamics.orbits.cos_i[0]"]
+    fit = SimpleNamespace(terms=(None,), free={}, held={})
+    problem = SimpleNamespace(names=names, fit=fit, model=None, model_at=lambda _: None)
+
+    def end(cos_i, log_evidence=0.0, converged=True):
+        belief = SimpleNamespace(mean=jnp.array([0.0, cos_i]), root=0.1 * jnp.eye(2))
+        return SimpleNamespace(
+            belief=belief,
+            problem=problem,
+            log_evidence=jnp.asarray(log_evidence),
+            converged=converged,
+            state=SimpleNamespace(place=jnp.zeros(2)),
+            **dict.fromkeys(("fit", "climbed", "model")),
+        )
+
+    first = end(0.1)
+    monkeypatch.setattr(tilt, "Fit", lambda *_, **__: None)
+    for other, better, share in (
+        (end(-0.1), False, 0.0),
+        (end(-0.8, converged=False), False, 0.0),
+        (end(-0.8, -1.0), False, 1 / (1 + math.e)),
+        (end(-0.8, 1.0), True, 1 / (1 + math.e)),
+    ):
+        monkeypatch.setattr(tilt, "maximize", lambda *_, other=other, **__: other)
+        best, second = tilt._turned(first, names[1], names[0], {})
+        assert best is (other if better else first)
+        np.testing.assert_allclose(second, share, rtol=1e-12)
+
+
 def test_a_slope_and_a_bend_take_up_a_companion_that_is_not_in_the_sky():
     """Fails if the option does nothing, or changes what has no drift."""
     velocities, positions = drawn()
@@ -484,11 +522,16 @@ def test_the_questions_to_rows_are_those_of_one_normal_law():
 def test_a_fault_of_one_observer_stands_out_and_its_absence_does_not():
     """Fails if a fault is not told, or told of data that are right.
 
-    One of 30 velocities is off by 12 of its errors, and one spectrograph jumps by 8.
+    One of 30 velocities is off by 12 of its errors, and one spectrograph jumps by 8. A
+    third one has a single velocity, which its own zero takes up: it is not asked.
     """
     for seed in (0, 1):
-        end = maximize(row_fit(seasons(seed), observers=PAIR))
+        data = seasons(seed)
+        lone = replace(data[0], observer="lone", time_d=[500.0], velocity_m_per_s=[3.0])
+        data.append(lone)
+        end = maximize(row_fit(data, observers={**PAIR, "lone": Velocimeter()}))
         numbers = misfits(end)
+        assert not any(name.startswith("lone") for name in numbers)
         assert fits(end) and max(numbers.values()) < 3.5, numbers
         assert remarks(end) == ()
     first, second, positions = seasons(0)
@@ -537,7 +580,7 @@ def test_a_noise_that_grew_is_told():
     velocities = with_empty_rows(replace(velocities, velocity_m_per_s=jumps))
     data = [velocities, positions]
     extra = {"observers[harps].extra_m_per_s": LogUniform(1e-3, 30.0)}
-    observers = {**OBSERVERS, "harps": Velocimeter(0.1)}
+    observers = {**OBSERVERS, "harps": Velocimeter(0.6)}  # it grows to 2 m/s
     end = maximize(row_fit(data, {**FREE, **extra}, observers=observers))
     assert misfits(end)["harps"] < 3
     assert any("extra noise of 'harps' grew" in one for one in remarks(end))

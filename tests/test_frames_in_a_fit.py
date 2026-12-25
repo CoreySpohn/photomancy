@@ -1,6 +1,7 @@
 """Frames in the general fit: their density, the drift as an entry, and a sampler."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import equinox as eqx
 import jax
@@ -38,7 +39,8 @@ from test_frames_climb import STATIC as STATIC_PATH
 from test_rows_in_a_climb import sky as tilted_system
 
 from photomancy import Responses, point_evidence
-from photomancy.drift import DriftBlock
+from photomancy import frames as climbed_frames
+from photomancy.drift import DriftBlock, _in_time, history_during
 from photomancy.frames import Frames, _Question, _skew, radius_pix
 from photomancy.infer import (
     NUTS,
@@ -143,7 +145,9 @@ def test_a_free_drift_has_the_law_that_the_visit_integrates(settle_s):
     """Fails if the prior of a free drift is another one than that of the visit's law.
 
     With a slew between the exposures, a mode that never forgets, and a known history of
-    a mode that does not drift. The reference is the belief of the law.
+    a mode that does not drift. The reference is the belief of the law. Fails too if the
+    drift of the other sign keeps what the slew did, if a history that the law does not
+    allow has coordinates, or if an exposure that ends later passes for one of these.
     """
     modes = ("astigmatism", "defocus")
     settle_s = None if settle_s is None else jnp.full(2, settle_s)
@@ -179,6 +183,24 @@ def test_a_free_drift_has_the_law_that_the_visit_integrates(settle_s):
             state = drift.kick(drift.stationary(), kick)
             expected = drift.spread(state, 1000.0)
             np.testing.assert_allclose(inside[:2, :2], expected @ expected.T, atol=1e-9)
+        x = {"x": jnp.array([0.4, -1.0, 0.7])}
+        here, twin = (
+            jnp.stack(
+                [past.over(*w).match(block.names).mean_nm for w in block.windows_s]
+            )
+            for z in (x, block.twin(x))
+            for past in block.forward(z, None).values()
+        )
+        moves = np.array([name in modes for name in block.names])
+        np.testing.assert_allclose(twin[:, moves], -here[:, moves], atol=1e-9)
+        # Defocus never forgets. No drift of the law has it at 0 and then at 5 nm.
+        jump = jnp.where(jnp.array(block.bins) == 1, 5.0, 0.0)[:, None]
+        jump = jump * (np.array(block.names) == "defocus")
+        jump = WavefrontHistory(block.names, written.times_s, jump, held="bins")
+        other = replace(observatory, telescope=replace(known.telescope, history=jump))
+        assert np.isnan(block.inverse(World(FAINT, {"hwo": other}))["x"]).all()
+        start_s, stop_s = block.windows_s[1]
+        assert block.sees(start_s, stop_s) and not block.sees(start_s, stop_s + 200.0)
     # The second exposure sees the last bin of the known history alone.
     np.testing.assert_allclose(block.mean_nm[:, 2], [(400 * 1 + 600 * 3) / 1e3, -2.0])
     assert abs(float(inside[2, 2])) < 1e-9
@@ -194,6 +216,56 @@ def test_a_free_drift_has_the_law_that_the_visit_integrates(settle_s):
     np.testing.assert_allclose(block.mean_nm[0], belief.mean, atol=1e-9)
     covariance = block.root_nm @ block.root_nm.T
     np.testing.assert_allclose(covariance, belief.root @ belief.root.T, atol=1e-9)
+
+
+def test_exposures_have_their_means_in_the_order_of_time():
+    """Three cameras expose, two of them at once, and none is listed in time.
+
+    Fails if a start that was rounded makes two exposures of one, if a mean goes to
+    another exposure than its own, if exposures that overlap in part have one each, or
+    if exposures with a gap between them pass for others without. Or if a history that
+    the law does not allow has coordinates, or the drift of the other sign keeps a part.
+    """
+    windows_s = jnp.array([[1100.0, 2100.0], [0.0, 1000.0], [4e-4, 1000.0004]])
+    np.testing.assert_array_equal(_in_time(windows_s), [1, 0])
+    observatory, path = telescope(pixels=3, order=24, nodes=1), "observers[hwo]"
+    names = observatory.telescope.drift.names
+    means_nm = jnp.array([[5.0], [1.0], [1.0]])
+    past = history_during(observatory.telescope, windows_s, means_nm)
+    images = Images("hwo", TWO_ROLLS[::-1], toy(3)[1].frames)
+    world = World(FAINT, {"hwo": observatory})
+    there = images.written(world, means_nm[:2].ravel())
+    for one in (past, there.observers["hwo"].telescope.history):
+        found = [one.over(*window).match(names).mean_nm for window in windows_s[:2]]
+        np.testing.assert_allclose(found, means_nm[:2], atol=1e-9)
+
+    band, chip = observatory.instruments["band"], observatory.detectors["array"]
+    second = {"band": band, "second": replace(band, detector="other")}
+    both = replace(
+        observatory, detectors={"array": chip, "other": chip}, instruments=second
+    )
+
+    def block(*starts_s, last="band"):
+        exposures = [visit(f"r{s:.0f}", s, 0) for s in starts_s]
+        exposures[-1] = replace(exposures[-1], instrument=last)
+        return DriftBlock.during(f"{path}.telescope", FAINT, both, exposures)
+
+    with pytest.raises(ValueError, match="overlap in part"):
+        block(0.0, 1100.0, 1600.0, last="second")
+    close, apart = block(0.0, 1000.0), block(0.0, 1100.0)
+    assert close.root_nm.shape == apart.root_nm.shape and not close.same_layout(apart)
+
+    # Where the law holds the second mean, no coordinate stands for this history.
+    x = apart.inverse(there)
+    held = eqx.tree_at(lambda b: b.root_nm, apart, apart.root_nm.at[1].set(0.0))
+    assert np.isfinite(x["x"]).all() and np.isnan(held.inverse(there)["x"]).all()
+    # A slew gives the drift a mean, and its mirror image has all of it the other way.
+    slewed = eqx.tree_at(lambda b: b.mean_nm, apart, jnp.array([[2.0], [3.0]]))
+    here, mirrored = (
+        [past.over(*window).match(names).mean_nm for window in windows_s[:2]]
+        for past in (slewed.forward(y, there)[slewed.owns] for y in (x, slewed.twin(x)))
+    )
+    np.testing.assert_allclose(mirrored, -np.array(here), atol=1e-9)
 
 
 def frames_of_nothing(name="r1", start_s=0.0, observer="hwo", **parts):
@@ -234,6 +306,18 @@ def test_an_unknown_has_one_prior_and_a_frame_counts_once():
     two = Fit(world, {}, (toy(3)[1],)).expose(DRIFT)
     with pytest.raises(ValueError, match=r"says nothing of \['r9'\]"):
         two.append_term(frames_of_nothing("r9", 550.0))
+    # One of two exposures is of the same seconds as one of the drift, and the other one
+    # starts with one.
+    half = replace(visit("r9", 1100.0, 70), plan=FramePlan(500.0, 1))
+    pair = visit("r8", 0.0, 70), half
+    blank = [Frame(one.identity, jnp.zeros((3, 3)), 0) for one in pair]
+    with pytest.raises(ValueError, match=r"says nothing of \['r9'\]"):
+        two.append_term(Images("hwo", pair, blank, noise_charge=jnp.ones((2, 3, 3))))
+    with pytest.raises(ValueError, match="one frame of each"):
+        replace(images, frames=images.frames * 2)
+    # The numbers of another observer say nothing of these pixels.
+    asked = [images.counts([n]) for n in ("hwo", "hwo (terms[1])", "hwo2", "hwo: x")]
+    assert asked == [True, True, False, False]
 
     # A shared value of the state is integrated, and is a path of the model too.
     shared = [Shared("light", lambda sky, _: sky["a"].planets[0].flux_scale, 0.1)]
@@ -245,12 +329,44 @@ def test_an_unknown_has_one_prior_and_a_frame_counts_once():
     assert kept.terms[0].state.belief.names == ("light[0]",)
     with pytest.raises(ValueError, match="shared value"):
         kept.expose("light of observers[hwo]")
+    learned = eqx.tree_at(lambda s: s.learned, state, jnp.asarray(True))
+    knows = Fit(world, {}, (frames_of_nothing(state=learned),))
+    with pytest.raises(ValueError, match="has learned from other frames"):
+        knows.expose(DRIFT)
 
     dark = Fit(world, {}, (frames_of_nothing(noise_charge=None),))
     with pytest.raises(ValueError, match="at which light"):
         dark.log_likelihood({})
     with pytest.raises(ValueError, match="no observer"):
         Fit(world, {}, (frames_of_nothing(observer="jwst"),))
+
+
+def test_a_law_at_an_end_keeps_what_the_exposures_share(monkeypatch):
+    """Fails if a value that the frames came with is lost beside a value of the fit."""
+    observatory = telescope(pixels=3, order=24, nodes=1)
+    light, star = (
+        Shared(name, lambda sky, _, of=of: of(sky["a"]).flux_scale, 0.1)
+        for name, of in (("light", lambda a: a.planets[0]), ("star", lambda a: a.star))
+    )
+    images = frames_of_nothing(state=settled(FAINT, observatory, [light]))
+    count = len(observatory.telescope.drift.states)
+    carried = SimpleNamespace(
+        drift_nm=jnp.zeros(count), spread_nm=jnp.eye(count), charge=None
+    )
+
+    class Asked(Exception):
+        """Ends the call where the answer is known."""
+
+    def law(sky, observatory, exposures, state, **_):
+        raise Asked(state)
+
+    monkeypatch.setattr(climbed_frames, "law", law)
+    ends = FAINT, observatory
+    with pytest.raises(Asked) as told:
+        climbed_frames.law_with(images, ends, ends, carried, (star,))
+    [state] = told.value.args
+    assert [one.name for one in state.shared] == ["light", "star"]
+    assert state.belief.names[-1].startswith("star")
 
 
 def test_a_trend_of_a_star_is_integrated_once():
@@ -438,11 +554,15 @@ def test_patches_of_unexplained_light_are_in_the_scatter_of_a_misfit():
     the pixels at the planet, and that of what differs between the exposures, are
     compared with their mean and variance from the covariance of all pixels. Counted as
     independent, the second one of good frames would scatter by 1.5 instead of one.
+    The last exposure takes half the time. Fails also if what differs is not all but the
+    part that grows with the time.
     """
     observatory = telescope(modes=(), pixels=7, order=24, nodes=1)
     sky = {"a": system(1e5, 1e-3), "b": system(3e4, 0.0)}
     turns = zip((70, 110, 70, 110), "aabb", strict=True)
     exposures = [visit(f"e{i}", 1100.0 * i, *at) for i, at in enumerate(turns)]
+    exposures[3] = replace(exposures[3], plan=FramePlan(500.0, 1))
+    seconds = [1e3, 1e3, 1e3, 500.0]
     kernel = np.exp(-0.5 * np.hypot(*np.mgrid[-6:7, -6:7]) ** 2)
     names = [one.identity for one in exposures]
     image = Leftover(names, 0.2, grain=Grain(kernel), common=1)
@@ -485,7 +605,7 @@ def test_patches_of_unexplained_light_are_in_the_scatter_of_a_misfit():
     even = np.zeros((196, 49))
     for pixel in range(49):
         at = pixel + 49 * np.arange(4)
-        even[at, pixel] = root[np.ix_(at, at)].sum(axis=1)
+        even[at, pixel] = root[np.ix_(at, at)] @ seconds
     even /= np.linalg.norm(even, axis=0)
     # The pixels within 1.5 wavelengths over the diameter of the planet in each roll.
     near = np.zeros((4, 49), dtype=bool)

@@ -107,7 +107,7 @@ def one_mode():
 
 
 @eqx.filter_jit
-def _score(posterior, epochs, curve):
+def _score(posterior, epochs, curve, iwa_arcsec=0.0, planet=0):
     return eig_astrometry(
         posterior,
         epochs,
@@ -115,6 +115,8 @@ def _score(posterior, epochs, curve):
         key=jax.random.key(0),
         n_modes=1,
         contrast_curve=curve,
+        iwa_arcsec=iwa_arcsec,
+        planet=planet,
     )
 
 
@@ -145,6 +147,8 @@ def test_predictions_are_the_orbit_at_the_total_mass(one_mode):
 def test_the_contrast_curve_decides_each_report(one_mode):
     """Fails if a planet outside the curve scores, or a repeat call keeps a stale curve.
 
+    Or if one behind the mask does, or planet -1.
+
     Periapsis and apoapsis put the planet inside and outside a separation grid placed
     between them: neither epoch is reported and both score zero. On a grid covering
     both, a deep limit reports both epochs with a positive score and a shallow limit,
@@ -161,6 +165,11 @@ def test_the_contrast_curve_decides_each_report(one_mode):
     outside = _score(one_mode, epochs, (between, jnp.array([50.0, 50.0])))
     np.testing.assert_array_equal(outside.eig.detectability, jnp.zeros((2, 1)))
     np.testing.assert_array_equal(outside.eig.total, jnp.zeros(2))
+    # Without that grid, a mask that hides the nearer of the two places.
+    behind = _score(one_mode, epochs, wide, jnp.sqrt(sep[0] * sep[1]))
+    np.testing.assert_array_equal(behind.eig.detectability, [[0.0], [1.0]])
+    with pytest.raises(ValueError, match="Planet index -1"):
+        _score(one_mode, epochs, wide, planet=-1)
 
     covering = jnp.array([0.5 * sep[0], 2.0 * sep[1]])
     deep, shallow = [
