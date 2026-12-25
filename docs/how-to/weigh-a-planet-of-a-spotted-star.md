@@ -334,7 +334,17 @@ ax.legend(frameon=False)
 plt.show()
 ```
 
-SAMPLED
+The sampler has a long tail toward small masses that the normal law lacks: with other numbers of the
+spots, these explain more of the velocities and the planet explains less.
+
+In a test with 100 stars of this kind, the real errors of the mass were 1.3 times those of the
+climb. With strong bright regions and `faculae` free too, they were 1.6 times those of the climb and
+1.15 times those of the sampler. CALIBRATED The sampler took about two minutes a star on one core.
+
+**`Laplace` is no shortcut here.** It draws from the normal law of the climb and weights each draw.
+On the same 100 stars its errors were as wrong as those of the climb, 1.6 times too small, although
+half of the runs were worth 300 independent draws or more. No draw had reached the tail, and
+nothing in the result says so.
 
 ## What the misfits see, and what they miss
 
@@ -351,7 +361,7 @@ print("remarks:", *remarks(peak))
 ```
 
 The remark is that of the section above: the numbers of the spots are free here, so quote the
-draws. The misfits find a zero that jumps, a bad night or a second planet of some weeks, nearly
+sampler. The misfits find a zero that jumps, a bad night or a second planet of some weeks, nearly
 always when these spoil the mass by three of its errors, and about half of the time when they
 spoil it by one or two. **They do not find a planet with a period longer than the
 velocities span.** Its pull is a slow drift, and the planet that you weigh takes it up. In a test
