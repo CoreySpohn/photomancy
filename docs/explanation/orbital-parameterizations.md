@@ -63,13 +63,14 @@ coordinate is then a valid orbit, so a sampler or an optimizer never meets a wal
 density gains the log derivative of the map.
 
 The next two, `ux` and `uy`, are the eccentricity vector mapped from the unit disk onto
-the plane, `(ex, ey) = u / sqrt(1 + |u|^2)`. The eccentricity vector
-`(ex, ey) = e (cos w, sin w)` is used instead of the pair `(e, w)` because of the circular
-limit. As `e` goes to zero the argument of periapsis loses its meaning, a posterior
-develops a ridge over it, and the map from `(ex, ey)` back to `(e, w)` passes through a
+the plane, `(ex, ey) = u / sqrt(1 + |u|^2)`. The eccentricity vector points to the
+periapsis, `(ex, ey) = e (cos M0, -sin M0)`, seen from the direction of the mean longitude at
+the epoch, where the mean anomaly is `M0`. It is used instead of `e` and an angle because of
+the circular limit. As `e` goes to zero the angle loses its meaning, a posterior develops a
+ridge over it, and the map from `(ex, ey)` back to `e` and the angle passes through a
 square root and an `atan2` that are not differentiable at the origin. The Jacobian of that
-map has a condition number that grows as `2 / e`. A Hessian evaluated in `(e, w)` at a
-circular mode is undefined, and a Gaussian pushed into `(e, w)` near the circular limit
+map has a condition number that grows as `1 / e`. A Hessian evaluated in `e` and the angle at a
+circular mode is undefined, and a Gaussian pushed into them near the circular limit
 manufactures uncertainty that is not in the data. In the eccentricity vector the circular
 orbit is an ordinary interior point, which is the reparameterization long recommended for
 orbit sampling (Ford 2006).
