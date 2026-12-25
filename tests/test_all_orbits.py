@@ -501,6 +501,31 @@ def test_planets_with_different_priors_keep_their_names():
     assert search._exchanges(_fit(planets=2, free=free)) == ()
 
 
+def test_the_light_of_a_few_draws_is_that_of_their_group():
+    """Fails if a few draws stand for a group with another light than its mean.
+
+    The noise is formed at the mean light of 8 draws. A plain mean of 8 is off by a
+    third of the scatter, and moves the evidence of bright planets by several units.
+    """
+    rng = np.random.default_rng(5)
+    group = np.repeat([0, 1], 2000)
+    log_w = rng.normal(size=4000)
+    # Two planets at two visits, the second group fainter; its light hardly varies.
+    light = rng.normal(size=(4000, 2, 2)) * np.where(group, 1e-3, 0.1)[:, None, None]
+    light += np.where(group, 0.5, 1.0)[:, None, None]
+    some, weights = search._some_of_each(group, log_w, light)
+    assert some.shape == weights.shape == (4, 8)
+    assert np.all(weights >= 0)
+    np.testing.assert_allclose(weights.sum(axis=1), 1)
+    for k in range(2):
+        mine = group == k
+        mean = np.average(light[mine], axis=0, weights=np.exp(log_w[mine]))
+        told = np.einsum("d,dkv->kv", weights[k], light[some[k]])
+        assert np.all(group[some[k]] == k)
+        # tol: statistical, in scatters of the group; a plain mean of 8 is off by 0.35
+        assert np.max(np.abs(told - mean)) < 0.05 * light[mine].std(axis=0).min()
+
+
 @pytest.mark.medium(reason="maps and laws of four frames")
 def test_all_orbits_are_weighed_at_the_noise_of_one_light():
     """Fails if a draw is scored with the noise of its own light, or of one source.
@@ -527,7 +552,7 @@ def test_all_orbits_are_weighed_at_the_noise_of_one_light():
     ]
     fit = eqx.tree_at(lambda fit: fit.data[0].frames, fit, frames)
 
-    light = search._light(fit, x[:2, None], None, False)
+    light = search._light(fit, x[:2, None], jnp.ones((2, 1)), None, False)
     without, about = search._explained(fit, dark, None, False, light)
     told = search._camera(fit, x, None, False, light) - without.log_prob
     noise = np.asarray(dark_law(noise_charge=light).pixels.noise.variance)
@@ -601,7 +626,7 @@ def test_bright_planets_of_one_image_are_weighed_as_the_camera_does():
         for frame, one in zip(images.frames, records[0], strict=True)
     ]
     fit = eqx.tree_at(lambda fit: fit.data[0].frames, fit, frames)
-    light = search._light(fit, x[:1, None], None, False)
+    light = search._light(fit, x[:1, None], jnp.ones((1, 1)), None, False)
     noise = np.asarray(dark_law(noise_charge=light).pixels.noise.variance)
     chi = [np.sum((records[0] - one) ** 2 / noise) for one in (*records, nothing)]
     expected = 0.5 * (chi[-1] - np.array(chi[:-1]))
