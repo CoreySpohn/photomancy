@@ -1101,7 +1101,11 @@ class Orbits(eqx.Module):
             from one ancestor. The error of a share is in its group.
         group: Group of each draw, a place in ``groups``.
         camera: What the camera made of some of the draws, or None if it was not asked.
-        evidence_error: Standard error of ``draws.evidence``, from the populations.
+        evidence_error: Standard error of ``draws.evidence`` for noise formed at the
+            light ``draws.noise_charge``, from the populations. Another search finds
+            that light a little differently, and its evidence differs by about 0.1
+            percent more. **Two evidences compare only at one light:** give the
+            ``noise_charge`` of one search to the other.
         population: Population of each draw.
         maps: The maps of each visit, one for each free planet.
         fit: The fit that was asked about.

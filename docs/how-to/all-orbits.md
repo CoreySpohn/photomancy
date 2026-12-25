@@ -246,7 +246,9 @@ error = np.hypot(two.evidence_error, one.evidence_error)
 ```
 
 Without `noise_charge` each search takes the light that it finds itself, and `gain_over`
-refuses to compare them.
+refuses to compare them. That light differs a little from one search to the next, which
+moves the evidence by about 0.1 percent: by 2 for two planets with an evidence of 1800. The
+quoted error does not hold this, because it is the same for both sides of a comparison.
 
 ## How far to trust it
 
