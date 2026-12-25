@@ -30,9 +30,12 @@ between the images or two. :func:`~photomancy.visit_fit.maximize` climbs to one 
 **What it cannot notice.** A group that no population ever had a draw in leaves no sign.
 A group that only some of the populations hold is reported: then take a larger ``size``.
 
-**Two bright planets in one image are not solved.** The maps know the light that two
-planets share by their distance only. An error of 2 percent there is 12 in log
-likelihood for two planets of 40 and 15 sigma. The camera sees it, and a remark tells.
+**Two planets in one image.** What their light has in common depends on both places,
+and not on their distance alone. A table for all pairs of places holds it
+(:class:`~photomancy.points.SharedLight`). For two planets of S/N 50 each the maps are
+then within about 0.5 of the camera in log likelihood. The table takes 5 MB for each
+visit with 13 by 13 pixels of half a lambda/D, 0.14 GB with 40 by 40 and 3.6 GB with 100
+by 100. Planets of different colors have one for each pair.
 """
 
 import math
@@ -61,7 +64,16 @@ from priorities import AbstractDistribution, Gaussian
 from skyscapes.light import sources
 
 from photomancy.infer._anneal import Annealed, anneal
-from photomancy.points import _FLOOR, PointEvidence, Responses, _key, point_evidence
+from photomancy.points import (
+    _BLIND,
+    _FLOOR,
+    PointEvidence,
+    Responses,
+    SharedLight,
+    _key,
+    point_evidence,
+    shared_light,
+)
 from photomancy.records import Positions
 from photomancy.records import _dates as _row_dates
 from photomancy.visit_fit import Draws, Fit, FreeOrbit
@@ -70,7 +82,6 @@ __all__ = ["OrbitGroup", "Orbits", "all_orbits"]
 
 _FINER = 4  # points of a map that the search reads, for each that it was made on
 _SIDE = 3  # points on each side of a place that such a read takes
-_BLIND = 1e-6  # tol: physical, of the largest A, below which b is error of reads
 _SEEN = 3.0  # tol: statistical, expected significance from which a planet would show
 _COMPARED = 16  # dates on which the paths of orbits are compared
 _FEW = 3000  # draws among which hills are looked for
@@ -149,23 +160,43 @@ class _Map(eqx.Module):
 
 
 def _log_ratio(b, A, own, flux, largest) -> Array:
-    """Return the log likelihood of a planet of this flux over that of none.
+    """Return the log likelihood of planets of these fluxes over that of none.
 
-    It is ``f b - f**2 A / 2`` for a planet whose own photons do not count. They add
-    ``f own`` to the variance of ``b``. Where all its light falls on pixels of one noise
-    this is exact, and otherwise it is near enough for draws that the camera weighs.
+    It is ``f b - f A f / 2`` for planets whose own photons do not count. Those scatter
+    the light of each planet about its flux, by a variance of ``f own / A**2``, and here
+    the likelihood is summed over that scatter, one planet after the other. Two planets
+    at one place come out as one with the light of both. Where all light falls on pixels
+    of one noise this is exact, and otherwise it is near enough for draws that the
+    camera weighs.
 
     There is no smallest ``A`` below which nothing counts. A planet behind the mask that
     would have a significance of 3000 beside it loses 45 in log likelihood where ``A``
-    is 1e-5 of its largest value. But a map is right to 1e-7 of that value only, so
-    close to it ``b`` says nothing, or the error of a read would pass for light.
+    is 1e-5 of its largest value. But a map is right to 4e-9 of that value only. Below
+    it ``b`` says nothing, or the error of a read would pass for light, and neither does
+    what the planet shares with another one, which ``b`` holds too.
+
+    Args:
+        b: Evidence at the place of each planet, shape (K,).
+        A: Information there, and what each two planets share of it, shape (K, K).
+        own: What the photons of each planet add to the variance of ``b``, shape (K,).
+        flux: The fluxes, shape (K,).
+        largest: Largest information of the map of each planet, shape (K,).
     """
-    some = A > _FLOOR * largest
-    safe = jnp.where(some, A, 1.0)
-    more = jnp.where(some, jnp.maximum(flux * own, 0.0) / safe, 0.0)
-    b = jnp.where(A > _BLIND * largest, b, 0.0)
-    ratio = flux * b - 0.5 * flux**2 * A + 0.5 * more * b**2 / safe
-    return ratio / (1 + more) - 0.5 * jnp.log1p(more)
+    alone = jnp.diagonal(A)
+    some = alone > _FLOOR * largest
+    scatter = jnp.maximum(flux * own, 0.0) / jnp.where(some, alone, 1.0) ** 2
+    scatter = jnp.where(some, scatter, 0.0)
+    told = alone > _BLIND * largest
+    A = jnp.where(told[:, None] & told | jnp.eye(told.size, dtype=bool), A, 0.0)
+    left = jnp.where(told, b, 0.0) - A @ flux
+    ratio = flux @ left + 0.5 * flux @ A @ flux
+    for k in range(flux.size):
+        more = scatter[k] * jnp.maximum(A[k, k], 0.0)
+        gain = scatter[k] / (1 + more)
+        ratio += 0.5 * gain * left[k] ** 2 - 0.5 * jnp.log1p(more)
+        left = left - gain * left[k] * A[k]
+        A = A - gain * jnp.outer(A[k], A[k])
+    return ratio
 
 
 class _Visit(eqx.Module):
@@ -177,9 +208,8 @@ class _Visit(eqx.Module):
         time_d: Middle of the exposures that see the planets.
         nodes_nm: Wavelengths at which the light of a planet is read.
         weights: Share of the light of the star at each. They add to one.
-        overlap: What two planets of one flux share of their information against the
-            distance between them, from zero in steps of ``step_arcsec``.
-        step_arcsec: Those steps.
+        shared: What the lights of two planets share, one for each pair of free
+            planets: the second with the first, the third with the first and the second.
     """
 
     maps: tuple[_Map, ...]
@@ -187,8 +217,7 @@ class _Visit(eqx.Module):
     time_d: Array = eqx.field(converter=as_float_leaf)
     nodes_nm: Array = eqx.field(converter=as_float_leaf)
     weights: Array = eqx.field(converter=as_float_leaf)
-    overlap: Array = eqx.field(converter=as_float_leaf)
-    step_arcsec: Array = eqx.field(converter=as_float_leaf)
+    shared: tuple[SharedLight, ...]
 
     def log_ratio(self, places, fluxes, exact=False) -> Array:
         """Return the log likelihood of the planets over that of none.
@@ -202,19 +231,14 @@ class _Visit(eqx.Module):
             reads = [_exactly(m, p) for m, p in zip(self.exact, places, strict=True)]
         else:
             reads = [m.read(p) for m, p in zip(self.maps, places, strict=True)]
-        total = sum(
-            _log_ratio(*read, flux, jnp.max(one.values[1]))
-            for read, flux, one in zip(reads, fluxes, self.maps, strict=True)
-        )
-        # Two planets at one place are one light, and must not be counted twice.
-        for i in range(len(reads)):
-            for j in range(i):
-                apart = jnp.hypot(*(places[i] - places[j])) / self.step_arcsec
-                alike = jnp.interp(apart, jnp.arange(self.overlap.size), self.overlap)
-                both = jnp.sqrt(reads[i][1] * reads[j][1]) * alike
-                noise = 1 + fluxes[i] * reads[i][2] / jnp.maximum(reads[i][1], 1e-300)
-                total = total - fluxes[i] * fluxes[j] * both / noise
-        return total
+        b, A, own = (jnp.stack(one) for one in zip(*reads, strict=True))
+        A = jnp.diag(A)
+        pairs = ((i, j) for i in range(len(reads)) for j in range(i))
+        for (i, j), shared in zip(pairs, self.shared, strict=True):
+            both = shared.read(places[i], places[j])
+            A = A.at[i, j].set(both).at[j, i].set(both)
+        largest = jnp.stack([jnp.max(one.values[1]) for one in self.maps])
+        return _log_ratio(b, A, own, jnp.asarray(fluxes), largest)
 
 
 def _exactly(maps: PointEvidence, place) -> Array:
@@ -273,28 +297,6 @@ def _part_of(image, names) -> tuple[Leftover, ...]:
         for one in images
     ]
     return tuple(one for one in parts if one.exposures)
-
-
-def _overlap(table: Responses) -> tuple[Array, Array]:
-    """Return what the images of two places share, against their distance.
-
-    It is taken from the place whose image is brightest, and is a mean over directions.
-    """
-    images = table.images.reshape(-1, *table.lattice.grid.shape)
-    power = jnp.sum(images**2, axis=0)
-    y, x = jnp.unravel_index(jnp.argmax(power), power.shape)
-    shared = jnp.einsum("p,pyx->yx", images[:, y, x], images)
-    alike = shared / jnp.sqrt(jnp.maximum(power * power[y, x], 1e-300))
-    step = float(np.hypot(*np.asarray(table.lattice.grid.basis))[0])
-    rows, columns = jnp.indices(power.shape)
-    ring = jnp.round(jnp.hypot(rows - y, columns - x)).astype(int)
-    size = max(power.shape) // 2
-    good = (ring < size) & (power > 1e-3 * power[y, x])
-    ring = jnp.where(good, ring, size)
-    total = jnp.bincount(ring.ravel(), alike.ravel(), length=size + 1)
-    count = jnp.bincount(ring.ravel(), length=size + 1)
-    alike = total[:size] / jnp.maximum(count[:size], 1)
-    return alike.at[-1].set(0.0), jnp.asarray(step)
 
 
 def _rules(fit: Fit, about, squares: bool, image, light=None) -> dict:
@@ -458,7 +460,9 @@ def _visits(fit: Fit, reach_arcsec, gap_d, tables, about, squares, light=None) -
             if images.exposures[i].target == orbits[0].target
         }
         first = next(iter(seen.values()))
-        maps, reach = [], reach_arcsec
+        records = [frames[name] for name in names]
+        # Planets of one color have the same maps, and share the same light.
+        colors, color, reach = [], [], reach_arcsec
         for one in orbits:
             spectrum, nodes_nm, weights = _spectrum(scene, one.planet, first)
             reach = _corner(first, spectrum) if reach is None else reach
@@ -469,22 +473,26 @@ def _visits(fit: Fit, reach_arcsec, gap_d, tables, about, squares, light=None) -
                     jnp.allclose(table.spectrum, spectrum, rtol=_ONE_COLOR, atol=0.0)
                 )
 
+            known = [k for k, (used, _) in enumerate(colors) if fits(used[0])]
+            if known:
+                color.append(known[0])
+                continue
             for each in seen.values():
                 key = _key(each)
                 if not any(eqx.tree_equal(t.key, key) and fits(t) for t in tables):
                     tables.append(Responses.tabulate(each, spectrum, reach))
-            maps.append(
-                point_evidence(
-                    null,
-                    [table for table in tables if fits(table)],
-                    seen,
-                    [frames[name] for name in names],
-                    reach_arcsec=reach,
-                )
-            )
-        if light is not None:
-            maps = [replace(one, own=jnp.zeros_like(one.own)) for one in maps]
-        overlap = _overlap(next(t for t in tables if fits(t)))
+            used = [table for table in tables if fits(table)]
+            made = point_evidence(null, used, seen, records, reach_arcsec=reach)
+            if light is not None:
+                made = replace(made, own=jnp.zeros_like(made.own))
+            color.append(len(colors))
+            colors.append((used, made))
+        pairs = [(color[i], color[j]) for i in range(len(orbits)) for j in range(i)]
+        shared = {
+            pair: shared_light(null, [colors[k] for k in pair], seen, records)
+            for pair in dict.fromkeys(pairs)
+        }
+        maps = [colors[k][1] for k in color]
         visits.append(
             _Visit(
                 tuple(_Map.of(one) for one in maps),
@@ -492,7 +500,7 @@ def _visits(fit: Fit, reach_arcsec, gap_d, tables, about, squares, light=None) -
                 maps[0].windows_s.mean() / d2s,
                 nodes_nm,
                 weights,
-                *overlap,
+                tuple(shared[pair] for pair in pairs),
             )
         )
     return tuple(visits), tuple(tables)
@@ -1618,11 +1626,6 @@ def _remarked(result: Orbits, visits, size: int, settled: bool) -> tuple[str, ..
                     "The search went by maps that do not hold here, so neither draws "
                     "nor camera.draws are to be trusted"
                 )
-                if len(result.fit._orbits) > 1:
-                    told += (
-                        ". Maps know the light that two bright planets of one image "
-                        "share only roughly"
-                    )
             out.append(told)
     shared = [name for visit in visits for name in set(visit.exact[0].unknowns)]
     twice = {name for name in shared if shared.count(name) > 1}
