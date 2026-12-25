@@ -19,7 +19,12 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.epoch import Epoch
 from hwoutils.interpolation import interp_linear
-from hwoutils.leaves import as_float_leaf, is_concrete, require_range
+from hwoutils.leaves import (
+    as_float_leaf,
+    is_concrete,
+    require_index,
+    require_range,
+)
 from hwoutils.model_paths import resolve
 from hwoutils.numerics import COARSEST
 from hwoutils.precision import float_dtype, require_float64
@@ -109,7 +114,7 @@ class ReportRule(eqx.Module):
 
         Returns:
             Log probability that the counts fall below the detection limit, NaN
-            without a variance above zero. Shape ``(R,)``.
+            where the variance is NaN or below zero. Shape ``(R,)``.
 
         Raises:
             PrecisionError: If float64 is unavailable.
@@ -119,7 +124,7 @@ class ReportRule(eqx.Module):
         noise = jnp.sqrt(jnp.where(variance > 0, variance, 1.0))
         mean = _as_wide(prediction.counts)
         value = log_ndtr((self._null_boundary(limit_counts) - mean) / noise)
-        return jnp.where(variance > 0, value, jnp.nan)
+        return jnp.where(variance >= 0, value, jnp.nan)
 
     def log_counts_density(self, counts, limit_counts, prediction):
         """Unconditional counts log density on the detection region, shape (R,).
@@ -131,7 +136,8 @@ class ReportRule(eqx.Module):
 
         Returns:
             Log density of the counts, minus infinity below the detection limit and NaN
-            where ``counts`` is NaN or the variance is not above zero. Shape ``(R,)``.
+            where ``counts`` or the variance is NaN, or that is below zero. Shape
+            ``(R,)``.
 
         Raises:
             PrecisionError: If float64 is unavailable.
@@ -142,7 +148,7 @@ class ReportRule(eqx.Module):
         mean = _as_wide(prediction.counts)
         value = norm.logpdf(_as_wide(counts), mean, noise)
         return jnp.where(
-            jnp.isnan(counts) | ~(variance > 0),
+            jnp.isnan(counts) | ~(variance >= 0),
             jnp.nan,
             jnp.where(self._detects(counts, limit_counts), value, -jnp.inf),
         )
@@ -381,7 +387,12 @@ class CountRateTable(eqx.Module):
     reads: ClassVar[tuple[str, ...]] = ()
 
     def __check_init__(self):
-        """Require compatible mode-bank dimensions."""
+        """Require a mode bank whose curves can be read.
+
+        Raises:
+            ValueError: If the shapes do not match, the separations of a mode do not
+                rise up to their padding, or a rate or a scale is none.
+        """
         if (
             self.separation_arcsec.ndim != 2
             or self.counts_per_contrast_s.shape != self.separation_arcsec.shape
@@ -394,6 +405,14 @@ class CountRateTable(eqx.Module):
                 "table needs matching (n_modes, P) grids, P >= 1, "
                 "and one diffraction scale and transmission per mode"
             )
+        require_range("counts_per_contrast_s", self.counts_per_contrast_s, 0.0)
+        require_range("lod_arcsec", self.lod_arcsec, 0.0, open_low=True)
+        places = self.separation_arcsec
+        if is_concrete(places):
+            near, far = np.asarray(places)[:, :-1], np.asarray(places)[:, 1:]
+            rises = (far > near) | np.isposinf(near) & np.isposinf(far)
+            if not np.all(rises) or np.any(np.isnan(places)):
+                raise ValueError("separation_arcsec of a count-rate table must rise")
 
 
 class PrecomputedReportPredictor(AbstractReportPredictor):
@@ -609,8 +628,11 @@ class ReportTerm(AbstractProposingTerm):
             )
 
     def __check_init__(self):
-        """Require row diffraction scales for an exact predictor."""
-        if not isinstance(self.predictor, PrecomputedReportPredictor):
+        """Require row diffraction scales for an exact predictor, and known modes."""
+        if isinstance(self.predictor, PrecomputedReportPredictor):
+            modes = self.predictor.table.lod_arcsec.size
+            require_index("mode", self.data.mode, modes)
+        else:
             if (
                 self.lod_arcsec is None
                 or jnp.shape(self.lod_arcsec) != self.data.time_d.shape

@@ -1,5 +1,7 @@
 """Verification of the normalized counts/position report law and its surrogate."""
 
+from dataclasses import replace
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -458,6 +460,17 @@ def test_transformations_and_gradient(report_case):
     central = (score(1.0 + 1e-6) - score(1.0 - 1e-6)) / (2e-6)
     assert np.isfinite(gradient)
     np.testing.assert_allclose(gradient, central, rtol=1e-6)
+
+
+def test_a_table_that_cannot_be_read_is_refused(report_case):
+    """Fails if a falling curve or a mode beyond the bank gives counts of its own."""
+    _, term = report_case
+    table = term.predictor.table
+    for places in (table.separation_arcsec[:, ::-1], table.separation_arcsec * jnp.nan):
+        with pytest.raises(ValueError, match="must rise"):
+            replace(table, separation_arcsec=places)
+    with pytest.raises(IndexError, match="mode must be below 2"):
+        replace(term, data=replace(term.data, mode=jnp.array([0, 2, 0])))
 
 
 def test_epoch_mismatch_raises(report_case):
