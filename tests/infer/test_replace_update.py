@@ -1,5 +1,8 @@
 """``replace_term``, ``update`` and ``batch_size`` on the Posterior operations."""
 
+from types import SimpleNamespace
+from typing import ClassVar
+
 import equinox as eqx
 import ineedvalidation as vv
 import jax
@@ -28,7 +31,7 @@ from photomancy.infer import (
     update,
 )
 from photomancy.infer.backends.grid import midpoint_rule
-from photomancy.measurements import RadialVelocityData, RadialVelocityTerm
+from photomancy.records import RowsTerm, Velocimeter, Velocities
 
 N_DRAWS = 512
 LAPLACE = Laplace(n_draws=N_DRAWS)
@@ -418,12 +421,15 @@ def test_eig_batch_size_gives_the_same_estimate():
 
 
 class _Line(eqx.Module):
-    """A star whose velocity is ``slope * t / 100`` m/s."""
+    """A star without spots whose velocity is ``slope * t / 100`` m/s."""
 
     slope: jax.Array
+    star: ClassVar[None] = None
 
-    def star_radial_velocity(self, time_d):
-        return self.slope * time_d / 100.0
+    def ephemeris(self, time_d):
+        return SimpleNamespace(
+            radial_velocity_m_per_s=lambda body: self.slope * time_d / 100.0
+        )
 
 
 class _Anchor(AbstractTerm):
@@ -439,16 +445,8 @@ class _Anchor(AbstractTerm):
 
 
 def _rv(times, rvs, instrument="a"):
-    return RadialVelocityTerm(
-        RadialVelocityData.pad(
-            time_d=times,
-            rv=rvs,
-            rv_err=[1.0] * len(times),
-            inst_ids=[0] * len(times),
-            instruments=(instrument,),
-            max_n=4,
-        )
-    )
+    entry = Velocities("s", instrument, times, rvs, 1.0, perspective_removed=True)
+    return RowsTerm((entry,), {instrument: Velocimeter()})
 
 
 RV_GATE = {"min_n_eff": 1, "max_khat": jnp.inf}
@@ -494,52 +492,36 @@ def test_update_merges_epochs_of_one_instrument_into_one_term(rv_cloud):
         posterior = _rv_update(posterior, _rv([time], [rv]))
     once = _rv_append(rv_cloud, _rv(times, rvs))
     assert len(posterior.fit.terms) == 2
-    held = posterior.fit.terms[1]
-    assert int(held.data.valid.sum()) == 4
-    assert held.data.rv_reference == (rvs[0],)
-    np.testing.assert_array_equal(held.data.rv_offset, np.asarray(rvs) - rvs[0])
+    [held] = posterior.fit.terms[1].data
+    np.testing.assert_array_equal(held.time_d, times)
+    np.testing.assert_array_equal(held.velocity_m_per_s, rvs)
     np.testing.assert_allclose(
         posterior.log_weights, once.log_weights, rtol=0, atol=1e-9
     )
     assert float(jnp.max(jnp.abs(once.log_weights - rv_cloud.log_weights))) > 1e-3
 
 
-@pytest.mark.slow(
-    reason="compiles RV updates and compares two offset-marginalized likelihoods, "
-    "6 s projected on CI"
-)
-def test_update_appends_a_differently_named_instrument(rv_cloud):
-    """A second instrument shares no latent: two RV terms, scores add (1e-12).
+def test_update_joins_two_instruments_of_a_star_in_one_term(rv_cloud):
+    """Fails if two instruments share a zero, or the spots of a star are taken twice.
 
-    Truth: one term holding both instruments marginalizes each offset separately, so
-    its score is the sum of the two single-instrument scores.
-    Fails if: ``update`` merges by term type instead of by shared latent.
+    What moves the velocity of a star is in all of its rows, so they are one term, and
+    each instrument is an entry with a zero of its own there.
     """
     first = _rv([100.0, 200.0], [0.3, 1.1], "a")
     second = _rv([300.0, 400.0], [-0.4, 0.9], "b")
-    two = _rv_append(_rv_append(rv_cloud, first), second)
-    rvs = two.fit.terms[1:]
-    assert len(rvs) == 2 and not set(rvs[0].marginalizes) & set(rvs[1].marginalizes)
-    combined = RadialVelocityTerm(
-        RadialVelocityData.pad(
-            time_d=[100.0, 200.0, 300.0, 400.0],
-            rv=[0.3, 1.1, -0.4, 0.9],
-            rv_err=[1.0] * 4,
-            inst_ids=[0, 0, 1, 1],
-            instruments=("a", "b"),
-            max_n=4,
-        )
-    )
+    two = _rv_update(_rv_append(rv_cloud, first), second)
+    assert len(two.fit.terms) == 2
+    assert [one.observer for one in two.fit.terms[1].data] == ["a", "b"]
     model = _Line(jnp.asarray(0.7))
     np.testing.assert_allclose(
-        rvs[0](model) + rvs[1](model), combined(model), rtol=1e-12
+        two.fit.terms[1](model), first(model) + second(model), rtol=1e-12
     )
 
 
 class _Summing(_Anchor):
-    """A term that names a latent it sums over but has no merge."""
+    """A term that names latents it sums over but has no merge."""
 
-    marginalizes = ("shared",)
+    marginalizes: tuple = eqx.field(static=True)
 
 
 def test_update_refuses_ambiguous_and_unmergeable_shared_latents(rv_cloud):
@@ -548,25 +530,12 @@ def test_update_refuses_ambiguous_and_unmergeable_shared_latents(rv_cloud):
     Fails if: ``update`` appends (the ``Fit`` check would refuse later, with a worse
     message) or merges into the first hit.
     """
-    posterior = _rv_append(rv_cloud, _rv([100.0], [0.3], "a"))
-    posterior = _rv_append(posterior, _rv([200.0], [0.1], "b"))
-    both_terms = RadialVelocityTerm(
-        RadialVelocityData.pad(
-            time_d=[300.0, 400.0],
-            rv=[0.0, 0.1],
-            rv_err=[1.0, 1.0],
-            inst_ids=[0, 1],
-            instruments=("a", "b"),
-            max_n=4,
-        )
-    )
-    with pytest.raises(ValueError, match=r"rv_offset::a.*rv_offset::b"):
-        _rv_update(posterior, both_terms)
-
-    fit = rv_cloud.fit.append_term(_Summing())
+    fit = rv_cloud.fit.append_term(_Summing(("one",))).append_term(_Summing(("two",)))
     cloud = eqx.filter_jit(run)(fit, RV_BACKEND, jax.random.key(0))
+    with pytest.raises(ValueError, match=r"one.*two"):
+        _rv_update(cloud, _Summing(("one", "two")))
     with pytest.raises(NotImplementedError, match="_Summing"):
-        _rv_update(cloud, _Summing())
+        _rv_update(cloud, _Summing(("one",)))
 
 
 @vv.case("scene-fits", "code-verification", basis="exact-algebra")

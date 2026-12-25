@@ -38,8 +38,8 @@ from skyscapes.population import OrbitLaw, kipping_eccentricity
 
 from photomancy import viz
 from photomancy.infer import Fit, run, update
-from photomancy.measurements import AstrometryData, RelativeAstrometryTerm
 from photomancy.orbit import any_epoch, classical_elements, few_epoch
+from photomancy.records import Astrometer, Positions, RowsTerm
 
 hwostyle.use("dark")
 jax.config.update("jax_enable_x64", True)
@@ -69,23 +69,25 @@ period_true
 ## The measurements
 
 Each epoch measures the separation to 10 milliarcseconds and the position angle to 4
-degrees. The helper below lays out the epochs in an `AstrometryData` and lets the term
+degrees. The helper below lays out the epochs as `Positions` in a `RowsTerm` and lets the term
 draw a noisy realization at the truth, which is how a simulation makes data from a known
 orbit. The values passed for the separation and the position angle only fill the layout,
 and `draw` replaces them.
 
 ```{code-cell} ipython3
 def astrometry(times, key):
-    """A relative astrometry term with one noisy epoch per time, drawn at the truth."""
-    n = len(times)
-    layout = AstrometryData.from_separation_pa(
+    """A term with one noisy position of the planet per time, drawn at the truth."""
+    layout = Positions.from_separation_pa(
+        "star",
+        "camera",
         time_d=times,
-        separation_arcsec=[0.1] * n,
-        separation_err_arcsec=[0.01] * n,
-        pa_deg=[0.0] * n,
-        pa_err_deg=[4.0] * n,
+        planet=0,
+        separation_arcsec=0.1,
+        separation_sd_arcsec=0.01,
+        pa_deg=0.0,
+        pa_sd_deg=4.0,
     )
-    return RelativeAstrometryTerm(layout).draw(key, truth)
+    return RowsTerm([layout], {"camera": Astrometer()}).draw(key, truth)
 
 
 def track(system, n=300):
@@ -104,11 +106,11 @@ def sky_axes():
     return fig, ax
 
 
-first = astrometry([0.0, 60.0], jax.random.key(0))
+first = astrometry([0.0, 60.0], jax.random.key(60))
 
 fig, ax = sky_axes()
 ax.plot(*track(truth), color="0.6", lw=1, label="true orbit")
-ax.scatter(first.data.east_arcsec, first.data.north_arcsec, color="crimson", zorder=3, label="epochs")
+ax.scatter(*first.data[0].offset_arcsec.T, color="crimson", zorder=3, label="epochs")
 ax.legend()
 plt.show()
 ```
@@ -121,7 +123,7 @@ points, and the fit has to say which ones.
 The orbit is freed by a `ThieleInnesBlock`. Its law gives the period a log-uniform prior
 from 100 to 10,000 days and the eccentricity the Kipping distribution, with isotropic
 orientation and uniform phase, and the star mass gets a uniform prior from 0.9 to 1.1
-solar masses. The fit is the model, that one free entry, and the astrometry term.
+solar masses. The fit is the model, that one free entry, and the measured positions.
 
 ```{code-cell} ipython3
 law = OrbitLaw(
@@ -156,7 +158,7 @@ east, north = draw_tracks(posterior, jax.random.key(2))
 fig, ax = sky_axes()
 ax.plot(np.asarray(east).T, np.asarray(north).T, color="cyan", lw=0.5, alpha=0.35)
 ax.plot(*track(truth), color="0.6", lw=1.5)
-ax.scatter(first.data.east_arcsec, first.data.north_arcsec, color="crimson", zorder=3)
+ax.scatter(*first.data[0].offset_arcsec.T, color="crimson", zorder=3)
 plt.show()
 ```
 
@@ -182,7 +184,7 @@ not the tail of the old weights.
 ```{code-cell} ipython3
 history = [(2, np.percentile(elements["period_d"], [5, 50, 95]))]
 for i, t in enumerate([250.0, 450.0, 700.0]):
-    term = astrometry([t], jax.random.key(10 + i))
+    term = astrometry([t], jax.random.key(70 + i))
     posterior = update(
         posterior.resample(jax.random.key(20 + i)),
         term,
@@ -230,14 +232,12 @@ through the fit.
 
 ```{code-cell} ipython3
 east, north = draw_tracks(posterior, jax.random.key(5))
-epochs = [first.data, *(term.data for term in posterior.fit.terms[1:])]
+epochs = [rows for term in posterior.fit.terms for rows in term.data]
 fig, ax = sky_axes()
 ax.plot(np.asarray(east).T, np.asarray(north).T, color="cyan", lw=0.5, alpha=0.35)
 ax.plot(*track(truth), color="0.6", lw=1.5)
-for data in epochs:
-    valid = np.asarray(data.valid)
-    ra, dec = np.asarray(data.east_arcsec)[valid], np.asarray(data.north_arcsec)[valid]
-    ax.scatter(ra, dec, color="crimson", zorder=3)
+for rows in epochs:
+    ax.scatter(*rows.offset_arcsec.T, color="crimson", zorder=3)
 plt.show()
 ```
 

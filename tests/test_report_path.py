@@ -23,6 +23,7 @@ from scipy.special import log_ndtr
 from skyscapes.physical_model import LambertianPhysicalModel
 from skyscapes.population import OrbitLaw, kipping_eccentricity
 from skyscapes.scene import FlatStar, Planet, Scene
+from system_helpers import WHO, places
 
 from photomancy import (
     CountRateTable,
@@ -32,11 +33,11 @@ from photomancy import (
     ReportTerm,
 )
 from photomancy.infer import Fit, Importance
-from photomancy.measurements import AstrometryData, RelativeAstrometryTerm
 from photomancy.orbit import ThieleInnesBlock
 from photomancy.orbit.completion import CompletedProposal, Completion
 from photomancy.orbit.proposals import ScaleRotateProposal, ShapePriorProposal
 from photomancy.orbit.sheets import SheetSum
+from photomancy.records import RowsTerm
 
 LEAF = "planets[0].Rp_Rearth"
 ORBITS = "dynamics.orbits"
@@ -152,22 +153,13 @@ def build_fit(term=None):
         period_d=LogUniform(50.0, 5000.0), eccentricity=kipping_eccentricity(0.9)
     )
     block = ThieleInnesBlock(law, LogUniform(0.9, 1.1), rows=(0,), system="dynamics")
-    records = AstrometryData(
-        time_d=jnp.asarray(REC_TIMES),
-        east_arcsec=jnp.asarray(REC_RA),
-        north_arcsec=jnp.asarray(REC_DEC),
-        east_err_arcsec=jnp.full(2, 0.0035),
-        north_err_arcsec=jnp.full(2, 0.0035),
-        corr=jnp.zeros(2),
-        planet=jnp.zeros(2, int),
-        valid=jnp.ones(2, bool),
-    )
+    records = places(REC_TIMES, REC_RA, REC_DEC, 0.0035, 0.0035)
     free = {
         ORBITS: block,
         LEAF: LogUniform(float(np.exp(-0.5625)), float(np.exp(0.5625))),
     }
     term = report_term() if term is None else term
-    return Fit(scene(), free, (RelativeAstrometryTerm(records), sheet_sum(term)))
+    return Fit(scene(), free, (RowsTerm((records,), WHO), sheet_sum(term)))
 
 
 @pytest.fixture(scope="module")
@@ -350,7 +342,7 @@ def test_report_term_matches_the_stored_golden(fit, name):
     eager values stored): the ``SheetSum`` value, each sheet alone, the record. The
     stored sheets use the nominal threshold. An independent Gaussian CDF difference
     at the midpoint below the threshold grid point corrects only the null masses.
-    For the position report, counts plus ``RelativeAstrometryTerm`` agree with the
+    For the position report, counts plus the rows of its positions agree with the
     stored position scores. Combining the sheets allows four roundings of the
     uncancelled logaddexp/log(2) scale for the log-sum-exp and subtraction,
     including a log mean near zero. Padding is exactly inert.
@@ -373,7 +365,7 @@ def test_report_term_matches_the_stored_golden(fit, name):
     np.testing.assert_allclose(sd, want["sd"], rtol=1e-10)
     np.testing.assert_allclose(log_pi, want["log_pi"], rtol=1e-10)
     if name == "positions":
-        astro = RelativeAstrometryTerm(one.data.astrometry())
+        astro = RowsTerm((one.data.astrometry("s", "ccd"),), WHO)
         joint = _scores(fit, both, one, z, astro)[1]
         np.testing.assert_allclose(
             joint, np.asarray(want["with_positions"]) + delta, rtol=1e-10

@@ -1,4 +1,6 @@
-"""Measurements of a planetary system: data containers, kernels and likelihood terms.
+"""Photometry and reports of a planetary system: data, kernels and likelihood terms.
+
+Velocities, brightness and positions are rows (:mod:`photomancy.records`).
 
 A measurement is true of the system whatever engine fits it, so the data, the kernel
 and the term live here and not under ``photomancy.orbit``. Each term is an
@@ -6,15 +8,6 @@ and the term live here and not under ``photomancy.orbit``. Each term is an
 ``system_path``.
 """
 
-from photomancy.measurements.astrometry import (
-    AstrometryData,
-    FieldAstrometryData,
-    FieldAstrometryTerm,
-    RelativeAstrometryTerm,
-    StellarAstrometryTerm,
-    loglike_relative_astrom,
-    loglike_stellar_astrom,
-)
 from photomancy.measurements.photometry import (
     DMagData,
     DMagTerm,
@@ -26,16 +19,6 @@ from photomancy.measurements.photometry import (
     lambertian_from_area,
     loglike_dmag,
     system_separation_dmag,
-)
-from photomancy.measurements.proper_motion import (
-    ProperMotionAnomalyData,
-    ProperMotionAnomalyTerm,
-    loglike_pm_anomaly,
-)
-from photomancy.measurements.radial_velocity import (
-    RadialVelocityData,
-    RadialVelocityTerm,
-    loglike_rv_marginalized,
 )
 from photomancy.measurements.report import (
     AbstractReportPredictor,
@@ -49,33 +32,20 @@ from photomancy.measurements.report import (
 
 __all__ = [
     "AbstractReportPredictor",
-    "AstrometryData",
     "CountRateTable",
     "DMagData",
     "DMagTerm",
-    "FieldAstrometryData",
-    "FieldAstrometryTerm",
     "PhotometryData",
     "PhotometryTerm",
     "PointEvidenceTerm",
     "PrecomputedReportPredictor",
-    "ProperMotionAnomalyData",
-    "ProperMotionAnomalyTerm",
-    "RadialVelocityData",
-    "RadialVelocityTerm",
-    "RelativeAstrometryTerm",
     "ReportData",
     "ReportPrediction",
     "ReportRule",
     "ReportTerm",
-    "StellarAstrometryTerm",
     "interpolate_contrast_curve",
     "lambertian_dmag",
     "lambertian_from_area",
     "loglike_dmag",
-    "loglike_pm_anomaly",
-    "loglike_relative_astrom",
-    "loglike_rv_marginalized",
-    "loglike_stellar_astrom",
     "system_separation_dmag",
 ]

@@ -30,6 +30,7 @@ from jax import Array
 from jax.flatten_util import ravel_pytree
 from jax.scipy.linalg import solve_triangular
 
+from photomancy.infer.backends.laplace import LaplaceInfo
 from photomancy.infer.climb import (
     Peak,
     _curvature,
@@ -118,7 +119,9 @@ def misfits(end: Peak | Posterior) -> dict[str, Array]:
     **Where several sets of data meet,** each has ``<name>: against the rest``. It holds
     what the set says of the free values against what all else says of them, the prior
     included. Two instruments that contradict each other can each fit well by itself.
-    It holds at a top only, so draws are not asked it: ask ``maximize(fit)``.
+    It holds at a top only, so draws are not asked it: ask ``maximize(fit)``. For frames
+    beside rows it is cautious: in 200 fits of four frames beside velocities, brightness
+    and positions, without a fault, it was 1.2 too low on the average and at most 2.2.
 
     **A number above 5, or above 3 for rows and for one set against the rest,** says
     that the climb sits on a wrong top, or that the data hold something that the model
@@ -278,6 +281,10 @@ def reach(end: Peak, function=None, *, out_to: float = 5.0):
     0.5, the reach ends. The difference is taken to grow as the cube of the distance.
     Beyond a reach of 1 or 2, quote the widths of draws.
 
+    **A short reach does not say that a quoted error is wrong.** In 12 fits of two
+    planets, of a kind whose errors held over 200 skies, six to ten of the values had a
+    reach below 1.5: along a curved ridge the widths can still be right.
+
     Args:
         end: The end of a climb. Draws have the shape that the density has.
         function: Takes the model and returns the values to ask about, as in
@@ -362,11 +369,13 @@ def remarks(end: Peak | Posterior) -> tuple[str, ...]:
 
     Returns:
         One sentence for each number that stands out, for data that scatter too little,
-        for frames of which no pixel counts, and for a noise that grew. Or none.
+        for frames of which no pixel counts, for a noise that grew, and without a
+        sampler for numbers of the spots of a star that are free. Or none.
     """
     numbers, problem, place = _numbers(end)
     found = problem.model_at(place)
-    more = [term.remarks(problem, found, numbers) for term in problem.terms]
+    sampled = isinstance(end, Posterior) and not isinstance(end.info, LaplaceInfo)
+    more = [term.remarks(problem, found, numbers, sampled) for term in problem.terms]
     return in_words(numbers) + sum(more, ())
 
 

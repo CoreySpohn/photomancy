@@ -299,6 +299,10 @@ Quote the widths of the draws when they are worth some hundreds. When they are w
 normal law does not cover the values, and neither result is to be trusted. Then
 [sample the visit](sample-a-visit).
 
+A long tail that no draw has reached leaves no sign in what the draws are worth. That is so for the
+mass of a planet when the numbers of its star's spots are free. `remarks` says it there, and
+[that page](weigh-a-planet-of-a-spotted-star) goes on with a sampler.
+
 ## Where to go next
 
 - [Sample a visit](sample-a-visit): a sampler that starts from the peak.

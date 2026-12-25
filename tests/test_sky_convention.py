@@ -9,7 +9,6 @@ from hwoutils.epoch import Epoch
 from hwoutils.testing import ulps
 from kinematics import (
     predict_photometry,
-    predict_pm_anomaly,
     predict_relative_astrometry,
     predict_stellar_astrometry,
 )
@@ -23,7 +22,6 @@ from orbix.system import (
 from sky_reference import position_au, sky_position
 
 from photomancy.measurements import system_separation_dmag
-from photomancy.measurements.proper_motion import _path_proper_motion
 from photomancy.orbit.eig import _astrometry
 
 _FORWARD_TIMES = np.array([-120.0, 0.0, 137.0, 690.0])
@@ -31,7 +29,7 @@ _ECCENTRIC_ELEMENTS = (2.7, 0.6, 0.4, 1.1, 0.6, 0.8, -43.0)
 
 
 @pytest.mark.parametrize(
-    "elements, mass_ratio, relative, stellar, anomaly",
+    "elements, mass_ratio, relative, stellar",
     [
         pytest.param(
             (1.3, 0.0, 1.0, 0.3, 1.0, 0.0, 17.0),
@@ -64,7 +62,6 @@ _ECCENTRIC_ELEMENTS = (2.7, 0.6, 0.4, 1.1, 0.6, 0.8, -43.0)
                     2.6756869875541474e-05,
                 ],
             ],
-            [-6.8076138122183554e-08, 5.9287394533732639e-08],
             id="circular-face-on",
         ),
         pytest.param(
@@ -98,7 +95,6 @@ _ECCENTRIC_ELEMENTS = (2.7, 0.6, 0.4, 1.1, 0.6, 0.8, -43.0)
                     4.1485080758581009e-05,
                 ],
             ],
-            [-1.0836480091115674e-06, -5.4599438127197698e-07],
             id="eccentric-inclined",
         ),
         pytest.param(
@@ -132,19 +128,16 @@ _ECCENTRIC_ELEMENTS = (2.7, 0.6, 0.4, 1.1, 0.6, 0.8, -43.0)
                     -0.0050207314341847902,
                 ],
             ],
-            [-5.9921181833747623e-06, 4.3615644482251724e-06],
             id="near-edge-on-finite-mass",
         ),
     ],
 )
-def test_forward_predictors_keep_their_values(
-    elements, mass_ratio, relative, stellar, anomaly
-):
+def test_forward_predictors_keep_their_values(elements, mass_ratio, relative, stellar):
     """Pin pre-change outputs generated in x64, stored with 17 significant digits.
 
-    Fails if the relative, stellar or PM-anomaly predictor changes mass, sign,
-    units, epochs or shape. Absolute floors are 1e-14 arcsec (relative),
-    1e-16 arcsec (stellar) and 1e-19 arcsec/day (anomaly); rtol is 1e-11.
+    Fails if the relative or the stellar predictor changes mass, sign, units, epochs
+    or shape. Absolute floors are 1e-14 arcsec (relative) and 1e-16 arcsec (stellar);
+    rtol is 1e-11.
     """
     params = dict(
         zip(("a", "e", "cos_i", "W", "cos_w", "sin_w", "tp"), elements, strict=True)
@@ -153,11 +146,9 @@ def test_forward_predictors_keep_their_values(
     times = jnp.asarray(_FORWARD_TIMES)
     actual_relative = predict_relative_astrometry(times, **params)
     actual_stellar = predict_stellar_astrometry(times, **params)
-    actual_anomaly = predict_pm_anomaly(0.0, 9000.0, 1023.0, 25, **params)
     for actual, expected, atol in (
         (actual_relative, relative, 1e-14),
         (actual_stellar, stellar, 1e-16),
-        (actual_anomaly, anomaly, 1e-19),
     ):
         assert np.shape(actual) == np.shape(expected)
         np.testing.assert_allclose(actual, expected, rtol=1e-11, atol=atol)
@@ -458,39 +449,19 @@ def test_resolved_lambert_crescent_stays_above_the_dark_ceiling(precision):
         )
 
 
-@pytest.mark.parametrize("observable", ["stellar", "proper_motion", "pm_anomaly"])
-def test_reflex_observables_east_north(k16, observable):
+def test_reflex_observables_east_north(k16):
     """Green (1985), ch. 17: barycentric reflex retains the east/north axes.
 
     Floating-point basis: 64 eps of the reflex semimajor axis for the
-    propagated position. In slope units multiply by sum(abs(dt))/sum(dt**2),
-    the window fit sensitivity, and add 2/baseline for the endpoint slope.
+    propagated position.
     """
     # The K16 mass is the Kepler total; split it so Ms + Mp keeps the period.
     Ms = k16["Ms"] / 1.1
     Mp = 0.1 * Ms
     fraction = -Mp / (Ms + Mp)
-    hip, gaia, window, n = 500.0, 9000.0, 1000.0, 25
-    times = np.linspace(gaia - window / 2, gaia + window / 2, n)
-    positions = fraction * reference(times, k16)
+    times = np.linspace(8500.0, 9500.0, 25)
     params = dict(forward_params(k16), Ms=Ms, Mp=Mp)
-    if observable == "stellar":
-        actual = predict_stellar_astrometry(jnp.asarray(times), **params)
-        expected = positions
-    else:
-        dt = times - times.mean()
-        expected = positions @ dt / (dt @ dt)
-        if observable == "proper_motion":
-            actual = _path_proper_motion(
-                times, *predict_stellar_astrometry(times, **params)
-            )
-        else:
-            actual = predict_pm_anomaly(hip, gaia, window, n, **params)
-            ends = fraction * reference([hip, gaia], k16)
-            expected -= (ends[:, 1] - ends[:, 0]) / (gaia - hip)
+    actual = predict_stellar_astrometry(jnp.asarray(times), **params)
     atol = float(ulps(64, abs(fraction) * k16["a"] / k16["dist_pc"]))
-    if observable != "stellar":
-        atol *= np.sum(np.abs(dt)) / (dt @ dt) + (
-            2 / (gaia - hip) if observable == "pm_anomaly" else 0
-        )
+    expected = fraction * reference(times, k16)
     np.testing.assert_allclose(actual, expected, atol=atol, rtol=0)

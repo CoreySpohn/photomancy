@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 from priorities import Normal, chi_square_sd
 from scipy.stats import chi2, norm
+from system_helpers import with_empty_rows
 from test_climb import SYSTEM, orbit_fit
 from test_visit_fit_rows import NOISE_ARCSEC, NOISE_M_PER_S, ORBIT, drawn
 
@@ -24,6 +25,7 @@ from photomancy.infer import (
     residuals,
     run,
 )
+from photomancy.infer.expansion import disagreement
 from photomancy.infer.likelihoods import gaussian_loglike
 from photomancy.records import RowsTerm
 
@@ -73,6 +75,16 @@ class ByHand:
         # An angle has a uniform law, and no slope before the data.
         lines = [not name.endswith("_rad") for name in self.peak.problem.names]
         return -0.5 * (miss @ self.inverse @ miss + np.sum(place[np.array(lines)] ** 2))
+
+
+def test_what_rounding_leaves_is_no_datum():
+    """Fails if a value that some data do not see counts as something that they say."""
+    pull = jnp.array([1.0, 2.0, 3e-12])
+    spread = jnp.diag(jnp.array([4.0, 1.0, 1e-24]))
+    found, asked = disagreement(pull, spread)
+    expected, _ = disagreement(pull[:2], spread[:2, :2])
+    assert asked and found == expected
+    assert not disagreement(pull[2:], spread[2:, 2:])[1]
 
 
 @pytest.fixture(scope="module")
@@ -182,16 +194,18 @@ def test_a_wrong_row_is_found(ends):
     """Fails if a datum that no model explains hides among the others.
 
     One velocity of 30 is off by ten errors. Its number is that of all rows of its
-    observer, and what is left says which row it is.
+    observer, and what is left says which row it is. Rows that say nothing stand beside
+    them, and nothing is left of those.
     """
     velocities, positions = drawn()
     spoiled = velocities.velocity_m_per_s.at[7].add(10 * NOISE_M_PER_S)
-    velocities = replace(velocities, velocity_m_per_s=spoiled)
+    velocities = with_empty_rows(replace(velocities, velocity_m_per_s=spoiled))
     fit = ends[0].climbed
     end = maximize(Fit(fit.model, fit.free, (RowsTerm([velocities, positions]),)))
     assert misfits(end)["harps"] > 5 > abs(misfits(end)["hwo"])
     left = np.abs(residuals(end)["harps"])
-    assert np.argmax(left) == 7 and left[7] > 5
+    assert np.isnan(left[30:]).all() and np.isfinite(left[:30]).all()
+    assert np.argmax(left[:30]) == 7 and left[7] > 5
     said = remarks(end)
     assert said[0].startswith("'harps' is ") and "anywhere" in said[0]
     assert any(one.startswith("'harps: worst row' is ") for one in said)
