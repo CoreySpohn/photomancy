@@ -123,10 +123,14 @@ def misfits(end: Peak | Posterior) -> dict[str, Array]:
     that the grain of leftover light makes near pixels alike. These two count what
     neighbors couple and lines share as noise of each pixel by itself. Where lines share
     most of the noise they see little, and can be beyond 5 on either side where all is
-    right. An observer of rows has ``<observer>: worst row`` too: the row that is
-    farthest from what all other data predict for it, for the number of its rows. A term
-    that is neither frames nor rows has one if it has a residual
-    (``ForwardTerm.residual``), under the name of its type.
+    right. Beside a dither a law allows for more light that follows the pointing than a
+    telescope has. No number expects it, but that of all pixels where neighbors are
+    coupled, which then reads too low. And ``differences`` sees light that only one
+    exposure has at half to two thirds of what it would be with that size known. An
+    observer of rows has ``<observer>: worst row`` too: the row that is farthest from
+    what all other data predict for it, for the number of its rows. A term that is
+    neither frames nor rows has one if it has a residual (``ForwardTerm.residual``),
+    under the name of its type.
 
     **Where several sets of data meet,** each has ``<name>: against the rest``. It holds
     what the set says of the free values against what all else says of them, the prior

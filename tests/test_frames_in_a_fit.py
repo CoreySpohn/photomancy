@@ -338,7 +338,7 @@ def test_a_climb_is_told_of_starlight_that_no_model_explains():
     """Fails if a climb loses the share, the grain or what follows the pointing.
 
     Four exposures of one roll with a dither of 10 mas. A twentieth of the starlight is
-    not that of the model, in patches, and as much again moves with the pointing. The
+    not that of the model, in patches, and half as much moves with the pointing. The
     flux and its error are those of a law that holds the flux as a shared value, about
     the drift and at the light where the climb ended: the share is one of the light at
     that drift. Without the entry the error is 1.7 times smaller. And the chi squares
@@ -353,11 +353,11 @@ def test_a_climb_is_told_of_starlight_that_no_model_explains():
         exposures.append(replace(one, pointing=pointing))
     names, sky = [one.identity for one in exposures], {"a": system(3e3, 1e-4)}
     patches = Grain(np.exp(-0.5 * np.hypot(*np.mgrid[-4:5, -4:5]) ** 2))
-    moves = Follows("pointing", width=100.0)
+    moves = Follows("pointing", width=50.0)
     truth = Leftover(names, 0.05, grain=patches, follows=moves)
     key = jax.random.key(4)
     frames = simulate(sky, observatory, exposures, key, image=truth, windows=4)
-    told = replace(truth, follows=(Follows("pointing"),))
+    told = replace(truth, follows="pointing")
 
     def climb(image):
         images = Images("hwo", exposures, frames, image=image)
@@ -379,7 +379,8 @@ def test_a_climb_is_told_of_starlight_that_no_model_explains():
     np.testing.assert_allclose(away, 0, atol=0.02)
     np.testing.assert_allclose(peak.sd[FLUX][0] / width, 1, atol=0.01)
     assert peak.sd[FLUX][0] > 1.5 * blind.sd[FLUX][0]
-    # Two patterns of unknown size take 242 of the 484 pixels with them.
+    # The law allows for more light that follows the pointing than there is, which must
+    # not make the sum of all pixels look too small.
     asked = misfits(peak)
     assert set(asked) == {"hwo", "hwo differences", "hwo planet a.0"}
     assert max(abs(float(value)) for value in asked.values()) < 3, asked

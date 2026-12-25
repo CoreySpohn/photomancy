@@ -1137,6 +1137,7 @@ def misfits_of(near: FrameExpansion, curvature: Array) -> dict:
     ends = np.cumsum([0, *(images.shape[-1] for _, images in split)])
     rank += int(ends[-1])
     used, roots, whites, lights, ties = [], [], [], [], []
+    held, held2 = 0.0, 0.0
     for g, (each, places, gap, slope) in enumerate(
         zip(laws_of(pixels), groups, miss, slopes, strict=True)
     ):
@@ -1150,10 +1151,16 @@ def misfits_of(near: FrameExpansion, curvature: Array) -> dict:
             if image.grain is not None:
                 tie = _Ties(image.grain, image.size.shape[1:])
             one = _recorded(image.size, variance)
-            image = Patterns(one, image.loads, image.free)
+            image = Patterns(one, image.loads, image.free, None, image.ungrained)
             light = image.columns()[1]
         ties.append(tie)
         root = pixel_root(noise, image, ok)
+        if image is not None and image.ungrained is not None:
+            # A limit on light is no light that is there. What the law leaves to it is
+            # not expected in the sum, as with a pattern of unknown size.
+            most = root.whiten(jnp.stack(image.columns()[2], axis=-1))
+            most = jnp.einsum("eyxm,eyxn->mnyx", most, most)
+            held, held2 = held + jnp.einsum("mmyx->", most), held2 + jnp.sum(most**2)
         light = jnp.stack([jnp.where(ok, x, 0.0) for x in light] or [0 * variance], -1)
         lights.append(root.whiten(light))
         reads = np.asarray(each.reads, dtype=int)
@@ -1251,8 +1258,8 @@ def misfits_of(near: FrameExpansion, curvature: Array) -> dict:
     )
     taken = inverse.T @ known @ inverse
     free = jnp.sum(near.scored.counts) - jnp.trace(taken)
-    spread = 2 * (free - jnp.trace(taken) + jnp.sum(taken**2))
-    out = {name: _asked(chi, free, spread + _skew(whole, kept, counts))}
+    spread = 2 * (free - jnp.trace(taken) + jnp.sum(taken**2) - 2 * held + held2)
+    out = {name: _asked(chi, free - held, spread + _skew(whole, kept, counts))}
 
     # The pairs of pixels are gone through once for all questions.
     squares = jnp.zeros(len(questions))
