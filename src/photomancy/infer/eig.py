@@ -397,8 +397,11 @@ def eig_class(weights, class_probs, y_preds, obs_variance, *, key, n_samples=64)
 
     def _posterior_class_entropy(y):
         log_lik = jnp.sum(norm.logpdf(y[None, :], y_preds, pred_sd), axis=-1)
-        w_post = jax.nn.softmax(log_w + log_lik)
-        return _categorical_entropy(w_post @ class_probs)
+        chance = jax.nn.softmax(log_w + log_lik) @ class_probs
+        # A class that a datum rules out has no chance and no slope. The slope of
+        # p log p at zero is infinite, and would make NaN of all the others.
+        ruled_out = chance == 0
+        return _categorical_entropy(jnp.where(ruled_out, 1.0, chance))
 
     h_post = jax.vmap(jax.vmap(_posterior_class_entropy))(ys)
     expected_h = jnp.sum(weights * jnp.mean(h_post, axis=0))

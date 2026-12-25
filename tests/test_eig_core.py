@@ -469,6 +469,14 @@ def test_class_eig_saturates_at_class_prior_entropy():
     assert val <= h_class + 1e-9
     assert jnp.allclose(val, LN2, atol=5e-3)
 
+    def gain(apart):
+        return eig_class(
+            weights, class_probs, y_preds * apart, 1.0, key=jax.random.PRNGKey(0)
+        )
+
+    # Modes so far apart rule each other out. That had made the slope NaN.
+    assert jax.grad(gain)(100.0) == 0.0
+
 
 def test_class_eig_identical_predictions_zero():
     """Modes that predict identically cannot classify: I(C; Y) ~ 0."""
