@@ -37,8 +37,11 @@ def get_pca_basis(
     flat_refs = ref_cube.reshape(n_frames, -1)
 
     # Center the data
-    mean_ref = jnp.mean(flat_refs, axis=0)
-    centered = flat_refs - mean_ref
+    # Average departures so copies of one image have exactly zero scatter.
+    change = flat_refs - flat_refs[0]
+    average = jnp.mean(change, axis=0)
+    mean_ref = flat_refs[0] + average
+    centered = change - average
 
     # Covariance Matrix (N_frames x N_frames)
     cov = jnp.dot(centered, centered.T)
