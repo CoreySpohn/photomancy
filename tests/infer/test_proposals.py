@@ -223,9 +223,9 @@ def test_the_shared_covariance_path_equals_the_general_path():
     )
 
 
-@pytest.mark.parametrize("shared,limit", [(True, 225), (False, 600)])
+@pytest.mark.parametrize("shared,limit", [(True, 90), (False, 120)])
 def test_mixture_balances_blocks_and_trims_padding(monkeypatch, shared, limit):
-    """Five images cost 45 or 120 elements per row, so five rows fit."""
+    """Three components cost 18 or 24 elements per row, so five rows fit."""
 
     class OnePeriod:
         def periods(self):

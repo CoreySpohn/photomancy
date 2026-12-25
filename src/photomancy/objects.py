@@ -34,7 +34,6 @@ close (``blended``). Where that is likely, take the images
 import itertools
 import math
 from collections.abc import Sequence
-from dataclasses import replace
 
 import equinox as eqx
 import jax
@@ -588,13 +587,15 @@ class _Engine:
                     }
                     part = min(parts, key=lambda h: most[h, k] + parts[h])
                     most[g, k] = most[part, k] + parts[part]
-                    # Beside its dots taken alone, a set below this does not matter.
-                    with np.errstate(divide="ignore"):
-                        floor = sum(alone[d] for d in group) - np.log(float(kind.rate))
-                    floor += log_share
+                    # Beside its dots taken alone, a set below this does not matter, and
+                    # none does of a kind that is not there.
+                    rate, floor = float(kind.rate), np.inf
+                    if rate > 0:
+                        floor = sum(alone[d] for d in group) - math.log(rate)
+                        floor += log_share
                 if most[g, k] < floor:
-                    bound = floor if np.isfinite(most[g, k]) else -np.inf
-                    self._give_up(g, k, part, bound)
+                    some = np.isfinite(most[g, k]) and np.isfinite(floor)
+                    self._give_up(g, k, part, floor if some else most[g, k])
                     continue
                 key, own = jax.random.split(key)
                 self._look(own, g, k, size, floor, most, peak)
@@ -622,7 +623,9 @@ class _Engine:
             row = self.rows[part, k]
             log_weight = row.log_weight - logsumexp(row.log_weight) + bound
             tilt = np.broadcast_to(self.tilt[g, k], row.tilt.shape)
-            self.rows[g, k] = replace(row, log_weight=log_weight, tilt=tilt)
+            changed = np.asarray(log_weight), tilt
+            row = eqx.tree_at(lambda row: (row.log_weight, row.tilt), row, changed)
+            self.rows[g, k] = row
 
     def _look(self, key, g, k, size, floor, most, peak):
         kind, group = self.kinds[k], self.groups[g]

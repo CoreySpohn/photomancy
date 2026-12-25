@@ -25,6 +25,8 @@ from photomancy.postproc.core.detection.significance import (
 )
 from photomancy.postproc.core.photometry import make_aperture_kernel
 
+_MOST_PIXELS = 2**22  # samples that are held at a time
+
 
 class DetectionEstimator(eqx.Module):
     """Composable detection: any filter, any sampler, any significance test.
@@ -164,7 +166,9 @@ class DetectionEstimator(eqx.Module):
             fpf = jnp.where(geom_ok & cand_ok, fpf, jnp.nan)
             return statistic, fpf, dof
 
-        statistic, fpf, dof = jax.vmap(_single)(positions_yx)
+        # The sample of one position may hold every pixel.
+        some = max(1, _MOST_PIXELS // image.size)
+        statistic, fpf, dof = jax.lax.map(_single, positions_yx, batch_size=some)
         return DetectionStats(
             positions_yx=positions_yx,
             statistic=statistic,

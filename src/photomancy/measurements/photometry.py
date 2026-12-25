@@ -925,7 +925,7 @@ class PointEvidenceTerm(AbstractTerm):
     of the frames over that without a planet, so it lacks a term that only depends on
     the data.
 
-    The time of a visit is the middle of the exposures that see the planet, and every
+    The time of a visit is the mean of the exposures that see the planet, and every
     number of its maps must be a contrast against the star.
 
     Attributes:
@@ -979,7 +979,7 @@ class PointEvidenceTerm(AbstractTerm):
         epoch = getattr(system, "epoch", None)
         if epoch is not None and any(v.epoch != epoch for v in self.visits):
             raise ValueError(f"the maps count time from another day than {epoch}")
-        time_d = jnp.stack([v.windows_s.mean() for v in self.visits]) / 86400.0
+        time_d = jnp.stack([v.time_s for v in self.visits]) / 86400.0
         _, dmag = system_separation_dmag(
             system,
             time_d,
