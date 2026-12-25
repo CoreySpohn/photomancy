@@ -32,7 +32,7 @@ from photomancy.measurements import (
     PhotometryData,
     loglike_dmag,
 )
-from photomancy.records import RowsTerm
+from photomancy.records import Positions, RowsTerm
 
 # a [AU], e, node [rad], inclination [rad], periapsis [rad], M0 [rad], t0 [day].
 _ELEMENTS = np.array([1.7, 0.31, 1.1, 0.8, 0.6, 0.4, 24.0])
@@ -405,8 +405,10 @@ def test_a_valid_row_selecting_a_missing_planet_is_refused_by_check():
     """Planet 1 or -1 on a one-planet system raises in ``check``.
 
     Truth: the system has one planet, so valid selectors are ``[0, 1)``; negative
-    values do not wrap. A padded row with planet 5 is not read.
-    Fails if: the selector is clamped (JAX gather) and the row silently scores planet 0.
+    values do not wrap. A padded row with planet 5 is not read. A slot of a scene that
+    holds no planet is refused too, also for a position.
+    Fails if: the selector is clamped (JAX gather) and the row silently scores planet 0,
+    or if a row is compared with the orbit that fills an empty slot.
     """
     system = _system()
     photometry = _new_term("photometry")
@@ -415,6 +417,13 @@ def test_a_valid_row_selecting_a_missing_planet_is_refused_by_check():
         with pytest.raises(ValueError, match="planet"):
             eqx.tree_at(lambda t: t.data, photometry, data).check(system)
     photometry.check(system)
+    places = Positions("s", "ccd", _TIMES, 0, jnp.ones((len(_TIMES), 2)), jnp.eye(2))
+    places = RowsTerm((places,), WHO)
+    places.check(system)
+    vacant = eqx.tree_at(lambda s: s.valid, system, jnp.zeros(1, bool))
+    for term in (photometry, places):
+        with pytest.raises(ValueError, match="planet"):
+            term.check(vacant)
     padded = eqx.tree_at(
         lambda d: (d.planet, d.valid),
         photometry.data,

@@ -40,7 +40,7 @@ def _check_indices(selected, valid, count, name, what):
 
 
 def _check_planets(system, planet, valid, name, forward=None, time_d=None):
-    """Raise when a valid row selects a planet outside ``[0, n_planets)``.
+    """Raise when a valid row selects no planet: outside the count, or an empty slot.
 
     ``forward(time_d)`` gives the planet axis of the term's own prediction; it is
     called at the valid rows' epochs ``time_d``, and not at all when no valid row
@@ -54,6 +54,15 @@ def _check_planets(system, planet, valid, name, forward=None, time_d=None):
     epochs = None if time_d is None else jnp.asarray(np.asarray(time_d)[live])
     count = _planet_count(system, None if forward is None else lambda: forward(epochs))
     _check_indices(planet, valid, count, name, "planet")
+    real = getattr(system, "valid", None)
+    if real is not None and is_concrete(real):
+        chosen = np.unique(np.asarray(planet)[live])
+        empty = chosen[~np.asarray(real)[chosen]].tolist()
+        if empty:
+            raise ValueError(
+                f"{name}: a valid row selects planet {empty}, and the scene has an "
+                "empty slot there"
+            )
 
 
 def _relative_positions(system, time_d, planet):

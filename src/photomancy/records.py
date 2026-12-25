@@ -873,8 +873,10 @@ def _check_places(entry: Positions, system, observers: Mapping) -> None:
         if entry.planet is None:
             return
         bare = isinstance(system, System)
-        count = system.orbits.a_AU.size if bare else len(system.body_index)
-        if not 0 <= entry.planet < count:
+        known = np.ones(system.orbits.a_AU.size, bool) if bare else system.valid
+        if not 0 <= entry.planet < known.size or (
+            is_concrete(known) and not np.asarray(known)[entry.planet]
+        ):
             raise ValueError(f"{entry.target!r} has no planet {entry.planet}")
         return
     field = getattr(system, "field_sources", None)
