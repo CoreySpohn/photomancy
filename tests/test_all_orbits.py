@@ -386,6 +386,8 @@ def test_groups_have_the_share_of_a_sum_over_the_prior(missed):
     fates, _ = search._fates(visits, places, light)
     weight = np.exp(log_w - log_w.max())
     shown = np.array([weight @ (fates[:, 0, 1] == f) / weight.sum() for f in range(4)])
+    chart = first.maps[0]  # and beyond its reach it says nothing
+    assert not np.any(chart.read(0.8 * chart.reach_arcsec * jnp.ones(2)))
     if missed:
         assert shown[0] < 0.1  # the frames would show it
         blind = eqx.tree_at(lambda v: v.maps[0].reach_arcsec, second, 0.0)
