@@ -1,5 +1,7 @@
 """Synthetic systems, observations and tolerances shared across the test files."""
 
+from dataclasses import replace
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -13,18 +15,24 @@ from skyscapes.physical_model import LambertianPhysicalModel
 from skyscapes.population import kipping_eccentricity, rayleigh_eccentricity
 from skyscapes.scene import FlatStar, Planet, Scene
 
-from photomancy import (
-    PhotometryTerm,
-    ProperMotionAnomalyTerm,
-    RadialVelocityTerm,
-    StellarAstrometryTerm,
+from photomancy import PhotometryTerm
+from photomancy.measurements import PhotometryData
+from photomancy.records import (
+    Astrometer,
+    Brightness,
+    Positions,
+    RowsTerm,
+    Velocimeter,
+    Velocities,
 )
-from photomancy.measurements import (
-    AstrometryData,
-    PhotometryData,
-    ProperMotionAnomalyData,
-    RadialVelocityData,
-)
+
+# Who measured the rows of these tests, by name.
+WHO = {
+    "ccd": Astrometer(),
+    "a": Velocimeter(0.5),
+    "b": Velocimeter(0.8),
+    "c": Velocimeter(1.0),
+}
 
 
 def ecc_law(name):
@@ -109,55 +117,82 @@ def _scene(orbit, *, mass_Mearth, radius_AU, albedo):
 _TIMES = np.array([31.0, 120.0, 290.0, 470.0])
 
 
-def _data(max_n=None):
-    """Nonzero residuals and unequal correlated errors exercise every element."""
-    return AstrometryData.from_separation_pa(
-        time_d=_TIMES,
-        separation_arcsec=[0.13, 0.11, 0.09, 0.15],
-        separation_err_arcsec=[0.004] * 4,
-        pa_deg=[45.0, 120.0, 210.0, 310.0],
-        pa_err_deg=[1.0] * 4,
-        max_n=max_n,
+def _data(planet=0):
+    """Four positions whose residuals are not zero and whose errors are correlated."""
+    return Positions.from_separation_pa(
+        "s",
+        "ccd",
+        _TIMES,
+        planet,
+        [0.13, 0.11, 0.09, 0.15],
+        0.004,
+        [45.0, 120.0, 210.0, 310.0],
+        1.0,
+    )
+
+
+def places(time_d, east, north, east_sd, north_sd, corr=0.0, planet=0, **more):
+    """Positions from errors along the axes and their correlation."""
+    size = np.shape(time_d)
+    both = np.stack([np.broadcast_to(v, size) for v in (east, north)], axis=-1)
+    x, y, r = (np.broadcast_to(v, size) for v in (east_sd, north_sd, corr))
+    covariance = np.stack([x**2, r * x * y, r * x * y, y**2], -1).reshape(-1, 2, 2)
+    return Positions("s", "ccd", time_d, planet, both, covariance, **more)
+
+
+def velocities(time_d, value, sd, observer="a", **more):
+    """Velocities of the star of these tests."""
+    return Velocities(
+        "s", observer, time_d, value, sd, perspective_removed=True, **more
+    )
+
+
+def with_empty_rows(entry, count=3):
+    """The entry with rows that say nothing: an infinite error and no value."""
+    names = {
+        Velocities: ("velocity_m_per_s", "sd_m_per_s"),
+        Brightness: ("value", "sd"),
+        Positions: ("offset_arcsec", "covariance_arcsec2"),
+    }[type(entry)]
+    size = len(entry.time_d)
+
+    def longer(x, fill, inner=()):
+        x = np.broadcast_to(x, (size, *inner))
+        return np.concatenate([x, np.full((count, *inner), fill)])
+
+    inner = ((2,), (2, 2)) if isinstance(entry, Positions) else ((), ())
+    return replace(
+        entry,
+        time_d=longer(entry.time_d, np.nan),
+        **{
+            name: longer(getattr(entry, name), fill, shape)
+            for name, fill, shape in zip(names, (np.nan, np.inf), inner, strict=True)
+        },
     )
 
 
 def _new_term(kind, max_n=4):
     """Small observations with residuals and nontrivial covariance/instruments."""
+    if kind == "relative":
+        return RowsTerm((_data(),), WHO)
     if kind == "stellar":
-        return StellarAstrometryTerm(
-            AstrometryData.pad(
-                time_d=_TIMES,
-                east_arcsec=[1e-4, -2e-4, 3e-4, 2e-4],
-                north_arcsec=[-1e-4, 1e-4, 2e-4, -2e-4],
-                east_err_arcsec=[5e-5] * 4,
-                north_err_arcsec=[8e-5] * 4,
-                corr=[0.2, -0.3, 0.1, 0.0],
-                max_n=max_n,
-            )
+        entry = places(
+            _TIMES,
+            [1e-4, -2e-4, 3e-4, 2e-4],
+            [-1e-4, 1e-4, 2e-4, -2e-4],
+            5e-5,
+            8e-5,
+            [0.2, -0.3, 0.1, 0.0],
+            planet=None,
         )
+        return RowsTerm((entry,), WHO)
     if kind == "rv":
-        return RadialVelocityTerm(
-            RadialVelocityData.pad(
-                time_d=_TIMES,
-                rv=[2.0, -4.0, 8.0, 1.0],
-                rv_err=[1.5] * 4,
-                inst_ids=[0, 1, 0, 1],
-                instruments=("a", "b", "c"),
-                max_n=max_n,
-            ),
-            jitters=jnp.array([0.5, 0.8, 1.0]),
-        )
-    if kind == "pma":
-        return ProperMotionAnomalyTerm(
-            ProperMotionAnomalyData(
-                t_hip=jnp.array(0.0),
-                t_gaia=jnp.array(9000.0),
-                gaia_window=jnp.array(1023.0),
-                pm_anomaly=jnp.array([2e-7, -3e-7]),
-                pm_anomaly_cov=jnp.array([[4e-14, 1e-14], [1e-14, 9e-14]]),
-                valid=jnp.array(True),
-            )
-        )
+        speed = np.array([2.0, -4.0, 8.0, 1.0])
+        entries = [
+            velocities(_TIMES[i::2], speed[i::2], 1.5, name)
+            for i, name in enumerate("ab")
+        ]
+        return RowsTerm(entries, WHO)
     return PhotometryTerm(
         PhotometryData.from_dmag(
             time_d=_TIMES,
@@ -170,15 +205,3 @@ def _new_term(kind, max_n=4):
         Quadrature.build((Band(550.0, 650.0),)),
         (Transmission.from_band(Band(550.0, 650.0)),),
     )
-
-
-def rv_normalization(data):
-    """``0.5 sum_j log N_j`` over the populated instruments of ``RadialVelocityData``.
-
-    The normalization of the flat-offset RV marginal, for references frozen before
-    the marginal was a normalized density.
-    """
-    counts = np.bincount(
-        np.asarray(data.inst_ids)[np.asarray(data.valid)], minlength=data.n_inst
-    )
-    return 0.5 * float(np.sum(np.log(counts[counts > 0])))

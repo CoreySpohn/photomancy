@@ -139,16 +139,12 @@ class AbstractTerm(eqx.Module):
             containers are checked for narrow floating leaves. Declare names when
             the forward uses a raw array or when a module holds only observations.
             A held term applies its own declaration recursively.
-        own_vantage: True when the term's data are a record with its own stated
-            observer, not a render through the model's observatory. False by
-            default.
     """
 
     reads: eqx.AbstractVar[tuple[str, ...]]
     marginalizes: ClassVar[tuple[str, ...]] = ()
 
     forward_fields: ClassVar[tuple[str, ...] | None] = None
-    own_vantage: ClassVar[bool] = False
 
     def _check_forward_precision(self, operation, path):
         declared = self.forward_fields
@@ -324,13 +320,15 @@ class AbstractTerm(eqx.Module):
     misfit_limit: ClassVar[float] = 3.0
     """A number of ``misfits`` above this, in standard deviations, stands out."""
 
-    def remarks(self, problem, found, numbers) -> tuple[str, ...]:
+    def remarks(self, problem, found, numbers, sampled=False) -> tuple[str, ...]:
         """Say what else stands out at the end of a climb, one sentence each.
 
         Args:
             problem: The density that was climbed. It holds the model as it was stated.
             found: The model at the end.
             numbers: Those of ``misfits``, by name.
+            sampled: Whether the errors are those of a sampler, and not of the normal
+                law about the end, or of weighted draws about it.
         """
         return ()
 

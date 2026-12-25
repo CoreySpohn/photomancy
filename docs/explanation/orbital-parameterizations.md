@@ -138,8 +138,7 @@ Both runs of `NUTS` are marked, see [Fits and posteriors](fit-and-posterior). `a
 gave no evidence here, because it refuses one where the mass of the star is known far better
 than the positions fix it. The draws hold, and were worth about 730 independent ones.
 
-It takes positions as a `RelativeAstrometryTerm` or as a `RowsTerm` with `Positions` of one
-planet, and the orbit has to be freed by a `ThieleInnesBlock`. The law may be one of the
+It takes positions as a `RowsTerm` with `Positions` of one planet, and the orbit has to be freed by a `ThieleInnesBlock`. The law may be one of the
 period or of the semi-major axis. With one of the axis, the mass of the star needs finite
 bounds above zero, because the two together bound the period. Velocities go in as
 `SheetSum((RowsTerm((velocities,), observers),), "orbits")`, for the reason below.
