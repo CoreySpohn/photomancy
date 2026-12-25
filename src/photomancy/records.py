@@ -938,7 +938,7 @@ def _check_noise(entry, instrument) -> None:
     velocities = isinstance(entry, Velocities)
     own = entry.sd_m_per_s if velocities else entry.sd
     more = instrument.extra_m_per_s if velocities else instrument.extra
-    if is_concrete(own, more) and np.any((np.asarray(own) == 0) & (more == 0)):
+    if is_concrete(own, more) and np.any(np.equal(own, 0) & np.equal(more, 0)):
         raise ValueError(f"a {_what(entry)} by {entry.observer!r} has no noise at all")
 
 
