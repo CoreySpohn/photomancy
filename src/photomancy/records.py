@@ -291,7 +291,7 @@ class Images(AbstractTerm):
 
     misfit_limit: ClassVar[float] = MISFIT_LIMIT
 
-    def remarks(self, problem, found, numbers, drawn=False) -> tuple[str, ...]:
+    def remarks(self, problem, found, numbers, sampled=False) -> tuple[str, ...]:
         """Say that no pixel counts, where that is so."""
         if any(name.split(" (terms[")[0] == self.observer for name in numbers):
             return ()
@@ -1464,14 +1464,14 @@ class RowsTerm(AbstractLinearGaussianTerm):
         known = _information(lambda place: self._rows(problem.model_at(place)), place)
         return RowsExpansion.of(self, problem, place, known)
 
-    def remarks(self, problem, found, numbers, drawn=False) -> tuple[str, ...]:
+    def remarks(self, problem, found, numbers, sampled=False) -> tuple[str, ...]:
         """Say which noise grew, and what the errors of a climb hold fixed."""
         stars, before, _ = self._seen(problem.model)
         ends, after, _ = self._seen(found)
         out = []
         for target in dict.fromkeys(one.target for one in self.data):
             law, end = _spot_law(stars[target]), _spot_law(ends[target])
-            if law is None or drawn:
+            if law is None or sampled:
                 continue
             # A number that is held is the same to the last bit.
             names = [one.name for one in fields(law)]
@@ -1481,9 +1481,8 @@ class RowsTerm(AbstractLinearGaussianTerm):
                 out.append(
                     f"{free} of the spots of {target!r} are free, and the quoted "
                     "errors hold them at their best values, so these are too small: "
-                    "quote percentiles of draws, or of a sampler that starts here, "
-                    "NUTS(start=end), where the draws are worth fewer than some "
-                    "hundreds (effective)"
+                    "quote percentiles of a sampler that starts here, NUTS(start=end). "
+                    "Weighted draws about the end miss a long tail and do not show it"
                 )
         for name in dict.fromkeys(_row_observers(self.data)):
             for extra, quoted in (("extra_m_per_s", "sd_m_per_s"), ("extra", "sd")):

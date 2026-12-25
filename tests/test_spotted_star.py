@@ -359,9 +359,10 @@ def test_the_general_climb_ends_there_too(spotted):
     for name, value in misfits(peak).items():
         np.testing.assert_allclose(value, numbers[name], atol=0.02)
     assert remarks(peak) == spotted.remarks()
-    # Draws do not hold the numbers of the spots, and say nothing of them.
-    draws = run(peak.fit, Laplace(n_draws=1000, init=peak), jax.random.key(0))
-    assert not any("of the spots" in one for one in remarks(draws))
+    # Weighted draws about the end miss the same tails. Those of a sampler do not.
+    draws = run(peak.fit, Laplace(n_draws=200, init=peak), jax.random.key(0))
+    assert any("of the spots" in one for one in remarks(draws))
+    assert not any("of the spots" in one for one in remarks(replace(draws, info=None)))
 
 
 def test_empty_rows_change_nothing_that_the_spots_say():

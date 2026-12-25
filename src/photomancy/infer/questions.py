@@ -30,6 +30,7 @@ from jax import Array
 from jax.flatten_util import ravel_pytree
 from jax.scipy.linalg import solve_triangular
 
+from photomancy.infer.backends.laplace import LaplaceInfo
 from photomancy.infer.climb import (
     Peak,
     _curvature,
@@ -359,13 +360,13 @@ def remarks(end: Peak | Posterior) -> tuple[str, ...]:
 
     Returns:
         One sentence for each number that stands out, for data that scatter too little,
-        for frames of which no pixel counts, for a noise that grew, and at the end of a
-        climb for numbers of the spots of a star that are free. Or none.
+        for frames of which no pixel counts, for a noise that grew, and without a
+        sampler for numbers of the spots of a star that are free. Or none.
     """
     numbers, problem, place = _numbers(end)
     found = problem.model_at(place)
-    drawn = isinstance(end, Posterior)
-    more = [term.remarks(problem, found, numbers, drawn) for term in problem.terms]
+    sampled = isinstance(end, Posterior) and not isinstance(end.info, LaplaceInfo)
+    more = [term.remarks(problem, found, numbers, sampled) for term in problem.terms]
     return in_words(numbers) + sum(more, ())
 
 
