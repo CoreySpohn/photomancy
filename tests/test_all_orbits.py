@@ -315,7 +315,7 @@ def test_a_camera_that_agrees_changes_no_share(monkeypatch):
     monkeypatch.setattr(search, "_camera", lambda fit, x, *_: 750.0 * x[:, 0])
     samples = jnp.zeros((len(group), 7)).at[:, 0].set(group)
     _, corrected, _, weights = search._weighed(
-        _fit(), samples, -700.0 * group, zero, group, own, *rest
+        _asked(), samples, -700.0 * group, zero, group, own, *rest
     )
     np.testing.assert_allclose(corrected[0], np.exp(-50.0), rtol=1e-12, atol=0.0)
     np.testing.assert_array_equal(weights[group == 0], 0.0)
