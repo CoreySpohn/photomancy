@@ -614,3 +614,22 @@ def test_images_velocities_and_positions_fit_together():
     again = Fit(sky(), OBSERVERS, drawn(), [ORBIT, MASS])
     with pytest.raises(ValueError, match="counted twice"):
         combined_parents(parents, again._parents)
+
+
+def test_zero_extra_noise_can_be_a_minimum():
+    """Fails if zero slope suffices when the log posterior bends up by 31."""
+    scene = sky()
+    dates = jnp.arange(4.0)
+    velocity = scene["a"].ephemeris(dates).radial_velocity_m_per_s(0)
+    data = Velocities(
+        "a",
+        "rv",
+        dates,
+        velocity + 3.0,
+        1.0,
+        perspective_removed=True,
+        zero_sd_m_per_s=0.0,
+    )
+    noise = Free("noise", lambda _, o: o["rv"].extra_m_per_s, Normal(0.0, 1.0))
+    end = maximize(Fit(scene, {"rv": Velocimeter()}, [data], [noise]))
+    assert not end.converged and "lowest point" in end.reason

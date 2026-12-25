@@ -130,6 +130,10 @@ def test_derivatives_hold_where_a_factor_is_zero():
     heavy = Divisions(jnp.array([0.0, 800.0]), np.ones((2, 1)), jnp.array([1.0, 0.0]))
     assert float(heavy.log_total) == 0.0
 
+    # Both singletons are certain even where their product underflows.
+    unique = Divisions(jnp.zeros(2), jnp.eye(2), times=1e-180)
+    assert unique.both()[0, 1] == 1.0
+
 
 @pytest.mark.parametrize("heavy", [10.0, 1500.0])
 def test_two_heavy_sets_that_share_a_thing_leave_a_number(heavy):

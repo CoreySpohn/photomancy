@@ -32,7 +32,7 @@ from optixstuff.light import BandRule
 from optixstuff.spectral import Band, Transmission
 from optixstuff.toy_optics import ToyCoronagraph
 from orbix.system import Body, ClassicalChart, SkyFrame, System
-from priorities import Process, WeightedCounts
+from priorities import GridNoise, Process, WeightedCounts, chi_square_sd
 from scipy.ndimage import convolve
 from scipy.optimize import brentq
 from scipy.stats import chi2, poisson
@@ -492,8 +492,18 @@ def test_a_place_says_when_its_error_does_not_hold(drifting):
 
 @pytest.mark.medium(reason="maps of one roll and of three exposures")
 def test_a_star_image_that_one_roll_sees_is_no_error_of_a_planet(steady):
-    """Fails if a speckle counts for smaller than a planet without a mark."""
+    """Fails if a speckle counts for smaller than a planet without a mark.
+
+    A reference star with speckles of its own is no second roll, whichever way it turns.
+    """
     place = steady.place
+    more = _visit("four", 3500.0, 40, "reference")
+    exposures = (EXPOSURES[0], EXPOSURES[2], more)
+    image = Leftover([e.identity for e in exposures], floor=4e-8, common=0)
+    null = law(_skies(0.0), steady.observatory, exposures, image=image)
+    held = {"one": steady.prepared["one"]}
+    maps = point_evidence(null, steady.table, held, None, reach_arcsec=REACH)
+    assert int(maps.at(place)[2]) == MISFIT_LEFT_OUT
     for exposures, marked in ((EXPOSURES[:1], True), (EXPOSURES[:2], False)):
         image = Leftover([e.identity for e in exposures], floor=4e-8, common=1)
         null = law(_skies(0.0), steady.observatory, exposures, image=image)
@@ -673,6 +683,14 @@ def test_the_chance_of_a_planet_is_that_of_its_electrons(faint):
     np.testing.assert_allclose(report.anywhere, report.chance, rtol=1e-12)
     np.testing.assert_array_equal(maps.report(np.array([3.0, 0.0])).chance, 1.0)
 
+    # The slope in the place, on a line of the map: two of the four points around such a
+    # place have no share.
+    def seen(north):
+        return maps.detection_chance(jnp.array([0.0, north]), 1.0, 5.0)
+
+    slope = (seen(0.217 + 1e-6) - seen(0.217 - 1e-6)) / 2e-6
+    np.testing.assert_allclose(jax.grad(seen)(0.217), slope, rtol=1e-6)
+
 
 @pytest.mark.medium(reason="a table and maps of another detector")
 @pytest.mark.parametrize("kind", ("coupled", "counting"))
@@ -722,6 +740,65 @@ def test_counts_of_a_chip_that_couples_or_counts(kind):
     counted = noise.mean_e * noise.weights**2
     np.testing.assert_allclose(jnp.sum(counted), second, rtol=1e-6)
     np.testing.assert_allclose(jnp.sum(counted * noise.weights), third, rtol=1e-4)
+
+
+@pytest.mark.medium(reason="two laws of two exposures, and a table")
+def test_read_noise_that_couples_is_no_light():
+    """Fails if noise of a read has the long tail of a few electrons.
+
+    A pixel holds 0.2 to 3 electrons and a read noise of 10. A law may state that noise
+    before the coupling of the pixels, where the photons are, or after it. Without a
+    coupling the two are one law.
+    """
+    parts = dict(shape=(15, 15), pixel_scale_arcsec=0.05, qe=0.8)
+    parts |= dict(dark_current_e_per_pixel_s=0.0, read_noise_e_rms=0.0)
+    chip = IntegratingDetector(Hardware(**parts))
+    observatory = dataclasses.replace(_observatory(0.0), detectors={"array": chip})
+    sky, chances = {"a": _sky(0.0, star=300.0, a_AU=60.0)}, []
+    for before in (0.0, 99.0):
+
+        def noise(detector, charge, plan, before=before):
+            after = jnp.full(charge.shape, 100.0 - before)
+            return GridNoise((charge + before)[None], after[None])
+
+        exposures = [dataclasses.replace(e, noise=noise) for e in EXPOSURES[:2]]
+        ready = prepare_all(sky, observatory, exposures)
+        spectrum = sources(_sky(1.0), ready[0].passband, 0.0, 1.0).flux[1]
+        table = Responses.tabulate(ready[0], spectrum, REACH)
+        held = dict(zip(ROLLS, ready, strict=True))
+        null = law(sky, observatory, exposures)
+        maps = point_evidence(null, table, held, None, reach_arcsec=REACH)
+        chances.append(maps.detection_chance(jnp.array([0.013, 0.217]), 0.0, 5.0))
+    np.testing.assert_allclose(chances[1], chances[0], rtol=1e-6)
+    np.testing.assert_allclose(chances[0], norm.sf(5), rtol=0.02)
+
+
+@pytest.mark.medium(reason="a law of two exposures, and a table")
+def test_photons_of_a_planet_scatter_as_the_stated_noise_does():
+    """Fails if an exposure that states 1.2 for each electron adds 1 for a planet's."""
+    parts = dict(shape=(15, 15), pixel_scale_arcsec=0.05, qe=0.8)
+    parts |= dict(dark_current_e_per_pixel_s=0.0, read_noise_e_rms=0.0)
+    chip = IntegratingDetector(Hardware(**parts))
+    observatory = dataclasses.replace(_observatory(0.0), detectors={"array": chip})
+    sky = {"a": _sky(0.0, star=3e3, a_AU=60.0)}
+
+    def noise(detector, charge, plan):
+        return GridNoise(1.2 * charge[None], jnp.full(charge.shape, 100.0)[None])
+
+    exposures = [dataclasses.replace(e, noise=noise) for e in EXPOSURES[:2]]
+    ready = prepare_all(sky, observatory, exposures)
+    spectrum = sources(_sky(1.0), ready[0].passband, 0.0, 1.0).flux[1]
+    table = Responses.tabulate(ready[0], spectrum, REACH)
+    null, held = law(sky, observatory, exposures), dict(zip(ROLLS, ready, strict=True))
+    maps = point_evidence(null, table, held, None, reach_arcsec=REACH)
+    row, column = 45, 29  # near the planet
+    east, north = maps.lattice.grid.coordinates()
+    place = np.array([[east[row, column], north[row, column]]])
+    places = [detector_places(one, place) for one in ready]
+    images = jnp.stack([_images(table, at, SECONDS)[..., 0] for at in places])
+    weights = images / (1.2 * null.charge + 100.0)
+    own = jnp.sum(weights**2 * 1.2 * images)
+    np.testing.assert_allclose(maps.own[0, row, column], own, rtol=1e-5)
 
 
 @pytest.mark.medium(reason="maps, and draws of 450 pixels")
@@ -781,6 +858,23 @@ def test_a_chance_comes_up_as_often_as_it_says(faint):
     seen = significance(faint.electrons + flux * images[:, best])[:, best]
     said = float(empty.detection_chance(places[best], flux, 5.0))
     assert abs(np.mean(seen > 5.0) - said) < 4 * np.sqrt(said * (1 - said) / visits)
+
+
+@pytest.mark.medium(reason="one visit and its maps")
+def test_a_planet_beyond_the_search_cannot_clear_a_misfit(steady):
+    """Fails if a planet in the interpolation margin is fitted to the data."""
+    maps = steady.maps(reach=1.1 * LOD)
+    x, y = maps.lattice.grid.coordinates()
+    power = maps.A[0, 0]
+    inside = (jnp.hypot(x, y) <= maps.reach_arcsec) & (power > 1e-5 * power.max())
+    gain = jnp.max(
+        jnp.where(inside, maps.b[0] ** 2 / jnp.where(inside, power, 1.0), 0.0)
+    )
+    score = steady.scored
+    expected = chi_square_sd(
+        score.chi_square - gain, score.chi_square_mean, score.chi_square_variance
+    )
+    np.testing.assert_allclose(maps.misfit, expected, rtol=1e-10)
 
 
 def test_the_best_gain_does_not_know_the_unit_of_a_flux():

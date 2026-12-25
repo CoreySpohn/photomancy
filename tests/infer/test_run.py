@@ -321,6 +321,15 @@ def test_a_mode_has_its_own_width_on_the_seam_and_beside_another(split_cloud, mi
     np.testing.assert_allclose(widths, 0.001, rtol=1e-4)
 
 
+def test_a_mode_of_one_draw_has_no_width(split_cloud):
+    """Fails if one draw far from the others is a mode that is known exactly."""
+    x = split_cloud.samples[KEY].at[0].set(50.0)
+    lonely = replace(split_cloud, samples={KEY: x})
+    centers = {KEY: jnp.array([[1.0], [50.0]])}
+    with pytest.raises(Exception, match="too few draws"):
+        cluster_to_mixture(lonely, 2, jax.random.key(3), init=centers)
+
+
 def test_an_angle_without_data_has_the_evidence_of_its_law():
     """The law of the angle is normalized and there is no term, so the evidence is one.
 
@@ -340,6 +349,11 @@ def test_a_mixture_has_the_same_density_far_from_zero(place):
     mixture = MixtureProposal(jnp.array([[0.0], [1.0]]) + place, jnp.eye(1))
     got = mixture.log_prob(jnp.array([[0.5]]) + place, fit)
     np.testing.assert_allclose(got, jax.scipy.stats.norm.logpdf(0.5), rtol=1e-6)
+    # The far component contributes no mass at two widths from the near one.
+    mixed = MixtureProposal(jnp.array([[1e9], [0.0]]) + place, jnp.eye(1))
+    here = mixed.log_prob(jnp.array([[2.0]]) + place, fit)
+    expected = jax.scipy.stats.norm.logpdf(2.0) - math.log(2.0)
+    np.testing.assert_allclose(here, expected, rtol=1e-13)
 
 
 def test_cluster_to_mixture_takes_init_centers_and_checks_their_shape(split_cloud):

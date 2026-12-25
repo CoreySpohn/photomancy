@@ -1,4 +1,4 @@
-"""The conjugate-gradient solve behind the steps of ``visit_fit``."""
+"""The conjugate-gradient solve behind the steps of a climb."""
 
 import ineedvalidation as vv
 import jax.numpy as jnp

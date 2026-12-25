@@ -83,6 +83,7 @@ _PIXELS = 512  # pixels whose images are filtered together
 _PLACES = 1024  # places at which they are read together
 _KINDS = 4  # tol: algorithm, kinds of counts that stand for those of all pixels
 _READ = 0.05  # tol: statistical, least normal noise of b, over its error
+_REACH_RTOL = 1e-9  # tol: algorithm, relative slack at the edge of a response table
 _ASKED = 512  # places whose chances are found together
 _STEPS = 64  # tol: algorithm, steps of the integral of a chance
 _FINE = 16  # tol: algorithm, times as many where a chance needs more
@@ -361,7 +362,7 @@ class PointEvidence(eqx.Module):
 
         - The law takes starlight as a line in the drift, and what that leaves out moves
           ``b / sqrt(A)`` there by more than one. Make the law with ``squares=True``, or
-          take the one that a fit ends with (``Fitted.law``).
+          take the one that a fit ends with (``records.law_at``).
         - ``misfit`` is above 5: the frames hold more than one planet and starlight on a
           line. Then no place is safe. One very bright planet does it too. Its own
           photons are in no error here, which was 2.5 times too small at a significance
@@ -599,11 +600,15 @@ class PointEvidence(eqx.Module):
         size = ratios * _safe_sqrt(power)
         size = jnp.where(size.any(), size, 1.0)
         size = (size / jnp.linalg.norm(size))[:, None, None]
+        weights, share = law.weights * size[..., None], share[..., None]
+        # One noise for all reads. A root of each share has no slope on the lines of the
+        # lattice, where two of the points have none.
+        read = jnp.sqrt(jnp.sum((weights * law.read_e) ** 2 * share))
         whole = WeightedCounts(
-            (law.weights * size[..., None]).ravel(),
-            (law.mean_e * share[..., None]).ravel(),
-            (law.read_e * jnp.sqrt(share)[..., None]).ravel(),
-            jnp.sum(law.offset * share * size),
+            jnp.append(weights, 1.0),
+            jnp.append(law.mean_e * share, 0.0),
+            jnp.append(jnp.zeros_like(weights), read),
+            jnp.sum(law.offset * share[..., 0] * size),
         )
         return whole.condensed(_KINDS)
 
@@ -706,12 +711,20 @@ def _unknowns(law: FrameLaw) -> tuple[str, ...]:
     return tuple(names)
 
 
-def _noise_per_record(ready, charge) -> Array:
-    """Return the variance that one unit of light in the record brings with it."""
+def _noise_per_record(ready, charge, stated=False) -> Array:
+    """Return the variance that one unit of light in the record brings with it.
+
+    With ``stated`` it is that of the noise which the exposure states, if it does: the
+    slope of a ramp scatters by more than the electrons in it.
+    """
     even = jnp.ones_like(charge)
-    _, variance = jax.jvp(
-        lambda q: ready.detector.variance(q, ready.plan), (charge,), (even,)
-    )
+
+    def variance(charge):
+        if ready.noise is None or not stated:
+            return ready.detector.variance(charge, ready.plan)
+        return ready.noise(ready.detector, charge, ready.plan).variance[0]
+
+    _, variance = jax.jvp(variance, (charge,), (even,))
     ratio = variance / ready.detector.push_forward(even, charge, ready.plan)
     return jnp.where(jnp.isfinite(ratio), ratio, 0.0)
 
@@ -764,8 +777,14 @@ def _counts(law: FrameLaw, prepared, gains) -> list[tuple[Array, Array]]:
                     step = jnp.pad(step, rim, mode="edge")
             # A detector that counts photons has the variance of its counts in the read.
             counting = ready is not None and not ready.detector.gaussian_reads
+            counted = noise.after[k] if counting else noise.before[k]
+            if ready is not None and ready.noise is not None and not counting:
+                # Read noise that passes the coupling stands beside the light there.
+                dark = jnp.zeros_like(law.charge[i])
+                idle = ready.noise(ready.detector, dark, ready.plan).before[0]
+                counted = jnp.maximum(counted - idle, 0.0)
             steps.append(step)
-            made.append(noise.after[k] if counting else noise.before[k])
+            made.append(counted)
         found.append((jnp.stack(steps), jnp.stack(made)))
     return found
 
@@ -918,7 +937,7 @@ def _chosen(law: FrameLaw, responses, prepared) -> dict[str, Responses]:
 def _check_reach(table, places, name) -> None:
     """Refuse places on the detector that a table does not reach."""
     needed = float(jnp.hypot(places[..., 0], places[..., 1]).max())
-    if needed > table.reach_arcsec * (1 + 1e-9):
+    if needed > table.reach_arcsec * (1 + _REACH_RTOL):
         raise ValueError(
             f"the exposure {name!r} reads its table {needed:.4g} arcsec from the axis, "
             f"and it reaches {table.reach_arcsec:.4g}: tabulate it farther out, or ask "
@@ -980,15 +999,17 @@ def point_evidence(
     number = len(places)
     places = np.concatenate((places, np.repeat(places[:1], -number % _BATCH, axis=0)))
 
-    on_detector, gains, bends = {}, [], {}
+    on_detector, gains, brings, bends = {}, [], [], {}
     for i, name in enumerate(law.exposures):
         ready = prepared.get(name)
         if ready is None:
             gains.append(jnp.zeros(shape))
+            brings.append(gains[i])
             continue
         on_detector[i] = detector_places(ready, places)
         _check_reach(chosen[name], on_detector[i], name)
         gains.append(_noise_per_record(ready, law.charge[i]))
+        brings.append(_noise_per_record(ready, law.charge[i], stated=True))
         bends[i] = _bend(ready, law.charge[i])
 
     def batches():
@@ -1010,16 +1031,22 @@ def point_evidence(
             yield images
 
     counted = _counts(law, prepared, gains)
-    scored, sums, noise = _b_and_A(law, frames, batches(), gains, counted)
+    scored, sums, noise = _b_and_A(law, frames, batches(), brings, counted)
     b, A, own, moved = (x[..., :number] for x in sums)
     # Leftover light has to tell a speckle from a planet, and those are as wide.
     parted = 0.0
     if float(law.turned) < math.inf:
         lod_arcsec = 2 / cutoff
-        parted = _PARTED * lod_arcsec / max(float(law.turned), 1e-300)
+        # A reference star that rolls does not move a planet of this one.
+        rolls = [one.pointing.at(0.5).roll_deg for one in prepared.values()]
+        half = np.radians(np.subtract.outer(rolls, rolls)) / 2
+        turned = min(float(law.turned), 2 * float(np.abs(np.sin(half)).max()))
+        parted = _PARTED * lod_arcsec / max(turned, 1e-300)
     misfit = None
     if seen:
-        gain = _best_gain(b, A)
+        # The margin supports interpolation but cannot contain the fitted planet.
+        inside = np.hypot(*places[:number].T) <= reach_arcsec
+        gain = _best_gain(b[:, inside], A[:, :, inside])
         misfit = chi_square_sd(
             scored.chi_square - gain,
             scored.chi_square_mean,

@@ -216,6 +216,22 @@ def test_visits_share_their_noise_and_not_the_weather():
         np.testing.assert_allclose(found, exact, atol=1e-6)
 
 
+def test_visits_share_the_light_of_a_dot_once():
+    """Fails if a list without significances counts its photons twice in what is shared.
+
+    A dot of 10 errors whose own light adds 0.6 to the variance. The visits have 0.6 of
+    the noise without it in common, whether the list says what the rule compared or not.
+    """
+    dot = {"offset_arcsec": [[0.2, 0.1]], "contrast": [[10 * SEEN]]}
+    depth = _depth(common=0.6)
+    depth = replace(depth, own=jnp.full_like(depth.own, 0.6 / (10 * SEEN)))
+    errors = np.diag([1e-6, 1e-6, 1.6 * SEEN**2])[None]
+    for significance in ([10.0], None):
+        seen = _visit(depth, covariance=errors, significance=significance, **dot)
+        shift = _Table.of(Detections((seen,))).shift[0, 0]
+        np.testing.assert_allclose(shift, math.sqrt(0.6) * SEEN, rtol=1e-6)
+
+
 def test_false_reports_follow_the_peaks_of_noise():
     """Integrate the density of false reports over place and brightness.
 

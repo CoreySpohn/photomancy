@@ -44,6 +44,7 @@ from hwoutils.numerics import roundoff
 from hwoutils.precision import require_float64
 from jax import Array
 from jax.scipy.linalg import solve_triangular
+from priorities import Gaussian
 
 from photomancy.infer._cg import _cg
 from photomancy.infer.expansion import AbstractProblem, downward
@@ -427,6 +428,21 @@ def _curvature(problem, state) -> Array:
     return jnp.where(state.stop == 3, jnp.nan, out)
 
 
+def _top(problem, state, root) -> tuple[Array, Array]:
+    """Return the log of the integral of the normal law, and the way to its top.
+
+    An end is a step short of the top, by the slope that is left there. The way is in
+    the columns of the root.
+    """
+    nears = expand(problem, state)
+    prior, slope = jax.value_and_grad(problem.log_prior)(state.place)
+    slope += _sum((near.line(jnp.zeros(())).slope for near in nears), 0.0)
+    way = root.T @ slope
+    data = _sum((near.log_prob for near in nears), 0.0)
+    volume = jnp.linalg.slogdet(root)[1]
+    return data + prior + problem.log_volume + 0.5 * way @ way + volume, way
+
+
 def _lowest(problem, state, curvature) -> Array:
     """Say whether the log density curves upward somewhere at the end, or is flat."""
     lower = jnp.linalg.cholesky(curvature)
@@ -556,6 +572,30 @@ class Peak(eqx.Module):
     def mean(self) -> dict:
         """The free values at the end, by path, a block by its coordinates."""
         return self.problem.walk(self.state.place)[0]
+
+    @property
+    def belief(self) -> Gaussian:
+        """The normal law of the end in the units of the values, prior included.
+
+        Its names are those of ``problem.names``: a path, and an element of an orbit
+        behind that of the orbit. :func:`~photomancy.infer.reach` says how far it
+        holds. Where a value is not linear in the data, as the light of a faint planet,
+        it is off, and draws are not.
+        """
+        values, push = jax.linearize(self.problem.values, self.state.place)
+        root = jax.vmap(push, in_axes=1, out_axes=1)(self.root)
+        return Gaussian(self.problem.names, values, root)
+
+    @property
+    def log_evidence(self) -> Array:
+        """Log probability of the data by the normal law of the end.
+
+        The values are integrated out with their priors, and so is what the entries
+        integrate. The noise has the light of the end: two of them compare at one light
+        only, as :func:`~photomancy.infer.gain_over` says of draws, which are right
+        where this law is not.
+        """
+        return compiled(_top, self.problem, self.state, self.root)[0]
 
     @property
     def root(self) -> Array:

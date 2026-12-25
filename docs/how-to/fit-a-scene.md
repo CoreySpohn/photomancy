@@ -262,11 +262,13 @@ the planet:
 ```python
 images = with_planet.fit.terms[0]          # they state the light where that climb ended
 without = without_planet.fit.replace_term(0, images)
-gain = (
-    run(with_planet.fit, Laplace(init=with_planet), key).log_evidence
-    - run(without, Laplace(init=without_planet), key).log_evidence
+gain = gain_over(
+    run(with_planet.fit, Laplace(init=with_planet), key),
+    run(without, Laplace(init=without_planet), key),
 )
 ```
+
+`gain_over` refuses two fits whose noise has another light, or that hold other frames.
 
 By noise alone a gain `g` comes up with a chance of `exp(-g)` at most, so 15 is about as
 rare as five standard deviations.
@@ -294,6 +296,10 @@ mean = float(weighted_mean(draws.log_weights, flux))
 sd = float(jnp.sqrt(weighted_cov(draws.log_weights, flux)))
 print(f"flux_scale {mean:.3f} +- {sd:.3f}")
 ```
+
+`Laplace` looks for the top again and differentiates the density twice. Where that is slow,
+as with many frames, `Importance(StudentProposal.about(peak, peak.fit), 400)` takes the widths
+of the climb as they are, and draws from a law with longer tails.
 
 Quote the widths of the draws when they are worth some hundreds. When they are worth few, the
 normal law does not cover the values, and neither result is to be trusted. Then

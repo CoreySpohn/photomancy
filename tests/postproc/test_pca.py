@@ -41,6 +41,12 @@ class TestGetPCABasis:
         expected = jnp.eye(n_frames).at[-1, -1].set(0.0)
         assert jnp.allclose(gram, expected, atol=1e-4)
 
+    def test_repeated_images_have_no_modes(self):
+        """Fails if rounding of a repeated mean is normalized into a unit mode."""
+        image = jnp.arange(1.0, 13.0).reshape(3, 4) * 0.1
+        basis, _ = get_pca_basis(jnp.tile(image, (7, 1, 1)), 1)
+        assert jnp.all(basis == 0)
+
     def test_mean_subtraction(self):
         """Mean reference should be the mean of the cube."""
         n_frames, ny, nx = 10, 32, 32

@@ -76,6 +76,7 @@ from photomancy.frames import (
 from photomancy.infer.climb import (
     REASONS,
     ClimbState,
+    _lowest,
     begin,
     climb,
     compiled,
@@ -665,7 +666,10 @@ class Fit(eqx.Module):
                 parts.append(one.law.elements(one.cube(self.sky, own)))
                 continue
             normal = _center_width(one, next(leaves))
-            if normal is None:
+            if isinstance(one.prior, LogNormal):
+                # The normal quantile cancels exactly before exponentiation.
+                out = jnp.exp(one.prior.loc + one.prior.scale * own)
+            elif normal is None:
                 # Above 8.2 the cube rounds to 1, where a law without an end is inf.
                 cube = ndtr(own)
                 cube = jnp.minimum(cube, 1 - jnp.finfo(cube.dtype).epsneg)
@@ -817,7 +821,8 @@ class _Widths(AbstractProblem):
         images, rows = self.fit.images, self.fit.rows
         terms = [RowsTerm(rows)] if rows else []
         if images is not None:
-            terms.insert(0, replace(images, noise_charge=None, coarse_nodes=self.nodes))
+            images = replace(images, noise_charge=None, image_light=None)
+            terms.insert(0, replace(images, coarse_nodes=self.nodes))
         return tuple(terms)
 
     def model_at(self, place):
@@ -1268,14 +1273,14 @@ class Fitted(eqx.Module):
 
     @property
     def images(self) -> Images | None:
-        """The images of the fit with the light of its noise stated.
+        """The images of the fit with the light of its noise and of its image stated.
 
         They are an entry of ``photomancy.infer.Fit`` as they stand.
         """
         images = self.linear.fit.images
         if images is None:
             return None
-        return replace(images, noise_charge=self.noise_charge)
+        return images.stated(self.linear.frames.state)
 
     def place_in(self, fit) -> tuple[Array, Array]:
         """Return where this end is in another fit of the same values, and how wide.
@@ -1856,6 +1861,7 @@ def _ended(problem: _Widths, state: ClimbState) -> Fitted:
     linear = _linear(problem.fit, state.place, expand(problem, state))
     stop = unsettled(state)
     curvature = jnp.where(stop == 3, jnp.nan, linear.curvature())
+    stop = jnp.where((stop == 1) & _lowest(problem, state, curvature), 7, stop)
     none = jnp.zeros((), float_dtype())
     return Fitted(linear, curvature, stop, state.left, state.trace, none)
 

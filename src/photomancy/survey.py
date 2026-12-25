@@ -26,7 +26,7 @@ def _fill(draws, shape, batched):
     """Fill draws up to a larger shape with copies of real ones that weigh nothing.
 
     A population has a density at a copy, so that derivatives stay finite. With
-    ``batched`` the draws say which batch they are of, also where each is its own.
+    ``batched`` the draws say which batch they are of, or -1 for independent draws.
     """
     old = draws.log_weight.shape
     index = np.ix_(
@@ -39,7 +39,7 @@ def _fill(draws, shape, batched):
         status = _pad(status, shape[:-1])
         count = _pad(count, shape[:-1], 1)
     if batched:
-        own = np.broadcast_to(np.arange(old[-1]), old) if batch is None else batch
+        own = np.full(old, -1, dtype=np.int32) if batch is None else batch
         batch = own[index]
     return Draws(value, weight, draws.log_reference[index], status, batch, count)
 

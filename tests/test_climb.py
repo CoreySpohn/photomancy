@@ -19,8 +19,8 @@ from orbix.system.charts import EccentricityVectorChart
 from priorities import LogUniform, Normal, Uniform
 from scipy.optimize import least_squares
 from skyscapes.population import OrbitLaw
-from test_visit_fit import TWO_ROLLS, Ring, system, telescope
-from test_visit_fit_rows import (
+from test_frames_climb import TWO_ROLLS, Ring, system, telescope
+from test_rows_in_a_climb import (
     A_AU,
     DIST_PC,
     OBSERVERS,
@@ -29,7 +29,7 @@ from test_visit_fit_rows import (
     drawn,
     sky,
 )
-from test_visit_fit_rows import (
+from test_rows_in_a_climb import (
     STAR as MASS_MSUN,
 )
 
@@ -89,6 +89,9 @@ def test_orbits_alone_end_at_the_top_of_their_density(kind):
     widths = jnp.sqrt(jnp.diag(info.flat_covs[0])) / jnp.linalg.norm(root, axis=1)
     # A climb quotes the information of the rows, Laplace the second derivative.
     np.testing.assert_allclose(widths, 1, atol=0.03)
+    # And both know the integral of one normal law.
+    found = info.mode_log_evidence[0]
+    np.testing.assert_allclose(peak.log_evidence, found, atol=0.2)
 
 
 @pytest.mark.medium(reason="a climb of rows, and the volume of its coordinates")
