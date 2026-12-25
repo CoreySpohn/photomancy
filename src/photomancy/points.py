@@ -765,13 +765,14 @@ def _counts(law: FrameLaw, prepared, gains) -> list[tuple[Array, Array]]:
                     step = jnp.pad(step, rim, mode="edge")
             # A detector that counts photons has the variance of its counts in the read.
             counting = ready is not None and not ready.detector.gaussian_reads
+            counted = noise.after[k] if counting else noise.before[k]
+            if ready is not None and ready.noise is not None and not counting:
+                # Read noise that passes the coupling stands beside the light there.
+                dark = jnp.zeros_like(law.charge[i])
+                idle = ready.noise(ready.detector, dark, ready.plan).before[0]
+                counted = jnp.maximum(counted - idle, 0.0)
             steps.append(step)
-            # An exposure's own GridNoise is drawn as normal, including the
-            # read noise placed before pixel coupling.
-            if ready is not None and ready.noise is not None:
-                made.append(jnp.zeros_like(noise.before[k]))
-            else:
-                made.append(noise.after[k] if counting else noise.before[k])
+            made.append(counted)
         found.append((jnp.stack(steps), jnp.stack(made)))
     return found
 

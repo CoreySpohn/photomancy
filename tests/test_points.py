@@ -6,14 +6,12 @@ planet, a reference star, a drifting wavefront and a star image that nobody know
 
 import dataclasses
 from functools import partial
-from types import SimpleNamespace
 
 import equinox as eqx
 import ineedvalidation as vv
 import jax
 import jax.numpy as jnp
 import numpy as np
-import priorities
 import pytest
 from chargedup import IntegratingDetector as Hardware
 from chargedup.counting import CountingDetector
@@ -34,7 +32,7 @@ from optixstuff.light import BandRule
 from optixstuff.spectral import Band, Transmission
 from optixstuff.toy_optics import ToyCoronagraph
 from orbix.system import Body, ClassicalChart, SkyFrame, System
-from priorities import Process, WeightedCounts, chi_square_sd
+from priorities import GridNoise, Process, WeightedCounts, chi_square_sd
 from scipy.ndimage import convolve
 from scipy.optimize import brentq
 from scipy.stats import chi2, poisson
@@ -52,9 +50,7 @@ from photomancy.infer import Fit
 from photomancy.points import (
     _bend,
     _best_gain,
-    _counts,
     _images,
-    _noise_law,
     shared_light,
 )
 
@@ -81,26 +77,6 @@ def _sky(flux, star=3e4, a_AU=2.2, star_mass=1e-12):
     )
     scene = Scene(FlatStar(star, 0.001), (planet,), dynamics, dust_free=True)
     return eqx.tree_at(lambda s: s.planets[0].flux_scale, scene, flux * jnp.ones(1))
-
-
-def test_read_noise_before_coupling_is_not_a_photon():
-    """Fails if normal read noise alone adds a third cumulant to the score."""
-    noise = priorities.GridNoise(
-        jnp.full((1, 1, 1), 4.0), jnp.zeros((1, 1, 1)), jnp.ones((1, 1))
-    )
-    law = SimpleNamespace(
-        pixels=SimpleNamespace(noise=noise),
-        groups=((0,),),
-        exposures=("read",),
-        camera=SimpleNamespace(gain=(jnp.ones(1),)),
-    )
-    ready = SimpleNamespace(
-        detector=SimpleNamespace(gaussian_reads=True), noise=lambda *args: noise
-    )
-    counted = _counts(law, {"read": ready}, [jnp.ones((1, 1))])
-    power = jnp.full((1, 1, 1), 0.25)
-    result = _noise_law(law, power[..., None], counted, power, (1, 1))
-    assert jnp.sum(result.mean_e * result.weights**3) == 0.0
 
 
 def _skies(flux, **planet):
@@ -746,6 +722,37 @@ def test_counts_of_a_chip_that_couples_or_counts(kind):
     counted = noise.mean_e * noise.weights**2
     np.testing.assert_allclose(jnp.sum(counted), second, rtol=1e-6)
     np.testing.assert_allclose(jnp.sum(counted * noise.weights), third, rtol=1e-4)
+
+
+@pytest.mark.medium(reason="two laws of two exposures, and a table")
+def test_read_noise_that_couples_is_no_light():
+    """Fails if noise of a read has the long tail of a few electrons.
+
+    A pixel holds 0.2 to 3 electrons and a read noise of 10. A law may state that noise
+    before the coupling of the pixels, where the photons are, or after it. Without a
+    coupling the two are one law.
+    """
+    parts = dict(shape=(15, 15), pixel_scale_arcsec=0.05, qe=0.8)
+    parts |= dict(dark_current_e_per_pixel_s=0.0, read_noise_e_rms=0.0)
+    chip = IntegratingDetector(Hardware(**parts))
+    observatory = dataclasses.replace(_observatory(0.0), detectors={"array": chip})
+    sky, chances = {"a": _sky(0.0, star=300.0, a_AU=60.0)}, []
+    for before in (0.0, 99.0):
+
+        def noise(detector, charge, plan, before=before):
+            after = jnp.full(charge.shape, 100.0 - before)
+            return GridNoise((charge + before)[None], after[None])
+
+        exposures = [dataclasses.replace(e, noise=noise) for e in EXPOSURES[:2]]
+        ready = prepare_all(sky, observatory, exposures)
+        spectrum = sources(_sky(1.0), ready[0].passband, 0.0, 1.0).flux[1]
+        table = Responses.tabulate(ready[0], spectrum, REACH)
+        held = dict(zip(ROLLS, ready, strict=True))
+        null = law(sky, observatory, exposures)
+        maps = point_evidence(null, table, held, None, reach_arcsec=REACH)
+        chances.append(maps.detection_chance(jnp.array([0.013, 0.217]), 0.0, 5.0))
+    np.testing.assert_allclose(chances[1], chances[0], rtol=1e-6)
+    np.testing.assert_allclose(chances[0], norm.sf(5), rtol=0.02)
 
 
 @pytest.mark.medium(reason="maps, and draws of 450 pixels")
