@@ -36,7 +36,7 @@ from test_frames_climb import refilled, telescope
 from photomancy import all_orbits as search
 from photomancy.all_orbits import all_orbits
 from photomancy.frames import Frames
-from photomancy.infer import Fit
+from photomancy.infer import Fit, gain_over
 from photomancy.infer._anneal import anneal
 from photomancy.infer.place import TURN
 from photomancy.orbit import OrbitBlock
@@ -328,9 +328,9 @@ def test_the_error_of_a_share_is_not_small_by_chance():
 
 def test_systematic_draws_keep_the_weight_of_a_bright_orbit():
     """Fails if a draw worth seven of eight is averaged as one of two."""
-    weights = np.array([7.0, 1.0])
-    at = search._some_of_each(np.zeros(2, int), np.log(weights))[0]
-    assert np.mean(at == 0) == 7 / 8
+    weights, light = np.array([7.0, 1.0]), np.array([1.0, 0.0])[:, None, None]
+    at, shares = search._some_of_each(np.zeros(2, int), np.log(weights), light)
+    np.testing.assert_allclose(shares[0] @ (at[0] == 0), 7 / 8, rtol=1e-6)
 
 
 def test_a_camera_that_agrees_changes_no_share(monkeypatch):
@@ -712,6 +712,31 @@ def _records(fit, x):
     return [np.asarray(frames.camera(one, jnp.zeros(0))[0]) for one in x]
 
 
+def test_the_light_of_a_few_draws_is_that_of_their_group():
+    """Fails if a few draws stand for a group with another light than its mean.
+
+    The noise is formed at the mean light of 8 draws. A plain mean of 8 is off by a
+    third of the scatter, and moves the evidence of bright planets by several units.
+    """
+    rng = np.random.default_rng(5)
+    group = np.repeat([0, 1], 2000)
+    log_w = rng.normal(size=4000)
+    # Two planets at two visits, the second group fainter; its light hardly varies.
+    light = rng.normal(size=(4000, 2, 2)) * np.where(group, 1e-3, 0.1)[:, None, None]
+    light += np.where(group, 0.5, 1.0)[:, None, None]
+    some, weights = search._some_of_each(group, log_w, light)
+    assert some.shape == weights.shape == (4, 8)
+    assert np.all(weights >= 0)
+    np.testing.assert_allclose(weights.sum(axis=1), 1)
+    for k in range(2):
+        mine = group == k
+        mean = np.average(light[mine], axis=0, weights=np.exp(log_w[mine]))
+        told = np.einsum("d,dkv->kv", weights[k], light[some[k]])
+        assert np.all(group[some[k]] == k)
+        # tol: statistical, in scatters of the group; a plain mean of 8 is off by 0.35
+        assert np.max(np.abs(told - mean)) < 0.05 * light[mine].std(axis=0).min()
+
+
 @pytest.mark.medium(reason="maps and laws of four frames")
 def test_all_orbits_are_weighed_at_the_noise_of_one_light():
     """Fails if a draw is scored with the noise of its own light, or of one source.
@@ -739,7 +764,7 @@ def test_all_orbits_are_weighed_at_the_noise_of_one_light():
     ]
     fit = search._Asked.of(refilled(whole, frames))
 
-    light = search._light(fit, x[:2, None], None, False)
+    light = search._light(fit, x[:2, None], jnp.ones((2, 1)), None, False)
     without, about = search._explained(fit, dark, None, False, light)
     told = search._camera(fit, x, None, False, light) - without.log_prob
     noise = np.asarray(dark_law(noise_charge=light).pixels.noise.variance)
@@ -816,7 +841,7 @@ def test_bright_planets_of_one_image_are_weighed_as_the_camera_does():
         for frame, one in zip(images.frames, records[0], strict=True)
     ]
     fit = search._Asked.of(refilled(whole, frames))
-    light = search._light(fit, x[:1, None], None, False)
+    light = search._light(fit, x[:1, None], jnp.ones((1, 1)), None, False)
     noise = np.asarray(dark_law(noise_charge=light).pixels.noise.variance)
     chi = [np.sum((records[0] - one) ** 2 / noise) for one in (*records, nothing)]
     expected = 0.5 * (chi[-1] - np.array(chi[:-1]))
@@ -853,6 +878,22 @@ def test_a_search_from_frames_to_groups():
     np.testing.assert_allclose(
         found.camera.draws.evidence, found.draws.evidence, atol=1e-9
     )
+    # The noise of a second search is that of the first, or the two do not compare.
+    images = found.fit.terms[0]
+    lit = fit.replace_term(0, images)
+    rules = dict(size=256, camera=8, populations=4, tables=found.tables)
+    again = all_orbits(lit, jax.random.key(1), **rules)
+    gain = gain_over(again, found)
+    assert abs(gain) < 4 * np.hypot(found.evidence_error, again.evidence_error) + 0.1
+    with pytest.raises(ValueError, match="different light"):
+        gain_over(again, replace(found, fit=fit))
+    # The rest of the evidence is the density of the frames without a planet.
+    hwo, dark = world.observers["hwo"], search._without(world.sky, asked.orbits)
+    alone = law(dark, hwo, exposures, noise_charge=images.noise_charge, squares=True)
+    alone = alone.given(frames)[0].log_prob
+    # tol: physical, a line in the drift is 0.9 off its squares here
+    without = found.log_evidence - found.draws.evidence
+    np.testing.assert_allclose(without, alone, atol=2.0)
     assert "group(s) of orbits" in str(found)
     # A climb can start from the best orbit of a group.
     best = found.start(0).sky["star"].dynamics.orbits

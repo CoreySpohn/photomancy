@@ -232,6 +232,32 @@ A value of 0 says that the images do not care. A value of 5 says that they are a
 times more probable with the planet. As a rule of thumb, below about 3 the groups describe
 noise.
 
+**One planet or two?** Search once for each number of planets, and compare the two
+evidences. Both have to be told at one noise, for the reason that the next section gives. So
+search for more planets first, and give the light that this search found to the other one:
+
+% Not run: two more searches would double the time of this page.
+```python notest
+two = all_orbits(fit_of_two, key)
+images = two.fit.terms[0]  # they state the light that this search found
+one = all_orbits(fit_of_one.replace_term(0, images), key)
+gain = photomancy.infer.gain_over(two, one)  # above 0: the frames ask for the second planet
+error = np.hypot(two.evidence_error, one.evidence_error)
+```
+
+Images that state no light leave it to each search, and `gain_over` refuses to compare the
+two. The light then differs a little from one search to the next, which moves the evidence by
+0.1 to 0.4 percent: by 2 for two planets with an evidence of 1800, and by 20 for one planet
+with 11,100. The quoted error does not hold this, because at one light it is the same for both
+sides.
+
+We tried this on made-up frames with eight stars. Where the frames held one planet, the gain of
+two over one was -0.1 to -1.9, and another search moved it by 0.2, as quoted. With two lights
+it came out anywhere between -45 and 0.6. Where they held a second planet of S/N 6 or 7, the
+gain was 6.5 and 11.5. Two more such planets were less than a lambda/D from a brighter one in
+the only image that showed them. There the gain was -0.8 and 0.6: these frames do not ask for a
+second planet.
+
 ## How far to trust it
 
 **The maps and the camera.** Scoring one orbit with the full camera takes a good part of a
@@ -256,7 +282,7 @@ has weighed one by one, and ask for more of them with `camera=`.
 **The noise.** Photons have noise, so a brighter planet makes a noisier model. Real frames
 always hold some light that no model has, and a brighter planet would then win by its noise
 alone. So all orbits are compared at one noise, that of the light which the frames show.
-`found.draws.noise_charge` holds this light.
+`found.draws.noise_charge` holds this light, and the images of `found.fit` state it.
 
 **What the search cannot notice.** A group is found if some draw of some population falls
 into it while the images are still turned on weakly. A group that only some populations

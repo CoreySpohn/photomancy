@@ -95,6 +95,8 @@ _NO_SAY = (
 )
 _TURNS = 4  # searches until the noise is that of the light which they find
 _LIT = 8  # draws of a group whose mean light is taken
+_TRIES = 256  # sets of so many, of which the one nearest to the mean is taken
+_RIDGE = 0.1  # keeps their weights near equal, in squares of the scatter of the group
 _ONE_COLOR = 1e-6  # tol: physical, difference of two spectra that are one
 _LOST = (
     5.0  # tol: statistical, scatter of the camera about the maps that no weight mends
@@ -464,7 +466,7 @@ def _explained(
 
 
 @eqx.filter_jit
-def _light(fit: _Asked, x, about, squares: bool) -> tuple[Array, ...]:
+def _light(fit: _Asked, x, weights, about, squares: bool) -> tuple[Array, ...]:
     """Return the charge of each exposure at which all orbits have their noise formed.
 
     The noise of a frame is that of the light which fell on it, whichever orbit
@@ -480,7 +482,8 @@ def _light(fit: _Asked, x, about, squares: bool) -> tuple[Array, ...]:
 
     Args:
         fit: The fit.
-        x: Some equal draws of each group, shape (groups, draws, n).
+        x: Some draws of each group, shape (groups, draws, n).
+        weights: What each of them counts for in the mean of its group.
         about: Drift about which the light is a line.
         squares: As for :func:`all_orbits`.
     """
@@ -494,7 +497,8 @@ def _light(fit: _Asked, x, about, squares: bool) -> tuple[Array, ...]:
     if not isinstance(charges, tuple):
         charges = tuple(jnp.moveaxis(charges, 1, 0))
     each = (one.reshape(*x.shape[:2], *one.shape[1:]) for one in charges)
-    return tuple(jnp.max(jnp.mean(one, axis=1), axis=0) for one in each)
+    means = (jnp.einsum("gd,gd...->g...", weights, one) for one in each)
+    return tuple(jnp.max(one, axis=0) for one in means)
 
 
 def _beyond(light, known) -> float:
@@ -1287,11 +1291,24 @@ class Orbits(eqx.Module):
             from one ancestor. The error of a share is in its group.
         group: Group of each draw, a place in ``groups``.
         camera: What the camera made of some of the draws, or None if it was not asked.
-        evidence_error: Standard error of ``draws.evidence``, from the populations.
+        log_evidence: Log probability of all data, integrated over the orbits: that of
+            the frames without the planets and ``draws.evidence`` together. **To compare
+            two models of the same frames,** such as one planet and two, search for the
+            one with more in its sky first, and give its images to the other::
+
+                two = all_orbits(fit_of_two, key)
+                one = all_orbits(fit_of_one.replace_term(0, two.fit.terms[0]), key)
+                gain_over(two, one)  # photomancy.infer.gain_over
+
+        evidence_error: Standard error of both evidences for noise formed at the light
+            ``draws.noise_charge``, from the populations. Another search finds that
+            light a little differently, which moves its evidence by 0.1 to 0.4 percent
+            more. This is why the light of one search is given to the other.
         population: Population of each draw.
         maps: The maps of each visit, one for each free planet.
         fit: The fit that was asked about, its orbits stated at the mean date of the
-            velocities and positions if there are any.
+            velocities and positions if there are any. Its images state the light at
+            which the search formed their noise.
         tables: Images of a planet, for the next star of the same instrument.
     """
 
@@ -1299,6 +1316,7 @@ class Orbits(eqx.Module):
     draws: OrbitDraws
     group: Array = eqx.field(converter=as_array_leaf)
     camera: CameraCheck | None
+    log_evidence: Array = eqx.field(converter=as_float_leaf)
     evidence_error: Array = eqx.field(converter=as_float_leaf)
     population: Array = eqx.field(converter=as_array_leaf)
     maps: tuple[tuple[PointEvidence, ...], ...]
@@ -1457,17 +1475,64 @@ def _equal(weights, count: int, rng, *, unique=True) -> np.ndarray:
     return np.unique(at) if unique else at
 
 
-def _some_of_each(group, log_w) -> np.ndarray:
-    """Return places of equal draws of each group, shape (groups, draws).
+def _light_seen(visits, places, contrast) -> np.ndarray:
+    """Return the light of planets that comes through to the frames of each visit.
 
-    Any number of groups up to the next 4 runs in one program.
+    In units of the noise. A planet close to a mask can be bright and give little.
+
+    Args:
+        visits: The visits.
+        places: Shape (draws, K, V, 2).
+        contrast: Shape (draws, K, V).
+    """
+    out = np.empty(contrast.shape)
+    for v, visit in enumerate(visits):
+        for k, maps in enumerate(visit.maps):
+            A = np.asarray(_read_many(maps, places[:, k, v]))[:, 1]
+            out[:, k, v] = contrast[:, k, v] * np.sqrt(np.maximum(A, 0.0))
+    return out
+
+
+def _some_of_each(group, log_w, light) -> tuple[np.ndarray, np.ndarray]:
+    """Return some draws of each group, and weights that give them its mean light.
+
+    The plain mean of so few is off by a third of the scatter of the group. Noise that
+    is formed at it moves the evidence of a planet with an S/N of 40 by several units
+    from one key to the next. So the few are the best of some tries, and get weights
+    near equal ones, for the mean light of each planet at each visit to be that of all
+    draws.
+
+    Args:
+        group: Group of each draw.
+        log_w: Log weight of each draw.
+        light: That of the planets of each draw, as of :func:`_light_seen`.
+
+    Returns:
+        Places of draws and their weights, both of shape (groups, draws). Any number of
+        groups up to the next 4 runs in one program.
     """
     rng, out = np.random.default_rng(0), []
+    light = light.reshape(len(group), -1)
     for k in range(group.max() + 1):
         mine = np.where(group == k, log_w, -np.inf)
-        # Repeated draws carry their full share of the mean light.
-        out.append(_equal(np.exp(mine - mine.max()), _LIT, rng, unique=False))
-    return np.stack(out + out[:1] * (-len(out) % 4))
+        weights = np.exp(mine - mine.max())
+        # A heavy draw comes as often as its weight says.
+        tries = [_equal(weights, _LIT, rng, unique=False) for _ in range(_TRIES)]
+        weights, known = weights[weights > 0], light[weights > 0]
+        mean = np.average(known, axis=0, weights=weights)
+        scatter = np.sqrt(np.average((known - mean) ** 2, axis=0, weights=weights))
+        few = (light[tries] - mean) / np.where(scatter > 0, scatter, 1.0)
+        best = np.argmin(np.sum(few.mean(axis=1) ** 2, axis=1))
+        some, few = tries[best], few[best]
+        off = few.mean(axis=0)
+        away = few - off
+        stiff = away.T @ away + _RIDGE * np.eye(off.size)
+        step = away @ np.linalg.solve(stiff, -off)
+        step *= min(1.0, 1 / _LIT / max(-step.min(), 1e-9))  # no weight below zero
+        out.append((some, 1 / _LIT + step))
+    places, weights = (np.stack(one) for one in zip(*out, strict=True))
+    full = np.arange(len(out) + -len(out) % 4) % len(out)  # the next multiple of 4
+    return places[full], weights[full]
 
 
 def _nearest(points, known) -> np.ndarray:
@@ -1783,7 +1848,9 @@ def _marked(result: Orbits, visits) -> np.ndarray:
     return out
 
 
-def _remarked(result: Orbits, visits, size: int, settled: bool) -> tuple[str, ...]:
+def _remarked(
+    result: Orbits, visits, size: int, settled: bool, given: bool
+) -> tuple[str, ...]:
     """Say what a reader has to know before the numbers of a result are used."""
     out, populations = [], int(result.population[-1]) + 1
     for g, group in enumerate(result.groups):
@@ -1803,9 +1870,11 @@ def _remarked(result: Orbits, visits, size: int, settled: bool) -> tuple[str, ..
             f"are rough, and draws.evidence is low by {low}: take a larger size"
         )
     if not settled:
+        turns = "in the end" if given else f"after {_TURNS} searches"
         out.append(
-            f"after {_TURNS} searches there still were groups with more light than the "
-            "noise was formed with, so shares are rough"
+            f"{turns} there still were groups with more light than the noise was "
+            "formed with, so shares are rough"
+            + (". Take the images of the search that finds more" if given else "")
         )
     for v, visit in enumerate(visits):
         apart = 1 / visit.exact[0].lattice.cutoff  # half a lambda/D
@@ -1931,6 +2000,8 @@ def all_orbits(
             The planets as they stand in the sky are not used as a guess. Images need
             not show a planet. All exposures belong in it, those without a detection
             too: an exposure that is left out counts as not taken.
+            Images that state a ``noise_charge`` have their noise formed there, and else
+            at the light that the search finds.
         key: PRNG key.
         size: Draws of each population, an even number. The error of a share falls with
             its root.
@@ -1975,7 +2046,11 @@ def all_orbits(
     exchanges = _exchanges(fit)
     circle, dates_d = fit.problem.circles, _span(fit, visits)
     own = np.repeat(np.arange(populations), size)
-    maps, light, checked, settled = visits, (), None, True
+    given = bool(visits) and fit.images.noise_charge is not None
+    light = tuple(fit.images.noise_charge) if given else ()
+    maps, checked, settled, sights = visits, None, True, None
+    if given:
+        maps, _ = _visits(fit, reach_arcsec, gap_d, tables, about, squares, light)
     for turn in range(_TURNS):
         found = _search(
             fit,
@@ -1994,12 +2069,15 @@ def all_orbits(
             break
         best = np.argmax(height)
         scored, about = _explained(fit, fit.model(x[best])[0], about, squares)
-        seen = _light(fit, x[_some_of_each(group, log_w)], about, squares)
+        sights = tuple(map(np.asarray, _sightings(fit, visits, x)))
+        some, weights = _some_of_each(group, log_w, _light_seen(maps, *sights[:2]))
+        seen = _light(fit, x[some], jnp.asarray(weights), about, squares)
         # The search has to have the noise of the light that it finds.
         settled = turn > 0 and _beyond(seen, light) < _SEEN
-        if settled or turn == _TURNS - 1:
+        if settled or turn == (1 if given else _TURNS - 1):
             break
-        light = tuple(map(jnp.maximum, seen, light)) if light else seen
+        if not given:
+            light = tuple(map(jnp.maximum, seen, light)) if light else seen
         maps, _ = _visits(fit, reach_arcsec, gap_d, tables, about, squares, light)
     shares, errors = _parts(log_w, group, own, populations)
     if camera and visits:
@@ -2030,9 +2108,8 @@ def all_orbits(
         )
     values = np.asarray(fit.values(x))
     values = np.where(circle, np.mod(values, 2 * np.pi), values)
-    sights = None
     if visits:
-        places, fluxes, away = map(np.asarray, _sightings(fit, visits, x))
+        places, fluxes, away = sights
         sights = places, *_fates(visits, places, fluxes), away
     turned = tuple(map(np.asarray, _motions(fit, x, dates_d)))
     groups = tuple(
@@ -2043,11 +2120,18 @@ def all_orbits(
     )
     each = _evidences(log_w, own)
     each = np.exp(each - each.max())
+    draws, without, lit = OrbitDraws(fit.names, values, log_w, light), 0.0, stated
+    if visits:
+        dark, _ = _explained(fit, dark, about, squares, light)
+        without, images = dark.log_prob, replace(fit.images, noise_charge=light)
+        at = [isinstance(term, Images) for term in stated.terms].index(True)
+        lit = stated.replace_term(at, images)
     result = Orbits(
         groups,
-        OrbitDraws(fit.names, values, log_w, light),
+        draws,
         jnp.asarray(group),
         checked,
+        draws.evidence + without,
         jnp.asarray(each.std(ddof=1) / each.mean() / math.sqrt(populations)),
         jnp.asarray(own),
         tuple(visit.exact for visit in visits),
@@ -2056,4 +2140,5 @@ def all_orbits(
         x,
         (),
     )
-    return replace(result, _remarks=_remarked(result, visits, size, settled))
+    remarks = _remarked(result, visits, size, settled, given)
+    return replace(result, _remarks=remarks, fit=lit)
