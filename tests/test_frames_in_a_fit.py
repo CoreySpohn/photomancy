@@ -270,6 +270,7 @@ def test_a_trend_of_a_star_is_integrated_once():
     for again, what in (
         (velocities(1.0, 1.0), "slope"),
         (velocities(1.0, 1.0, None), "slope"),
+        (velocities(1.0, 0.0, 1.0), "slope"),
         (positions(1.0), "north"),
     ):
         with pytest.raises(ValueError, match=f"both marginalize '{what}"):

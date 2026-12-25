@@ -1404,7 +1404,8 @@ class RowsTerm(AbstractLinearGaussianTerm):
                     ("bend", one.bend_sd_m_per_s_per_yr2),
                 ):
                     name = f"{name}:{star}"
-                    widths[name] = sd if widths.get(name) is None else widths[name]
+                    if sd is not None:
+                        widths[name] = sd
             elif isinstance(one, Positions):
                 camera = observers[one.observer]
                 widths[f"north:{one.observer}"] = camera.north_sd_deg
