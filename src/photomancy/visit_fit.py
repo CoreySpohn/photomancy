@@ -76,6 +76,7 @@ from photomancy.frames import (
 from photomancy.infer.climb import (
     REASONS,
     ClimbState,
+    _lowest,
     begin,
     climb,
     compiled,
@@ -1856,6 +1857,7 @@ def _ended(problem: _Widths, state: ClimbState) -> Fitted:
     linear = _linear(problem.fit, state.place, expand(problem, state))
     stop = unsettled(state)
     curvature = jnp.where(stop == 3, jnp.nan, linear.curvature())
+    stop = jnp.where((stop == 1) & _lowest(problem, state, curvature), 7, stop)
     none = jnp.zeros((), float_dtype())
     return Fitted(linear, curvature, stop, state.left, state.trace, none)
 
