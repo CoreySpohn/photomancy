@@ -349,8 +349,8 @@ def test_draws_and_a_climb_name_the_same_that_only_the_prior_knows():
     best = jnp.argmax(draws.log_target)
     weights = draws.log_weights.at[best].set(-jnp.inf)
     gone = {"x": draws.samples["x"].at[best].set(jnp.nan)}
-    [number] = misfits(replace(draws, log_weights=weights, samples=gone)).values()
-    assert np.isfinite(number)
+    [left] = residuals(replace(draws, log_weights=weights, samples=gone)).values()
+    assert np.isfinite(left)
     # Weighted draws are no walk. Those of a sampler have other diagnostics.
     assert remarks(draws) == () and remarks(replace(draws, info=None)) == ("sampled",)
 
