@@ -168,6 +168,11 @@ def _reweight_slice(log_weights, log_ratio, min_n_eff, max_khat):
     before, after = jnp.exp(lw - log_z_old - jnp.log(n_draws)), jnp.exp(new)
     change = jnp.sum((after - before) * (after + before))
     least = jnp.sum((after - 1 / n_draws) ** 2)
+    # A constant multiplier adds no uncertainty, including for nested draws
+    # whose reported error comes from volume shrinkage, not weight scatter.
+    constant = jnp.all(~live | (ratio == ratio[jnp.argmax(live)]))
+    change = jnp.where(constant, 0.0, change)
+    least = jnp.where(constant, 0.0, least)
     n_eff = kish_ess(new)
     khat = pareto_khat(new)
     khat_fails = (max_khat != jnp.inf) & ~(khat <= max_khat)

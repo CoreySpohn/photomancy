@@ -1013,3 +1013,15 @@ def test_a_prior_swap_on_an_orbit_block_keeps_log_target_equal_to_the_density():
     _check_target(out)
     assert not np.any(np.isnan(out.log_weights))
     assert out.fit.digest() != post.fit.digest()
+
+
+def test_constant_ratio_preserves_a_separate_evidence_error():
+    """Fails if unequal quadrature volumes are mistaken for importance noise."""
+    fit = _leaf_fit()
+    samples = {KEY: jnp.arange(1.0, 4.0)[:, None]}
+    weights = jnp.log(jnp.array([0.2, 0.3, 0.5]))
+    post = Posterior(
+        samples, weights, fit.log_density(samples), -1.0, 0.01, fit, None, "monte_carlo"
+    )
+    same = post.with_priors(fit.free, min_n_eff=1.0, max_khat=jnp.inf)
+    assert same.log_evidence_se == post.log_evidence_se
