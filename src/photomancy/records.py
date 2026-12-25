@@ -1668,12 +1668,12 @@ class RowsTerm(AbstractLinearGaussianTerm):
         """
         sky, observers, _ = self._seen(model)
         (miss, variance, _, spots), _ = _row_parts(self.data, sky, observers)
+        first, *keys = jax.random.split(key, len(self.data) + 1)
         shared = jnp.zeros_like(miss)
         if spots is not None:
             values, vectors = eigh(spots)
-            numbers = jax.random.normal(jax.random.fold_in(key, 0), miss.shape)
+            numbers = jax.random.normal(first, miss.shape)
             shared = vectors @ (jnp.sqrt(jnp.maximum(values, 0.0)) * numbers)
-        keys = jax.random.split(key, len(self.data))
         data = []
         for one, key, at in zip(self.data, keys, _row_places(self.data), strict=True):
             said = _said(one)
