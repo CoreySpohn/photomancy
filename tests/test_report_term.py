@@ -1,5 +1,7 @@
 """Verification of the normalized counts/position report law and its surrogate."""
 
+from dataclasses import replace
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -207,8 +209,10 @@ def test_surrogate_and_routing(report_case):
         term.data,
         _ExtraVariance(term.predictor, jnp.array(0.0)),
         table.lod_arcsec[term.data.mode],
+        leaf_exponent=3.0,
     )
     surrogate = exact.surrogate(table, 1)
+    assert surrogate.leaf_exponent == 3.0
     assert surrogate.data is exact.data
     assert surrogate.rule is exact.rule
     np.testing.assert_array_equal(
@@ -454,6 +458,40 @@ def test_transformations_and_gradient(report_case):
     central = (score(1.0 + 1e-6) - score(1.0 - 1e-6)) / (2e-6)
     assert np.isfinite(gradient)
     np.testing.assert_allclose(gradient, central, rtol=1e-6)
+
+
+def test_reports_that_do_not_fit_together_are_refused(report_case):
+    """Fails if a field of another length, a missing filter or planet -1 is taken.
+
+    Or if a draw whose variance is no number looks like a report.
+    """
+    model, term = report_case
+    table = term.predictor.table
+    with pytest.raises(ValueError):
+        replace(term.data, counts=jnp.zeros(2))
+    with pytest.raises(ValueError, match="transmission per mode"):
+        replace(table, transmissions=table.transmissions[:1])
+    with pytest.raises(ValueError, match="nonnegative"):
+        PrecomputedReportPredictor(table, -1)
+    with pytest.raises(ValueError, match="leaf_exponent must be positive"):
+        replace(term, leaf_exponent=-2.0)
+    lost = _ExtraVariance(term.predictor, jnp.array(jnp.nan))
+    lost = ReportTerm(term.rule, term.data, lost, table.lod_arcsec[term.data.mode])
+    assert jnp.isnan(lost.draw(jax.random.key(0), model).data.counts).all()
+
+
+def test_padding_with_a_flag_of_a_detection_has_no_place(report_case):
+    """Fails if a row that is no valid one gives a position."""
+    _, term = report_case
+    data = replace(
+        term.data,
+        is_detected=jnp.array([True, True, False]),
+        valid=jnp.array([True, False, True]),
+        east_err_arcsec=jnp.full(3, 0.01),
+        north_err_arcsec=jnp.full(3, 0.01),
+    )
+    places = data.astrometry("star", "camera")
+    np.testing.assert_array_equal(places.known, [True, False, False])
 
 
 def test_epoch_mismatch_raises(report_case):

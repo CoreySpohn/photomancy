@@ -3,8 +3,13 @@
 import jax
 import jax.numpy as jnp
 import numpy as np
+from scipy.stats import norm
 
-from photomancy.measurements import interpolate_contrast_curve
+from photomancy.measurements import (
+    DMagData,
+    interpolate_contrast_curve,
+    loglike_dmag,
+)
 
 
 def test_padded_contrast_values_and_gradients():
@@ -28,6 +33,28 @@ def test_padded_contrast_values_and_gradients():
     grad = jax.grad(lambda x: interpolate_contrast_curve(x, sep, mag).sum())(alpha)
     np.testing.assert_array_equal(grad[jnp.array([0, 2, 4, 5, 6])], [0, 2, 0, 0, 0])
     assert np.isfinite(grad).all()
+
+
+def test_a_curve_at_seven_sigma_is_read_as_one():
+    """Miss a planet that is 1.2 times as bright as the limit of a curve.
+
+    Its S/N is 1.2 times the threshold of the curve, so it is missed with the chance
+    that noise takes a fifth of the threshold away. The threshold is rounded to float32.
+
+    Fails if the curve is taken for one of five sigma.
+    """
+    for threshold in (5.0, 7.0):
+        nothing, curve = jnp.zeros(0), jnp.zeros((0, 2))
+        data = DMagData.from_detections_and_nulls(
+            *(nothing, nothing, nothing, curve, curve),
+            *(jnp.zeros(1), jnp.array([[0.1, 0.5]]), jnp.array([[20.0, 20.0]])),
+            snr_thresh=threshold,
+            max_n=1,
+            max_pts=2,
+        )
+        bright = jnp.array([20.0 - 2.5 * np.log10(1.2)])
+        missed = loglike_dmag(jnp.array([0.3]), bright, data)
+        np.testing.assert_allclose(missed, norm.logcdf(-0.2 * threshold), rtol=1e-6)
 
 
 def test_blind_points_of_a_contrast_curve_stay_where_they_are():
