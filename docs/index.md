@@ -30,6 +30,13 @@ flowchart LR
     photomancy --> out
 ```
 
+## Where to start
+
+- You have frames of one star, and want to know what is there:
+  [count the planets, find their orbits, and choose the next date](how-to/count-planets-and-look-again).
+- You know the planet, and want its brightness and errors: [fit a scene](how-to/fit-a-scene).
+- You have velocities or measured places: [fit an orbit](examples/orbit_fitting).
+
 ## Quick start
 
 A fit names a model, its free entries with their priors, and the data terms, and `run`
@@ -124,6 +131,7 @@ explanation/glossary
 :caption: How-to
 :hidden:
 
+how-to/count-planets-and-look-again
 how-to/fit-a-scene
 how-to/sample-a-visit
 how-to/weigh-a-planet-of-a-spotted-star

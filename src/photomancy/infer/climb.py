@@ -790,6 +790,8 @@ def maximize(
     there every few steps. The same call goes on from the file if the program was
     stopped, and ends where it would have ended, to the last bit. After the end
     ``hwoutils.files.load("star.fit")`` returns the peak.
+    While it runs, ``load("star.fit").reason`` in another program says how many steps it
+    has taken. Without a file a climb says nothing until it ends.
 
     Args:
         fit: The fit. Images without a ``noise_charge`` have their noise formed at the

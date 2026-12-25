@@ -177,7 +177,7 @@ def test_the_form_of_measured_positions_is_their_density():
     with pytest.raises(ValueError, match="SheetSum"):
         RowsTerm((*data, speeds), observers).linear_gaussian(system)
     with pytest.raises(ValueError, match="not that of planet 0"):
-        RowsTerm((seen_by("b", TIMES, 1),), observers).linear_gaussian(system)
+        RowsTerm((*data, seen_by("b", TIMES, 1)), observers).linear_gaussian(system)
 
 
 def test_relative_form_refuses_a_system_with_more_than_one_planet_row():

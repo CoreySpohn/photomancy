@@ -6,6 +6,7 @@ setting of ``test_points``.
 
 import math
 from dataclasses import replace
+from types import SimpleNamespace
 
 import equinox as eqx
 import jax
@@ -126,6 +127,9 @@ def test_the_photons_of_an_object_do_not_move_the_threshold():
         dot = {"offset_arcsec": [[0.2, 0.1]], "contrast": [bright]}
         seen = _visit(depth, covariance=covariance, significance=[7.0], **dot)
         np.testing.assert_allclose(seen.quoted_over_stated(), 1.0, rtol=1e-3)
+        rough = _visit(depth, covariance=covariance, significance=[14.0], **dot)
+        twice = [[2.0, 0.5]]  # the same place of a dot that is twice as sure
+        np.testing.assert_allclose(rough.quoted_over_stated(), twice, rtol=1e-3)
 
 
 def test_miss_slope_without_common_noise():
@@ -210,8 +214,11 @@ def test_visits_share_their_noise_and_not_the_weather():
     Their errors have 0.6 of the variance in common, and the source changes by a fifth
     from visit to visit, which is twice the noise. They are off to one side, or to two.
 
-    Fails if a part of the weather is the same at both visits, or if a dot that came out
-    faint is taken for a source with little of it.
+    A source that wanders by 2 mas besides has the place that it had to 2.2 mas.
+
+    Fails if a part of the weather is the same at both visits, if a dot that came out
+    faint is taken for a source with little of it, or if the weather does not say how
+    sure a dot hides a source that is a little brighter.
     """
     x = np.linspace(-8, 8, 321)
     log_node = -0.5 * x**2 - 0.5 * math.log(2 * math.pi) + math.log(x[1] - x[0])
@@ -227,7 +234,7 @@ def test_visits_share_their_noise_and_not_the_weather():
             )
             for k, one in enumerate(bright)
         ]
-        table = _Table.of(Detections(both), variability=0.2)
+        table = _Table.of(Detections(both), variability=0.2, wander_arcsec=2e-3)
 
         def reports(common, table=table):
             place, contrast = jnp.array([0.2, 0.1]), jnp.array([10 * SEEN])
@@ -237,8 +244,16 @@ def test_visits_share_their_noise_and_not_the_weather():
         found = logsumexp(jax.vmap(reports)(x) + log_node)
         shared = SEEN**2 * (0.4 * np.eye(2) + 0.6 + 2.0**2 * np.eye(2))
         exact = multivariate_normal(np.zeros(2), shared).logpdf(np.array(off) * SEEN)
-        exact -= 2 * math.log(2 * math.pi * 1e-6)
+        exact -= 2 * math.log(2 * math.pi * 5e-6)
         np.testing.assert_allclose(found, exact, atol=1e-6)
+    # The last dot was measured at 6 errors, and changes by 1.2 of them.
+    faint = jax.tree.map(lambda x: x[1], table)
+    missed = faint.chances(jnp.array([0.2, 0.1]), jnp.array([9 * SEEN]), 0.0)[1]
+    alone = _phi((5 - 9) / math.sqrt(0.4 + (0.2 * 9) ** 2))
+    hidden = _phi((6 - 9) / math.hypot(1, 0.2 * 6))
+    np.testing.assert_allclose(
+        jnp.exp(missed), hidden + (1 - hidden) * alone, rtol=1e-6
+    )
 
 
 def test_visits_share_the_light_of_a_dot_once():
@@ -261,7 +276,8 @@ def test_false_reports_follow_the_peaks_of_noise():
     """Integrate the density of false reports over place and brightness.
 
     Fails if the density does not add up to the stated number, for normal noise and for
-    a power of the significance, or if a second band is not taken for noise.
+    a power of the significance, if a second band is not taken for noise that goes with
+    that of the first, or if peaks are expected where nobody searched.
     """
     s = np.linspace(5, 60, 5501)
     errors = np.broadcast_to(np.diag([1e-6, 1e-6, SEEN**2]), (len(s), 3, 3))
@@ -273,7 +289,8 @@ def test_false_reports_follow_the_peaks_of_noise():
         inside = np.trapezoid(each, s) + (each[-1] * s[-1] / 2 if tail else 0.0)
         np.testing.assert_allclose(inside * area, 0.1, rtol=0.01)
     two = np.diag([1e-6, 1e-6, SEEN**2, 4 * SEEN**2])[None]
-    for second in (0.0, 6.0):
+    two[0, 2, 3] = two[0, 3, 2] = SEEN**2  # 6 in the first band bring 6 in the second
+    for second in (6.0, 12.0):
         seen = _visit(
             offset_arcsec=[[0.1, 0.1]],
             contrast=[[6 * SEEN, second * SEEN]],
@@ -281,13 +298,18 @@ def test_false_reports_follow_the_peaks_of_noise():
             bands=("g", "z"),
         )
         found = seen.log_noise_density()[0]
-        if not second:
-            alone = found
-    np.testing.assert_allclose(alone - found, 0.5 * (6 / 2) ** 2, rtol=1e-12)
+        if second == 6.0:
+            usual = found
+    np.testing.assert_allclose(usual - found, 0.5 * 6**2 / 3, rtol=1e-12)
+    ring, disk = (_depth().false_alarms(5.0, (r, 0.5)) for r in (0.3, 0.0))
+    np.testing.assert_allclose(ring / disk, 1 - 0.6**2, rtol=0.01)
 
 
 def test_dots_that_break_their_own_rule_are_refused():
-    """Fails if a dot below the threshold, or outside the region, is taken."""
+    """Fails if a dot below the threshold, or outside the region, is taken.
+
+    Or a list, a rule or a depth that says what cannot be.
+    """
     errors = np.diag([1e-6, 1e-6, SEEN**2])[None]
     with pytest.raises(ValueError, match="reports none below 5"):
         _visit(offset_arcsec=[[0.1, 0]], contrast=[4.9 * SEEN], covariance=errors)
@@ -297,14 +319,30 @@ def test_dots_that_break_their_own_rule_are_refused():
     faint = _visit(offset_arcsec=[[0.1, 0]], contrast=[6e-11], covariance=errors)
     assert faint.count == 1
     errors[0, 0, 2] = errors[0, 2, 0] = 1.1 * 3e-3 * 1e-11
+    good = np.diag([9e-6, 9e-6, 1e-22])[None]
     with pytest.raises(ValueError, match="not positive"):
-        _visit(offset_arcsec=[[0.1, 0]], contrast=[6e-11], covariance=errors)
+        _visit(offset_arcsec=[[0.1, 0], [0.2, 0]], contrast=[6e-11, 6e-11],
+               covariance=np.concatenate((good, errors)))  # fmt: skip
     errors = np.diag([1e-6, 1e-6, SEEN**2])[None]
     for place in (0.6, np.nan):
         with pytest.raises(ValueError, match="outside the searched region"):
             _visit(offset_arcsec=[[place, 0]], contrast=[9 * SEEN], covariance=errors)
     with pytest.raises(ValueError, match="reports none below 5"):
         _visit(offset_arcsec=[[0.1, 0]], contrast=[np.nan], covariance=errors)
+    dot = {"offset_arcsec": [[0.1, 0]], "contrast": [9 * SEEN], "covariance": errors}
+    with pytest.raises(ValueError, match="outside the searched region"):
+        _visit(searched=(0.2, 0.5), **dot)
+    with pytest.raises(ValueError, match="1 contrasts for the bands"):
+        _visit(bands=("g", "z"), **{**dot, "covariance": np.diag([1, 1, 1, 1.0])[None]})
+    with pytest.raises(ValueError, match="tail"):
+        _visit(tail=1.0)
+    with pytest.raises(ValueError, match="need one shape"):
+        replace(_depth(), own=jnp.zeros((3, 3)))
+    places = PlaceErrors.even(0.03, 0.8, 1.0, 0.6)
+    with pytest.raises(ValueError, match="common"):
+        _depth(common=50.0)
+    with pytest.raises(ValueError, match="common"):
+        Depth.from_counts(None, None, None, 1.0, places, reach_arcsec=0.1, common=50.0)
     with pytest.raises(ValueError, match="a name each"):
         Detections((_visit(), _visit()))
 
@@ -317,6 +355,125 @@ def test_a_contrast_curve_that_is_none_is_refused(curve, message):
     """Fails if a curve from outside in, or one with NaN behind the mask, is read."""
     with pytest.raises(ValueError, match=message):
         Depth.from_curve(*curve, PlaceErrors.even(0.03, 0.8, 1.0, 0.6))
+
+
+def test_two_visits_that_differ_say_what_each_says_alone():
+    """Lay out two visits in two bands, with depths on two lattices, for one search.
+
+    One of them merges sources closer than two lambda/D. Its dot hides a fainter object
+    1.5 lambda/D away, and that of the other does not.
+
+    Fails if a visit is read on the lattice of the other, in its band, or with its rule.
+    """
+    first = replace(_depth(), information=_depth().information * 4)
+    second = _depth(lod=0.04)
+    tilted = (1 + 2 * second.lattice()[..., 0]) ** 2  # 1.4^2 where the objects are
+    second = replace(second, information=second.information * tilted)
+    apart = {"bands": ("z",), "apart_arcsec": 0.08, "searched": (0.0, 0.35)}
+    visits = []
+    for name, depth, more in (("g", first, {}), ("z", second, apart)):
+        dot = {"offset_arcsec": [[0.2, 0.1]], "contrast": [30 * SEEN]}
+        errors = np.diag([1e-6, 1e-6, SEEN**2])[None]
+        rule = {"bands": (name,)} | more
+        visits.append(_visit(depth, name, covariance=errors, **dot, **rule))
+    table, place = _Table.of(Detections(visits)), jnp.array([0.2, 0.16])
+    contrast = {"g": 2.6 * SEEN, "z": 5.4 / 1.4 * SEEN}
+    both = jnp.array([contrast["g"], contrast["z"]])
+    shown, missed = jax.vmap(lambda one: one.chances(place, both, 0.0))(table)
+    near = jnp.array([0.2, 0.1005])
+    dense = jax.vmap(lambda one: one.density(0, near, 5 * both, 0.0))(table)
+    for v, visit in enumerate(visits):
+        [band] = visit.bands
+        alone = visit.trial(place, contrast[band])
+        np.testing.assert_allclose(shown[v], alone.log_shown, rtol=1e-9)
+        np.testing.assert_allclose(missed[v], alone.log_missed, atol=1e-9)
+        [told] = visit.trial(near, 5 * contrast[band]).log_density
+        np.testing.assert_allclose(dense[v], told, rtol=1e-9)
+    np.testing.assert_allclose(jnp.exp(shown), _phi([2 * 2.6 - 5, 0.4]), rtol=1e-6)
+    np.testing.assert_allclose(jnp.exp(missed), [_phi(-0.2), 1.0], rtol=1e-6)
+
+
+def _image(height, information=None):
+    """A depth that holds an image: the significance at places (east, north)."""
+    depth = _depth()
+    if information is not None:
+        depth = replace(depth, information=information(depth.lattice()))
+    score = height(depth.lattice()) * jnp.sqrt(depth.information)
+    return replace(depth, score=score)
+
+
+def test_an_image_speaks_only_where_it_was_searched():
+    """Hold an image with light at one place against a search with a hole.
+
+    Fails if light in the hole has to be in the list, if a dot in the list lets other
+    light pass, or if a miss counts for what the image says where nobody looked.
+    """
+
+    def light(at):
+        away = jnp.hypot(at[..., 0] - 0.1, at[..., 1])
+        return 6 * jnp.exp(-0.5 * (away / 0.01) ** 2)
+
+    image, ring = _image(light), {"searched": (0.2, 0.5)}
+    seen = _visit(image, **ring)
+    dot = {"offset_arcsec": [[-0.3, 0.0]], "contrast": [9 * SEEN]}
+    dot["covariance"] = np.diag([1e-6, 1e-6, SEEN**2])[None]
+    with pytest.raises(ValueError, match=r"in no list"):
+        _visit(image, **dot)
+    # Three errors of light where the image is empty, and where nobody looked.
+    empty, hole = (seen.trial([0.0, r], 3 * SEEN).log_missed for r in (0.3, 0.1))
+    np.testing.assert_allclose([empty, hole], [-4.5, 0.0], atol=1e-9)
+
+
+def test_dots_are_measured_on_a_map_made_by_hand(monkeypatch):
+    """Search a map with one peak between the points, and two that are close together.
+
+    The information grows by a fifth from one lambda/D to the next toward the east, and
+    the light of an object adds to the noise.
+
+    Fails if a peak that only passes the threshold between the points is lost, if of
+    two peaks half a lambda/D apart both are dots, if a dot that may stand where the
+    camera sees more is taken to be brighter then, or if it has no photons of its own.
+    """
+    step, lod = 0.03 / 8, 0.03
+    faint, bright = np.array([20.5 * step, 0.0]), np.array([0.0, 40 * step])
+
+    def height(at):
+        def peak(place, top, width):
+            away = jnp.sum((at - place) ** 2, axis=-1)
+            return top * jnp.exp(-0.5 * away / width**2)
+
+        beside = bright + np.array([4 * step, 0.0])
+        return (
+            peak(faint, 5.02, 2 * step)
+            + peak(bright, 12.0, step)
+            + peak(beside, 8.0, step)
+        )
+
+    def information(at):
+        return jnp.exp(0.2 * at[..., 0] / lod) / SEEN**2
+
+    depth = _image(height, information)
+    depth = replace(depth, own=jnp.full_like(depth.own, 0.05 / SEEN))
+    monkeypatch.setattr(Depth, "from_maps", lambda *_, **__: depth)
+    maps = SimpleNamespace(reach_arcsec=0.5)
+    found = find_dots(maps, depth.places, 0.0, 5.0)
+    np.testing.assert_allclose(found["offset_arcsec"], [bright, faint], atol=0.1 * step)
+    np.testing.assert_allclose(found["significance"], [12.0, 5.02], rtol=0.02)
+    s, slope = np.asarray(found["significance"]), 0.1 / lod
+    contrast = s * SEEN * np.exp(-slope * np.array([0.0, faint[0]]))
+    np.testing.assert_allclose(found["contrast"][:, 0], contrast, rtol=1e-3)
+    # What the light is changes by -10 percent for one lambda/D toward the east.
+    more = 1 + 0.05 * contrast / SEEN
+    place = (
+        np.asarray(depth.places.at(found["offset_arcsec"], 0.0)) / s[:, None, None] ** 2
+    )
+    covariance = np.asarray(found["covariance"]) / more[:, None, None]
+    np.testing.assert_allclose(covariance[:, :2, :2], place, rtol=1e-3)
+    np.testing.assert_allclose(
+        covariance[:, 0, 2], -slope * contrast * place[:, 0, 0], rtol=0.02
+    )
+    alone = (contrast / s) ** 2 + (slope * contrast) ** 2 * place[:, 0, 0]
+    np.testing.assert_allclose(covariance[:, 2, 2], alone, rtol=0.02)
 
 
 @pytest.fixture(scope="module")
@@ -466,6 +623,12 @@ def test_a_miss_counts_for_what_the_image_says(quiet):
     found = seen.trial(far, flux)
     said = without.log_ratio(far, flux)
     np.testing.assert_allclose(found.log_missed, said, atol=0.05)
+    A, own, *_ = (x.ravel()[0] for x in without._read(jnp.asarray(far)[None]))
+    noise = jnp.sqrt(1 / A + 100 * flux * own / A**2)  # with its own photons
+    assert noise > 1.2 / jnp.sqrt(A)
+    np.testing.assert_allclose(
+        depth.snr(far, 100 * flux), 100 * flux / noise, rtol=0.01
+    )
     assert abs(float(found.log_missed) - math.log(_phi(3.5 - 1.5))) > 0.2
     # A dot hides what is beside it, but nothing that would outshine it.
     beside = seen.trial(setting.place + 0.3 * LOD, 0.5)
@@ -484,8 +647,11 @@ def test_place_errors_continue_to_the_rim_in_every_direction():
     """Fails if rounding a place onto the rim erases the covariance.
 
     A round error stays round under a roll. Allow 16 ulps at unit scale
-    for the rotation and interpolation.
+    for the rotation and interpolation. An error that is not round has its shorter
+    side along the radius, as it is stated.
     """
+    long = PlaceErrors.even(0.03, 0.5, 1.0, 0.06).at(np.array([0.03, 0.0]), 0.0)
+    np.testing.assert_allclose(long, 0.03**2 * np.diag([0.25, 1.0]), atol=1e-12)
     errors = PlaceErrors.even(0.03, 1.0, 1.0, 0.06)
     places = np.random.default_rng(0).uniform(-1, 1, (600, 2))
     got = np.asarray(errors.at(places, 15.0)) / 0.03**2

@@ -148,7 +148,10 @@ def velocities(time_d, value, sd, observer="a", **more):
 
 
 def with_empty_rows(entry, count=3):
-    """The entry with rows that say nothing: an infinite error and no value."""
+    """The entry with rows that say nothing: an infinite error and no value.
+
+    The first position of these has an error along the north, and none along the east.
+    """
     names = {
         Velocities: ("velocity_m_per_s", "sd_m_per_s"),
         Brightness: ("value", "sd"),
@@ -161,14 +164,13 @@ def with_empty_rows(entry, count=3):
         return np.concatenate([x, np.full((count, *inner), fill)])
 
     inner = ((2,), (2, 2)) if isinstance(entry, Positions) else ((), ())
-    return replace(
-        entry,
-        time_d=longer(entry.time_d, np.nan),
-        **{
-            name: longer(getattr(entry, name), fill, shape)
-            for name, fill, shape in zip(names, (np.nan, np.inf), inner, strict=True)
-        },
-    )
+    more = {
+        name: longer(getattr(entry, name), fill, shape)
+        for name, fill, shape in zip(names, (np.nan, np.inf), inner, strict=True)
+    }
+    if isinstance(entry, Positions) and count:
+        more["covariance_arcsec2"][size] = np.diag([np.inf, 1e-6])
+    return replace(entry, time_d=longer(entry.time_d, np.nan), **more)
 
 
 def _new_term(kind, max_n=4):

@@ -273,6 +273,11 @@ class Sensitivity(eqx.Module):
     best: Array
 
 
+def _percent(share: float) -> str:
+    """Write a probability. A search leaves out too much to call one certain."""
+    return "over 99%" if share > 0.99 else f"{share:.0%}"
+
+
 class Objects(eqx.Module):
     """The objects that a list of dots shows, summed over all ways to divide it.
 
@@ -377,18 +382,21 @@ class Objects(eqx.Module):
                 break
             held = np.flatnonzero(np.asarray(self.sets[k]))
             what = ", ".join(
-                f"{name} {share:.0%}"
+                f"{name} {_percent(share)}"
                 for name, share in zip(names, shares[k], strict=True)
                 if share > 0.005
             )
             lines.append(f"dots {tuple(held.tolist())} are one source: {what}")
         lines += self._each_dot(names, visit_of)
         counts = ", ".join(
-            f"{n}: {p:.0%}" for n, p in enumerate(np.asarray(self.number)) if p > 0.005
+            f"{n} ({_percent(p)})"
+            for n, p in enumerate(np.asarray(self.number))
+            if p > 0.005
         )
-        lines.append(f"planets that made dots: {counts}")
+        lines.append(f"planets that were seen: {counts}")
         lines.append(
-            f"planets that no visit reported, expected: {float(self.unseen):.2f}"
+            f"planets beside these that no visit shows: {float(self.unseen):.2f} "
+            "expected, from the rate that was stated"
         )
         lines += self._remarks()
         return "\n".join(lines)
@@ -397,7 +405,7 @@ class Objects(eqx.Module):
         out = []
         for d, row in enumerate(np.asarray(self.origin)):
             what = ", ".join(
-                f"{name} {share:.0%}"
+                f"{name} {_percent(share)}"
                 for name, share in zip([*names, "noise"], row, strict=True)
                 if share > 0.005
             )

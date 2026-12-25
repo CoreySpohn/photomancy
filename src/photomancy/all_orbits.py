@@ -1382,13 +1382,40 @@ class Orbits(eqx.Module):
             One turn of each planet around the star, (east, north) in arcsec, shape
             ``(count, K, 181, 2)``, and its places at the visits, ``(count, K, V, 2)``.
         """
-        require_index("group", group, len(self.groups))
-        ours = np.asarray(self.group) == group % len(self.groups)
-        weight = np.asarray(self.draws.weights) * ours
+        return _turns(_Asked.of(self.fit), self._drawn(count, group), self._dates)
+
+    def _drawn(self, count: int, group: int | None) -> Array:
+        """Return places of the search, drawn by their weights."""
+        weight = np.asarray(self.draws.weights)
+        if group is not None:
+            require_index("group", group, len(self.groups))
+            weight = weight * (np.asarray(self.group) == group % len(self.groups))
         edges = np.cumsum(weight) / weight.sum()
         at = np.searchsorted(edges, (np.arange(count) + 0.5) / count)
-        some = self._x[np.minimum(at, len(edges) - 1)]
-        return _turns(_Asked.of(self.fit), some, self._dates)
+        return self._x[np.minimum(at, len(edges) - 1)]
+
+    def of_each(self, function, count: int = 400, group: int | None = None):
+        """Return what a function of the model is for each of some orbits.
+
+        Where the planet can be at a later visit, for example::
+
+            days = jnp.array([500.0, 800.0])
+            places = found.of_each(lambda world: world.sky["a"].positions(days))
+
+        All orbits that are returned weigh the same, and one that is probable stands in
+        there more than once.
+
+        Args:
+            function: Takes the model and returns arrays.
+            count: Number of orbits, drawn by their weights.
+            group: The group, a place in :attr:`groups`, or None for all of them.
+
+        Returns:
+            What the function returns, with a first axis of ``count``.
+        """
+        model_at = _Asked.of(self.fit).problem.model_at
+        some = self._drawn(count, group)
+        return jax.lax.map(lambda x: function(model_at(x)), some, batch_size=64)
 
     def start(self, group: int = 0) -> World:
         """Return the model with the most probable orbit of a group.
