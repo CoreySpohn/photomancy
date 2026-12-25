@@ -570,6 +570,16 @@ def test_a_rare_object_that_a_population_lacks_draws_of_is_bounded(matters):
     np.testing.assert_allclose(found.log_prob, exact, rtol=1e-6)
     np.testing.assert_allclose(found.left_out, 1.25e-6, rtol=0.01)
 
+    # A narrow component of mass 0.02 lies between the reach nodes,
+    # but the first object's draws hit it. Even one draw can rule out
+    # a proposed upper bound. The first report has no adequate alternative.
+    def narrow(draw):
+        return jnp.log(jnp.where(draw["u"] < 1 / n / 2, 0.98 + 0.04 * n, 0.98))
+
+    weak = eqx.tree_at(lambda p: p.log_others, result, jnp.log(jnp.array([100.0, 1e6])))
+    limited = weak.evidence(narrow, rate=1.0, min_draws=390, max_khat=jnp.inf)
+    assert int(limited.status) == OBJECT_UNRESOLVED
+
 
 def test_the_error_of_draws_that_hang_together_is_that_of_their_batches():
     """Average draws that come in eight batches of one value each.
@@ -1042,3 +1052,26 @@ def test_stacking_changes_neither_errors_nor_admission():
     )
     np.testing.assert_allclose(found.object_error, [0.5, 0.0], rtol=1e-13)
     np.testing.assert_array_equal(found.status, [0, 0])
+
+
+def test_image_reach_error_counts_the_sign_of_each_draw():
+    """Fails if opposite image scores cancel in the error as well as the sum.
+
+    The plug-in error uses eight independent draws or four batch sums
+    with the sample correction. Allow eight ulps for logs and sums.
+    """
+    seen = jnp.repeat(jnp.array([-0.5, -0.5, 0.5, 0.5]), 2)
+    for labels, expected in (
+        (None, 1 / math.sqrt(8)),
+        (jnp.arange(8) // 2, 1 / math.sqrt(3)),
+    ):
+        draws = Draws(
+            {"x": seen}, jnp.full(8, -math.log(8)), jnp.zeros(8), batch=labels
+        )
+        star = Posterior(
+            reach=Reach(draws, seen, from_images=True), validity=STATED, parents=["a"]
+        )
+        found = star.evidence(rate=2.0, min_draws=1, max_khat=np.inf)
+        np.testing.assert_array_max_ulp(
+            np.asarray(found.reach_error), expected, maxulp=8
+        )

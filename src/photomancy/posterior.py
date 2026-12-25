@@ -687,7 +687,12 @@ class Posterior(eqx.Module):
                 resolved, spread, _ = _resolution(own, self.rows, 1, np.inf)
                 bounded = used & poor & ~out & (resolved >= min_draws)
                 bound = _log_sum(own) + jnp.log1p(_SIGMAS * spread)
-                bound = bound + self._largest_ratio(log_density)
+                # An object can sample a high density ratio missed by the reach.
+                ratio = stop_gradient(terms - own)
+                ratio = jnp.where(jnp.isneginf(self.rows.log_weight), -jnp.inf, ratio)
+                bound = bound + jnp.maximum(
+                    self._largest_ratio(log_density), jnp.max(ratio, axis=-1)
+                )
                 log_most = jnp.where(bounded, bound, log_most)
                 out, poor = out | bounded, poor & ~bounded
             status |= jnp.where(jnp.any(used & poor), OBJECT_UNRESOLVED, 0)
@@ -781,6 +786,24 @@ class Posterior(eqx.Module):
             terms + jnp.log(jnp.abs(seen)), draws, min_draws, max_khat
         )
         error = jnp.sum(jnp.exp(stop_gradient(terms)) * jnp.abs(seen)) * error
+        if self.reach.from_images:
+            # Absolute weights diagnose concentration, but the integral is signed.
+            values = stop_gradient(jnp.exp(terms) * seen)
+            real = jnp.arange(values.size) < draws.count
+            center = jnp.sum(values) / draws.count
+            error = jnp.linalg.norm(jnp.where(real, values - center, 0.0))
+            if draws.batch is not None:
+                labels = jnp.where(real, draws.batch, draws.batch[0])
+                sums = jnp.zeros_like(values).at[labels].add(values)
+                present = jnp.zeros_like(real).at[labels].set(True)
+                count = jnp.sum(present)
+                away = sums - present * (jnp.sum(values) / count)
+                spread = jnp.linalg.norm(away) * jnp.sqrt(
+                    count / jnp.maximum(count - 1, 1)
+                )
+                error = jnp.where(
+                    draws.batch[0] < 0, error, jnp.where(count > 1, spread, jnp.inf)
+                )
         return expected, seen_draws, mass, error, uncovered | poor
 
 
