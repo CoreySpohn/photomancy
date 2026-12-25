@@ -298,10 +298,10 @@ class PointEvidence(eqx.Module):
     moved: Array | None
     misfit: Array | None
     parted_arcsec: Array = eqx.field(converter=as_float_leaf)
-    _filtered: Array = eqx.field(init=False, repr=False)
+    _filtered: Array | None = eqx.field(default=None, repr=False)
 
     def __post_init__(self):
-        """Filter all maps for reads between their points."""
+        """Filter all maps for reads between their points, whatever was given."""
         maps = [self.A, self.own, *([] if self.b is None else [self.b, self.moved])]
         shape = self.lattice.grid.shape
         maps = jnp.concatenate([jnp.reshape(one, (-1, *shape)) for one in maps])
