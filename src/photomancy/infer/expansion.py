@@ -44,10 +44,13 @@ class AbstractProblem(eqx.Module):
     Attributes:
         model: The model that the free values are written into.
         terms: The entries of the data.
+        quick: Whether the products and the matrices of the information are made of
+            light in 32 bits. Values and slopes never are.
     """
 
     model: eqx.AbstractVar[object]
     terms: eqx.AbstractVar[tuple]
+    quick = False
 
     @abstractmethod
     def model_at(self, place: Array) -> object:

@@ -71,11 +71,13 @@ class FitProblem(AbstractProblem):
         units: How each entry of ``fit.free`` is written, in the order of the sorted
             keys, which is that of the place.
         flat: Whether that is in the coordinates of the flat vector.
+        quick: Whether light that only steers is propagated in 32 bits.
     """
 
     fit: Fit
     units: dict[str, Unit]
     flat: bool = eqx.field(static=True, default=False)
+    quick: bool = eqx.field(static=True, default=False)
 
     @property
     def model(self):

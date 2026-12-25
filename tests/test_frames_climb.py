@@ -18,10 +18,15 @@ from coronagraphoto.visit import Shared, settled
 from hwoutils.model_paths import resolve
 from jax.scipy.special import ndtr, ndtri
 from optixstuff import FramePlan, Pointing
+from optixstuff.grids import PixelGrid
 from optixstuff.light import BandRule, Pose
 from optixstuff.spectral import Band, Transmission
 from optixstuff.toy_optics import ToyCoronagraph
 from orbix.system import FrameOrbit
+from physicaloptix.core import Field, PlaneKind
+from physicaloptix.elements import ModeBasis
+from physicaloptix.live import LiveOptics
+from physicaloptix.path import OpticalPath
 from priorities import AbstractDistribution, Gaussian, Normal, Process
 from scipy.stats import multivariate_normal
 from skyscapes.disk import AYOExozodi
@@ -311,6 +316,35 @@ def linear():
     """The law about a point far from the maximum, with a star image and two stars."""
     fit = planet_fit()
     return eqx.filter_jit(expanded)(fit, at(fit, START))
+
+
+def test_light_in_32_bits_only_steers():
+    """Fails if it reaches a density or a slope, or no product and no matrix."""
+    pupil = PixelGrid.pupil(24)
+    radius = jnp.hypot(*pupil.coordinates())
+    opening = Field(jax.nn.sigmoid(96 * (0.47 - radius)), pupil, PlaneKind.PUPIL)
+    bent = ModeBasis((8 * radius**2 - 1)[None], jnp.array([20.0]), names=MODES)
+    live = LiveOptics(opening, OpticalPath(()), BAND, 6.5, bent)
+    observatory = eqx.tree_at(optic, telescope(nodes=1), live)
+    coeffs = "observers[hwo].instruments[band].optics.modes.coeffs"
+    widths = {STAR: 0.02, coeffs: 1.0}
+    fit = make_fit(widths, exposures=TWO_ROLLS, observatory=observatory)
+
+    @eqx.filter_jit
+    def measure(quick):
+        problem, place = at_model(fit, fit.model)
+        problem, place = replace(problem, quick=quick), place + 0.5
+        images = problem.terms[0]
+        near = images.expand(problem, place, images.begin(problem, place), 1.0)
+        line = near.line(jnp.zeros(()))
+        steers = line.product(jnp.ones_like(place)), near.form(True), near.form(False)
+        return (near.value, line.slope), steers
+
+    (says, steers), (says_quick, steers_quick) = measure(False), measure(True)
+    for a, b in zip(says, says_quick, strict=True):
+        np.testing.assert_allclose(a, b, rtol=1e-11)
+    for a, b in zip(steers, steers_quick, strict=True):
+        assert 1e-11 < np.max(np.abs(a - b)) / np.max(np.abs(a)) < 1e-4
 
 
 @pytest.mark.slow(reason="a law, its derivatives and 40 trials with a disk, compiled")

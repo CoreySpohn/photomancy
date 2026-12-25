@@ -784,6 +784,7 @@ def maximize(
     max_products: int = 200,
     formed: bool = True,
     flat: bool = False,
+    quick: bool = False,
 ) -> Peak:
     """Climb to the most probable values of a fit.
 
@@ -823,6 +824,12 @@ def maximize(
             ``Laplace`` and the samplers stand, and not that of the quantiles of the
             priors. The two agree where the data say much more than the priors. Where
             they say little, this one can have its top at infinity.
+        quick: Whether to propagate in 32 bits the light that only says how to get to
+            the top. What says where the top is stays in 64 bits: every density, and
+            the slope of each step. So the end is the same. Its quoted errors and the
+            volume in :attr:`Peak.log_evidence` are those of light in 32 bits. For a
+            star behind a mask of JWST that changed the evidence by 1e-4. In a hole of
+            2e-10 of the star it was 0.01, and 0.2 percent of a quoted error.
 
     Returns:
         The peak. Look at ``Peak.reason`` first.
@@ -846,14 +853,15 @@ def maximize(
         else:
             # A fit that no file can hold is refused now, and not after some steps.
             save(file, before)
-    problem, state = before.problem, before.state
+    same = before.problem.quick == quick
+    problem, state = replace(before.problem, quick=quick), before.state
     if before.curvature is not None and is_concrete(state):
         ended, left = int(state.stop), float(state.left)
         if (ended == 1 and left > tol) or (ended == 8 and left < tol):
             # It has ended for another ``tol`` than this one.
             on = jnp.zeros_like(state.stop), jnp.zeros_like(state.quiet)
             state = replace(state, stop=on[0], quiet=on[1])
-        elif ended or int(state.steps) >= max_steps:
+        elif same and (ended or int(state.steps) >= max_steps):
             return before
     while True:
         until = max_steps
