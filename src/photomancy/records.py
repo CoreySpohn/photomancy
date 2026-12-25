@@ -279,8 +279,7 @@ class Images(AbstractTerm):
             ValueError: If the law of the drift is free, such as its size.
         """
         drift = f"{self._telescope}.drift."
-        paths = (path for path in problem.fit.free if isinstance(path, str))
-        law = [path for path in paths if path.startswith(drift)]
+        law = [path for path in problem.fit.free if path.startswith(drift)]
         if law:
             raise ValueError(
                 f"{law} belong to the law of the drift. The covariance is held during "

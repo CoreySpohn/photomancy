@@ -289,6 +289,9 @@ DELETED = (
     "class_eig",
     "planet_id",
     "_flat_layout",
+    # The fit of frames that stood beside the one of ``photomancy.infer``.
+    "FreeOrbit",
+    "Fitted",
 )
 
 
