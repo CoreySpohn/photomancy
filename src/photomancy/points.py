@@ -279,7 +279,7 @@ class PointEvidence(eqx.Module):
 
     **The error of a flux.** ``A^-1/2`` is the error at a place that is known. Where the
     place comes from the same frames, the error is that of flux and place together,
-    about twice as large near a mask, and ``b / A`` at the best place with ``A^-1/2``
+    several times as large near a mask, and ``b / A`` at the best place with ``A^-1/2``
     understates it by that much. ``measure`` gives the flux of a planet that was found.
     Whether there is one is asked of ``b / sqrt(A)``, and not of that flux over its
     error: half its square is the gain in log likelihood.

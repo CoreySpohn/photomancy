@@ -159,9 +159,9 @@ A finite `log_evidence` means that three things held. The same statement is on
 When any of the three fails, the backend returns NaN for the evidence and its error and
 still returns the draws and their weights.
 
-The contract has one limit that no check can see. A fit that misses a mode entirely,
-because no start or proposal ever visited it, gives a finite evidence that is wrong. The
-tail test cannot flag it, because the weights of the visited mode look healthy.
+No check can see what no draw has reached. A fit that misses a mode entirely, because no
+start or proposal ever visited it, or a long tail, gives a finite evidence that is wrong.
+The tail test cannot flag it, because the weights of the visited part look healthy.
 
 Making the data fifty times more precise shows the refusal. Prior draws then almost
 never land where the likelihood is, and a handful of draws take all the weight.
