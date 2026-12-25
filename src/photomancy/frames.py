@@ -556,6 +556,17 @@ class FrameExpansion(AbstractExpansion):
         """Apply the transpose of :meth:`push` to images of the shape of the records."""
         return jax.vjp(self._record(), self.place)[1](images)[0]
 
+    def linearized(self) -> tuple:
+        """Return :meth:`push` and its transpose, with the images here drawn once.
+
+        What the camera needs again for each product stays in memory, for all exposures
+        at every wavelength, so a solve that asks for many products draws no image
+        twice.
+        """
+        _, push = jax.linearize(self._record(), self.place)
+        transposed = jax.linear_transpose(push, self.place)
+        return push, lambda images: transposed(images)[0]
+
     def slopes(self, nodes: int | None = None) -> Array:
         """Return the change of the records along each free value, ``(n, E, ny, nx)``.
 
@@ -642,14 +653,15 @@ class FrameExpansion(AbstractExpansion):
             lambda: self.scored.rescore(tight, data, status),
         )
         back = solve(scored, self.frames.misfit(self.groups, tight))
+        push, pull = self.linearized()
 
         def product(step):
-            return self.pull(solve(scored, self.push(step)))
+            return pull(solve(scored, push(step)))
 
         def follow(step):
             if not self.frames.windows:
                 return self.state, jnp.zeros_like(self.value)
-            shifted = jax.tree.map(jnp.subtract, data, self.push(step))
+            shifted = jax.tree.map(jnp.subtract, data, push(step))
             drift_nm = self.drift(scored.rescore(tight, shifted, status)).mean
             # The gain of the line, from its curvature. The difference of two values of
             # it would lose a small gain between two large numbers.
@@ -660,7 +672,7 @@ class FrameExpansion(AbstractExpansion):
             gain += damping * (prior.log_prob(prior.mean) - prior.log_prob(moved))
             return replace(self.state, drift_nm=drift_nm), gain
 
-        return Line(self.pull(back) + self.state.tilt, product, follow)
+        return Line(pull(back) + self.state.tilt, product, follow)
 
     @property
     def can_bend(self) -> bool:
