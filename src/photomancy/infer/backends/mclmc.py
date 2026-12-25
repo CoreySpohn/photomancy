@@ -17,6 +17,8 @@ left at its ``None`` default) and renamed ``Lfactor`` to ``l_factor``; the pinne
 is 1.6 because 1.5 does not accept the keyword at all.
 """
 
+from dataclasses import replace
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -38,7 +40,8 @@ class MCLMCInfo(eqx.Module):
         chain: Chain index of each draw ``(N,)``; draws are stored chain by chain.
         energy_change: Energy change of the transition that produced each draw ``(N,)``.
         trajectory_length: Tuned ``L`` of each chain ``(n_chains,)``.
-        step_size: Tuned step size of each chain ``(n_chains,)``.
+        step_size: Tuned step size of each chain ``(n_chains,)``. In both a value with a
+            normal prior counts in the widths of that prior.
         thin: Thinning factor: every ``thin``-th transition is stored.
         agreement: The :class:`~photomancy.infer.ChainAgreement` on each value, or
             ``None`` for chains on several devices until ``check_chains`` compares them.
@@ -63,7 +66,8 @@ def _mclmc_chains(fit, key, init, n_warmup, n_draws, thin, chain_axis):
     ).run_inference_algorithm
     keys = jax.random.split(key, init.shape[0])
 
-    def one_chain(logdensity, start, chain_key):
+    def one_chain(density, width, start, chain_key):
+        logdensity, start = replace(density, width=width), start / width
         key_init, key_tune, key_sample = jax.random.split(chain_key, 3)
         state = mclmc.init(position=start, logdensity_fn=logdensity, rng_key=key_init)
         kernel = mclmc.build_kernel(integrator=integrators.isokinetic_mclachlan)
@@ -87,7 +91,7 @@ def _mclmc_chains(fit, key, init, n_warmup, n_draws, thin, chain_axis):
             num_steps=n_draws,
             transform=lambda s, info: (s.position, info.energy_change),
         )
-        return positions[::thin], energy[::thin], params.L, params.step_size
+        return width * positions[::thin], energy[::thin], params.L, params.step_size
 
     return map_chains(one_chain, fit, init, keys, chain_axis)
 

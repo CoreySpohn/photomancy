@@ -753,7 +753,7 @@ def test_map_chains_preserves_start_key_pairs():
     keys = jax.random.split(jax.random.key(0), 4)
     mesh = _chain_mesh(max_devices=2)
 
-    def identify(logdensity, start, key):
+    def identify(logdensity, width, start, key):
         return start, jax.random.key_data(key)
 
     with jax.set_mesh(mesh):
