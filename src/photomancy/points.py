@@ -229,9 +229,9 @@ class Responses(eqx.Module):
 
 
 def _safe_sqrt(x):
-    """Square root with a finite slope where there is nothing."""
-    some = x > 0
-    return jnp.where(some, jnp.sqrt(jnp.where(some, x, 1.0)), 0.0)
+    """Square root with a finite slope where there is nothing. NaN stays."""
+    none = x <= 0
+    return jnp.where(none, 0.0, jnp.sqrt(jnp.where(none, 1.0, x)))
 
 
 class Report(NamedTuple):
@@ -469,7 +469,7 @@ class PointEvidence(eqx.Module):
             threshold: Significance above which a planet is reported.
 
         Returns:
-            One chance per place, and zero where nothing is known.
+            One chance per place: zero where nothing is known, NaN for a NaN flux.
         """
         _, A, status = self.at(offset_arcsec)
         flux = jnp.broadcast_to(self._numbers(flux), A.shape[:-1])
@@ -487,7 +487,8 @@ class PointEvidence(eqx.Module):
         found = self._chance_above(
             offset_arcsec, known, ratios, A, limit, mean, variance
         )
-        return jnp.where(known, jnp.exp(found), 0.0)
+        chance = jnp.where(known, jnp.exp(found), 0.0)
+        return jnp.where(jnp.any(jnp.isnan(flux), axis=-1), jnp.nan, chance)
 
     def _chance_above(
         self, offset_arcsec, known, ratios, A, value, mean, variance
@@ -849,7 +850,7 @@ def _best_gain(b, A) -> Array:
     """Return by how much the best planet anywhere lowers the chi square."""
     b, A = jnp.moveaxis(b, -1, 0), jnp.moveaxis(A, -1, 0)
     power = jnp.diagonal(A, axis1=1, axis2=2)
-    known = jnp.all(power > _FLOOR * jnp.max(power), axis=1)
+    known = jnp.all(power > _FLOOR * jnp.max(power, axis=0), axis=1)
     A = jnp.where(known[:, None, None], A, jnp.eye(A.shape[-1]))
     gains = jnp.sum(b * jnp.linalg.solve(A, b[..., None])[..., 0], axis=1)
     return jnp.max(jnp.where(known, gains, 0.0))

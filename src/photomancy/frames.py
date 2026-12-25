@@ -849,7 +849,7 @@ def _precision_diagonal(scored: Scored, variance) -> Array:
     It is 1 for a pixel that shares nothing, less for one of which the shared unknowns
     take a part, and more for one whose noise its neighbors or its row tell. Above
     ``_EXACT`` pixels it is read from that many random signs, which leaves it uncertain
-    by a few hundredths.
+    by a few per cent, and it is not told smaller than three errors of that reading.
 
     Args:
         scored: The data under their law.
@@ -867,8 +867,10 @@ def _precision_diagonal(scored: Scored, variance) -> Array:
     else:
         probes = jax.random.rademacher(jax.random.key(0), (_EXACT, size), scale.dtype)
     taken = probes * jax.lax.map(apply, probes, batch_size=64)
-    diagonal = jnp.sum(taken, axis=0) if exact else jnp.mean(taken, axis=0)
-    return unravel(jnp.maximum(diagonal, 0.05))
+    if exact:
+        return unravel(jnp.sum(taken, axis=0))
+    error = jnp.std(taken, axis=0) / jnp.sqrt(_EXACT)
+    return unravel(jnp.maximum(jnp.mean(taken, axis=0), 3 * error))
 
 
 def radius_pix(observatory, exposure) -> Array:
@@ -1087,6 +1089,8 @@ def misfits_of(near: FrameExpansion, curvature: Array) -> dict:
     prepared = prepare_all(sky, observatory, exposures)
     charge = near.camera(near.place, near.state.drift_nm)[2]
     size, rank = len(curvature), pixels.belief.root.shape[1]
+    # What the frames alone know of the free values: without other data and priors.
+    known = near.form(coarse=False)
 
     # A root of the noise and the leftover light of each pixel. What couples pixels, and
     # what lines share, counts here as noise of each pixel by itself, and the ties that
@@ -1192,12 +1196,13 @@ def misfits_of(near: FrameExpansion, curvature: Array) -> dict:
                     row, column = jnp.divmod(jnp.argmax(seen[k]), nx)
                     beside = (y - row) ** 2 + (x - column) ** 2
                     beside = beside <= radius_pix(observatory, exposures[e]) ** 2
+                    beside = beside & (seen[k, row, column] > 0)
                     mask.append(beside & (exposures[e].target == target))
                 masks.append(ok & jnp.stack(mask))
             questions[f"{name} planet {target}.{i}"] = whole._replace(mask=masks)
             # Frames that know nothing of a planet do not say where it is.
             told[f"{name} planet {target}.{i}"] = (
-                jnp.max(jnp.where(own, jnp.diag(curvature), 0.0)) > 1.01
+                jnp.max(jnp.where(own, jnp.diag(known), 0.0)) > 0.01
             )
 
     # The sum is asked under the whole law, with all that pixels share.
@@ -1207,7 +1212,7 @@ def misfits_of(near: FrameExpansion, curvature: Array) -> dict:
         jnp.sum(a * b)
         for a, b in zip(*(each_of(pixels, x) for x in (left, pull)), strict=True)
     )
-    taken = jnp.eye(size) - inverse @ inverse.T
+    taken = inverse.T @ known @ inverse
     free = jnp.sum(near.scored.counts) - jnp.trace(taken)
     spread = 2 * (free - jnp.trace(taken) + jnp.sum(taken**2))
     out = {name: _asked(chi, free, spread + _skew(whole, kept, counts))}
@@ -1224,8 +1229,8 @@ def misfits_of(near: FrameExpansion, curvature: Array) -> dict:
         pairs = zip(asked.left, asked.mask, strict=True)
         chi = sum(jnp.sum((x * m) ** 2) for x, m in pairs)
         value, can = _asked(chi, mean, spread + _skew(asked, kept, counts))
-        known = told.get(key, True)
-        out[key] = jnp.where(known, value, 0.0), can & known
+        seen = told.get(key, True)
+        out[key] = jnp.where(seen, value, 0.0), can & seen
     return out
 
 

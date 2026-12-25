@@ -76,9 +76,9 @@ class AnnulusSigmaTest(AbstractTest):
     """Gaussian sigma test over annulus pixels (matched-filter convention).
 
     The statistic is (signal - mean) / std with population std over the
-    masked samples and the v1.1.1 fallbacks (mean 0, std 1) when the annulus
-    is empty; the null is standard normal (large-sample convention), so the
-    degrees of freedom are infinite.
+    masked samples, and NaN when the annulus is empty, as it is at the star: with
+    nothing to compare to, a response in counts is no sigma. The null is standard
+    normal (large-sample convention), so the degrees of freedom are infinite.
 
     Attributes:
         kind: Statistic label, "annulus_sigma".
@@ -106,8 +106,6 @@ class AnnulusSigmaTest(AbstractTest):
         """
         bg_mean = nanmasked_mean(samples, mask)
         bg_std = nanmasked_population_std(samples, mask, mean=bg_mean)
-        bg_mean = jnp.nan_to_num(bg_mean, nan=jnp.zeros((), bg_mean.dtype))
-        bg_std = jnp.nan_to_num(bg_std, nan=jnp.ones((), bg_std.dtype))
         statistic = _standardize(signal - bg_mean, bg_std)
         fpf = normal_sf(statistic)
         dof = jnp.full_like(statistic, jnp.inf)

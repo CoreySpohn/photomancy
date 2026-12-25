@@ -112,8 +112,8 @@ class AnnulusSampler(AbstractSampler):
     The community-standard matched-filter noise sample: every pixel of the
     prepared (filtered) image whose radius lies in [inner, outer], excluding
     a 1.5 fwhm disk around the candidate. Negative bounds select the
-    automatic annulus of the v1.1.1 matched-filter core (candidate radius
-    plus/minus one fwhm, clipped to the chip).
+    automatic annulus: candidate radius plus/minus one fwhm, as far as it lies
+    on the detector.
 
     The samples are the prepared image's own pixels, which matches filters
     whose evaluate() point-samples the prepared map.
@@ -161,7 +161,8 @@ class AnnulusSampler(AbstractSampler):
         Args:
             filtered: Prepared image whose pixels are the noise samples.
             position_yx: (2,) candidate position (y, x) in pixels.
-            filt: Unused; the samples are the prepared image's own pixels.
+            filt: Filter whose detector_shape() says where the pixels of the
+                prepared image lie on the detector.
             validity_map: Propagated (ny, nx) footprint validity from
                 filt.prepare_validity(), usable above 0.5.
             center_yx: (2,) star center (y, x) in pixels.
@@ -171,18 +172,20 @@ class AnnulusSampler(AbstractSampler):
             flattened boolean mask of valid annulus pixels, and a scalar bool that is
             always True.
         """
-        del filt  # Annulus samples are the prepared image's own pixels.
         ny, nx = filtered.shape
         cy, cx = center_yx[0], center_yx[1]
         py, px = position_yx[0], position_yx[1]
-        max_radius = jnp.minimum(ny, nx) / 2 - 1
 
-        y_coords, x_coords = jnp.meshgrid(jnp.arange(ny), jnp.arange(nx), indexing="ij")
+        # An even kernel makes one pixel more, each half a pixel before its index.
+        shift = 0.5 * (ny - filt.detector_shape(filtered)[0])
+        y_coords, x_coords = jnp.meshgrid(
+            jnp.arange(ny) - shift, jnp.arange(nx) - shift, indexing="ij"
+        )
         r_grid = jnp.sqrt((y_coords - cy) ** 2 + (x_coords - cx) ** 2)
         r_planet = jnp.sqrt((py - cy) ** 2 + (px - cx) ** 2)
 
         default_inner = jnp.maximum(r_planet - self.fwhm, self.fwhm)
-        default_outer = jnp.minimum(r_planet + self.fwhm, max_radius)
+        default_outer = r_planet + self.fwhm
         default_inner = jnp.minimum(default_inner, default_outer - 1.0)
         inner_r = jnp.where(self.annulus_inner >= 0, self.annulus_inner, default_inner)
         outer_r = jnp.where(self.annulus_outer >= 0, self.annulus_outer, default_outer)

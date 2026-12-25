@@ -246,13 +246,19 @@ def test_an_unknown_has_one_prior_and_a_frame_counts_once():
 
 
 def test_a_trend_of_a_star_is_integrated_once():
-    """Fails if two terms of rows have a slope each, or two norths of one camera."""
+    """Fails if two terms of rows have a slope each, or two norths of one camera.
+
+    A slope counts too where only the first entry of a term states its width.
+    """
     observers = {"es": Velocimeter(), "ccd": Astrometer(north_sd_deg=0.5)}
 
-    def velocities(date, slope):
-        entry = Velocities("a", "es", [date], [0.0], 1.0, perspective_removed=True,
-                           slope_sd_m_per_s_per_yr=slope)  # fmt: skip
-        return RowsTerm((entry,), observers, "sky[a]")
+    def velocities(date, *slopes):
+        entries = [
+            Velocities("a", "es", [date + i], [0.0], 1.0, perspective_removed=True,
+                       slope_sd_m_per_s_per_yr=slope)
+            for i, slope in enumerate(slopes)
+        ]  # fmt: skip
+        return RowsTerm(tuple(entries), observers, "sky[a]")
 
     def positions(date):
         entry = Positions("a", "ccd", [date], 0, jnp.zeros((1, 2)), jnp.eye(2))
@@ -261,7 +267,11 @@ def test_a_trend_of_a_star_is_integrated_once():
     world = World(FAINT, {})
     fit = Fit(world, {}, (velocities(0.0, 1.0), positions(0.0)))
     fit.append_term(velocities(1.0, None))
-    for again, what in ((velocities(1.0, 1.0), "slope"), (positions(1.0), "north")):
+    for again, what in (
+        (velocities(1.0, 1.0), "slope"),
+        (velocities(1.0, 1.0, None), "slope"),
+        (positions(1.0), "north"),
+    ):
         with pytest.raises(ValueError, match=f"both marginalize '{what}"):
             fit.append_term(again)
 

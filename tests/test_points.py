@@ -47,7 +47,12 @@ from photomancy import (
     point_evidence,
 )
 from photomancy.infer import Fit
-from photomancy.points import _bend, _images, shared_light
+from photomancy.points import (
+    _bend,
+    _best_gain,
+    _images,
+    shared_light,
+)
 
 BAND = Band(3300.0, 3310.0)
 LOD = 3300e-9 / 6.5 * 206264.806  # arcsec, at the blue edge
@@ -768,12 +773,26 @@ def test_a_chance_comes_up_as_often_as_it_says(faint):
     known = poisson.pmf(counts, 0.2) @ norm.cdf((size * (counts - 0.2) - 5) / read)
     said = rare.detection_chance(places[:3], 0.0, 5.0)
     np.testing.assert_allclose(said, known, rtol=1e-6)
+    # A flux that is no number has no chance, and not that of a false alarm.
+    assert jnp.isnan(empty.detection_chance(places[best], jnp.nan, 5.0))
 
     # A planet of 20 electrons, whose own photons scatter too.
     flux = 20 / images[:, best].sum()
     seen = significance(faint.electrons + flux * images[:, best])[:, best]
     said = float(empty.detection_chance(places[best], flux, 5.0))
     assert abs(np.mean(seen > 5.0) - said) < 4 * np.sqrt(said * (1 - said) / visits)
+
+
+def test_the_best_gain_does_not_know_the_unit_of_a_flux():
+    """Two bands of which each lowers the chi square by 9, 4 and 1 at three places.
+
+    Fails if places are left out because the information on one flux is small beside
+    that on another: one unit of the second band is a million of the first.
+    """
+    unit = jnp.array([1.0, 1e-6])[:, None]
+    b, power = unit * jnp.array([30.0, 20.0, 1.0]), unit**2 * jnp.array([100.0, 100, 1])
+    gain = _best_gain(b, power[:, None] * jnp.eye(2)[..., None])
+    np.testing.assert_allclose(gain, 18.0, rtol=1e-12)
 
 
 @pytest.mark.slow(reason="2000 visits, each searched for its planet")

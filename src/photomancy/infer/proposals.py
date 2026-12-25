@@ -450,12 +450,13 @@ class MixtureProposal(AbstractDensityProposal):
                 - jnp.sum(jnp.log(jnp.diag(chol)))
                 - 0.5 * d * math.log(2.0 * math.pi)
             )
-            centers = means @ inv.T
+            # From one center: squares of numbers far from zero lose the distances.
+            centers = (means - means[0]) @ inv.T
             c2 = jnp.sum(centers**2, axis=-1)
             white_shifts = shifts @ inv.T
 
             def block(rows):
-                y = (rows @ inv.T)[:, None, :] + white_shifts[None]
+                y = ((rows - means[0]) @ inv.T)[:, None, :] + white_shifts[None]
                 d2 = (
                     jnp.sum(y**2, axis=-1)[..., None]
                     + c2

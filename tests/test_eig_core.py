@@ -570,6 +570,25 @@ def test_ep_probit_update_flat_site_is_identity():
     assert jnp.allclose(cov_new, cov, rtol=1.0e-3)
 
 
+@pytest.mark.parametrize("z", [-39.0, -41.0, -1e3, -1e5])
+def test_ep_probit_update_far_in_the_tail(z):
+    """A site far below zero cuts the width as its limit does.
+
+    One prior width and a slope of 3 give ``t^2 = 10`` and a variance of
+    ``1 - 0.9 (1 - 1 / z^2 + 6 / z^4 - ...)``, by hand from the series of the
+    hazard. The next term is ``45 / z^6``, 1.3e-8 at the nearest point. Fails if the
+    hazard and the offset are subtracted where they agree to all digits.
+    """
+    _, mean, cov = _ep_probit_update(
+        jnp.zeros(1), jnp.eye(1), z * jnp.sqrt(10.0), jnp.array([3.0])
+    )
+    q = 1.0 / z**2
+    np.testing.assert_allclose(cov[0, 0], 0.1 + 0.9 * (q - 6 * q**2), atol=2e-8)
+    np.testing.assert_allclose(
+        mean[0], -3.0 * z / np.sqrt(10.0) * (1 + q - 2 * q**2), rtol=1e-8
+    )
+
+
 def test_null_update_kills_the_detectable_mode():
     """After an observed null, the solidly detectable mode loses its weight.
 
@@ -957,6 +976,13 @@ def test_covariance_bound_rejects_non_positive_definite_input():
             weights, means, jnp.stack([good, bad])
         )
         assert jnp.isnan(val)
+    # A Cholesky factor of ones on the diagonal and minus ones below it: every
+    # pivot is one and the condition number is above 1e16.
+    root = jnp.eye(28) - jnp.tril(jnp.ones((28, 28)), -1)
+    covs = jnp.stack([root @ root.T, 2.0 * root @ root.T])
+    assert jnp.isnan(
+        eig_alias_breaking_from_covariances(weights, jnp.zeros((2, 28)), covs)
+    )
 
 
 def test_covariance_bound_rejects_mismatched_shapes():
@@ -1057,17 +1083,19 @@ def test_always_null_record_carries_no_information():
 
     Two resolved modes would be worth ln 2 if observed, but a detection
     probability of zero for both means the only possible record is the same
-    null. Tolerance: floating-point.
+    null. That holds too where the model has no value to predict. Tolerance:
+    floating-point. Fails if a prediction that is never reported is read.
     """
-    res = eig_linearized(
-        _separated_null_posterior(),
-        jnp.array([0.0]),
-        lambda z, c: z,
-        1.0,
-        detectable=lambda z, c: jnp.array(0.0),
-    )
-    for name in ("total", "geometric", "alias"):
-        assert jnp.allclose(getattr(res, name), 0.0, rtol=0.0, atol=1e-12), name
+    for forward in (lambda z, c: z, lambda z, c: jnp.nan * z):
+        res = eig_linearized(
+            _separated_null_posterior(),
+            jnp.array([0.0]),
+            forward,
+            1.0,
+            detectable=lambda z, c: jnp.array(0.0),
+        )
+        for name in ("total", "geometric", "alias"):
+            assert jnp.allclose(getattr(res, name), 0.0, rtol=0.0, atol=1e-12), name
 
 
 def test_always_reported_record_recovers_the_continuous_score():

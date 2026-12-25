@@ -10,6 +10,7 @@ import functools
 import jax
 import jax.numpy as jnp
 from hwoutils import linalg
+from hwoutils.numerics import roundoff
 
 
 @functools.partial(jax.jit, static_argnames=["n_modes"])
@@ -27,7 +28,9 @@ def get_pca_basis(
         n_modes: Number of principal components (modes) to keep.
 
     Returns:
-        basis: The top n_modes eigen-images, shape (n_modes, Height*Width).
+        basis: The top n_modes eigen-images, shape (n_modes, Height*Width). A mode
+            that the frames do not have, such as the last of as many modes as frames,
+            is zero.
         mean_ref: The mean of the reference cube, shape (Height, Width).
     """
     n_frames, ny, nx = ref_cube.shape
@@ -49,7 +52,10 @@ def get_pca_basis(
 
     # Project back to Image Space (KL transform)
     # Basis = (Vectors^T . Centered_Data) / sqrt(Eigenvalues)
-    normalization = 1.0 / jnp.sqrt(jnp.maximum(vals, 1e-12))
+    # A mode at the rounding of the largest one is no mode of the data. The limit goes
+    # with the data, which can be counts or contrasts.
+    kept = vals > roundoff(jnp.max(vals), n_ops=n_frames)
+    normalization = jnp.where(kept, 1.0 / jnp.sqrt(jnp.where(kept, vals, 1.0)), 0.0)
     basis = jnp.dot(vecs.T, centered) * normalization[:, None]
 
     return basis, mean_ref.reshape(ny, nx)

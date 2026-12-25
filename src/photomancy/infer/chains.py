@@ -31,7 +31,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.constants import two_pi
-from hwoutils.leaves import is_concrete
+from hwoutils.leaves import as_float_leaf, is_concrete
 from hwoutils.status import OBJECT_UNRESOLVED
 from jax import Array
 
@@ -126,7 +126,7 @@ def compare_chains(
     periods = {} if periods is None else periods
     names, columns, turns = [], [], []
     for name, value in values.items():
-        value = jnp.asarray(value)
+        value = as_float_leaf(value)
         size = math.prod(value.shape[1:])
         if value.shape[0] % n_chains:
             raise ValueError(

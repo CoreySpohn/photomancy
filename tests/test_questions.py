@@ -233,7 +233,8 @@ def test_any_term_is_asked():
 
     Twelve and five data, straight in three numbers. So the shares that these take, and
     what each set says against the other one, are matrices. In the second fit the sets
-    contradict each other, and each by itself fits well.
+    contradict each other, and each by itself fits well. Fails too if a datum that is
+    taken in part counts as part of a normal number, which hides a fault of few data.
     """
     draw = np.random.default_rng(3)
     slopes = [draw.normal(size=(12, 3)), draw.normal(size=(5, 3))]
@@ -253,8 +254,8 @@ def test_any_term_is_asked():
         best = known @ both.T @ np.concatenate(data)
         for i, (a, d) in enumerate(zip(slopes, data, strict=True)):
             left = d - a @ best
-            count = len(d) - np.trace(a @ known @ a.T)
-            expected = chi_square_sd(left @ left, count, 2 * count)
+            cover = np.eye(len(d)) - a @ known @ a.T
+            expected = chi_square_sd(left @ left, np.trace(cover), 2 * np.sum(cover**2))
             found = numbers[f"ForwardTerm (terms[{i}])"]
             np.testing.assert_allclose(found, expected, atol=1e-3)
             # What this set says by itself, and what the other one and the prior say.

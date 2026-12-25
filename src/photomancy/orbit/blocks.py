@@ -418,6 +418,23 @@ class OrbitBlock(_SystemRowsBlock):
             self.chart.unconstrain(coords, self.chart_support(model)),
         )
 
+    def restated(self, old, x, model) -> dict[str, Array]:
+        """Take the chart coordinates over, and map them with the bounds of this law.
+
+        Args:
+            old: Block with the same chart and rows.
+            x: Coordinates of ``old``.
+            model: Model holding the System at the block's system path.
+
+        Returns:
+            Coordinates keyed by coordinate_names, each of shape (..., len(rows)).
+        """
+        coords, _ = old.chart.constrain(_stack(old, x), old.chart_support(model))
+        return _unstack(
+            self.coordinate_names,
+            self.chart.unconstrain(coords, self.chart_support(model)),
+        )
+
     @property
     def unit_size(self) -> int | None:
         """Unit-cube length: per row the law's coordinates and the chart's gauge."""
@@ -1249,18 +1266,23 @@ def _chart_support(chart, bounds, mu) -> dict:
 
 
 def _map_bounds(chart, bounds) -> dict:
-    """The part of ``law.support()`` the chart's coordinates are mapped by."""
+    """The part of ``law.support()`` the chart's coordinates are mapped by.
+
+    A disk chart uses only the upper end of the eccentricity, and a size below zero is
+    as good as zero (see :func:`_chart_support`).
+    """
     keys = _mapped_keys(chart, bounds)
     out = {}
     if "e" in keys:
-        out["e"] = bounds["e"]
+        first = 0 if chart.eccentricity_coordinate == "logit" else 1
+        out["e"] = tuple(bounds["e"][first:])
     if "ln_size" in keys:
         size = (
             "a_AU"
             if chart.size_coordinate == "ln_a" and "a_AU" in bounds
             else "period_d"
         )
-        out[size] = bounds[size]
+        out[size] = tuple(b if is_traced(b) else np.maximum(b, 0) for b in bounds[size])
     return out
 
 

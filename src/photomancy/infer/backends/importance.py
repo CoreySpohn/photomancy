@@ -39,6 +39,7 @@ from photomancy.infer.proposals import (
     AbstractProposal,
     MixtureProposal,
     PriorProposal,
+    _period_array,
 )
 
 __all__ = ["AdaptiveImportance", "Importance", "ImportanceInfo"]
@@ -128,12 +129,25 @@ class Importance(AbstractBackend):
         )
 
 
+def _within_a_period(covs, fit):
+    """Narrow each periodic coordinate of a covariance to half a period.
+
+    Wider, the images of the wrapped density miss a part of it
+    (:class:`~photomancy.infer.proposals.MixtureProposal`). At this width it is flat
+    over the period to 1.5 per cent, so nothing is left out.
+    """
+    period = _period_array(fit.periods())
+    sd = jnp.sqrt(jnp.diagonal(covs, axis1=-2, axis2=-1))
+    share = jnp.where(period > 0, jnp.minimum(1.0, 0.5 * period / sd), 1.0)
+    return covs * share[..., :, None] * share[..., None, :]
+
+
 def modes_importance(fit, key, means, covs, log_pi, kept, n_draws, batch_size):
     """Importance sampling from the mixture of the ``kept`` modes.
 
     Modes that are not kept leave the mixture (zero weight; their means and covariances
     are replaced by harmless placeholders so a NaN cannot reach the density). With no
-    mode kept the slice is NaN: weights, evidence and standard error. Returns
+    mode kept the slice is NaN: draws, weights, evidence and standard error. Returns
     :class:`BackendDraws` whose ``info`` is the importance diagnostics.
 
     Args:
@@ -155,19 +169,19 @@ def modes_importance(fit, key, means, covs, log_pi, kept, n_draws, batch_size):
     d = means.shape[-1]
     mixture = MixtureProposal(
         jnp.where(kept[:, None], means, 0.0),
-        jnp.where(kept[:, None, None], covs, jnp.eye(d)),
+        _within_a_period(jnp.where(kept[:, None, None], covs, jnp.eye(d)), fit),
         jnp.where(any_kept, jnp.where(kept, log_pi, -jnp.inf), 0.0),
     )
     draws = Importance(mixture, n_draws)._run(fit, key, batch_size=batch_size)
     nan = jnp.asarray(jnp.nan)
     return BackendDraws(
-        samples=draws.samples,
+        samples=jax.tree.map(lambda x: jnp.where(any_kept, x, nan), draws.samples),
         log_weights=jnp.where(any_kept, draws.log_weights, nan),
         log_evidence=jnp.where(any_kept, draws.log_evidence, nan),
         log_evidence_se=jnp.where(any_kept, draws.log_evidence_se, nan),
         info=draws.info,
         kind=draws.kind,
-        log_target=draws.log_target,
+        log_target=jnp.where(any_kept, draws.log_target, nan),
     )
 
 

@@ -169,6 +169,24 @@ class AbstractBlock(eqx.Module):
         """
         return self.inverse(model)
 
+    def restated(self, old, x: dict[str, ArrayLike], model) -> dict | None:
+        """Return where ``x`` of another block stands here, or None to read it back.
+
+        A swap of priors asks it when the two do not have the same map. None says that
+        :meth:`inverse` of the node that ``old`` writes gives it. A block whose
+        coordinates hold more than the node, such as the length of a quaternion,
+        answers here, or that part is lost and the change of volume with it.
+
+        Args:
+            old: A block of the same layout (:meth:`same_layout`).
+            x: Coordinates of ``old``.
+            model: The model whose paths the blocks read.
+
+        Returns:
+            Coordinates of this block, NaN where it does not reach, or None.
+        """
+        return None
+
     @abstractmethod
     def log_prob(self, x: dict[str, ArrayLike], model) -> Array:
         """Return the scalar log density of ``x`` against Lebesgue ``dx``.
@@ -433,7 +451,11 @@ def check_ties(
                             paths_overlap(w, target_path) and len(w) <= len(target_path)
                             for w in paths
                         )
-                        and any(paths_overlap(t, source_path) for t in touched[key])
+                        and any(
+                            paths_overlap(t, source_path)
+                            and paths_overlap(t, canonical)
+                            for t in touched[key]
+                        )
                         for key, paths in write_paths.items()
                     )
                     if not covered:
@@ -728,29 +750,32 @@ class LinearBlock(AbstractBlock):
     def inverse(self, model) -> dict[str, Array]:
         """Return the numbers that give the leaves of a model.
 
-        They are NaN where the leaves do not go together as the matrices say.
+        They are NaN where the leaves do not go together as the matrices say. Each leaf
+        is judged by its own size and precision, and by what those of the others leave
+        open.
 
         Args:
             model: The model with the leaves.
         """
-        found = [jnp.ravel(resolve(model, path)) for path in self.paths]
-        away = [a - mean.ravel() for a, mean in zip(found, self.means, strict=True)]
-        # Each leaf counts in units of its own changes, and is asked by itself. Beside a
-        # large one nobody would see that a small one does not go with it.
-        units = [jnp.max(jnp.abs(root), initial=0.0) for root in self.roots]
-        units = [jnp.where(unit > 0, unit, 1.0) for unit in units]
-        scaled = [
-            jnp.concatenate([one / unit for one, unit in zip(each, units, strict=True)])
-            for each in (self.roots, away)
-        ]
-        x = pinv(scaled[0]) @ scaled[1]
-        missed = jnp.zeros((), bool)
-        for leaf, gone, root in zip(found, away, self.roots, strict=True):
-            sizes = leaf, gone, jnp.abs(root) @ jnp.abs(x)
-            size = sum(jnp.max(jnp.abs(one), initial=0.0) for one in sizes)
-            miss = jnp.max(jnp.abs(root @ x - gone), initial=0.0)
-            missed = missed | (miss > _OUTSIDE * size)
-        return {"x": jnp.where(missed, jnp.nan, x)}
+        away, unsure, units = [], [], []
+        for path, mean, root in zip(self.paths, self.means, self.roots, strict=True):
+            leaf = jnp.asarray(resolve(model, path))
+            off = jnp.ravel(leaf - mean)
+            # Each leaf counts in units of its own changes, and is asked by itself.
+            # Beside a large one nobody would see that a small one does not go with it.
+            unit = jnp.max(jnp.abs(root), initial=0.0)
+            unit = jnp.where(unit > 0, unit, 1.0)
+            size = jnp.max(jnp.abs(leaf)) + jnp.max(jnp.abs(off))
+            share = max(_OUTSIDE, 8 * float(jnp.finfo(leaf.dtype).eps))
+            away.append(off / unit)
+            unsure.append(jnp.full(off.shape, share * size / unit))
+            units.append(root / unit)
+        away, unsure, root = map(jnp.concatenate, (away, unsure, units))
+        back = pinv(root)
+        x = back @ away
+        missed = jnp.abs(root @ x - away)
+        unsure = unsure + jnp.abs(root) @ (jnp.abs(back) @ unsure)
+        return {"x": jnp.where(jnp.any(missed > unsure), jnp.nan, x)}
 
     def log_prob(self, x, model) -> Array:
         """Return the standard normal log density of the numbers."""

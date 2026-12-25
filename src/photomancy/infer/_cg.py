@@ -13,8 +13,9 @@ def _cg(matvec, rhs, rel_tol, max_iter, *, count_dtype=jnp.int32):
     Returns:
         ``(d, n_iterations, relative residual, hit_max_iter, hit_curvature)``: the last
         two flag a solve that ended on the iteration guard and on a direction of
-        non-positive curvature. Either one makes ``0.5 rhs^T d`` an underestimate of the
-        decrement (at curvature on the first iteration ``d`` is zero).
+        non-positive curvature, or on numbers that are not finite. Either one makes
+        ``0.5 rhs^T d`` an underestimate of the decrement (at curvature on the first
+        iteration ``d`` is zero).
     """
     rs0 = jnp.vdot(rhs, rhs)
     norm_rhs = jnp.sqrt(rs0)
@@ -39,4 +40,10 @@ def _cg(matvec, rhs, rel_tol, max_iter, *, count_dtype=jnp.int32):
     start = (jnp.zeros((), count_dtype), jnp.zeros_like(rhs), rhs, rhs, rs0, False)
     k, d, _, _, rs, bad = jax.lax.while_loop(cond, body, start)
     relative = jnp.sqrt(rs) / jnp.where(norm_rhs > 0.0, norm_rhs, 1.0)
-    return d, k, relative, (k >= max_iter) & (relative > rel_tol), bad
+    return (
+        d,
+        k,
+        relative,
+        (k >= max_iter) & (relative > rel_tol),
+        bad | ~jnp.isfinite(rs),
+    )

@@ -6,7 +6,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from orbix.system import FrameOrbit
-from priorities import LogUniform, Normal, Uniform
+from priorities import LogNormal, LogUniform, Normal, Uniform
 from scipy.stats import ks_2samp
 from skyscapes.population import OrbitLaw
 from test_visit_fit import EXPOSURES, PLANET, SKY, Ring, telescope
@@ -111,6 +111,17 @@ def test_orbits_that_cannot_be_free_are_refused():
         blank_fit([FreeOrbit("planet", "a", 1, LAW)])
 
 
+def test_a_draw_far_out_in_the_tail_is_still_a_number():
+    """A law without an end at 9 widths, where its cube rounds to 1.
+
+    The wide draws of a fit come there a few times in 100000. Fails if such a draw is
+    infinite, for then so is the mean of all.
+    """
+    fit = blank_fit([Free("flux", PLANET[0].where, LogNormal(0.0, 0.5))])
+    far, near = fit.values(jnp.array([[9.0], [8.0]]))[:, 0]
+    assert near < far < jnp.exp(0.5 * 9.0)
+
+
 def test_a_prior_that_is_a_law_starts_at_the_sky():
     """Fails if a value with a law is not moved through the law."""
     flux = Free("flux", PLANET[0].where, Uniform(0.0, 3.0))
@@ -121,4 +132,4 @@ def test_a_prior_that_is_a_law_starts_at_the_sky():
         fit.values(fit.x0), jnp.concatenate([v.ravel() for v in model])
     )
     np.testing.assert_allclose(fit.center, [1.5, 2.0])
-    assert jnp.all(jnp.isnan(fit.sd))
+    np.testing.assert_array_equal(fit.sd, [jnp.nan, 3.0])

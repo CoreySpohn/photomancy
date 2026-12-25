@@ -34,13 +34,14 @@ def _fill(draws, shape, batched):
     )
     value = {name: x[index] for name, x in draws.value.items()}
     weight = _pad(draws.log_weight, shape, -jnp.inf)
-    status, batch = draws.status, draws.batch
+    status, batch, count = draws.status, draws.batch, draws.count
     if status.ndim:
         status = _pad(status, shape[:-1])
+        count = _pad(count, shape[:-1], 1)
     if batched:
         own = np.broadcast_to(np.arange(old[-1]), old) if batch is None else batch
         batch = own[index]
-    return Draws(value, weight, draws.log_reference[index], status, batch)
+    return Draws(value, weight, draws.log_reference[index], status, batch, count)
 
 
 def _no_object(star):

@@ -28,3 +28,28 @@ def test_padded_contrast_values_and_gradients():
     grad = jax.grad(lambda x: interpolate_contrast_curve(x, sep, mag).sum())(alpha)
     np.testing.assert_array_equal(grad[jnp.array([0, 2, 4, 5, 6])], [0, 2, 0, 0, 0])
     assert np.isfinite(grad).all()
+
+
+def test_blind_points_of_a_contrast_curve_stay_where_they_are():
+    """Nothing is seen next to a blind point, and the rest of the curve stays.
+
+    The real knots (1, 10), (3, 14) and (5, 18) lie on 10 + 2 (alpha - 1), with a
+    blind point before them or between them. Fails if a blind point is taken for
+    padding, moved to the end, and spoils the curve that is there.
+    """
+    blind = -jnp.inf
+    alpha = jnp.array([0.7, 1.0, 2.0, 4.0])
+
+    def tile(row):
+        return jnp.tile(jnp.array(row), (4, 1))
+
+    sep = tile([0.5, 1.0, 3.0, 5.0, 0.0])
+    first = tile([blind, 10.0, 14.0, 18.0, blind])
+    got = interpolate_contrast_curve(alpha, sep, first)
+    np.testing.assert_allclose(got, [-1e8, 10, 12, 16], rtol=8 * np.finfo(float).eps)
+    sep = tile([1.0, 1.5, 3.0, 5.0, 0.0])
+    inside = tile([10.0, blind, 14.0, 18.0, blind])
+    got = interpolate_contrast_curve(alpha, sep, inside)
+    np.testing.assert_allclose(got, [-1e8, 10, -1e8, 16], rtol=8 * np.finfo(float).eps)
+    slope = jax.grad(lambda x: interpolate_contrast_curve(x, sep, inside).sum())(alpha)
+    np.testing.assert_array_equal(slope[jnp.array([0, 2, 3])], [0, 0, 2])

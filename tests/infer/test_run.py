@@ -17,6 +17,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.constants import two_pi
 from hwoutils.leaves import as_float_leaf
 from hwoutils.precision import PrecisionError
 from hwoutils.status import OBJECT_UNRESOLVED
@@ -65,11 +66,11 @@ from photomancy.infer.backends._flat import (
 from photomancy.infer.backends.base import AbstractBackend, BackendDraws
 from photomancy.infer.backends.grid import gauss_legendre_rule, midpoint_rule
 from photomancy.infer.backends.laplace import _merge_modes
+from photomancy.infer.blocks import AbstractBlock
 from photomancy.infer.diagnostics import khat_threshold, pareto_khat
 from photomancy.infer.evidence import importance_evidence
 from photomancy.infer.likelihoods import gaussian_loglike
 from photomancy.infer.posterior import cluster_to_mixture, ravel_samples
-from photomancy.records import Astrometer, Positions, RowsTerm
 
 KEY = "planets[0].Rp_Rearth"
 HIGH = 4.0
@@ -267,6 +268,78 @@ def test_cluster_to_mixture_follows_the_modes(split_cloud):
         [0.25, 0.75],
         atol=1e-6,
     )
+
+
+class _Turn(AbstractBlock):
+    """One angle with a flat law over its period, written to the radius of a planet."""
+
+    owns = KEY
+    reads = ()
+    writes = (KEY,)
+    coordinate_names = ("t",)
+    periods = (two_pi,)
+
+    def forward(self, x, model):
+        return {KEY: x["t"][None]}
+
+    def log_prob(self, x, model):
+        return -jnp.log(two_pi) + 0.0 * x["t"]
+
+    def sample(self, key, model):
+        return {"t": two_pi * jax.random.uniform(key)}
+
+    def inverse(self, model):
+        return {"t": model.planets[0].Rp_Rearth[0]}
+
+    def same_layout(self, other):
+        return True
+
+    same_map = same_layout
+
+
+@pytest.mark.parametrize("middle", [3.0, 0.0])
+def test_a_mode_has_its_own_width_on_the_seam_and_beside_another(split_cloud, middle):
+    """Two draws at +-0.01 of a point give a width of 0.01, wherever the point is.
+
+    Fails if the first mean of an angle is that of the numbers, which stands half a
+    period from a mode at 0 = 2 pi, or if the floor of the clustering, a hundredth of
+    the whole cloud, stays in the law: two modes at distance 2.5 are then 0.011 wide.
+    """
+    both = jnp.repeat(jnp.array([-0.01, 0.01]), 8)
+    fit = Fit(_radius_model(), {KEY: _Turn()})
+    x = {KEY: {"t": jnp.mod(middle + both, two_pi)}}
+    fields = dict(samples=x, fit=fit, log_target=fit.log_density(x))
+    turned = replace(split_cloud, **fields)
+    law = cluster_to_mixture(turned, 1, jax.random.key(0), cov_floor=0.0)
+    width = law.component_distribution.scale_tril[0, 0, 0]
+    np.testing.assert_allclose(width, 0.01, rtol=1e-6)
+
+    x = {KEY: split_cloud.samples[KEY] + 0.001 * jnp.sign(both)[:, None]}
+    pair = replace(split_cloud, samples=x)
+    law = cluster_to_mixture(pair, 2, jax.random.key(3), cov_floor=0.0)
+    widths = jnp.ravel(law.component_distribution.scale_tril)
+    np.testing.assert_allclose(widths, 0.001, rtol=1e-4)
+
+
+def test_an_angle_without_data_has_the_evidence_of_its_law():
+    """The law of the angle is normalized and there is no term, so the evidence is one.
+
+    Fails if the curvature, which is that of nothing, gives a proposal wider than the
+    images that its wrapped density sums. What they miss then counts as evidence.
+    """
+    fit = Fit(_radius_model(), {KEY: _Turn()})
+    post = run(fit, Laplace(n_draws=4000), jax.random.key(0))
+    error = float(post.log_evidence_se)
+    assert error < 0.01 and abs(float(post.log_evidence)) < 5 * error
+
+
+@pytest.mark.parametrize("place", [0.0, 1e8])
+def test_a_mixture_has_the_same_density_far_from_zero(place):
+    """Two kernels of width one, one apart. Fails if their distance is lost at 1e8."""
+    fit = Fit(_radius_model(), {KEY: Normal(0.0, 1.0)})
+    mixture = MixtureProposal(jnp.array([[0.0], [1.0]]) + place, jnp.eye(1))
+    got = mixture.log_prob(jnp.array([[0.5]]) + place, fit)
+    np.testing.assert_allclose(got, jax.scipy.stats.norm.logpdf(0.5), rtol=1e-6)
 
 
 def test_cluster_to_mixture_takes_init_centers_and_checks_their_shape(split_cloud):
@@ -973,6 +1046,30 @@ def test_nested_sampling_recovers_the_evidence():
     assert bool(jnp.isfinite(block_fit.log_density(stored)))
 
 
+class _TurnOfTwo(_Turn):
+    """The same angle from two numbers of the cube, of which one says nothing."""
+
+    unit_size = 2
+
+    def from_unit(self, u, model):
+        return {"t": two_pi * u[0]}
+
+
+@pytest.mark.medium(reason="compiles one jaxns run")
+def test_nested_sampling_of_a_chart_with_more_cube_than_coordinates():
+    """An orbit in a FrameChart takes eight numbers of the cube for seven coordinates.
+
+    The law is flat over one turn and the data are a normal law well inside it, so the
+    evidence is that of the data over a turn. Fails if draws are as long as the cube.
+    """
+    pytest.importorskip("jaxns")
+    fit = Fit(_radius_model(), {KEY: _TurnOfTwo()}, _leaf_fit().terms)
+    post = run(fit, NestedSampling(max_samples=2048), jax.random.key(0))
+    assert post.samples[KEY]["t"].shape == post.log_weights.shape
+    exact = _exact_log_z() + math.log(HIGH / two_pi)
+    assert abs(float(post.log_evidence) - exact) < 5 * float(post.log_evidence_se)
+
+
 def _stack(fits):
     """Stack fits of one structure along a new leading world axis."""
     static = eqx.partition(fits[0], eqx.is_array)[1]
@@ -1341,7 +1438,7 @@ class _AlwaysNan(_Gauss):
 
 
 def test_laplace_with_no_surviving_mode_returns_a_nan_slice():
-    """A fit whose only mode fails the guard gives NaN weights and evidence.
+    """A fit whose only mode fails the guard gives NaN draws, weights and evidence.
 
     The term is NaN everywhere, so no mode has a finite position and none is kept.
     Fails if: the guard returns a clean-looking posterior.
@@ -1353,30 +1450,11 @@ def test_laplace_with_no_surviving_mode_returns_a_nan_slice():
     assert int(post.info.n_modes_kept) == 0
     assert np.all(np.isnan(np.asarray(post.log_weights)))
     assert np.isnan(float(post.log_evidence))
+    assert np.all(np.isnan(post.samples[KEY])) and np.all(np.isnan(post.log_target))
 
 
 def _golden_fit():
     return Fit(_scene(), {"dynamics.orbits": _block()}, (_relative(),))
-
-
-def _golden_positions():
-    """The golden relative astrometry as positions with their covariances."""
-    data = _relative().data
-    sx, sy, rho = data.east_err_arcsec, data.north_err_arcsec, data.corr
-    rows = jnp.stack(
-        [
-            jnp.stack([sx**2, rho * sx * sy], axis=-1),
-            jnp.stack([rho * sx * sy, sy**2], axis=-1),
-        ],
-        axis=-2,
-    )
-    offsets = jnp.stack([data.east_arcsec, data.north_arcsec], axis=-1)
-    positions = Positions("star", "camera", data.time_d, 0, offsets, rows)
-    return RowsTerm((positions,), {"camera": Astrometer()})
-
-
-def _golden_rows_fit():
-    return Fit(_scene(), {"dynamics.orbits": _block()}, (_golden_positions(),))
 
 
 def _golden_start():
@@ -1474,12 +1552,12 @@ def test_nuts_and_mclmc_agree_on_the_golden_orbit():
     sampler's geometry (the two samplers share nothing but the density).
     """
     nuts = run(
-        _golden_rows_fit(),
+        _golden_fit(),
         NUTS(n_warmup=400, n_draws=600, n_chains=4, init=_golden_start()),
         jax.random.key(11),
     )
     mclmc = run(
-        _golden_rows_fit(),
+        _golden_fit(),
         MCLMC(n_warmup=1500, n_draws=3000, n_chains=3, init=_golden_start()),
         jax.random.key(5),
     )
@@ -1537,6 +1615,6 @@ def test_nuts_recovers_an_orbit_from_places_and_velocities():
 def test_nested_sampling_of_the_golden_rows_gives_the_golden_evidence():
     """Fails if the rows are another density than the golden astrometry."""
     pytest.importorskip("jaxns")
-    post = run(_golden_rows_fit(), NestedSampling(), jax.random.key(0))
+    post = run(_golden_fit(), NestedSampling(), jax.random.key(0))
     se = float(post.log_evidence_se)
     assert abs(float(post.log_evidence) - GOLDEN_LOG_Z) < 3 * max(se, 0.015)

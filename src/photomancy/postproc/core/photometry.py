@@ -128,4 +128,4 @@ def aperture_photometry(
         Total flux within the aperture.
     """
     mask = circular_aperture_mask(image.shape, center, radius)
-    return jnp.sum(image * mask)
+    return jnp.sum(jnp.where(mask, image, 0))

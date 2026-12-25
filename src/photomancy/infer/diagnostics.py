@@ -20,7 +20,7 @@ import math
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.leaves import as_float_leaf
+from hwoutils.leaves import as_float_leaf, require_range
 from hwoutils.precision import float_dtype, require_float64
 from jax.scipy.special import logsumexp
 
@@ -150,6 +150,7 @@ def _khat(log_weights):
     Capped by the Pareto bound of the largest exceedance.
     """
     lw = jnp.where(jnp.isnan(log_weights), -jnp.inf, log_weights)
+    endless = jnp.any(lw == jnp.inf)
     lw = jnp.where(lw == jnp.inf, -jnp.inf, lw)
     n_draws = lw.shape[0]
     n_finite = jnp.sum(jnp.isfinite(lw))
@@ -165,39 +166,40 @@ def _khat(log_weights):
     slot = jnp.arange(tail_max)
     exceeds = (slot < tail) & ~_tied(tail_lw - cutoff_lw, tail_lw)
     n_fit = jnp.sum(exceeds)
-    exceed = jnp.where(exceeds, jnp.exp(tail_lw - top) - jnp.exp(cutoff_lw - top), 0.0)
-    valid = slot < n_fit
-    ascending = jnp.where(valid, exceed[jnp.clip(n_fit - 1 - slot, 0, None)], 0.0)
-    count = jnp.maximum(n_fit, 1).astype(ascending.dtype)
-    tail = jnp.maximum(n_fit, 1)
+    after = jnp.append(tail_lw[1:], -jnp.inf)
+    repeats = jnp.append(exceeds[1:], False) & _tied(tail_lw - after, tail_lw)
+    n_distinct = jnp.sum(exceeds & ~repeats)
+    count = jnp.maximum(n_fit, 1).astype(lw.dtype)
 
-    x_max = ascending[tail - 1]
-    quartile = ascending[
-        jnp.clip(jnp.floor(count / 4.0 + 0.5).astype(int) - 1, 0, None)
-    ]
-    quartile = jnp.where(quartile > 0, quartile, x_max)
-    safe_max = jnp.where(x_max > 0, x_max, 1.0)
-    safe_quartile = jnp.where(x_max > 0, quartile, 1.0)
+    # The logs of the exceedances over the largest one. The exceedances themselves
+    # leave the range of a float where the tail spans more than about 700 nats.
+    gap = jnp.where(exceeds, tail_lw - cutoff_lw, 1.0)
+    log_exceed = jnp.where(exceeds, tail_lw + jnp.log(-jnp.expm1(-gap)), -jnp.inf)
+    log_exceed = jnp.where(exceeds, log_exceed - log_exceed[0], 0.0)
+    below = jnp.where(exceeds, jnp.log(-jnp.expm1(log_exceed)), 0.0)
+    place = n_fit - 1 - (jnp.floor(count / 4.0 + 0.5).astype(int) - 1)
+    log_quartile = log_exceed[jnp.clip(place, 0, tail_max - 1)]
 
     n_grid = 30 + jnp.floor(jnp.sqrt(count))
     grid_max = 30 + math.floor(math.sqrt(tail_max))
-    j = jnp.arange(1, grid_max + 1, dtype=ascending.dtype)
+    j = jnp.arange(1, grid_max + 1, dtype=lw.dtype)
     grid_valid = j <= n_grid
-    theta = 1.0 / safe_max + (1.0 - jnp.sqrt(n_grid / (j - 0.5))) / (
-        3.0 * safe_quartile
-    )
-    shape_j = (
-        jnp.sum(
-            jnp.where(valid, jnp.log1p(-theta[:, None] * ascending[None, :]), 0.0),
-            axis=1,
-        )
-        / count
-    )
-    profile = count * (jnp.log(-theta / shape_j) - shape_j - 1.0)
+    # A trial has theta = (1 - c x_max / quartile) / x_max, so that 1 - theta x is
+    # (1 - x / x_max) + c x / quartile: two terms that are never negative.
+    c = (jnp.sqrt(n_grid / (j - 0.5)) - 1.0) / 3.0
+    c = jnp.where(grid_valid, c, 1.0)
+
+    def shape_at(c):
+        logs = jnp.logaddexp(below, jnp.log(c) + log_exceed - log_quartile)
+        return jnp.sum(jnp.where(exceeds, logs, 0.0)) / count
+
+    shape_j = jax.vmap(shape_at)(c)
+    steep = jnp.log(c) - log_quartile  # log of c x_max / quartile
+    log_theta = jnp.maximum(steep, 0.0) + jnp.log(-jnp.expm1(-jnp.abs(steep)))
+    profile = count * (log_theta - jnp.log(jnp.abs(shape_j)) - shape_j - 1.0)
     profile = jnp.where(grid_valid & jnp.isfinite(profile), profile, -jnp.inf)
     post = jax.nn.softmax(profile)
-    theta_hat = jnp.sum(jnp.where(post > 0, post * theta, 0.0))
-    shape = jnp.sum(jnp.where(valid, jnp.log1p(-theta_hat * ascending), 0.0)) / count
+    shape = shape_at(jnp.sum(jnp.where(post > 0, post * c, 0.0)))
     shape = (count * shape + _KHAT_PRIOR_COUNT * 0.5) / (count + _KHAT_PRIOR_COUNT)
 
     # A Pareto tail of index k puts the largest of count exceedances at or
@@ -212,7 +214,7 @@ def _khat(log_weights):
     low = jnp.min(jnp.where(jnp.isfinite(lw), lw, jnp.inf))
     flat = _tied(top - low, jnp.maximum(jnp.abs(top), jnp.abs(low)))
     return jnp.select(
-        [n_finite < 1, flat | (n_fit == 0), n_fit < _MIN_EXCEEDANCES],
+        [endless | (n_finite < 1), flat | (n_fit == 0), n_distinct < _MIN_EXCEEDANCES],
         [jnp.nan, -jnp.inf, jnp.nan],
         shape,
     )
@@ -245,9 +247,11 @@ def pareto_khat(log_weights):
     share of the total weight.
 
     Valid for the raw ratios of iid proposal draws (an importance reweight or a
-    Laplace-IS cloud), not for nested-sampling dead points or a grid. A slice
-    with no finite entry, or fewer than five distinct exceedances, returns NaN
-    (the fit fails closed); flat weights return ``-inf``. Gate on
+    Laplace-IS cloud), not for nested-sampling dead points or a grid, and not for a
+    cloud that was resampled: the weights that said how good it was are gone, and
+    copies of one draw count as many. A slice with no finite entry or with a ``+inf``
+    one, or with fewer than five distinct exceedances, returns NaN (the fit fails
+    closed); flat weights return ``-inf``. Gate on
     ``~(khat <= limit)`` so that NaN refuses and ``-inf`` passes. Leading axes
     are batch axes.
 
@@ -329,7 +333,7 @@ def weighted_cov(log_weights, values):
 
 def _quantile(log_weights, values, *, q):
     weights, no_support, values = _prepare(log_weights, values)
-    q = jnp.asarray(q, dtype=values.dtype)
+    q = jnp.asarray(q, dtype=weights.dtype)
     event = values.shape[1:]
     flat = values.reshape(values.shape[0], -1)
 
@@ -363,7 +367,11 @@ def weighted_quantile(log_weights, values, q):
     Returns:
         Weighted quantiles, shape ``(*batch, *q.shape, *event)``; NaN for a slice
         without support.
+
+    Raises:
+        ValueError: If a level is not in ``[0, 1]``, such as a percentage.
     """
+    require_range("q", q, 0.0, 1.0)
     return _over_batch(_quantile, log_weights, values, q=q)
 
 

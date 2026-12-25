@@ -1,6 +1,7 @@
 """Where fits end: at the maximum of the law, with errors that are the real ones."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import equinox as eqx
 import jax
@@ -40,7 +41,7 @@ from test_visit_fit import (
 from photomancy import visit_fit
 from photomancy.frames import FrameExpansion
 from photomancy.records import Images
-from photomancy.visit_fit import Fit, Free, Point, maximize
+from photomancy.visit_fit import Fit, Free, Point, _matched, maximize
 
 pytestmark = pytest.mark.float64_only(reason="log densities of millions of electrons")
 
@@ -169,6 +170,25 @@ def test_what_is_handed_on_gives_the_belief_back(fitted):
     high = result.validity.high[jnp.array(order)]
     np.testing.assert_allclose(high, (known.mean + reach * width)[jnp.array(order)])
     assert bool(result.validity.misfit_included)
+
+
+def test_a_result_and_its_priors_give_the_evidence_of_the_draws():
+    """Two values, of which 300 draws tell the second no better than its prior.
+
+    What so few draws cannot tell is left out of the result. Fails if the share of the
+    evidence that goes with it stays in the constant.
+    """
+    names, center, sd = ("a", "b"), jnp.array([1.0, -2.0]), jnp.array([0.1, 3.0])
+    drawn = SimpleNamespace(
+        mean=jnp.array([1.05, -1.0]),
+        covariance=jnp.diag((sd * jnp.array([0.3, 0.92])) ** 2),
+        effective=jnp.asarray(300.0),
+        evidence=jnp.asarray(-7.0),
+    )
+    factor, _ = _matched(SimpleNamespace(names=names), names, drawn, center, sd)
+    _, evidence = Gaussian(names, center, jnp.diag(sd)).given(factor)
+    assert jnp.sum(jnp.any(factor.rows != 0, axis=1)) == 1
+    np.testing.assert_allclose(evidence, drawn.evidence, rtol=1e-12)
 
 
 def two_cameras():

@@ -1390,8 +1390,13 @@ class RowsTerm(AbstractLinearGaussianTerm):
             if law is not None and not isinstance(one, Positions):
                 widths[f"spots:{star}"] = law.strength
             if isinstance(one, Velocities):
-                widths[f"slope:{star}"] = one.slope_sd_m_per_s_per_yr
-                widths[f"bend:{star}"] = one.bend_sd_m_per_s_per_yr2
+                # One entry that states the width gives it to all, as in the density.
+                for name, sd in (
+                    ("slope", one.slope_sd_m_per_s_per_yr),
+                    ("bend", one.bend_sd_m_per_s_per_yr2),
+                ):
+                    name = f"{name}:{star}"
+                    widths[name] = sd if widths.get(name) is None else widths[name]
             elif isinstance(one, Positions):
                 camera = observers[one.observer]
                 widths[f"north:{one.observer}"] = camera.north_sd_deg
