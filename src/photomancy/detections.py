@@ -784,7 +784,8 @@ class _Table(eqx.Module):
         side = math.ceil(reach / step - 1e-9)
         axis = np.arange(-side, side + 1) * step
         at = jnp.stack(jnp.meshgrid(axis, axis), axis=-1)
-        number = max(1, *(visit.count for visit in visits))
+        # Room for a few more dots, so that another star takes the same program.
+        number = 4 * math.ceil(max(1, *(visit.count for visit in visits)) / 4)
         size = 2 + len(bands)
         columns = {name: [] for name in cls.__dataclass_fields__}
         for visit in visits:

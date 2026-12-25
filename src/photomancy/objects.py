@@ -617,6 +617,8 @@ class _Engine:
         one = _laid_out(
             group, anchor, self.dots, float(kind.wander_arcsec), self.offsets
         )
+        # A float of Python would be a part of the program, and each floor a new one.
+        floor = jnp.asarray(floor)
         above, reports, row = _search(
             kind, self.sky, self.tables[k], one, self.nodes, floor, key, size
         )
