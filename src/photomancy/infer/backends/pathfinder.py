@@ -29,6 +29,9 @@ from photomancy.infer.backends.base import (
 from photomancy.infer.backends.importance import ImportanceInfo, modes_importance
 from photomancy.infer.posterior import Posterior
 
+#: Draws that score one step of a path, as many as BlackJAX takes.
+_SCORE_DRAWS = 200
+
 
 @eqx.filter_jit
 def pathfinder_fit(logdensity, init, key, n_steps, history_size):
@@ -48,17 +51,42 @@ def pathfinder_fit(logdensity, init, key, n_steps, history_size):
     """
     pathfinder = import_extra("blackjax.vi.pathfinder", "blackjax")
     lbfgs = import_extra("blackjax.optimizers.lbfgs", "blackjax")
-    state, _ = pathfinder.approximate(
-        rng_key=key,
+    key_path, key_score = jax.random.split(key)
+    # One draw a step: the scores of BlackJAX are not used.
+    _, info = pathfinder.approximate(
+        rng_key=key_path,
         logdensity_fn=logdensity,
         initial_position=init,
+        num_samples=1,
         maxiter=n_steps,
         maxcor=history_size,
     )
-    cov = lbfgs.lbfgs_inverse_hessian_formula_1(state.alpha, state.beta, state.gamma)
-    # BlackJAX scores the shifted Gaussian in bfgs_sample. The optimizer
-    # iterate itself agrees with its mean only at a stationary point.
-    return state.position + cov @ state.grad_position, cov, state.elbo
+    path = info.path
+    # BlackJAX (1.7.1) keeps the slope of the negative log density and adds the step
+    # that needs the slope of the log density (Zhang et al. 2022, Algorithm 4), so its
+    # Gaussians lie on the far side of the iterate. Score each step the right way round.
+    slope = -path.grad_position
+
+    def score(key, position, slope, alpha, beta, gamma):
+        draws, log_q = lbfgs.bfgs_sample(
+            key, _SCORE_DRAWS, position, slope, alpha, beta, gamma
+        )
+        return jnp.mean(jax.vmap(logdensity)(draws) - log_q)
+
+    elbo = jax.vmap(score)(
+        jax.random.split(key_score, path.alpha.shape[0]),
+        path.position,
+        slope,
+        path.alpha,
+        path.beta,
+        path.gamma,
+    )
+    elbo = jnp.where(jnp.isfinite(elbo), elbo, -jnp.inf)
+    best = jnp.argmax(elbo)
+    cov = lbfgs.lbfgs_inverse_hessian_formula_1(
+        path.alpha[best], path.beta[best], path.gamma[best]
+    )
+    return path.position[best] + cov @ slope[best], cov, elbo[best]
 
 
 class PathfinderInfo(eqx.Module):
