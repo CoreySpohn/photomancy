@@ -29,7 +29,7 @@ from test_visit_fit import (
     telescope,
 )
 
-from photomancy.frames import _precision_diagonal, solve
+from photomancy.frames import _frame_offsets, _precision_diagonal, solve
 from photomancy.points import Responses, point_evidence
 from photomancy.records import Images
 from photomancy.visit_fit import Fit, Fitted, Free, maximize
@@ -282,6 +282,28 @@ class SharedOffsets(eqx.Module):
         level = self.level_rms_e[None]
         offsets = ReadOffsets(self.row_rms_e[None], none, none, level=level)
         return GridNoise(noise.before[None], noise.after[None], noise.kernel, offsets)
+
+
+@pytest.mark.parametrize("level", [None, [0.5, 0.7]])
+def test_what_a_whole_frame_shares_is_split_off(level):
+    """Fails if an offset is lost or counts twice when those of a frame are taken."""
+    frame, widths = (3, 5), jnp.array([[0.3, 0.4], [0.2, 0.6], [0.1, 0.8]])
+    level = None if level is None else jnp.array(level)
+    parts = {"part": jnp.array([0.9, 1.1]), "part_columns": 2}
+    offsets = ReadOffsets(*widths, level=level, **parts)
+    noise = GridNoise(jnp.ones((2, *frame)), jnp.ones((2, *frame)), None, offsets)
+    left, shared = _frame_offsets(noise)
+    assert shared.shape[-1] == 2 * (1 + (level is not None))
+
+    def covariance(offsets):
+        units = jnp.eye(2 * offsets.count(frame))
+        images = offsets.images(units, frame).reshape(30, -1)
+        return images @ images.T
+
+    shared = shared.reshape(30, -1)
+    np.testing.assert_allclose(
+        covariance(left.offsets) + shared @ shared.T, covariance(offsets), atol=1e-14
+    )
 
 
 @pytest.mark.medium(reason="one fit of a window whose pixels are coupled")
