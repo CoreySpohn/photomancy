@@ -16,7 +16,7 @@ import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
 import pytest
-from coronagraphoto.exposure import Exposure, Frame
+from coronagraphoto.exposure import Exposure, Frame, prepare_all
 from coronagraphoto.frames import simulate
 from coronagraphoto.visit import law
 from hwoutils.constants import Rearth2AU
@@ -40,7 +40,13 @@ from photomancy.infer import Fit, gain_over
 from photomancy.infer._anneal import anneal
 from photomancy.infer.place import TURN
 from photomancy.orbit import OrbitBlock
-from photomancy.points import _MAP_STEP, PointEvidence, _lattice, _points
+from photomancy.points import (
+    _MAP_STEP,
+    PointEvidence,
+    Responses,
+    _lattice,
+    _points,
+)
 from photomancy.records import Astrometer, Images, Positions, RowsTerm, World
 from photomancy.viz import plot_orbit_groups
 
@@ -50,6 +56,7 @@ LAW = OrbitLaw(Uniform(0.0, 0.5), a_AU=LogUniform(1.0, 4.0))
 LIGHT = {"sky[star].planets[0].flux_scale": LogUniform(0.2, 5.0)}
 ORBITS = "sky[star].dynamics.orbits"
 LOD, REACH, DATES_D = 0.105, 0.45, (0.0, 150.0)
+NEAR = partial(search._farthest, 0.0, True)  # maps of what a faint planet asks for
 CONTRAST = 0.3 * (0.018 / 2.0) ** 2  # of the planet at 2 AU, full
 
 
@@ -685,11 +692,44 @@ def test_the_light_of_a_planet_in_another_group_changes_no_names():
     assert search._exchanges(_asked(2, {**_orbits(2), **light}, {"star": scene})) == ()
 
 
+@pytest.mark.medium(reason="maps of two visits")
+def test_maps_end_where_a_bright_planet_no_longer_counts():
+    """Put a planet of S/N 30 beyond the maps, and take an optic with a small field.
+
+    Fails if the wings of a planet that is beyond the default maps still say something,
+    or if an optic that has no image there is refused.
+    """
+
+    def farthest(fit):
+        ready = prepare_all(fit.sky, fit.observatory, fit.images.exposures)[0]
+        spectrum, *_ = search._spectrum(fit.sky["star"], 0, ready)
+        return ready, spectrum, search._farthest(900.0, False, ready, spectrum, 0.0)
+
+    fit = _asked()
+    *_, reach = farthest(fit)
+    _, about = search._explained(fit, search._without(fit.sky, fit.orbits), None, False)
+    held, _ = search._visits(fit, lambda *_: reach + 0.1, 1.0, (), about, False)
+    maps, turn = held[0].exact[0], np.linspace(0, 2 * np.pi, 37)
+    for more in (0.0, 0.05, 0.1):
+        ring = (reach + more) * np.stack((np.sin(turn), np.cos(turn)), axis=-1)
+        information = np.asarray(maps._read(jnp.asarray(ring))[0])[:, 0, 0]
+        assert 450 * information.max() / float(jnp.max(maps.A)) < 0.5
+
+    ready, spectrum, reach = farthest(_asked(observatory=telescope(order=40)))
+    assert 0.3 < reach < 0.5
+    assert Responses.tabulate(ready, spectrum, reach).serves(ready, reach)
+    with pytest.raises(ValueError, match="cannot place all sources"):
+        Responses.tabulate(ready, spectrum, reach + 0.04)
+
+
 def test_values_that_no_map_knows_are_refused():
-    """Fails if the light of the star, or orbits of two stars, are searched."""
+    """Fails if light of the star or of a held planet, or two stars, are searched."""
     star = {"sky[star].star.flux_scale": Normal(3e5, 0.1)}
     with pytest.raises(ValueError, match="Shared"):
         all_orbits(_fit(free={**_orbits(), **star}), jax.random.key(0))
+    with pytest.raises(ValueError, match="planet 1 of 'star' too, whose orbit is held"):
+        held = _fit(planets=2, free={**_orbits(), **LIGHT})
+        all_orbits(held, jax.random.key(0), camera=0)
     with pytest.raises(ValueError, match="no orbit is free"):
         all_orbits(_fit(free=star), jax.random.key(0))
     sky = {"star": _scene(), "other": _scene()}
@@ -772,7 +812,7 @@ def test_all_orbits_are_weighed_at_the_noise_of_one_light():
     assert 1 < np.sum((70 * board) ** 2 / noise) / noise.size < 3
     np.testing.assert_allclose(told, 0.5 * (chi[-1] - np.array(chi[:-1])), rtol=1e-9)
     np.testing.assert_allclose(told[0], told[1], rtol=1e-9)
-    held, _ = search._visits(fit, None, 1.0, (), about, False, light)
+    held, _ = search._visits(fit, NEAR, 1.0, (), about, False, light)
     # tol: physical, a map lets no planet move between the frames of a visit
     np.testing.assert_allclose(search._reads(fit, held, x), told, rtol=2e-3)
 
@@ -846,7 +886,7 @@ def test_bright_planets_of_one_image_are_weighed_as_the_camera_does():
     chi = [np.sum((records[0] - one) ** 2 / noise) for one in (*records, nothing)]
     expected = 0.5 * (chi[-1] - np.array(chi[:-1]))
     _, about = search._explained(fit, dark, None, False, light)
-    held, _ = search._visits(fit, None, 1.0, (), about, False, light)
+    held, _ = search._visits(fit, NEAR, 1.0, (), about, False, light)
     told = np.asarray(search._reads(fit, held, x))
     np.testing.assert_allclose(told, expected, atol=0.2)
 

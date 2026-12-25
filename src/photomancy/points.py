@@ -101,6 +101,18 @@ def _around(margin, step, cutoff) -> float:
     return math.sqrt(2) * margin * step / cutoff
 
 
+def _read_from_table(cutoff, pairs) -> float:
+    """Return how far beyond its maps a table is read, in arcsec on the detector.
+
+    A map of some reach is made at all points that its own reads take, and these are
+    read in the table again.
+    """
+    margin = _around(Lattice.margin, _MAP_STEP, 2 * cutoff)
+    if pairs:
+        margin = max(margin, _around(_SHARED["margin"], _STEP, cutoff))
+    return margin
+
+
 def _step(lattice) -> float:
     """Return the distance of the points of a lattice."""
     return float(np.hypot(*np.asarray(lattice.grid.basis))[0])
@@ -110,6 +122,18 @@ def _points(lattice) -> np.ndarray:
     """Return the points of a lattice as (x, y), shape (Y * X, 2)."""
     x, y = lattice.grid.coordinates()
     return np.stack((np.ravel(x), np.ravel(y)), axis=-1)
+
+
+def _rim(cutoff, reach_arcsec, pairs) -> np.ndarray:
+    """Return the outermost places of a table for maps of some reach, shape (64, 2).
+
+    They are on the detector, one for each direction, and so is the reach here.
+    """
+    reach = reach_arcsec + _read_from_table(cutoff, pairs)
+    lattice = _lattice(cutoff, reach)
+    places = _points(lattice)[lattice.disk(reach).ravel()]
+    turn = np.arange(64) * np.pi / 32
+    return places[np.argmax(places @ np.stack((np.sin(turn), np.cos(turn))), axis=0)]
 
 
 def _key(ready: PreparedExposure) -> tuple:
@@ -209,12 +233,7 @@ class Responses(eqx.Module):
         _, cutoff = place_responses(ready, jnp.zeros((1, 2)), spectrum)
         if cutoff is None:
             raise ValueError("this optic states no finest detail, so it has no table")
-        # A map of the given reach is made at all points that its own reads take, and
-        # these are read here again.
-        margin = _around(Lattice.margin, _MAP_STEP, 2 * cutoff)
-        if pairs:
-            margin = max(margin, _around(_SHARED["margin"], _STEP, cutoff))
-        reach = ready.magnified(1.0) * reach_arcsec + margin
+        reach = ready.magnified(1.0) * reach_arcsec + _read_from_table(cutoff, pairs)
         lattice = _lattice(cutoff, reach)
         known = lattice.disk(reach)
         images, _ = place_responses(
@@ -238,6 +257,18 @@ class Responses(eqx.Module):
             flux,
             _key(ready),
         )
+
+    def serves(self, ready: PreparedExposure, reach_arcsec, *, pairs=False) -> bool:
+        """Say whether maps of some reach can be read of the table.
+
+        Args:
+            ready: The exposure that would read it.
+            reach_arcsec: As for :meth:`tabulate`.
+            pairs: As there.
+        """
+        needed = ready.magnified(1.0) * reach_arcsec
+        needed = needed + _read_from_table(self.lattice.cutoff, pairs)
+        return bool(needed <= self.reach_arcsec * (1 + _REACH_RTOL))
 
 
 def _on_points(values, known) -> Array:
@@ -279,7 +310,7 @@ class PointEvidence(eqx.Module):
 
     **The error of a flux.** ``A^-1/2`` is the error at a place that is known. Where the
     place comes from the same frames, the error is that of flux and place together,
-    about twice as large near a mask, and ``b / A`` at the best place with ``A^-1/2``
+    several times as large near a mask, and ``b / A`` at the best place with ``A^-1/2``
     understates it by that much. ``measure`` gives the flux of a planet that was found.
     Whether there is one is asked of ``b / sqrt(A)``, and not of that flux over its
     error: half its square is the gain in log likelihood.
@@ -629,7 +660,8 @@ class PointEvidence(eqx.Module):
             Root mean square of ``b / sqrt(A)`` over the places where it is known.
 
         Raises:
-            ValueError: Before there are frames, or if nothing is known at any place.
+            ValueError: Before there are frames.
+            RuntimeError: If nothing is known at any place.
         """
         if self.b is None:
             raise ValueError("there are no frames yet, so no light was seen")
@@ -664,7 +696,8 @@ class PointEvidence(eqx.Module):
             Places of shape (draws, 2), and fluxes of shape (draws,), or (draws, F).
 
         Raises:
-            ValueError: Before there are frames, or if nothing is known in the region.
+            ValueError: Before there are frames.
+            RuntimeError: If nothing is known in the region.
         """
         if self.b is None:
             raise ValueError(

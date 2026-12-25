@@ -390,8 +390,9 @@ class Posterior(eqx.Module):
                later gate passed (``with_priors``, ``append_term``, ``replace_term``).
 
             A refused run keeps its draws and weights; only the evidence and its
-            standard error are NaN. The contract has one limit that no check can
-            detect: a fit that misses a mode entirely gives a finite evidence that is
+            standard error are NaN. A later gate that fails makes the weights NaN
+            too. No check can see what no draw has reached: a fit
+            that misses a mode, or a long tail, gives a finite evidence that is
             wrong. ``log_evidence_se`` follows the same rule.
         log_evidence_se: Standard error of ``log_evidence`` ``(*batch,)``, float64, NaN
             when the backend has none.
@@ -648,7 +649,7 @@ class Posterior(eqx.Module):
         max_khat)`` so NaN refuses, zero total weight, a NaN ratio) comes back with
         all-NaN ``log_weights``, evidence and standard error; the caller decides per
         world with ``jnp.isnan``. ``max_khat=jnp.inf`` skips the k-hat test and
-        ``min_n_eff=0`` the size test. Clouds under about 25 draws always fail a
+        ``min_n_eff=0`` the size test. Clouds of 20 draws or fewer always fail a
         k-hat gate (fewer than five tail draws). The size is the plain Kish size:
         multiply by a chain efficiency yourself for correlated draws. The reading of
         the gate (that Kish size, that k-hat and the decision) comes back in ``info``
@@ -1008,9 +1009,7 @@ def _flat_periods(posterior, keys):
     return tuple(out)
 
 
-def cluster_to_mixture(
-    posterior, n_modes, key, *, keys=None, init=None, n_steps=25, cov_floor=1e-12
-):
+def cluster_to_mixture(posterior, n_modes, key, *, keys=None, init=None, n_steps=25):
     """Cluster a posterior into an ``n_modes``-mode Gaussian ``priorities.Mixture``.
 
     The draws, flattened by :func:`ravel_samples`, are assigned to ``n_modes`` clusters
@@ -1042,14 +1041,13 @@ def cluster_to_mixture(
             coordinates (every leaf has a leading axis of length ``n_modes``, entries
             as ``keys``).
         n_steps: Clustering iterations.
-        cov_floor: Diagonal added to every covariance, as a share of the variance of the
-            whole cloud along each coordinate, so that it means the same in any unit.
 
     Returns:
         A :class:`priorities.Mixture` of :class:`priorities.MultivariateNormal`.
 
     Raises:
-        ValueError: If a mode has no more draws than there are coordinates.
+        ValueError: If the posterior is batched, or ``init`` does not fit.
+        RuntimeError: If a mode has draws, but no more than there are coordinates.
     """
     if jnp.ndim(posterior.log_weights) != 1:
         raise ValueError("cluster_to_mixture takes one slice; map it over a batch")
@@ -1149,7 +1147,7 @@ def cluster_to_mixture(
     )
     means, covs, mass = moments(centers, each)
     # The floor of the rounds keeps an assignment stable. It is a hundredth of the
-    # whole cloud, which can be many widths of a mode, so the law does without it.
-    covs = covs - jnp.diag(floor - cov_floor * scale**2)
+    # whole cloud, which can be many widths of a mode, so the law has a millionth.
+    covs = covs - jnp.diag(floor - (1e-6 * scale) ** 2)
     log_mass = jnp.log(jnp.maximum(mass, 1e-30))
     return Mixture(log_mass, MultivariateNormal(means, jnp.linalg.cholesky(covs)))

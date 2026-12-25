@@ -16,7 +16,15 @@ import pytest
 from priorities import Mixture, Normal, Uniform
 from term_utils import grid_run, jit_khat, log_density, named_model, with_priors
 from test_fit import _scene
-from test_run import HIGH, KEY, WIDTH, _Gauss, _leaf_fit, _radius_model
+from test_run import (
+    HIGH,
+    KEY,
+    WIDTH,
+    _Gauss,
+    _leaf_fit,
+    _radius_albedo_fit,
+    _radius_model,
+)
 
 from photomancy.infer import (
     AbstractTerm,
@@ -378,6 +386,20 @@ def test_a_prior_swap_refuses_a_wider_support_and_reports_the_mass():
     assert int(jnp.sum(jnp.isfinite(narrow.log_weights))) == 32
     np.testing.assert_allclose(_moments(narrow)[0], 0.5, rtol=0, atol=1e-12)
     np.testing.assert_allclose(narrow.log_evidence, 0.0, rtol=0, atol=1e-12)
+
+
+def test_each_prior_of_a_swap_has_to_be_covered():
+    """Fails if a prior that is widened passes beside one that is not."""
+    fit = _radius_albedo_fit()
+    x = fit.sample_prior(jax.random.key(0), (4,))
+    even = jnp.full(4, -math.log(4))
+    post = Posterior(x, even, fit.log_density(x), 0.0, 0.0, fit, None, "monte_carlo")
+    wide, *others = sorted(fit.free)
+    for order in ((wide, *others), (*others, wide)):
+        priors = {k: fit.free[k] for k in order} | {wide: Uniform(-50.0, 50.0)}
+        assert list(priors) == list(order)
+        moved = post.with_priors(priors, min_n_eff=1.0, max_khat=jnp.inf)
+        assert not moved.info.support_covered
 
 
 def test_resample_of_a_grid_is_a_random_cloud():
@@ -1037,3 +1059,9 @@ def test_constant_ratio_preserves_a_separate_evidence_error():
     )
     same = post.with_priors(fit.free, min_n_eff=1.0, max_khat=jnp.inf)
     assert same.log_evidence_se == post.log_evidence_se
+    # Weights that become more even leave no less error than theirs.
+    sure = eqx.tree_at(lambda post: post.log_evidence_se, post, jnp.zeros(()))
+    after = np.array([0.3, 0.3, 0.4])
+    evened = sure._reweighted(fit, jnp.log(after) - weights, 1.0, jnp.inf)
+    expected = np.sqrt(np.sum((after - 1 / 3) ** 2))
+    np.testing.assert_allclose(evened.log_evidence_se, expected, rtol=1e-12)

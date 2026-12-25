@@ -200,8 +200,8 @@ print("and noise alone does with", visit.detection_chance(place, 0.0, 3.0))
 ```
 
 **The error of a flux of a planet that was found is larger.** Its place comes from the
-same frames, and the error is that of flux and place together, about twice `A^-1/2`
-near a mask. `measure` draws both, so quote the spread of its fluxes. It is no measure of
+same frames, and the error is that of flux and place together, 1.3 times `A^-1/2`
+here and several times near a mask. `measure` draws both, so quote the spread of its fluxes. It is no measure of
 whether the planet is there: that is what `report` says, or the log ratio.
 
 ```python continuation

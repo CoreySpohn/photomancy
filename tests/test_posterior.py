@@ -360,7 +360,8 @@ def test_a_shared_calibration_enters_once():
     """Integrate two stars and one lamp over the offset they share, equation (6).
 
     Fails if a star and the lamp may list the same data, if two stars with the same
-    data can be stacked, or if the survey differs from its joint normal law.
+    data can be stacked, if a mark is lost in a stack, or if the survey differs from its
+    joint normal law.
     """
     stars = []
     for datum, name in ((0.9, "a"), (-0.3, "b")):
@@ -376,6 +377,13 @@ def test_a_shared_calibration_enters_once():
         combined_parents(*stack([lit, stars[1]]).parents, lamp.parents)
     with pytest.raises(ValueError, match="rv"):
         stack([orbit_sample(), orbit_sample(0.4)])
+
+    # A star whose errors are too small keeps its mark beside another one.
+    small = Validity({"offset": (-1, 1)}, seen_fixed=True, misfit_included=False)
+    marked = stack([eqx.tree_at(lambda one: one.validity, stars[0], small), stars[1]])
+    ask = {"shared": {"offset": 0.1}, **GRID}
+    each = eqx.filter_vmap(lambda one: one.evidence(**ask))(marked)
+    np.testing.assert_array_equal(each.status, [MISFIT_LEFT_OUT, 0])
 
     offsets = jnp.linspace(-1.0, 1.0, 201)  # The prior is flat over this range.
 
@@ -565,6 +573,27 @@ def test_a_rare_object_that_a_population_lacks_draws_of_is_bounded(matters):
         assert int(found.status) == OBJECT_UNRESOLVED
         return
     assert int(found.status) == 0
+
+    def with_rows(count, above):
+        """Leave the second object some of its draws, and maybe only a bound."""
+        weight = result.rows.log_weight.at[1, count:].set(-jnp.inf)
+        one = eqx.tree_at(lambda p: p.rows.log_weight, result, weight)
+        return eqx.tree_at(lambda p: p.above, one, jnp.array([False, above]))
+
+    ask = dict(rate=1.0, min_draws=50, max_khat=jnp.inf)
+    # Half of the draws give half the evidence, with an error of a twentieth of it, and
+    # a bound lies five such errors higher. Noise is a million times as likely.
+    limit = 0.5 * (1 + 5 * math.sqrt(1 / 200 - 1 / 400)) / 1e6
+    fewer, bound = with_rows(200, False), with_rows(200, True)
+    one_in_two = fewer.evidence(density, **ask)
+    np.testing.assert_allclose(one_in_two.left_out, 1.25 * limit, rtol=1e-3)
+    np.testing.assert_allclose(bound.evidence(**ask).left_out, limit, rtol=1e-3)
+    # A bound has to rest on some draws too.
+    for poor, population in (
+        (with_rows(20, False), density),
+        (with_rows(1, True), None),
+    ):
+        assert int(poor.evidence(population, **ask).status) == OBJECT_UNRESOLVED
     # The first object, or noise, times the noise of the second report.
     exact = math.log((1 / 0.8 + 1) * 1e6) - 0.5
     np.testing.assert_allclose(found.log_prob, exact, rtol=1e-6)
@@ -691,6 +720,13 @@ def test_heavy_weights_are_refused_and_errors_are_honest():
         stacked(stack([few, many])).object_error, [alone.object_error, 0], atol=1e-8
     )
     np.testing.assert_allclose(alone.object_error, math.sqrt(1 / 30 - 1 / 40))
+    # Four large weights have a tail, and are too few to say which one.
+    weight = jnp.zeros((1, 200)).at[0, :4].set(jnp.arange(1.0, 5.0))
+    tail = StarLikelihood(
+        Draws({"u": jnp.zeros((1, 200))}, weight, jnp.zeros((1, 200))), parents=["a"]
+    )
+    assert int(tail.evidence(min_draws=10, max_khat=jnp.inf).status) == 0
+    assert int(tail.evidence(min_draws=10, max_khat=0.7).status) == OBJECT_UNRESOLVED
     crowded = heavy.effective_draws[:, 0] > 100
     refused = heavy.status == OBJECT_UNRESOLVED
     assert jnp.sum(crowded) > 10
@@ -770,6 +806,15 @@ def test_a_population_beyond_the_reach_is_refused():
     np.testing.assert_array_equal(found.status, [0, missed, missed, 0])
     np.testing.assert_allclose(found.population_mass[:2], [1.0, 0.5], rtol=1e-12)
     np.testing.assert_allclose(found.log_prob[jnp.array([0, 3])], -0.3, rtol=1e-3)
+
+    # Half of a population on four draws, at a place where nothing is seen.
+    hidden = eqx.tree_at(lambda p: p.reach.seen, empty, jnp.full(n, 0.5).at[:4].set(0))
+
+    def spiked(draw):
+        return jnp.log(jnp.where(draw["u"] < 4 / n, 0.5 * n / 4, 0.5 / (1 - 4 / n)))
+
+    found = hidden.evidence(spiked, rate=0.6, min_draws=100, max_khat=jnp.inf)
+    assert found.seen_draws > 100 and int(found.status) == missed
 
 
 def test_weights_may_span_hundreds_of_e_folds():
@@ -863,7 +908,8 @@ def test_invalid_numbers_are_found_in_compiled_code():
         value, status, weights = score(**(good | {name: value}))
         assert status & INVALID_INPUT, name
         assert jnp.isnan(value) and jnp.isnan(weights)
-    assert jnp.isnan(score(**(good | {"report": 5}))[2])
+    for report in (5, -1):
+        assert jnp.isnan(score(**(good | {"report": report}))[2])
 
     broken = result.evidence(lambda draw: jnp.nan * draw["large"], rate=1.0, **GRID)
     assert broken.status & NONFINITE and jnp.isnan(broken.log_prob)
@@ -873,14 +919,22 @@ def test_invalid_numbers_are_found_in_compiled_code():
         rebuild(parents=["a"])
     with pytest.raises(ValueError, match="without any origin"):
         rebuild(made=[[True, False]], parents=["a"])
+    with pytest.raises(ValueError, match="without any report"):
+        rebuild(made=[[True]], others=[[False]], log_others=[0.0], parents=["a"])
     with pytest.raises(ValueError, match="must name the data"):
         rebuild(made=[[True]], parents=[])
     with pytest.raises(TypeError, match="not one string"):
         rebuild(made=[[True]], parents="abc")
-    with pytest.raises(ValueError, match="between zero and one"):
-        Reach(result.reach.draws, [1.1, 0.0])
+    for from_images in (False, True):
+        with pytest.raises(ValueError, match="between zero and one"):
+            Reach(result.reach.draws, [1.1, 0.0], from_images)
+    with pytest.raises(ValueError, match="from low to high"):
+        ranges = {"gain": (0.0, 1.0), "offset": (1.0, -1.0)}
+        Validity(ranges, seen_fixed=True, misfit_included=True)
     with pytest.raises(ValueError, match="finite weight"):
         Draws({"u": [0.0]}, [jnp.nan], [0.0])
+    with pytest.raises(ValueError, match="batch below"):
+        Draws({"u": [0.0, 1.0]}, [0.0, 0.0], [0.0, 0.0], batch=[1, 2])
     with pytest.raises(PrecisionError):
         Draws({"u": jnp.zeros(1, jnp.float32)}, [0.0], [0.0])
     with pytest.raises(ValueError, match="several stars"):
@@ -1037,10 +1091,15 @@ def test_a_population_is_measured_from_sixty_stars():
 
 
 def test_stacking_changes_neither_errors_nor_admission():
-    """Fails if padding invents a batch or an unrelated star changes a Kish size."""
+    """Fails if padding invents a batch or an unrelated star changes a Kish size.
+
+    Two batches hold one and three quarters of the sum. By hand its error is a half.
+    One batch by itself has no scatter to read an error from, and is refused.
+    """
     weights = jnp.array([[0.0, 0.0, -jnp.inf, -jnp.inf]])
     independent = Draws({"u": jnp.ones_like(weights)}, weights, jnp.zeros_like(weights))
-    padded = jnp.array([[0.0, 0.0, 0.0, 0.0, -jnp.inf, -jnp.inf]])
+    three = math.log(3.0)
+    padded = jnp.array([[0.0, 0.0, three, three, -jnp.inf, -jnp.inf]])
     grouped = Draws(
         {"u": jnp.ones_like(padded)},
         padded,
@@ -1052,23 +1111,28 @@ def test_stacking_changes_neither_errors_nor_admission():
         StarLikelihood(independent, parents=["a"]),
         StarLikelihood(grouped, parents=["b"]),
     ]
-    found = eqx.filter_vmap(lambda one: one.evidence(min_draws=2, max_khat=np.inf))(
+    found = eqx.filter_vmap(lambda one: one.evidence(min_draws=1, max_khat=np.inf))(
         stack(stars)
     )
-    np.testing.assert_allclose(found.object_error, [0.5, 0.0], rtol=1e-13)
+    np.testing.assert_allclose(found.object_error, [0.5, 0.5], rtol=1e-13)
     np.testing.assert_array_equal(found.status, [0, 0])
+    alone = eqx.tree_at(lambda star: star.rows.batch, stars[1], jnp.zeros((1, 6), int))
+    alone = alone.evidence(min_draws=1, max_khat=np.inf)
+    assert int(alone.status) == OBJECT_UNRESOLVED
 
 
 def test_image_reach_error_counts_the_sign_of_each_draw():
     """Fails if opposite image scores cancel in the error as well as the sum.
 
     The plug-in error uses eight independent draws or four batch sums
-    with the sample correction. Allow eight ulps for logs and sums.
+    with the sample correction, and one batch says nothing. Allow eight ulps for logs
+    and sums.
     """
     seen = jnp.repeat(jnp.array([-0.5, -0.5, 0.5, 0.5]), 2)
     for labels, expected in (
         (None, 1 / math.sqrt(8)),
         (jnp.arange(8) // 2, 1 / math.sqrt(3)),
+        (jnp.zeros(8, int), math.inf),
     ):
         draws = Draws(
             {"x": seen}, jnp.full(8, -math.log(8)), jnp.zeros(8), batch=labels

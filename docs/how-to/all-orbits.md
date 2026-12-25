@@ -184,7 +184,9 @@ two groups have no such way between them. For each group you read:
   frames do show at that place. `hidden` means that it would be bright enough
   elsewhere in the frame, but not where it is, behind the mask. `too faint` means that
   it would not show at any place, for example as a thin crescent. `not looked at` means
-  that it is beyond the edge of the detector.
+  that it is beyond the maps. These go on beyond the edge of the detector for as long as the
+  wings of a planet that the frames can show still count, or until the optic has no image. In
+  the second case a remark says how much such a planet would still have counted.
 
 The lines with a star at the end, if there are any, are remarks. Read them before you use
 a number: they say when the search was too small, when one image holds more than one

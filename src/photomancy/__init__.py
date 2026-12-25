@@ -1,14 +1,14 @@
 """photomancy: divination from light.
 
 A JAX-native Bayesian inference and value-of-information engine for fitting
-astrophysical scenes (orbits, disks, and later atmospheres and images) to
+astrophysical scenes (orbits, disks, spectra and images) to
 direct-imaging data. orbix builds the geometry, skyscapes builds the scene, and
 photomancy divines the scene back from the data: posteriors, evidence, and the
 next-best observation.
 
-The engine is forward-model agnostic. A fit is a ``logdensity`` over a partitioned
-scene PyTree, assembled from a forward model, a likelihood, and a prior, and run
-through a uniform ``Backend`` that returns one ``Posterior``. That machinery is
+The engine is forward-model agnostic. A ``Fit`` is a normalized log density over the
+free entries of a model, with their priors and the terms that score the data, and
+``run`` gives it to a backend and returns a ``Posterior``. That machinery is
 ``photomancy.infer``, which holds no astronomy; the orbit, disk, atmosphere and
 measurement-term modules build on it.
 """

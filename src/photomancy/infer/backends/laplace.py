@@ -47,7 +47,7 @@ def _init_leaves(init):
     return jax.tree.map(as_float_leaf, init) if isinstance(init, dict) else init
 
 
-def _map_optimize(neg_logdensity, init, n_steps, unit, gated):
+def _map_optimize(neg_logdensity, init, n_steps, unit=1.0, gated=False):
     """Minimize ``neg_logdensity`` from ``init`` with ``optax.lbfgs``.
 
     L-BFGS runs in ``q = z / unit``. Where it is ``gated``, which needs the information

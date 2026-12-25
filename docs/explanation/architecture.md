@@ -5,7 +5,7 @@ over astrophysical scenes observed by direct imaging. orbix builds the geometry 
 skyscapes builds the scene, and photomancy divines the scene back from the data:
 posteriors over the scene parameters, the Bayesian evidence for model comparison,
 and the expected information gain of a candidate next observation. The engine is
-forward-model agnostic, so the same inference machinery serves orbit fitting today
+forward-model agnostic, so the same inference machinery serves orbit fitting,
 fits of coronagraph frames, and disk and atmosphere fitting as those forward models
 come online.
 
@@ -193,7 +193,7 @@ of data therefore feeds the next, and information accumulates across observation
 
 Nested sampling works on the unit cube. It maps each live point to the free entries
 through the inverse cumulative distribution function of each leaf law and the unit-cube
-map of each block, `Fit.from_unit`, with no tensorflow-probability dependency. Orbit
+map of each block, `Fit.from_unit`. Orbit
 fitting runs through the same density and returns the same `Posterior` as every other fit.
 
 ## Design principles
@@ -213,9 +213,8 @@ compilable.
 One posterior type serves every backend. Backends are interchangeable behind `run`,
 and results are interchangeable as a `Posterior`, which makes the backend menu composable.
 
-The prior layer is tensorflow-probability free. Generic distributions come from the
-`priorities` library, where each has a closed-form inverse cumulative distribution function,
-so one definition serves the gradient, sample, and unit-cube needs of every backend. The
+Generic distributions come from the `priorities` library. Those with an inverse
+cumulative distribution function have it as `icdf`, so one definition serves the gradient, sample, and unit-cube needs of every backend. The
 orbit priors are orbit laws of skyscapes (`skyscapes.population.OrbitLaw`), held by the orbit
 blocks.
 
