@@ -80,7 +80,7 @@ from photomancy.points import (
     point_evidence,
     shared_light,
 )
-from photomancy.records import Images, Positions, RowsTerm, World, _one_images
+from photomancy.records import Images, Positions, RowsTerm, World, _one_images, _said
 from photomancy.records import _dates as _row_dates
 
 __all__ = ["OrbitDraws", "OrbitGroup", "Orbits", "all_orbits"]
@@ -988,14 +988,16 @@ def _turns(fit: _Asked, x, time_d) -> tuple[Array, Array]:
     def one(x):
         scene, chosen = fit.chain_at(x)
 
-        def track(orbit):
-            dates_d = time_d[0] + jnp.linspace(0, orbit.period_d, 181)
-            return tuple(
-                jax.vmap(lambda t: orbit.at_each(t)[0][:2])(dates) / scene.dist_pc
-                for dates in (dates_d, time_d)
-            )
+        # A Jacobi orbit is relative to the interior barycenter.
+        # The plotted offsets, like the maps, are relative to the star.
+        planets = np.array([one.planet for one in fit.orbits])
 
-        return jax.vmap(track)(chosen)
+        def track(planet, period_d):
+            dates_d = time_d[0] + jnp.linspace(0, period_d, 181)
+            return scene.positions(dates_d)[:, planet].T
+
+        turns = jax.vmap(track)(planets, chosen.period_d)
+        return turns, scene.positions(time_d)[:, planets].transpose(1, 2, 0)
 
     return jax.vmap(one)(x)
 
@@ -1413,8 +1415,10 @@ def _read_again(fit: _Asked, visits, found: Annealed) -> tuple:
 def _span(fit: _Asked, visits) -> Array:
     """Return dates from the first datum to the last, on which paths are compared."""
     dates = [np.asarray(_dates(visits))] if visits else []
-    dates += [np.asarray(_row_dates(entry)) for entry in fit.rows]
+    dates += [np.asarray(entry.time_d)[np.asarray(_said(entry))] for entry in fit.rows]
     dates = np.concatenate(dates)
+    if not dates.size:
+        return jnp.zeros(_COMPARED)
     return jnp.linspace(dates.min(), dates.max(), _COMPARED)
 
 
@@ -1439,11 +1443,12 @@ def _named(fit, visits, x, log_ratio, pivot, exchanges, dates_d) -> Array:
     return x
 
 
-def _equal(weights, count: int, rng) -> np.ndarray:
-    """Return places of draws that are taken by their weights, each at most once."""
+def _equal(weights, count: int, rng, *, unique=True) -> np.ndarray:
+    """Resample by weight, optionally keeping each distinct index only once."""
     edges = np.cumsum(weights)
     at = np.searchsorted(edges / edges[-1], (rng.random() + np.arange(count)) / count)
-    return np.unique(np.minimum(at, len(weights) - 1))
+    at = np.minimum(at, len(weights) - 1)
+    return np.unique(at) if unique else at
 
 
 def _some_of_each(group, log_w) -> np.ndarray:
@@ -1454,8 +1459,8 @@ def _some_of_each(group, log_w) -> np.ndarray:
     rng, out = np.random.default_rng(0), []
     for k in range(group.max() + 1):
         mine = np.where(group == k, log_w, -np.inf)
-        some = _equal(np.exp(mine - mine.max()), _LIT, rng)
-        out.append(np.resize(some, _LIT))
+        # Repeated draws carry their full share of the mean light.
+        out.append(_equal(np.exp(mine - mine.max()), _LIT, rng, unique=False))
     return np.stack(out + out[:1] * (-len(out) % 4))
 
 
@@ -1622,7 +1627,9 @@ def _quantiles(values, weights, circle) -> np.ndarray:
     An angle is cut open opposite to its mean direction.
     """
     out = []
-    for column, around in zip(values.T, circle, strict=True):
+    live = weights > 0
+    weights = weights[live]
+    for column, around in zip(values[live].T, circle, strict=True):
         middle = 0.0
         if around:
             middle = np.angle(np.sum(weights * np.exp(1j * column)))
@@ -1694,8 +1701,9 @@ def _described(
     place = spread = np.zeros((planets, 0, 2))
     significance = near = np.zeros((planets, 0))
     fate = np.zeros((planets, 0, 4))
-    turns = [_median(np.abs(turned[mine, i]), weights) for i in range(planets)]
-    sense = weights @ (turned[mine] > 0)
+    revolutions, forward = turned
+    turns = [_median(revolutions[mine, i], weights) for i in range(planets)]
+    sense = weights @ forward[mine]
     if sights is not None:
         places, fates, shown, away = (one[mine] for one in sights)
         place = np.einsum("d,dkva->kva", weights, places)
@@ -1877,17 +1885,18 @@ def _sightings(fit: _Asked, visits, x) -> tuple[Array, Array, Array]:
 
 
 @eqx.filter_jit
-def _motions(fit: _Asked, x, dates_d) -> Array:
+def _motions(fit: _Asked, x, dates_d) -> tuple[Array, Array]:
     """Return the turns of each planet from the first of some dates to the last.
 
-    Shape (draws, K), positive from north through east.
+    Return turns and motion from north through east separately, both (draws, K).
     """
 
     def one(x):
         _, chosen = fit.chain_at(x)
         r, v = jax.vmap(lambda orbit: orbit.at_each(dates_d[0]))(chosen)
         sense = jnp.sign(r[:, 1] * v[:, 0] - r[:, 0] * v[:, 1])
-        return sense * chosen.n_rad_per_d * (dates_d[-1] - dates_d[0]) / (2 * jnp.pi)
+        turns = chosen.n_rad_per_d * (dates_d[-1] - dates_d[0]) / (2 * jnp.pi)
+        return turns, sense > 0
 
     return jax.lax.map(one, x, batch_size=4096)
 
@@ -2019,7 +2028,7 @@ def all_orbits(
     if visits:
         places, fluxes, away = map(np.asarray, _sightings(fit, visits, x))
         sights = places, *_fates(visits, places, fluxes), away
-    turned = np.asarray(_motions(fit, x, dates_d))
+    turned = tuple(map(np.asarray, _motions(fit, x, dates_d)))
     groups = tuple(
         _described(
             fit, sights, turned, values, height, log_w, group, own, k, shares, errors

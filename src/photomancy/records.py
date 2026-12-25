@@ -692,7 +692,10 @@ def _said(entry) -> Array:
 def _dates(entry) -> Array:
     """Return the date of each row, and for a row that says nothing that of another."""
     said = _said(entry)
-    return jnp.where(said, entry.time_d, entry.time_d[jnp.argmax(said)])
+    if not entry.time_d.size:
+        return entry.time_d
+    fallback = jnp.where(jnp.any(said), entry.time_d[jnp.argmax(said)], 0.0)
+    return jnp.where(said, entry.time_d, fallback)
 
 
 def _what(entry) -> str:

@@ -21,6 +21,7 @@ from coronagraphoto.frames import simulate
 from coronagraphoto.visit import law
 from hwoutils.constants import Rearth2AU
 from hwoutils.epoch import Epoch
+from hwoutils.testing import ulps
 from jax.scipy.special import ndtr
 from optixstuff import FramePlan, Pointing
 from orbix.system.charts import EccentricityVectorChart
@@ -260,6 +261,24 @@ def test_steps_keep_the_planet_where_they_say():
     assert kept == {0, 1} and solved > 3 and 2 < reflected < 10
 
 
+def test_an_empty_series_has_no_dates_or_likelihood():
+    """Fails if a fully masked entry poisons a score or changes the time span."""
+    world = World({"star": _scene()}, {"camera": Astrometer()})
+    empty = Positions(
+        "star",
+        "camera",
+        [np.nan, 10000.0],
+        0,
+        np.full((2, 2), np.nan),
+        jnp.full((2, 2), jnp.inf),
+    )
+    assert RowsTerm([empty])(world) == 0
+    fit = SimpleNamespace(rows=(empty,))
+    visits = [SimpleNamespace(time_d=t) for t in (2.0, 5.0)]
+    span = search._span(fit, visits)
+    np.testing.assert_array_equal(span[np.array([0, -1])], [2.0, 5.0])
+
+
 def test_the_error_of_a_share_is_not_small_by_chance():
     """Fails if a share is far off while the population with most evidence hides it.
 
@@ -278,6 +297,13 @@ def test_the_error_of_a_share_is_not_small_by_chance():
     assert np.isfinite(search._parts(told[0], group, own, 8)[1]).all()
     told[0, 2:] = -np.inf
     assert search._parts(told[0], group, own, 8)[1][1] > 0.3 * 0.5
+
+
+def test_systematic_draws_keep_the_weight_of_a_bright_orbit():
+    """Fails if a draw worth seven of eight is averaged as one of two."""
+    weights = np.array([7.0, 1.0])
+    at = search._some_of_each(np.zeros(2, int), np.log(weights))[0]
+    assert np.mean(at == 0) == 7 / 8
 
 
 def test_a_camera_that_agrees_changes_no_share(monkeypatch):
@@ -512,6 +538,13 @@ def test_two_planets_that_can_change_places_are_both_ways_there():
             assert mine[:2].max() > 0.9 * mine.sum()
 
 
+def test_zero_weight_orbits_cannot_widen_an_interval():
+    """Fails if a rejected draw becomes an endpoint of an interpolation."""
+    values = np.array([[1.0], [2.0], [3.0]])
+    bounds = search._quantiles(values, np.array([0.0, 1.0, 0.0]), [False])
+    np.testing.assert_array_equal(bounds, 2.0)
+
+
 def test_a_bright_planet_behind_the_mask_is_not_unknown():
     """Fails if a place counts for nothing because a dim planet would be hidden there.
 
@@ -533,6 +566,24 @@ def test_a_bright_planet_behind_the_mask_is_not_unknown():
             # tol: physical, a map is right to about 4e-9 of its largest value
             np.testing.assert_allclose(told, expected, atol=beside**2 * 1e-8)
     assert expected < -15
+
+
+def test_first_visit_of_a_track_is_relative_to_the_star():
+    """Fails if the outer planet is drawn from the inner barycenter.
+
+    Allow 64 ulps of the largest offset for different propagation batches.
+    """
+    scene = eqx.tree_at(
+        lambda s: s.dynamics.planets.mass_Msun, _scene(2), jnp.array([0.01, 0.002])
+    )
+    fit = _asked(2, sky={"star": scene})
+    x = jnp.full((1, len(fit.names)), 0.3)
+    dates = jnp.asarray(DATES_D)
+    turns, places = search._turns(fit, x, dates)
+    expected = fit.chain_at(x[0])[0].positions(dates).transpose(1, 2, 0)
+    tol = ulps(64, jnp.max(jnp.abs(expected)))
+    np.testing.assert_allclose(places[0], expected, rtol=0, atol=tol)
+    np.testing.assert_allclose(turns[0, :, 0], expected[:, 0], rtol=0, atol=tol)
 
 
 def test_planets_that_change_names_keep_their_orbits():
@@ -584,6 +635,15 @@ def test_a_planet_keeps_its_name_where_the_data_know_it(known):
     np.testing.assert_allclose(search._reads(fit, visits, named), told, atol=1e-3)
     changed = np.any(np.asarray(named != x), axis=1)
     assert 10 < changed.sum() < 54 if known == "nothing" else not changed.any()
+
+
+def test_frame_masks_follow_each_planet_in_a_group():
+    """Fails if the second flux is assigned to the first planet's misfit."""
+    fit = _asked(2, free=LIGHT)
+    frames = Frames(fit.images, fit.problem)
+    for planet in range(2):
+        own = frames.moving(jnp.zeros(2), "star", planet)
+        np.testing.assert_array_equal(own, np.arange(2) == planet)
 
 
 def test_the_light_of_a_planet_in_another_group_changes_no_names():
@@ -778,6 +838,21 @@ def test_a_search_from_frames_to_groups():
     fig, axes = plot_orbit_groups(found, most=2, tracks=5)
     assert len(axes) == min(2, len(found.groups))
     plt.close(fig)
+
+
+def test_a_single_date_keeps_the_sense_of_an_orbit():
+    """Fails if zero elapsed time makes both directions clockwise."""
+    fit = _asked()
+    x = jnp.full((1, len(fit.names)), 0.3)
+    places = fit.chain_at(x[0])[0].positions(jnp.array([0.0, 1.0]))[:, 0]
+    assert places[1, 0] * places[0, 1] > places[0, 0] * places[1, 1]
+    turned = np.asarray(search._motions(fit, x, jnp.zeros(2)))
+    zero = np.zeros(1, int)
+    group = search._described(
+        fit, None, turned, np.asarray(x), zero, zero, zero, zero, 0, [1.0], [0.0]
+    )
+    assert group.turns[0] == 0
+    assert group.counterclockwise[0] == 1
 
 
 def test_the_search_needs_no_drift_of_its_populations():
