@@ -28,7 +28,7 @@ anew at the same place, and a step still promises less.
 import os
 from collections.abc import Mapping
 from dataclasses import replace
-from functools import reduce
+from functools import partial, reduce
 from operator import add
 from typing import NamedTuple
 
@@ -64,6 +64,9 @@ _UPWARD = 0.1  # tol: algorithm, upward curvature that counts, over that of the 
 _TRIES = 12  # dampings that one step may try
 _BACK = 1e-2  # tol: algorithm, miss of a step that returns to where the last one began
 _KEPT = 128  # last steps that the trace holds
+# On a GPU XLA tries out Triton kernels for every product of real matrices, which takes
+# most of the time in which a climb is compiled. Those of cuBLAS ran as fast in 64 bits.
+_COMPILER = {"xla_gpu_enable_triton_gemm": False}
 _TIED = 1e-7  # tol: algorithm, share of a width at which two values are one
 
 REASONS = (
@@ -472,7 +475,7 @@ def unsettled(state: ClimbState) -> Array:
     return jnp.where(state.stop == 0, short, state.stop)
 
 
-@eqx.filter_jit
+@partial(eqx.filter_jit, compiler_options=_COMPILER)
 def _compiled(function, problem: AbstractProblem, *args):
     return function(problem, *args)
 
@@ -491,7 +494,8 @@ def compiled(function, problem: AbstractProblem, *args):
         *args: What else the function takes.
     """
     if any(term.needs_numbers(problem.model) for term in problem.terms):
-        return eqx.filter_jit(lambda *args: function(problem, *args))(*args)
+        own = lambda *args: function(problem, *args)  # noqa: E731
+        return eqx.filter_jit(own, compiler_options=_COMPILER)(*args)
     return _compiled(function, problem, *args)
 
 
