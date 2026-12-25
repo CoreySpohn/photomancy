@@ -733,12 +733,24 @@ class LinearBlock(AbstractBlock):
         Args:
             model: The model with the leaves.
         """
-        found = jnp.concatenate([jnp.ravel(resolve(model, p)) for p in self.paths])
-        away = found - jnp.concatenate([mean.ravel() for mean in self.means])
-        x = pinv(self._root) @ away
-        missed = jnp.max(jnp.abs(self._root @ x - away))
-        size = jnp.max(jnp.abs(found)) + jnp.max(jnp.abs(away))
-        return {"x": jnp.where(missed > _OUTSIDE * size, jnp.nan, x)}
+        found = [jnp.ravel(resolve(model, path)) for path in self.paths]
+        away = [a - mean.ravel() for a, mean in zip(found, self.means, strict=True)]
+        # Each leaf counts in units of its own changes, and is asked by itself. Beside a
+        # large one nobody would see that a small one does not go with it.
+        units = [jnp.max(jnp.abs(root), initial=0.0) for root in self.roots]
+        units = [jnp.where(unit > 0, unit, 1.0) for unit in units]
+        scaled = [
+            jnp.concatenate([one / unit for one, unit in zip(each, units, strict=True)])
+            for each in (self.roots, away)
+        ]
+        x = pinv(scaled[0]) @ scaled[1]
+        missed = jnp.zeros((), bool)
+        for leaf, gone, root in zip(found, away, self.roots, strict=True):
+            sizes = leaf, gone, jnp.abs(root) @ jnp.abs(x)
+            size = sum(jnp.max(jnp.abs(one), initial=0.0) for one in sizes)
+            miss = jnp.max(jnp.abs(root @ x - gone), initial=0.0)
+            missed = missed | (miss > _OUTSIDE * size)
+        return {"x": jnp.where(missed, jnp.nan, x)}
 
     def log_prob(self, x, model) -> Array:
         """Return the standard normal log density of the numbers."""

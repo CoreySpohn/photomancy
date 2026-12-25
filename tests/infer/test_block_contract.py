@@ -397,6 +397,14 @@ def test_a_linear_block_writes_each_leaf_through_its_own_matrix():
                                model.front)  # fmt: skip
     apart = eqx.tree_at(lambda m: m.behind, there, model.behind)
     assert np.all(np.isnan(fit.entries_at(apart)["front"]["x"]))
+    # Also where one leaf is small beside the other, in another unit.
+    tiny = 1e-9 * root
+    means = model.front, np.zeros((3, 1))
+    block = LinearBlock(("front", "behind"), means, (root, tiny))
+    behind = (tiny @ x["front"]["x"])[:, None]
+    tied = block.inverse(_Defocus(there.front, behind))
+    np.testing.assert_allclose(tied["x"], x["front"]["x"])
+    assert np.all(np.isnan(block.inverse(_Defocus(there.front, -behind))["x"]))
     with pytest.raises(ValueError, match="two writers"):
         Fit(model, {"front": block, "behind": Normal(0.0, 1.0)})
     with pytest.raises(ValueError, match="move no leaf by themselves"):
