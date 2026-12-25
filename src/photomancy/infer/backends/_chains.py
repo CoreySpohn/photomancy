@@ -7,7 +7,12 @@ import jax
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 
-from photomancy.infer.backends._flat import flat_problem, to_x
+from photomancy.infer.backends._flat import (
+    flat_density,
+    flat_problem,
+    prior_widths,
+    to_x,
+)
 
 
 def _on_shards(fn, fit, batch, chain_axis):
@@ -35,7 +40,8 @@ def map_chains(one_chain, fit, init, keys, chain_axis):
     Each output has a leading chain axis in the order of the input starts.
 
     Args:
-        one_chain: Sampler taking a flat log density, one start and one random key.
+        one_chain: Sampler taking a flat log density, its prior widths, one start and
+            one random key.
         fit: Fit shared by the chains.
         init: Flat starting positions of shape ``(n_chains, dim)``, or a tree of
             arrays with the chains first, of which each chain takes its own.
@@ -44,8 +50,8 @@ def map_chains(one_chain, fit, init, keys, chain_axis):
     """
 
     def sample(local_fit, inputs):
-        _, logdensity, _ = flat_problem(local_fit)
-        return jax.vmap(partial(one_chain, logdensity))(*inputs)
+        density = flat_density(local_fit)
+        return jax.vmap(partial(one_chain, density, prior_widths(density)))(*inputs)
 
     if chain_axis is None:
         return sample(fit, (init, keys))

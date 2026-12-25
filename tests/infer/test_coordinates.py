@@ -13,7 +13,16 @@ from hwoutils.leaves import as_float_leaf
 from priorities import Normal, Uniform
 from test_support_swap import _cloud
 
-from photomancy.infer import AbstractTerm, Fit, Laplace, Posterior, run
+from photomancy.infer import (
+    MCLMC,
+    NUTS,
+    AbstractTerm,
+    Fit,
+    Laplace,
+    Pathfinder,
+    Posterior,
+    run,
+)
 from photomancy.infer.backends._flat import start_points
 
 
@@ -159,3 +168,34 @@ def test_schema_follows_an_edited_free_entry():
     wide = eqx.tree_at(lambda f: f.model.x, fit, jnp.zeros(3))
     assert wide.draw_schema()["x"].shape == (3,)
     assert wide.check_draws({"x": jnp.zeros((5, 3))}) == (5,)
+
+
+_WALKS = pytest.mark.medium(reason="compiles a sampler, 15 s cold")
+
+
+@pytest.mark.parametrize(
+    "backend, settings",
+    [
+        (Laplace, {"n_draws": 1000}),
+        (Pathfinder, {"n_draws": 1000}),
+        pytest.param(NUTS, {"n_warmup": 200, "n_draws": 400}, marks=_WALKS),
+        pytest.param(MCLMC, {"n_warmup": 1000, "n_draws": 2000}, marks=_WALKS),
+    ],
+)
+def test_a_backend_does_not_know_the_unit_of_a_value(backend, settings):
+    """Fails if a floor of a curvature or the length of a step is a plain number.
+
+    Without data the draws are those of the prior and the evidence is one, for a
+    contrast and for a time in days. The curvatures of the two differ by 1e26, more than
+    the 1e16 that one matrix of numbers in 64 bits can hold.
+    """
+    width = jnp.array([1e-10, 1e3])
+    fit = Fit(_Bowl(jnp.zeros(2), jnp.zeros(())), {"x": Normal(0.0, width)}, ())
+    drawn = run(fit, backend(**settings), jax.random.key(0))
+    assert not drawn.status, drawn.reason
+    walks = backend in (NUTS, MCLMC)
+    if not walks:
+        np.testing.assert_allclose(drawn.log_evidence, 0.0, atol=1e-6)
+    spread = jnp.std(drawn.samples["x"] / width, axis=0)
+    # Five standard errors of 1000 draws, or of the 400 that agreeing chains are worth.
+    np.testing.assert_allclose(spread, 1.0, atol=0.18 if walks else 0.11)

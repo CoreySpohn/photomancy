@@ -324,6 +324,25 @@ def test_a_mode_has_its_own_width_on_the_seam_and_beside_another(split_cloud, mi
     np.testing.assert_allclose(widths, 0.001, rtol=1e-4)
 
 
+def test_the_widths_of_a_cloud_follow_its_unit(split_cloud):
+    """Fails if a floor of a covariance is a number and not a share of the cloud.
+
+    Contrasts have widths of 1e-11, and a variance of 1e-14 beside them is no floor.
+    """
+    x = jax.random.normal(jax.random.key(0), (16, 1))
+    for unit in (1e-11, 1e8):
+        cloud = replace(split_cloud, samples={KEY: unit * x}, log_weights=jnp.zeros(16))
+        law = cluster_to_mixture(cloud, 1, jax.random.key(0)).component_distribution
+        near = MixtureProposal.from_cloud(
+            jax.random.key(0), unit * x, jnp.zeros(16), n_centers=8, bandwidth=1.0
+        )
+        width = float(unit * jnp.std(x))
+        np.testing.assert_allclose(law.scale_tril[0, 0, 0], width, rtol=1e-9)
+        # The rule of Silverman for 8 centers of one value.
+        silverman = (8 * 3 / 4) ** (-1 / 5) * (16 / 15) ** 0.5
+        np.testing.assert_allclose(near.chols[0, 0, 0], width * silverman, rtol=1e-6)
+
+
 def test_a_mode_of_one_draw_has_no_width(split_cloud):
     """Fails if one draw far from the others is a mode that is known exactly."""
     x = split_cloud.samples[KEY].at[0].set(50.0)
@@ -742,7 +761,7 @@ def test_map_chains_preserves_start_key_pairs():
     keys = jax.random.split(jax.random.key(0), 4)
     mesh = _chain_mesh(max_devices=2)
 
-    def identify(logdensity, start, key):
+    def identify(logdensity, width, start, key):
         return start, jax.random.key_data(key)
 
     with jax.set_mesh(mesh):

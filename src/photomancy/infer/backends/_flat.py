@@ -10,7 +10,9 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 from hwoutils.leaves import is_concrete
+from hwoutils.numerics import safe_norm
 from jax.flatten_util import ravel_pytree
+from priorities import MultivariateNormal, Normal
 
 from photomancy.infer.posterior import Posterior
 
@@ -187,21 +189,24 @@ class FlatDensity(eqx.Module):
         fit: The fit whose ``real_log_prob`` is evaluated.
         template: Zeros of one unconstrained draw, from which the unravel function is
             rebuilt.
+        width: Unit of each coordinate that it is given in, or None for ones.
     """
 
     fit: object
     template: dict
+    width: jax.Array | None = None
 
     def __call__(self, z):
         """Density of the flat unconstrained vector ``z``.
 
         Args:
-            z: Flat unconstrained vector, shape ``(d,)``.
+            z: Flat unconstrained vector, shape ``(d,)``, over ``width``.
 
         Returns:
             Scalar log density of ``z`` in the unconstrained coordinates.
         """
         unravel = ravel_pytree(self.template)[1]
+        z = z if self.width is None else z * self.width
         return self.fit.real_log_prob(unravel(z))
 
 
@@ -215,3 +220,27 @@ def flat_density(fit):
         The flat density module of ``fit``.
     """
     return FlatDensity(fit, fit.to_real(draw_template(fit)))
+
+
+def prior_widths(density: FlatDensity) -> jax.Array:
+    """Return the prior width of each value under a normal law, and one for the rest.
+
+    Such a value is its own coordinate, in its own unit: a flux of 1e8 beside a contrast
+    of 1e-10. The other coordinates are logarithms, turns and the like, about one.
+
+    Args:
+        density: The flat density of a fit.
+
+    Returns:
+        Widths in the order of the flat vector, shape ``(d,)``.
+    """
+
+    def of(law, part):
+        if isinstance(law, Normal):
+            return jnp.broadcast_to(law.scale, part.shape)
+        if isinstance(law, MultivariateNormal):
+            return jnp.broadcast_to(safe_norm(law.scale_tril), part.shape)
+        return jax.tree.map(jnp.ones_like, part)
+
+    free = density.fit.free
+    return ravel_pytree({k: of(free[k], v) for k, v in density.template.items()})[0]

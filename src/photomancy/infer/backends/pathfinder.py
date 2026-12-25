@@ -11,11 +11,17 @@ reported evidence is the importance mean of the draws weighted to the fit, not t
 The multi-start variant mixes its paths by their ELBO, as ``Laplace`` mixes its modes.
 """
 
+from dataclasses import replace
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 
-from photomancy.infer.backends._flat import flat_density, start_points
+from photomancy.infer.backends._flat import (
+    flat_density,
+    prior_widths,
+    start_points,
+)
 from photomancy.infer.backends.base import (
     AbstractBackend,
     import_extra,
@@ -115,13 +121,17 @@ class Pathfinder(AbstractBackend):
         """Fit the paths, then draw and weight from their mixture."""
         k_start, k_fit, k_draw = jax.random.split(key, 3)
         density = flat_density(fit)
-        starts = start_points(fit, self.init, k_start, self.n_modes)
+        width = prior_widths(density)
+        density = replace(density, width=width)
+        starts = start_points(fit, self.init, k_start, self.n_modes) / width
         keys = jax.random.split(k_fit, self.n_modes)
         means, covs, elbo = jax.vmap(
             lambda z0, k: pathfinder_fit(
                 density, z0, k, self.n_steps, self.history_size
             )
         )(starts, keys)
+        means, covs = means * width, covs * jnp.outer(width, width)
+        elbo = elbo + jnp.sum(jnp.log(width))
         kept = jnp.isfinite(elbo) & jnp.all(jnp.isfinite(means), axis=-1)
         draws = modes_importance(
             fit, k_draw, means, covs, elbo, kept, self.n_draws, batch_size

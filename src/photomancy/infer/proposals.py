@@ -423,7 +423,9 @@ class MixtureProposal(AbstractDensityProposal):
         n_eff = jnp.clip(ess, 4.0, n_centers)
         h = (n_eff * (d + 2) / 4.0) ** (-1.0 / (d + 4))
         cov = (factor * h) ** 2 * cov
-        cov = cov + 1e-6 * jnp.diag(jnp.diag(cov)) + 1e-14 * jnp.eye(d)
+        # A share of each variance, because a contrast has widths of 1e-11.
+        size = jnp.diag(cov)
+        cov = cov + jnp.diag(jnp.where(size > 0, 1e-6 * size, 1e-14))
         idx = systematic_indices(key, log_w, n_centers)
         return cls(x[idx], cov, None, n_images=n_images)
 

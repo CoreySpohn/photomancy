@@ -10,6 +10,8 @@ coronagraph PSF datacube) thread as traced inputs to BlackJAX rather than being 
 into the compiled kernel as constants.
 """
 
+from dataclasses import replace
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -111,15 +113,22 @@ def _nuts_chains(fit, key, init, n_warmup, n_draws, dense, thin, chain_axis):
     ).run_inference_algorithm
     keys = jax.random.split(key, init[0].shape[0])
 
-    def one_chain(logdensity, init, chain_key):
+    def one_chain(logdensity, width, init, chain_key):
         start, matrix, step = init
         key_warmup, key_sample = jax.random.split(chain_key)
         if matrix is None:
+            # The first steps have one length in all directions.
             warmup = blackjax.window_adaptation(
-                blackjax.nuts, logdensity, is_mass_matrix_diagonal=not dense
+                blackjax.nuts,
+                replace(logdensity, width=width),
+                is_mass_matrix_diagonal=not dense,
             )
-            (state, params), _ = warmup.run(key_warmup, start, num_steps=n_warmup)
+            (state, params), _ = warmup.run(
+                key_warmup, start / width, num_steps=n_warmup
+            )
+            state = blackjax.nuts.init(state.position * width, logdensity)
             step, matrix = params["step_size"], params["inverse_mass_matrix"]
+            matrix = matrix * (jnp.outer(width, width) if dense else width**2)
         else:
             state = blackjax.nuts.init(start, logdensity)
             if step is None:

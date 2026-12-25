@@ -29,7 +29,7 @@ from hwoutils.leaves import as_array_leaf, as_float_leaf, require_range
 from jax import Array
 from jax.scipy.special import ndtr
 from jax.scipy.stats import t
-from orbix.system import FrameOrbit
+from orbix.system import FrameOrbit, phase_angle_rad
 from priorities import AbstractDistribution
 from skyscapes.physical_model.lambertian import reflected_contrast
 from skyscapes.population import OrbitLaw
@@ -284,7 +284,7 @@ class Planets(AbstractKind):
     def _light(self, position, colors, bands) -> Array:
         """Return the contrast in each band along a path of one Earth radius."""
         r = jnp.linalg.norm(position, axis=-1)
-        phase = jnp.arccos(jnp.clip(position[..., 2] / r, -1.0, 1.0))
+        phase = phase_angle_rad(position)
         albedo = jnp.stack([self.albedo[band] for band in bands])
         if self._colored:
             scatter = jnp.stack([self.albedo_scatter[band] for band in bands])
