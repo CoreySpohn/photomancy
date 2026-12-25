@@ -50,6 +50,8 @@ _ROUNDS = 80  # tol: algorithm, most rounds
 _LOST = 8  # tol: algorithm, rounds that lost a part after which all counts at once
 _LAST = 17  # tol: algorithm, rounds at the last power, or twice as many if need be
 _FIT = 1  # tol: algorithm, rounds at the last power that only find centers
+_FIRST = 16  # tol: algorithm, draws of the start over those of a round
+_OFTEN = 4  # tol: algorithm, how often one draw may be a center
 _EACH = 4  # tol: algorithm, new draws around each one that is chosen
 _TAIL = 5  # tol: algorithm, degrees of freedom of these clouds, or one more
 _WIDTH = 1.4  # tol: algorithm, size of the clouds in units of their ellipse
@@ -328,13 +330,18 @@ def carry(
 ) -> Carried:
     """Carry draws from the anchor to all reports and misses.
 
+    The draws of the start are many, for a small part of the sources that none of them
+    meets is met by chance or never. They cost little, as no cloud is asked for their
+    density, and stay among those that centers are chosen from.
+
     There are three legs. The first turns on the reports alone, which bounds all larger
     sets and ends most searches of a set that no source can have made. The others begin
     at the anchor again, with the misses and then the reports. A source that is hidden
     or dark where it was missed is as rare among those that fit the reports as the miss
     is unlikely, so the end of the first leg does not know it. Where the misses come
     first it is one of many. Where many of those that fit the reports are missed there
-    can be no such part, and these two legs are left out.
+    can be no such part, and these two legs are left out. Without other reports the
+    start is the end of the first leg.
 
     Then all counts, and the draws are made around all that were made before. A first
     round finds better centers. All others count together, good or bad: to choose among
@@ -343,7 +350,8 @@ def carry(
     the error looks small favors the same ones. So the error is looked at after 2, 4, 8
     and 16 rounds only, has to be that of many draws that count, and ends a search only
     if the tail of the weights says that their variance is finite. After 16 rounds the
-    evidence is told as it is, and up to 16 more are made where it cannot be told.
+    evidence is told as it is. Where it cannot be told, up to 16 more are made, and only
+    these count.
 
     Args:
         key: PRNG key.
@@ -352,7 +360,7 @@ def carry(
         log_floor: Give up when the evidence is surely below this. Nothing more is then
             told: where all reports are far from any source, a search may well miss the
             least unlikely ones.
-        size: Draws of each round, a multiple of four.
+        size: Draws of each round, a multiple of four. The start has 16 times as many.
 
     Returns:
         What was found.
@@ -381,11 +389,14 @@ def carry(
     def again(s: _State) -> _State:
         key, pick_key, own = jax.random.split(s.key, 3)
         over = jnp.where(s.leg == 1, s.powers.misses, s.powers.reports) >= 1
+        over = over | ((s.leg == 0) & lone)
         # If nothing was missed, or plenty of those that fit the reports, no part that
-        # matters can hide.
-        last = jax.tree.map(lambda x: x[s.last], s.every)
-        plenty = kish_ess(last.log_weight(everything)) > _PLENTY
-        whole = plenty | jnp.all(last.log_misses == 0)
+        # matters can hide. Without other reports these are the draws of the start.
+        whole = jax.lax.cond(
+            lone,
+            lambda: enough_missed(begun),
+            lambda: enough_missed(jax.tree.map(lambda x: x[s.last], s.every)),
+        )
         whole = (s.leg == 0) & over & whole
         # A search that loses parts time and again goes on from all that it has.
         whole = whole | (s.lost >= _LOST)
@@ -404,16 +415,19 @@ def carry(
             return powers, draws.values[best], told
 
         def every():
-            """Return the draws of all rounds, for centers where all counts.
+            """Return the start and all rounds, for centers where all counts.
 
-            Those for smaller powers went farther, and know what the last ones lost.
-            Each round has a say as large as the number of its draws that count.
+            Those for smaller powers went farther, and know what the last ones lost. A
+            draw of large weight stands where hardly any cloud was. It is a center a few
+            times and not more, for its weight says little of how much is there.
             """
-            log_weight = s.every.log_weight(everything)
-            say = jnp.log(kish_ess(log_weight)) - logsumexp(log_weight, axis=1)
-            say = jnp.where(jnp.isfinite(say), say, -jnp.inf)[:, None]
-            all_of = replace(s.every, log_base=s.every.log_base + say)
-            return jax.tree.map(lambda x: x.reshape(-1, *x.shape[2:]), all_of)
+            flat = jax.tree.map(lambda x: x.reshape(-1, *x.shape[2:]), s.every)
+            start = replace(begun, log_base=begun.log_base - jnp.log(_FIRST))
+            draws = jax.tree.map(lambda *x: jnp.concatenate(x), start, flat)
+            log_weight = draws.log_weight(everything)
+            most = logsumexp(log_weight) + jnp.log(_OFTEN / (size // _EACH))
+            less = jnp.where(log_weight > most, most - log_weight, 0.0)
+            return replace(draws, log_base=draws.log_base + less)
 
         powers, centers, before = jax.lax.switch(
             jnp.where(leg == 3, 2, at >= 0),
@@ -431,6 +445,9 @@ def carry(
         rounds = s.rounds + 1
         rows = jax.tree.map(lambda x, y: x.at[s.rounds].set(y), s.every, new)
         since = jnp.where((leg == 3) & (s.leg < 3), rounds + _FIT, s.since)
+        # Where these rounds cannot tell, heavy draws have shown where clouds were
+        # missing. There are some now, and the next rounds count alone.
+        since = jnp.where(s.ended == _LAST, rounds, since)
         # A round that knows more than all before it together: they do not count.
         more = (rounds > since) & (now.log_least > s.together.log_most)
         since = jnp.where(more, rounds, since)
@@ -456,6 +473,10 @@ def carry(
             s.lost + lost,
         )
 
+    def enough_missed(draws):
+        plenty = kish_ess(draws.log_weight(everything)) > _PLENTY
+        return plenty | jnp.all(draws.log_misses == 0)
+
     def go_on(s: _State) -> Array:
         count = s.rounds - s.since + 1
         looked = (count >= 2) & (count & (count - 1) == 0)
@@ -472,16 +493,20 @@ def carry(
     if size % _EACH:
         raise ValueError(f"a round takes a multiple of {_EACH} draws, not {size}")
     key, first = jax.random.split(key)
-    values, log_q = jax.vmap(sources.start)(jax.random.split(first, size))
+    count = _FIRST * size
+    values, log_q = jax.vmap(sources.start)(jax.random.split(first, count))
     point = jax.lax.map(sources.look, values, batch_size=512)
     possible = jnp.isfinite(point.log_prior) & jnp.isfinite(log_q)
     log_base = jnp.where(possible, point.log_prior - log_q, -jnp.inf)
     begun = _Round(values, log_base, point.log_reports, point.log_misses)
     powers, everything = (_Powers(jnp.asarray(x), jnp.asarray(x)) for x in (0.0, 1.0))
-    first = _told(begun.log_weight(powers), size)
+    first = _told(begun.log_weight(powers), count)
+    lone = jnp.all(begun.log_reports == 0)
     endless = jnp.zeros(()) + jnp.inf
     nothing = _Told(-endless, endless, jnp.asarray(False), endless, endless, -endless)
-    every = jax.tree.map(lambda x: jnp.zeros((_ROUNDS, *x.shape), x.dtype), begun)
+    every = jax.tree.map(
+        lambda x: jnp.zeros((_ROUNDS, size, *x.shape[1:]), x.dtype), begun
+    )
     every = replace(every, log_base=every.log_base - jnp.inf)
     state = _State(
         key,
@@ -493,24 +518,33 @@ def carry(
         jnp.asarray(np.array(_ROUNDS + 1)),
         jnp.zeros((), int),
         nothing,
-        -endless,
+        jnp.where(lone, first.log_evidence, -jnp.inf),
         first.log_most + sum(log_peak),
         jnp.zeros((), int),
     )
     s = jax.lax.while_loop(go_on, again, state)
-    most = jnp.minimum(s.together.log_most, s.log_most_reports)
-    known = s.together.good & (s.rounds > s.since) & (most >= log_floor)
     # Heavy draws that were never made are missing in the error too, and the more so the
     # longer the tail. This factor is measured: over 390 searches for 13 sets of dots it
     # brings the scatter about plain draws from 1.3 to 1.0 errors.
     error = s.together.error * (1 + jnp.maximum(s.together.tail, 0.0))
+    # A part of the sources that none of n draws of the start has met holds one in n of
+    # them, give or take as much. Without other reports a source there is at most as
+    # likely as one that is surely missed, which bounds what such a part can add.
+    hidden = first.log_evidence - jnp.log(kish_ess(begun.log_base))
+    hidden = jnp.where(lone & (log_peak[1] == 0), hidden, -jnp.inf)
+    error = jnp.hypot(error, jnp.exp(hidden - s.together.log_evidence))
+    most = jnp.logaddexp(s.together.log_most, hidden + jnp.log(2 * _SURE))
+    most = jnp.minimum(most, s.log_most_reports)
+    known = s.together.good & (error < _ROUGHEST)
+    known = known & (s.rounds > s.since) & (most >= log_floor)
     values, share = _thinned(key, s.every.values, counted(s.every, s.since))
     last = jax.tree.map(lambda x: x[s.last], s.every)
     weight = last.log_weight(s.powers)
     # A search that ended before a round, or in one that no draw survived, has its
     # start. One whose start holds no source at all has found that there can be none.
     empty = (s.last < 0) | ~jnp.any(jnp.isfinite(weight))
-    weight, rest = pick(empty, (begun.log_base, begun.values), (weight, last.values))
+    start = begun.log_base[:size], begun.values[:size]
+    weight, rest = pick(empty, start, (weight, last.values))
     possible = jnp.any(jnp.isfinite(begun.log_base))
     weight = jax.nn.log_softmax(jnp.where(possible, weight, 0.0))
     return Carried(

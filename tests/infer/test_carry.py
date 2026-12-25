@@ -127,3 +127,48 @@ def test_draws_go_through_the_cut_of_an_angle():
     exact = np.log(np.mean(np.exp(-0.5 * (2 * np.sin(angle / 2) / 0.3) ** 2)))
     found = carry(jax.random.key(0), _Dial(), jnp.zeros(2), -jnp.inf, size=1024)
     assert abs(found.log_evidence - exact) < 4 * found.error < 0.2
+
+
+class _Islands(AbstractSources):
+    """Two values from 0 to 1, of which a visit allows two small disks far apart."""
+
+    CENTERS = np.array([[0.2, 0.3], [0.7, 0.8]])
+    RADIUS = 6e-3
+
+    def start(self, key):
+        return jax.random.uniform(key, (2,)), jnp.zeros(())
+
+    def _near(self, values):
+        return jnp.sum((values - self.CENTERS) ** 2, axis=1) < self.RADIUS**2
+
+    def look(self, values):
+        inside = jnp.all((values > 0) & (values < 1))
+        log_misses = jnp.where(jnp.any(self._near(values)), 0.0, -500.0 * jnp.ones(()))
+        log_prior = jnp.where(inside, 0.0, -jnp.inf)
+        return Point(log_prior, jnp.zeros(()), log_misses)
+
+    def slopes(self, values):
+        inside = self._near(values)[:, None, None]
+        disks = jnp.where(inside, 2 * jnp.eye(2) / self.RADIUS, 0.0)
+        return jnp.zeros((1, 2)), disks.reshape(4, 2)
+
+    def precision(self, bent, straight):
+        return 12 * jnp.ones(2) / bent**2
+
+    def turn(self, step):
+        return step
+
+
+def test_a_part_that_few_draws_reach_is_not_lost():
+    """Fails if one of two separate parts is missed, and the error does not say so.
+
+    Each disk has one in 9000 draws of the start, and no draw between them tells
+    where they are.
+    """
+    search = jax.jit(
+        lambda key: carry(key, _Islands(), jnp.zeros(2), -jnp.inf, size=4096)
+    )
+    exact = np.log(2 * np.pi * _Islands.RADIUS**2)
+    for key in jax.random.split(jax.random.key(0), 4):
+        found = search(key)
+        assert abs(found.log_evidence - exact) < 4 * found.error < 0.3

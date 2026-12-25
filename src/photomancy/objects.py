@@ -293,7 +293,12 @@ class Objects(eqx.Module):
             infinity where no source that was tried can have made it. Where ``above`` is
             set it is an upper bound.
         evidence_error: Relative standard error of each, 0.06 or less where the search
-            did not run out of rounds. A bound has its errors in it, and zero here.
+            did not run out of rounds. A bound has its errors in it, and zero here. A
+            small part of the sources, apart from all others, may be met by no draw. For
+            a single dot in visits without images it adds a share of about
+            ``1 / (n * missed)``, where ``n`` is some 3 to 13 times ``size``. This is in
+            the error, and with 95 percent it is less than three times as much. For
+            larger sets no such bound is known.
         above: Whether an evidence is only an upper bound, shape (K, kinds): the set was
             given up, or the search did not resolve it.
         log_noise: Log density of a false report at each dot, shape (D,).
