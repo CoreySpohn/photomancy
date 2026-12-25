@@ -25,7 +25,7 @@ from photomancy.infer import (
     residuals,
     run,
 )
-from photomancy.infer.expansion import in_sigmas
+from photomancy.infer.expansion import disagreement, in_sigmas
 from photomancy.infer.likelihoods import gaussian_loglike
 from photomancy.records import RowsTerm
 
@@ -92,6 +92,16 @@ def test_a_five_means_the_same_for_few_data_and_for_many():
     scaled, _ = in_sigmas(2 * chi, 2 * count, 8 * count, True)
     np.testing.assert_allclose(scaled, found, atol=1e-6)
     assert in_sigmas(chi[0, 0], 0.0, 0.0, False)[0] == 0
+
+
+def test_what_rounding_leaves_is_no_datum():
+    """Fails if a value that some data do not see counts as something that they say."""
+    pull = jnp.array([1.0, 2.0, 3e-12])
+    spread = jnp.diag(jnp.array([4.0, 1.0, 1e-24]))
+    found, asked = disagreement(pull, spread)
+    expected, _ = disagreement(pull[:2], spread[:2, :2])
+    assert asked and found == expected
+    assert not disagreement(pull[2:], spread[2:, 2:])[1]
 
 
 @pytest.fixture(scope="module")

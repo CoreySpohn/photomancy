@@ -309,7 +309,8 @@ def spotted():
         Free("strength", lambda sky, _: sky["a"].star.spots.strength,
              LogNormal(np.log(2e-3), 1.0)),
     ]  # fmt: skip
-    return maximize(Fit({"a": sky}, OBSERVERS, [*drawn.data, positions], free))
+    fit = Fit({"a": sky}, OBSERVERS, [*drawn.data, positions], free)
+    return maximize(fit, tol=1e-6)
 
 
 @pytest.mark.medium(reason="a climb with an orbit and the law of the spots free")
@@ -348,7 +349,7 @@ def test_the_general_climb_ends_there_too(spotted):
     block = OrbitBlock(EccentricityVectorChart(), free[0].law, (0,), path)
     free = {block.owns: block, **dict(laws.values())}
     world = World(old.sky, OBSERVERS)
-    peak = climb(GeneralFit(world, free, (RowsTerm(old.data),)))
+    peak = climb(GeneralFit(world, free, (RowsTerm(old.data),)), tol=1e-6)
     assert peak.reason == "converged"
     for name, (where, _) in laws.items():
         i = old.names.index(name)
