@@ -21,7 +21,6 @@ the draws.
 from collections import Counter
 from dataclasses import replace
 
-import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -56,6 +55,7 @@ __all__ = [
 
 _LOW = -5.0  # tol: statistical, standard deviations by which data scatter too little
 _AGAIN = 3  # tol: algorithm, times that an entry is expanded about what it finds
+_PRIOR_DRAWS = 4096  # tol: statistical, widths of the prior to about a per cent
 _NEAREST = 1 / 64  # tol: algorithm, least share of the way at which a reach is asked
 
 
@@ -71,39 +71,26 @@ def _place_of(end: Peak | Posterior) -> tuple:
             "ask the end of a climb, maximize(fit), or the draws of a sampler, "
             f"run(fit, ...), and not a {type(end).__name__}"
         )
-    fit, x, best = end.fit, *_most_probable(end)
+    fit = end.fit
+    used = jnp.where(end.log_weights > -jnp.inf, end.log_target, -jnp.inf)
+    best = jnp.argmax(used)
+    x = jax.tree.map(lambda draws: draws[best], end.samples)
     problem, place = at_model(fit, fit.model_at(x), flat=True)
-    flat = jax.vmap(fit.to_flat)(end.samples)
-    away = flat - flat[best]
-    turn = np.array([p or np.inf for p in fit.periods()])
-    away = away - jnp.where(np.isfinite(turn), turn * jnp.round(away / turn), 0.0)
-    width = jnp.concatenate([problem.units[key].width for key in sorted(problem.units)])
-    curvature = jnp.linalg.inv(weighted_cov(end.log_weights, away / width))
+    curvature = _precision_of(problem, x, end.samples, end.log_weights)
     return problem, compiled(_settled, problem, begin(problem, place)), curvature
 
 
-def _most_probable(end: Posterior) -> tuple[dict, Array]:
-    """Return the most probable draw, and its place among all."""
-    used = jnp.where(end.log_weights > -jnp.inf, end.log_target, -jnp.inf)
-    best = jnp.argmax(used)
-    return jax.tree.map(lambda draws: draws[best], end.samples), best
+def _precision_of(problem, about, samples, log_weights) -> Array:
+    """Return the inverse covariance of draws, in the units of a flat problem.
 
-
-def _in_quantiles(end: Posterior) -> tuple:
-    """Return the density in the quantiles of the priors, a draw, and what is known.
-
-    There a prior is as wide at one place as at any other. In the coordinates of a
-    sampler it has next to no curvature near a bound, where the most probable draw often
-    is, and what all draws say would then look like something that the data say.
+    An angle is counted the short way from the draw ``about``.
     """
-    fit = end.fit
-    problem, place = at_model(fit, fit.model_at(_most_probable(end)[0]))
-
-    def spread(problem, place, samples):
-        return jax.vmap(lambda x: problem.away(place, fit.model_at(x)))(samples)
-
-    away = eqx.filter_jit(spread)(problem, place, end.samples)
-    return problem, place, jnp.linalg.inv(weighted_cov(end.log_weights, away))
+    fit = problem.fit
+    away = jax.vmap(fit.to_flat)(samples) - fit.to_flat(about)
+    turn = np.array([p or np.inf for p in fit.periods()])
+    away = away - jnp.where(np.isfinite(turn), turn * jnp.round(away / turn), 0.0)
+    width = jnp.concatenate([problem.units[key].width for key in sorted(problem.units)])
+    return jnp.linalg.inv(weighted_cov(log_weights, away / width))
 
 
 def _settled(problem, state):
@@ -274,12 +261,15 @@ def held_by_prior(end: Peak | Posterior, share: float = 0.1) -> list[dict[str, f
         of a value. An orbit has the elements of its law. An angle counts as known to a
         turn before the data.
     """
+    problem, state, curvature = _place_of(end)
     if isinstance(end, Posterior):
-        problem, place, curvature = _in_quantiles(end)
+        # The curvature of a prior in the flat vector is another one at each draw, and
+        # none for an angle. So its width is read from draws, as that of the posterior.
+        drawn = problem.fit.sample_prior(jax.random.key(0), (_PRIOR_DRAWS,))
+        about = problem.walk(state.place)[0]
+        prior = _precision_of(problem, about, drawn, jnp.zeros(_PRIOR_DRAWS))
     else:
-        problem, state, curvature = _place_of(end)
-        place = state.place
-    prior = compiled(_precision, problem, place)
+        prior = compiled(_precision, problem, state.place)
     return _held(problem.names, curvature, prior, share)
 
 

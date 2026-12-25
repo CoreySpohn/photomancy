@@ -16,7 +16,9 @@ from test_visit_fit_rows import NOISE_ARCSEC, NOISE_M_PER_S, ORBIT, drawn
 from photomancy.infer import (
     Fit,
     ForwardTerm,
+    Importance,
     Laplace,
+    PriorProposal,
     held_by_prior,
     maximize,
     misfits,
@@ -174,6 +176,12 @@ def test_what_only_the_prior_knows_is_named(ends):
     }
     for one in directions:
         assert np.isclose(np.sum(np.square(list(one.values()))), 1, atol=0.05)
+
+    # An orbit that no data see, by draws: its angles are the prior's too.
+    vague = replace(short, covariance_arcsec2=1e4 * jnp.eye(2))
+    unseen = Fit(fit.model, poor.free, (RowsTerm([vague]),))
+    draws = run(unseen, Importance(PriorProposal(), 4000), jax.random.key(0))
+    assert len(held_by_prior(draws)) == 6
 
     draws = run(peak.fit, Laplace(n_draws=4000, init=peak), jax.random.key(0))
     assert held_by_prior(draws) == []

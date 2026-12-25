@@ -150,6 +150,10 @@ def test_a_climb_goes_on_from_its_file_to_the_last_bit(tmp_path):
     fine = maximize(fit, rough, tol=1e-7)
     assert rough.converged and fine.converged and fine.state.left < 1e-7
 
+    # One that has converged goes on if less is to be left.
+    finer = maximize(fit, whole, tol=1e-9)
+    assert finer.converged and whole.state.left > 1e-9 > finer.state.left
+
     wider = Fit(fit.model, {**fit.free, MASS: LogUniform(1e-6, 1e-1)}, fit.terms)
     with pytest.raises(ValueError, match=r"another fit: \.free\[.*mass_Msun"):
         maximize(wider, file=file)
@@ -186,6 +190,14 @@ def test_a_fit_that_is_built_again_where_one_ended_ends_there():
         there, width = size(again)
         assert abs(there - middle) < 1e-3 * error
         np.testing.assert_allclose(width, error, rtol=1e-3)
+
+    # The same priors on orbits that are stated 400 days later: one place on the sky.
+    orbits = resolve(fit.model, ORBITS)
+    later = assign(fit.model, ORBITS, at_epoch(orbits, orbits.epoch_d + 400.0))
+    later = Fit(later, fit.free, fit.terms)
+    there = later.model_at(later.from_flat(first.place_in(later)[0])[0])
+    ends = (resolve(one, ORBITS).at_each(500.0)[0] for one in (there, first.model))
+    np.testing.assert_allclose(*ends, atol=1e-6)
 
 
 class Bent(eqx.Module):
@@ -287,9 +299,50 @@ def test_a_climb_that_rests_in_a_dip_does_not_call_it_a_top():
     entry = ForwardTerm(Even(), gaussian_loglike(jnp.ones(1), 0.1))
     fit = Fit(World(sky(), OBSERVERS), {FLUX: Normal(0.0, 1.0)}, (entry,))
     dip = maximize(fit, {FLUX: 0.0})
-    assert not dip.converged and dip.reason == "the probability still curves upward"
+    assert not dip.converged and "start beside it" in dip.reason
     beside = maximize(fit, {FLUX: 1e-3})
     assert beside.converged and abs(abs(beside.mean[FLUX][0]) - 1) < 0.01
+
+
+@pytest.mark.medium(reason="two climbs of rows")
+def test_a_lowest_point_is_not_called_a_top():
+    """Fails if a climb that began between two tops, and stayed, has converged.
+
+    The mass of the planet is held, so velocities give the sine of the inclination. It
+    has no slope at an orbit seen edge on, where the density is lowest between the two
+    tilts that fit.
+    """
+    fit = orbit_fit()
+    fit = Fit(fit.model, {ORBITS: fit.free[ORBITS]}, (RowsTerm([drawn()[0]]),))
+    view = resolve(fit.model, ORBITS).to_classical()
+    names = ("a_AU", "e", "i_rad", "W_rad", "w_rad", "M0_rad")
+
+    def climb(i_rad):
+        elements = [view[name] for name in names]
+        elements[2] = jnp.array([i_rad])
+        mu = resolve(fit.model, ORBITS).mu_AU3_per_d2
+        return maximize(
+            fit, {ORBITS: FrameOrbit.from_classical(*elements, mu_AU3_per_d2=mu)}
+        )
+
+    edge = climb(np.pi / 2)
+    assert not edge.converged and "start beside it" in edge.reason
+    assert climb(1.2).converged
+
+
+@pytest.mark.medium(reason="a climb of rows")
+def test_a_fit_that_moves_more_than_the_climb_has_no_widths_from_it():
+    """Fails if a sampler is started flat along what a climb held.
+
+    The climb holds the mass of the star, so size and period are one number. The other
+    fit has both free. Each of its values moved in the climb, and yet its eight values
+    moved along seven directions only. Chains that start there never leave them, and
+    agree with each other.
+    """
+    peak = maximize(orbit_fit())
+    assert peak.converged
+    with pytest.raises(ValueError, match="went together here"):
+        peak.place_in(orbit_fit("constants"))
 
 
 STAR, FLUX = "sky[a].star.flux_scale", "sky[a].planets[0].flux_scale"

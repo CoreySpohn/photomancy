@@ -38,7 +38,7 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.files import difference, load, save
 from hwoutils.leaves import is_concrete
-from hwoutils.linalg import eigh, svd
+from hwoutils.linalg import eigh, eigvalsh, svd
 from hwoutils.model_paths import assign, resolve
 from hwoutils.numerics import roundoff
 from hwoutils.precision import require_float64
@@ -59,6 +59,7 @@ _LEAST = 1e-2  # tol: algorithm, damping that counts as none, in prior widths
 _FLAT = 1e-6  # tol: algorithm, curvature that counts as none, in prior widths
 _SHARE = 1 / 128  # tol: algorithm, least part of the way that a state is taken
 _STALE = 8  # tol: algorithm, products of a solve after which the form is made anew
+_UPWARD = 0.1  # tol: algorithm, upward curvature that counts, over that of the end
 _TRIES = 12  # dampings that one step may try
 _KEPT = 128  # last steps that the trace holds
 _TIED = 1e-7  # tol: algorithm, share of a width at which two values are one
@@ -70,7 +71,8 @@ REASONS = (
     "the score is refused",
     "too many steps",
     "the volume of the drift does not settle",
-    "the probability still curves upward",
+    "the probability still curves upward along the drift",
+    "it stands at a lowest point along some value: start beside it",
 )
 """Why a climb ended, in the order of ``Peak.stop``."""
 
@@ -425,6 +427,17 @@ def _curvature(problem, state) -> Array:
     return jnp.where(state.stop == 3, jnp.nan, out)
 
 
+def _lowest(problem, state, curvature) -> Array:
+    """Say whether the log density curves upward somewhere at the end, or is flat."""
+    lower = jnp.linalg.cholesky(curvature)
+    for near in expand(problem, state):
+        more = near.upward()
+        curvature = curvature if more is None else curvature - more
+    half = solve_triangular(lower, curvature, lower=True)
+    sizes = eigvalsh(solve_triangular(lower, half.T, lower=True))
+    return ~(sizes[0] > -_UPWARD)
+
+
 def unsettled(state: ClimbState) -> Array:
     """Return why a climb ended, a place in ``REASONS``, if it takes no more steps.
 
@@ -506,12 +519,7 @@ class Peak(eqx.Module):
     @property
     def stop(self) -> Array:
         """Why the climb ended, a place in ``REASONS``."""
-        stop = unsettled(self.state)
-        if self.curvature is None:
-            return stop
-        # A slope is zero on a saddle and in a dip too, where no error can be quoted.
-        root = jnp.linalg.cholesky(self.curvature)
-        return jnp.where((stop == 1) & ~jnp.all(jnp.isfinite(root)), 6, stop)
+        return unsettled(self.state)
 
     @property
     def converged(self) -> Array:
@@ -519,7 +527,7 @@ class Peak(eqx.Module):
 
         That is a maximum, and maybe not the largest.
         """
-        return self.stop == 1
+        return self.state.stop == 1
 
     @property
     def reason(self) -> str:
@@ -802,7 +810,10 @@ def maximize(
         if file is None or int(state.stop) or int(state.steps) >= max_steps:
             break
         save(file, Peak(problem, state))
-    peak = Peak(problem, state, compiled(_curvature, problem, state))
+    curvature = compiled(_curvature, problem, state)
+    low = (state.stop == 1) & compiled(_lowest, problem, state, curvature)
+    state = replace(state, stop=jnp.where(low, 7, state.stop))
+    peak = Peak(problem, state, curvature)
     if file is not None:
         save(file, peak)
     return peak

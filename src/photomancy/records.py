@@ -1212,6 +1212,14 @@ def _questions(rows: tuple, slopes: Array, curvature: Array, observers) -> dict:
 class RowsExpansion(TermExpansion):
     """Rows about a place. Each observer of them is asked by itself."""
 
+    def upward(self):
+        """Return what the second derivative of the rows has beyond their information.
+
+        Velocities have no slope in the inclination of an orbit seen edge on.
+        """
+        bend = jax.hessian(lambda place: self.trial(place, None)[0])(self.place)
+        return bend + self.exact
+
     def misfits(self, curvature, step):
         """Return the numbers of :func:`_questions` at the top."""
 
