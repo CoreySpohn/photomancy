@@ -943,14 +943,43 @@ def test_a_search_from_frames_to_groups():
     assert turns.shape == (5, 1, 181, 2) and places.shape == (5, 1, 2, 2)
     # A turn starts at the first visit, and the picture has a panel for each group.
     np.testing.assert_allclose(turns[:, :, 0], places[:, :, 0], atol=1e-12)
-    # Any question of the same orbits: where they are on the days of the visits.
-    asked_too = found.of_each(
-        lambda world: world.sky["star"].positions(found._dates), 5, group=0
-    )
-    np.testing.assert_allclose(np.moveaxis(asked_too, 1, -1), places, rtol=0, atol=1e-9)
     fig, axes = plot_orbit_groups(found, most=2, tracks=5)
     assert len(axes) == min(2, len(found.groups))
     plt.close(fig)
+
+
+@pytest.mark.slow(reason="a small search over three positions, 40 s")
+def test_a_question_is_asked_of_orbits_by_their_weight():
+    """Fails if a drawn orbit has another date or weight than in the search."""
+    sky, days = {"star": _scene()}, jnp.array([0.0, 150.0, 400.0])
+    offsets = np.asarray(sky["star"].positions(days))[:, 0].T
+    measured = Positions("star", "camera", days, 0, offsets, 1e-4 * np.eye(2))
+    world = World(sky, {"camera": Astrometer()})
+    fit = Fit(world, _orbits(), (RowsTerm([measured]),))
+    found = all_orbits(fit, jax.random.key(0), size=128, populations=2)
+
+    def asked(world):
+        scene = world.sky["star"]
+        return scene.positions(days)[:, 0].T, scene.dynamics.orbits.a_AU[0]
+
+    places, sizes = map(np.asarray, found.of_each(asked, 1000))
+    assert places.shape == (1000, 3, 2)
+    # Each orbit passes the measured places, good to 0.01 arcsec along each axis.
+    assert np.sqrt(np.mean((places - offsets) ** 2)) < 0.015
+    at = found.draws.names.index(f"{ORBITS}.a_AU")
+    held, weight = (
+        np.asarray(found.draws.values)[:, at],
+        np.asarray(found.draws.weights),
+    )
+    # 1000 draws at even steps of the summed weight miss a mean by a step at most.
+    np.testing.assert_allclose(sizes.mean(), weight @ held, atol=np.ptp(held) / 1000)
+    # The planet can be nearer to us than the star or beyond it: two groups.
+    assert len(found.groups) > 1
+    of_last = held[np.asarray(found.group) == len(found.groups) - 1]
+    rare = np.asarray(found.of_each(asked, 5, group=len(found.groups) - 1)[1])
+    np.testing.assert_allclose(
+        np.abs(rare[:, None] - of_last).min(axis=1), 0, atol=1e-9
+    )
 
 
 def test_a_single_date_keeps_the_sense_of_an_orbit():
