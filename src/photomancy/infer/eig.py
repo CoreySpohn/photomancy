@@ -69,8 +69,8 @@ def _categorical_entropy(p, axis=-1):
 def _gain_factor(whitened):
     """Triangular QR factor of the stacked identity and whitened sensitivities."""
     # Householder QR is only row-wise stable when the rows are sorted by
-    # decreasing norm (Cox and Higham 1998, IMA Journal of Numerical Analysis
-    # 18); with the unit rows first, a large W loses the unit diagonal again on
+    # decreasing norm (Cox and Higham 1998, in Numerical Analysis 1997, Pitman,
+    # 57); with the unit rows first, a large W loses the unit diagonal again on
     # some LAPACK builds. A row permutation leaves T^T T unchanged.
     identity = jnp.eye(whitened.shape[1], dtype=whitened.dtype)
     stacked = jnp.concatenate([identity, whitened])
