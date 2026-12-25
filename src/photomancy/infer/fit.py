@@ -2338,10 +2338,8 @@ class Fit(eqx.Module):
             text = str(jax.tree.structure(tree))
             h.update(re.sub(r" at 0x[0-9a-f]+", "", text).encode())
 
-        def feed_values(tree, skip=frozenset()):
+        def feed_values(tree):
             for path, leaf in jax.tree_util.tree_leaves_with_path(tree):
-                if id(leaf) in skip:
-                    continue
                 h.update(jax.tree_util.keystr(path).encode())
                 if not eqx.is_array_like(leaf):
                     h.update(
@@ -2361,8 +2359,11 @@ class Fit(eqx.Module):
         if self.held:
             h.update(f"held={self.held}".encode())
         feed_shape(self.model)
-        free = (resolve(self.model, path) for path in self.leaf_laws)
-        feed_values(self.model, {id(leaf) for leaf in jax.tree.leaves(tuple(free))})
+        # By its path, since one array can stand at a held place too.
+        model = self.model
+        for path in self.leaf_laws:
+            model = assign(model, path, None)
+        feed_values(model)
         return h.hexdigest()
 
 
