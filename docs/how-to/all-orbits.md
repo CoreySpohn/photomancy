@@ -238,7 +238,7 @@ noise.
 evidences. Both have to be told at one noise, for the reason that the next section gives. So
 search for more planets first, and give the light that this search found to the other one:
 
-```python
+```python notest
 two = all_orbits(fit_of_two, key)
 one = all_orbits(fit_of_one, key, noise_charge=two.draws.noise_charge)
 gain = two.draws.gain_over(one.draws)  # above 0: the frames ask for the second planet
@@ -247,8 +247,16 @@ error = np.hypot(two.evidence_error, one.evidence_error)
 
 Without `noise_charge` each search takes the light that it finds itself, and `gain_over`
 refuses to compare them. That light differs a little from one search to the next, which
-moves the evidence by about 0.1 percent: by 2 for two planets with an evidence of 1800. The
-quoted error does not hold this, because it is the same for both sides of a comparison.
+moves the evidence by 0.1 to 0.4 percent: by 2 for two planets with an evidence of 1800, and
+by 20 for one planet with 11,100. The quoted error does not hold this, because at one light it
+is the same for both sides.
+
+We tried this on made-up frames with eight stars. Where the frames held one planet, the gain of
+two over one was -0.1 to -1.9, and another search moved it by 0.2, as quoted. With two lights
+it came out anywhere between -45 and 0.6. Where they held a second planet of S/N 6 or 7, the
+gain was 6.5 and 11.5. Two more such planets were less than a lambda/D from a brighter one in
+the only image that showed them. There the gain was -0.8 and 0.6: these frames do not ask for a
+second planet.
 
 ## How far to trust it
 

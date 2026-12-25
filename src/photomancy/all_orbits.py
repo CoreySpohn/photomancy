@@ -1103,7 +1103,7 @@ class Orbits(eqx.Module):
         camera: What the camera made of some of the draws, or None if it was not asked.
         evidence_error: Standard error of ``draws.evidence`` for noise formed at the
             light ``draws.noise_charge``, from the populations. Another search finds
-            that light a little differently, and its evidence differs by about 0.1
+            that light a little differently, which moves its evidence by 0.1 to 0.4
             percent more. **Two evidences compare only at one light:** give the
             ``noise_charge`` of one search to the other.
         population: Population of each draw.
