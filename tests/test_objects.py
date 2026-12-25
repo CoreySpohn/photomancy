@@ -5,6 +5,7 @@ A star at 10 pc is seen three times, 90 and 110 days apart, with the telescope r
 """
 
 import math
+from dataclasses import replace
 
 import equinox as eqx
 import jax
@@ -20,8 +21,25 @@ from photomancy import objects
 from photomancy.detections import Depth, Detections, PlaceErrors, Visit, _Table
 from photomancy.infer.divisions import Divisions
 from photomancy.infer.evidence import importance_evidence
-from photomancy.kinds import Background, Path, Planets, Speckles, sky_of
-from photomancy.objects import _collect, _Engine, _laid_out, _Sources, find_objects
+from photomancy.kinds import (
+    Anchor,
+    Background,
+    Path,
+    Planets,
+    Sky,
+    Speckles,
+    sky_of,
+)
+from photomancy.objects import (
+    _collect,
+    _Engine,
+    _groups,
+    _laid_out,
+    _nodes,
+    _Row,
+    _Sources,
+    find_objects,
+)
 
 pytestmark = pytest.mark.float64_only(reason="log evidences")
 
@@ -63,6 +81,128 @@ def star(places, error=3e-3, depth=DEPTH, searched=(0.0, REACH), contrasts=None)
     return Detections(tuple(visits))
 
 
+class _Asked(Exception):
+    """Ends a call where the answer is known."""
+
+
+def test_what_cannot_be_answered_is_refused():
+    """Fails if two kinds share a name, a rate is negative, or the sets take hours.
+
+    Or if the track of the sky lacks a visit, if a color is stated of an unknown band,
+    or if dots that nothing can have made have an answer.
+    """
+    dots = star([[[0.1, 0.0]], [], []])
+    with pytest.raises(ValueError, match="a name of its own"):
+        find_objects(dots, planets(), [speckles(0.1), speckles(0.2)])
+    with pytest.raises(ValueError, match="rate"):
+        planets(-1.0)
+    with pytest.raises(ValueError, match="59048 sets of dots are too many"):
+        _groups(np.repeat(np.arange(10), 2))
+    with pytest.raises(ValueError, match="for each of 3 visits"):
+        Background(0.1, LogUniform(1e-11, 1e-9), np.zeros((1, 2)))._frames(sky_of(dots))
+    with pytest.raises(ValueError, match="the bands of albedo"):
+        star_of = {"star_mass_Msun": 1.0, "dist_pc": 10.0}
+        scatter = {"g": 0.1, "red": 0.1}
+        Planets(
+            1.0, LAW, LogUniform(1, 2), {"g": 0.3}, albedo_scatter=scatter, **star_of
+        )
+
+
+BEHIND = Background(
+    0.3,
+    LogUniform(1e-11, 1e-9),
+    np.array([[0.0, 0.0], [-0.03, 0.01], [-0.06, 0.02]]),
+    own_motion_arcsec_per_d=3e-4,
+    colors={"z": 3.0},
+    color_scatter=0.3,
+)
+TWO_BANDS = Planets(
+    1.0,
+    OrbitLaw(Uniform(0.0, 0.5), period_d=Uniform(100.0, 900.0)),
+    LogUniform(1.0, 4.0),
+    {"g": 0.3, "z": 0.15},
+    albedo_scatter={"g": 0.0, "z": 0.3},
+    star_mass_Msun=1.0,
+    dist_pc=10.0,
+)
+HOLED = Sky(
+    jnp.array(DAYS),
+    jnp.tile(jnp.eye(2), (3, 1, 1)),
+    ("g", "z"),
+    jnp.array([0.5 * REACH, REACH]),
+)
+
+
+@pytest.mark.medium(reason="plain draws of two kinds, and draws near an anchor")
+@pytest.mark.parametrize("kind", (TWO_BANDS, BEHIND), ids=("planet", "background"))
+def test_sources_near_a_dot_are_as_many_as_among_plain_draws(kind):
+    """Count the sources near a dot of the second visit, which looked in the band z.
+
+    Once among sources from everywhere, and once among those that a search draws beside
+    the dot, with the density that it states for them. Those near a place half a year
+    later count for more. 4 errors of the draws, which are below 2 percent.
+
+    Fails if a source is not at the place or as bright as its dot says, if the hole in
+    the field counts for the field, or if the search does not reach as far as orbits do.
+    """
+    root = jnp.diag(jnp.array([0.03, 0.03, 1e-10]))
+    dot = jnp.array([0.13, 0.05]), jnp.asarray(2e-10), root
+    anchor = Anchor(*dot, jnp.asarray(1), jnp.asarray(1), jnp.asarray(True))
+    later = jnp.array([0.10, 0.06])
+
+    def near(path):
+        off = (path.place[..., 1, :] - anchor.place) / 0.03
+        bright = (path.contrast[..., 1, 1] - anchor.contrast) / 1e-10
+        there = (path.place[..., 2, :] - later) / 0.08
+        squares = jnp.sum(off**2 + there**2, axis=-1) + bright**2
+        return jnp.exp(-0.5 * squares)
+
+    @jax.jit
+    def plain(key):
+        path = kind.sample(key, HOLED, 400_000)
+        return path, near(path) * path.number
+
+    @jax.jit
+    def beside(key):
+        values, log_q = kind.start(key, HOLED, anchor)
+        path = kind.path(values, HOLED, anchor)
+        return values, path, jnp.exp(path.log_density - log_q) * near(path)
+
+    path, known = plain(KEY)
+    values, held, told = jax.vmap(beside)(jax.random.split(KEY, 40_000))
+    some = np.asarray(told) > 0
+    place, contrast = jax.vmap(anchor.at)(values[some])
+    np.testing.assert_allclose(held.place[some, 1], place, atol=1e-9)
+    np.testing.assert_allclose(held.contrast[some, 1, 1], contrast, rtol=1e-9)
+    assert some.mean() > 0.3
+    means = [float(jnp.mean(x)) for x in (known, told)]
+    errors = [float(jnp.std(x)) / math.sqrt(x.size) for x in (known, told)]
+    assert max(errors) < 0.02 * means[0]
+    assert abs(means[1] - means[0]) < 4 * math.hypot(*errors)
+
+    # One source stands for more where fewer visits have it in their field.
+    r = np.hypot(*np.moveaxis(np.asarray(path.place), -1, 0))
+    if kind is BEHIND:
+        inside = (r >= 0.5 * REACH) & (r <= REACH)
+        np.testing.assert_allclose(path.number * inside.sum(axis=1), 3.0, rtol=1e-12)
+    else:
+        # The farthest planet of many is near the end of the longest orbits.
+        widest = 1.5 * (900 / 365.25) ** (2 / 3) / 10
+        np.testing.assert_allclose(r.max(), widest, rtol=0.05)
+        np.testing.assert_allclose(kind._widest_AU() / 10, widest, rtol=1e-3)
+    color = np.log(path.contrast[:, 0, 1] / path.contrast[:, 0, 0])
+    np.testing.assert_allclose(color.std(), 0.3, rtol=0.01)
+    ratio = 0.5 if kind is TWO_BANDS else 3.0
+    np.testing.assert_allclose(color.mean(), math.log(ratio), atol=0.003)
+
+
+def test_the_field_of_a_star_holds_that_of_each_visit():
+    """Fails if a visit that searched farther out than another counts for as far."""
+    ring = star([[], [], []], searched=(0.05, 0.2)).visits[0]
+    dots = Detections((ring, star([[], [], []]).visits[1]))
+    np.testing.assert_allclose(sky_of(dots).field_arcsec, [0.0, REACH])
+
+
 @pytest.fixture(scope="module")
 def plain():
     """Four dots of rough places, all sets of them, and their evidences by hand."""
@@ -79,7 +219,8 @@ def test_evidences_are_those_of_plain_draws(plain):
 
     Fails if the density of an orbit in the values of the search is off by a factor, if
     a planet behind the star is as bright as one before it, if a miss is left out, or
-    if a planet beside a dot of another one is a miss.
+    if a planet beside a dot of another one is a miss. Or if the chance that a planet
+    is missed at the other visits is not the share that the misses leave.
     """
     dots, found = plain
     sky, kind, sums = sky_of(dots), planets(), 0.0
@@ -101,9 +242,9 @@ def test_evidences_are_those_of_plain_draws(plain):
         out = []
         for held in sets:
             blank = np.setdiff1d(np.arange(3), visit_of[held])
-            each = jnp.prod(dense[:, np.flatnonzero(held)], axis=1)
-            each *= jnp.prod(missed[:, blank], axis=1)
-            out.append(jnp.stack((each.sum(), (each**2).sum())))
+            shows = jnp.prod(dense[:, np.flatnonzero(held)], axis=1)
+            each = shows * jnp.prod(missed[:, blank], axis=1)
+            out.append(jnp.stack((each.sum(), (each**2).sum(), shows.sum())))
         return jnp.stack(out), jnp.mean(1 - jnp.prod(missed, axis=1))
 
     seen = []
@@ -119,6 +260,12 @@ def test_evidences_are_those_of_plain_draws(plain):
         error, np.asarray(found.evidence_error[:, 0])
     )
     np.testing.assert_array_less(np.abs(pull[checked]), 4.5)
+    left = sums[checked, 0] / sums[checked, 2]
+    assert left.min() < 0.7
+    # Two searches give this share, so it is no better than the evidences are.
+    off = np.abs(np.log(np.asarray(found.missed)[checked] / left))
+    either = np.hypot(error, np.asarray(found.evidence_error[:, 0]))[checked]
+    assert np.all(off < 4.5 * either) and off.max() < 0.5
     np.testing.assert_allclose(found.shown[0], np.mean(seen), atol=0.02)
     # What was given up lies above what plain draws find.
     bound = np.asarray(found.above[:, 0])
@@ -202,6 +349,10 @@ def test_a_known_size_is_not_looked_for_by_its_light():
         values, _ = jax.vmap(sources.start)(jax.random.split(KEY, 1000))
         log_prior = jax.vmap(sources.look)(values).log_prior
         assert jnp.mean(jnp.isfinite(log_prior)) > 0.2
+    # A speckle that wanders is looked for as far from its dot as it goes.
+    moving = Speckles(0.1, LogUniform(1e-11, 1e-9), wander_arcsec=0.01)
+    held = _laid_out((0, 1), 1, dots, moving, offsets)
+    np.testing.assert_allclose(held.anchor.root[0, 0], math.hypot(0.012, 0.01))
 
 
 def test_a_speckle_has_the_evidence_of_a_place_on_the_detector(plain):
@@ -419,6 +570,73 @@ def test_most_likely_division_averages_over_the_common_error(monkeypatch):
     np.testing.assert_array_max_ulp(np.asarray(result.best), 3 / 4.7, maxulp=16)
 
 
+def test_a_result_says_what_its_evidences_rest_on(monkeypatch):
+    """Put a result together from evidences that are given by hand.
+
+    Dots 0 and 1 are single planets with relative evidences 3 and 2, the first one good
+    to 0.4. A bound of 0.5 stands for the pair. Of the draws of a set one has three
+    times the weight of the other, and each planet is missed in one of four cases.
+
+    Fails if the bound is no error, if nothing says that an evidence is rough or that
+    the quoted errors are far too small, if the S/N is not weighted, if the planets that
+    are missed are those that are found, or if one visit with an image is none.
+    """
+    at = [[[0.1, 0.0]], [[0.1, 0.0]], []]
+    visits = star(at, 1e-4, contrasts=[[[2e-10]], [[2e-10]], []]).visits
+    image = replace(DEPTH, score=jnp.zeros_like(DEPTH.information))
+    dots = Detections((visits[0], visits[1], replace(visits[2], depth=image)))
+    groups, nothing = [(0,), (1,), (0, 1)], (jnp.zeros(1), jnp.zeros(1))
+    kinds, silent = (planets(1.5),), np.full(2, -np.inf)
+    engine = _Engine(dots, kinds, sky_of(dots), nothing, [None], groups, silent)
+    engine.log_evidence[:, 0] = np.log([3.0, 2.0, 0.5])
+    engine.above[2, 0], engine.error[0, 0] = True, 0.4
+    place = np.stack([np.full((3, 2), 0.1), np.full((3, 2), -0.1)])
+    path = Path(place, None, None, {"x": np.arange(2.0)}, np.zeros(2), np.ones(2))
+    snr = np.array([[8.0, 8.0, 2.0], [4.0, 4.0, 6.0]])
+    weight = np.log([0.75, 0.25])
+    for g in range(3):
+        log_weight = weight + engine.log_evidence[g, 0]
+        row = log_weight, path, snr, np.zeros((2, 1))
+        engine.rows[g, 0] = _Row(*jax.tree.map(jnp.asarray, row))
+    unseen = Path(None, None, None, {"x": jnp.arange(4)}, jnp.zeros(4), jnp.ones(4))
+    monkeypatch.setattr(objects, "_REACH", 4)
+    missed = jnp.full((4, 1), math.log(0.25))
+    monkeypatch.setattr(objects, "_unseen", lambda *_: (unseen, missed))
+    found = _collect(engine, KEY)
+    np.testing.assert_allclose(found.snr[0], [7.0, 7.0, 3.0], rtol=1e-12)
+    np.testing.assert_allclose(found.unseen, 1.5 * 0.25, rtol=1e-12)
+    # The two are at one place in 0.75^2 + 0.25^2 of the cases. Each made one dot of a
+    # visit that has no other, so at each visit two may be one.
+    np.testing.assert_allclose(found.blended, 0.625, atol=0.06)
+    # Two planets, 1.5 x 3 times 1.5 x 2, or one with 1.5 x 0.5.
+    left_out = math.log1p(0.75 / 13.5)
+    np.testing.assert_allclose(found.left_out, left_out, rtol=1e-9)
+    np.testing.assert_allclose(found.error, math.hypot(0.4, left_out), rtol=1e-9)
+    assert found.posterior.reach.from_images
+    assert "a set that matters is rough" in str(found)
+    assert "visit 0: the quoted errors of a dot are not those" in str(found)
+
+
+def test_a_bound_holds_what_an_image_can_say_for_a_planet(monkeypatch):
+    """Fails if a bound takes a miss for a chance where it is a likelihood ratio.
+
+    Below a threshold of 5 an image speaks for a planet by up to 5^2 / 2. Two of three
+    visits are misses.
+    """
+    image = replace(DEPTH, score=jnp.zeros_like(DEPTH.information))
+    dots, kind = star([[[0.1, 0.0]], [], []], depth=image), planets()
+    table, nothing = _Table.of(dots), (jnp.zeros(1), jnp.zeros(1))
+    one = _laid_out((0,), 0, dots, kind, np.zeros(3, int))
+
+    def carry(key, sources, most, log_floor, size):
+        raise _Asked(most)
+
+    monkeypatch.setattr(objects, "carry", carry)
+    with jax.disable_jit(), pytest.raises(_Asked) as told:
+        objects._search(kind, sky_of(dots), table, one, nothing, 0.0, KEY, 4)
+    np.testing.assert_allclose(told.value.args[0], [0.0, 25.0], rtol=1e-12)
+
+
 def test_a_star_without_dots_counts_an_error_that_visits_share():
     """Integrate three empty visits over their common error and over all planets.
 
@@ -456,6 +674,9 @@ def test_a_star_without_dots_counts_an_error_that_visits_share():
     np.testing.assert_allclose(together, found.log_prob, rtol=1e-10)
     with pytest.raises(ValueError, match="error in common"):
         _ = found.posterior
+    # One visit of two with such an error is enough.
+    quiet = Depth.from_curve(R, np.full(R.size, 1e-12), PLACES)
+    np.testing.assert_array_equal(_nodes([quiet, even])[0], _nodes([even])[0])
 
 
 def test_shared_error_scatter_uses_the_same_draw_at_every_node(monkeypatch):
