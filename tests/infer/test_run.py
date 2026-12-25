@@ -917,23 +917,37 @@ def test_chain_key_is_fresh_after_prior_starts(monkeypatch):
             run(fit, backend, jax.random.key(0))
 
 
-def test_pathfinder_mean_is_that_of_the_scored_gaussian():
-    """Fails if a nonstationary iterate stands in for BlackJAX's Gaussian.
+@pytest.mark.parametrize("n_steps", [2, 30])
+def test_pathfinder_steps_toward_the_center_of_a_normal_law(n_steps):
+    """Fails if the Gaussian lies on the far side of the iterate, or is scored there.
 
-    One iteration keeps the initial point. Compare to the mean of 1024
-    independent draws from the selected law within five standard errors.
+    The center, the covariance and the evidence of the law are known. After 30 steps the
+    mean is within 0.05 widths of the center (0.24 for the iterate, 0.47 for a step the
+    wrong way). After two it is closer than the start. The score is that in closed form.
     """
-    pathfinder = pytest.importorskip("blackjax.vi.pathfinder")
-    key, draws = jax.random.split(jax.random.key(0))
-    start = jnp.array([2.0])
+    pytest.importorskip("blackjax.vi.pathfinder")
+    root = np.random.default_rng(0).normal(size=(5, 5))
+    precision = jnp.asarray(root @ root.T + np.eye(5))
+    center, start = jnp.arange(5.0), jnp.full(5, 10.0)
 
     def score(x):
-        return -0.5 * x @ x
+        return -0.5 * (x - center) @ precision @ (x - center)
 
-    state, _ = pathfinder.approximate(key, score, start, maxiter=1, maxcor=2)
-    actual, _ = pathfinder.sample(draws, state, 1024)
-    mean, _, _ = pathfinder_fit(score, start, key, 1, 2)
-    assert abs(float(actual.mean() - mean[0])) < 5 * float(actual.std()) / 32
+    def widths(x):
+        return float(jnp.sqrt((x - center) @ precision @ (x - center)))
+
+    mean, cov, elbo = pathfinder_fit(score, start, jax.random.key(0), n_steps, 10)
+    log_z = 2.5 * np.log(2 * np.pi) - 0.5 * np.linalg.slogdet(precision)[1]
+    # Mean of log density less log proposal under N(mean, cov), in closed form.
+    bound = log_z - 0.5 * (
+        widths(mean) ** 2
+        + float(jnp.trace(precision @ cov))
+        - 5
+        - np.linalg.slogdet(precision @ cov)[1]
+    )
+    spread = widths(mean) + float(jnp.linalg.norm(precision @ cov - jnp.eye(5)))
+    assert abs(float(elbo) - bound) < 5 * spread / np.sqrt(200) + 1e-9
+    assert widths(mean) < (0.05 if n_steps == 30 else 0.5 * widths(start))
 
 
 def test_pathfinder_importance_weights_target_the_fit():
