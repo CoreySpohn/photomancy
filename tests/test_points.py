@@ -14,6 +14,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from chargedup import IntegratingDetector as Hardware
+from chargedup.counting import CountingDetector
+from chargedup.coupling import InterpixelCapacitance
 from chargedup.integration import IntegratingDetector
 from coronagraphoto.exposure import Exposure, Frame, prepare_all
 from coronagraphoto.frames import simulate
@@ -31,6 +33,7 @@ from optixstuff.spectral import Band, Transmission
 from optixstuff.toy_optics import ToyCoronagraph
 from orbix.system import Body, ClassicalChart, SkyFrame, System
 from priorities import Process
+from scipy.ndimage import convolve
 from scipy.optimize import brentq
 from skyscapes.light import sources
 from skyscapes.physical_model import LambertianPhysicalModel
@@ -43,7 +46,7 @@ from photomancy import (
     point_evidence,
 )
 from photomancy.infer import Fit
-from photomancy.points import _images, shared_light
+from photomancy.points import _bend, _images, shared_light
 
 BAND = Band(3300.0, 3310.0)
 LOD = 3300e-9 / 6.5 * 206264.806  # arcsec, at the blue edge
@@ -556,28 +559,40 @@ def test_a_detection_chance_is_the_share_of_visits_above_the_threshold(drifting)
     assert abs(share - said) < 4 * np.sqrt(said * (1 - said) / draws)
 
 
+LEAK = np.array([[0.0, 0.02, 0.0], [0.02, 0.92, 0.02], [0.0, 0.02, 0.0]])
+
+
 class Faint:
     """Two rolls with 2 to 8 electrons in a pixel, and what a planet adds to them."""
 
-    def __init__(self):
-        """Make the table and the law, and the weights of each place by hand."""
-        observatory = _observatory(0.0)
-        hardware = lambda o: o.detectors["array"].hardware  # noqa: E731
-        noise = lambda o: (  # noqa: E731
-            hardware(o).dark_current_e_per_pixel_s,
-            hardware(o).read_noise_e_rms,
+    def __init__(self, kind="plain"):
+        """Make the table and the law, for a chip that couples or counts, or neither."""
+        self.read_e, self.frames = 0.4, 1
+        parts = dict(
+            shape=(15, 15),
+            pixel_scale_arcsec=0.05,
+            qe=0.8,
+            dark_current_e_per_pixel_s=2e-3,
+            read_noise_e_rms=self.read_e,
         )
-        self.read_e = 0.4
-        dark = jnp.array(2e-3), jnp.array(self.read_e)
-        observatory = eqx.tree_at(noise, observatory, dark)
+        if kind == "coupled":
+            parts["ipc"] = InterpixelCapacitance.from_kernel(LEAK)
+        chip = IntegratingDetector(Hardware(**parts))
+        if kind == "counting":
+            self.frames = 50
+            parts["read_noise_e_rms"] = 100.0
+            chip = CountingDetector(Hardware(**parts), em_gain=5e3, threshold_e=500.0)
+        observatory = dataclasses.replace(_observatory(0.0), detectors={"array": chip})
+        plan = FramePlan(SECONDS / self.frames, self.frames)
+        exposures = [dataclasses.replace(e, plan=plan) for e in EXPOSURES[:2]]
         sky = {"a": _sky(0.0, star=300.0, a_AU=60.0)}
-        ready = prepare_all(sky, observatory, EXPOSURES[:2])
+        ready = prepare_all(sky, observatory, exposures)
         self.prepared = dict(zip(ROLLS, ready, strict=True))
         planet = _sky(1.0)
         self.spectrum = 0.05 * sources(planet, ready[0].passband, 0.0, 1.0).flux[1]
         self.table = Responses.tabulate(ready[0], self.spectrum, REACH)
-        self.null = law(sky, observatory, EXPOSURES[:2])
-        self.electrons = np.asarray(self.null.pixels.center).ravel() - 3.0
+        self.null = law(sky, observatory, exposures)
+        self.electrons = np.asarray(self.null.pixels.center).ravel()
 
     def images(self, places):
         """Electrons that a planet of flux 1 adds at some places, (pixels, places)."""
@@ -591,7 +606,7 @@ class Faint:
         """Return the maps of a record with these electrons, or of none."""
         frames = None
         if electrons is not None:
-            stack = jnp.asarray(electrons).reshape(2, 15, 15) + 3.0
+            stack = jnp.asarray(electrons).reshape(2, 15, 15)
             frames = [
                 Frame(name, one, jnp.zeros((15, 15), int))
                 for name, one in zip(ROLLS, stack, strict=True)
@@ -618,21 +633,22 @@ def test_the_chance_of_a_planet_is_that_of_its_electrons(faint):
     """
     place = np.array([0.013, 0.217])
     h = faint.images(place[None])[:, 0]
-    weights = h / (faint.electrons + faint.read_e**2)
+    electrons = faint.electrons
+    weights = h / (electrons + faint.read_e**2)
     root = np.sqrt(np.sum(h * weights))
-    maps = faint.maps(faint.electrons + 5 * h / root)
+    maps = faint.maps(electrons + 5 * h / root)
     report = maps.report(place)
 
     a, read = weights / root, faint.read_e * np.sqrt(np.sum(weights**2)) / root
 
     def excess(s):
-        return np.sum(faint.electrons * a * np.expm1(a * s)) + read**2 * s - 5
+        return np.sum(electrons * a * np.expm1(a * s)) + read**2 * s - 5
 
     s = brentq(excess, 0, 50)
-    scale = np.sum(faint.electrons * (np.expm1(a * s) - a * s)) + (read * s) ** 2 / 2
+    scale = np.sum(electrons * (np.expm1(a * s) - a * s)) + (read * s) ** 2 / 2
     rng, draws = np.random.default_rng(0), 100_000
-    drawn = rng.poisson(faint.electrons * np.exp(a * s), (draws, a.size)) @ a
-    drawn += read * rng.standard_normal(draws) + read**2 * s - faint.electrons @ a
+    drawn = rng.poisson(electrons * np.exp(a * s), (draws, a.size)) @ a
+    drawn += read * rng.standard_normal(draws) + read**2 * s - electrons @ a
     back = np.where(drawn > 5, np.exp(scale - s * drawn), 0.0)
     known, error = back.mean(), back.std() / np.sqrt(draws)
     assert error < 0.01 * known
@@ -644,44 +660,97 @@ def test_the_chance_of_a_planet_is_that_of_its_electrons(faint):
     np.testing.assert_array_equal(maps.report(np.array([3.0, 0.0])).chance, 1.0)
 
 
-@pytest.mark.medium(reason="maps, and draws of 450 pixels")
-def test_a_chance_of_one_percent_comes_up_once_in_a_hundred_visits(faint):
-    """Fails if the chances for one place, or for all of them, are not as often.
+@pytest.mark.medium(reason="a table and maps of another detector")
+@pytest.mark.parametrize("kind", ("coupled", "counting"))
+def test_counts_of_a_chip_that_couples_or_counts(kind):
+    """Fails if a chip's counts get another size, number or place than they have.
 
-    20,000 visits without a planet and with one, of whole electrons, with their
-    significance at places half a lambda/D apart. Taking all places for independent may
-    say up to 2.5 times too much (tol: spike, 1.7 at 3 standard deviations), and never
-    too little. 4 errors of the draws.
+    The variance and the third cumulant that the counts give to the significance at one
+    point of the map, against sums over pixels here. Coupled pixels share the charge of
+    an electron, so its weight is the mean of theirs. A detector that counts photons
+    records a binomial number, whose third cumulant is ``n p (1 - p) (1 - 2 p)``.
+    tol: physical, pixels at the rim of a chip lose charge, which is 4e-5 here.
     """
-    maps, visits = faint.maps(), 20_000
+    faint = Faint(kind)
+    maps = faint.maps()
+    row, column = 45, 32
+    east, north = maps.lattice.grid.coordinates()
+    place = np.array([[east[row, column], north[row, column]]])
+    h = faint.images(place).reshape(2, 15, 15)
+    if kind == "coupled":
+        # What the charge of every pixel adds to each recorded pixel.
+        leaks = np.zeros((225, 225))
+        for unit in range(225):
+            charge = np.zeros((15, 15))
+            charge.flat[unit] = 1.0
+            leaks[:, unit] = convolve(charge, LEAK, mode="constant").ravel()
+        light = np.asarray(faint.null.charge).reshape(2, 225) + 2.0
+        steps = [
+            np.linalg.solve(
+                leaks * one @ leaks.T + faint.read_e**2 * np.eye(225), image.ravel()
+            )
+            for one, image in zip(light, h, strict=True)
+        ]
+        power = sum(w @ image.ravel() for w, image in zip(steps, h, strict=True))
+        steps = np.stack(steps) @ leaks / np.sqrt(power)
+        second, third = np.sum(light * steps**2), np.sum(light * steps**3)
+    else:
+        ready = faint.prepared.values()
+        charge = faint.null.charge
+        bends = [_bend(one, q) for one, q in zip(ready, charge, strict=True)]
+        h = h * np.stack(bends)
+        p = faint.electrons.reshape(h.shape) / faint.frames
+        variance = faint.frames * p * (1 - p)
+        steps = h / variance / np.sqrt(np.sum(h**2 / variance))
+        second = np.sum(variance * steps**2)
+        third = np.sum(variance * (1 - 2 * p) * steps**3)
+    noise = jax.tree.map(lambda leaf: leaf[0, row, column], maps.noise)
+    counted = noise.mean_e * noise.weights**2
+    np.testing.assert_allclose(jnp.sum(counted), second, rtol=1e-6)
+    np.testing.assert_allclose(jnp.sum(counted * noise.weights), third, rtol=1e-4)
+
+
+@pytest.mark.medium(reason="maps, and draws of 450 pixels")
+def test_a_chance_comes_up_as_often_as_it_says(faint):
+    """Fails if the chance at one place, or at all of them, is not how often it is.
+
+    A record with a bump of 2.6 standard deviations, and 20,000 visits of whole
+    electrons without a planet. In how many is some place as rare as the bump? Taking
+    places half a lambda/D apart for independent may say up to 2.5 times too much (tol:
+    spike, 1.7 at 3 standard deviations), and never too little. 4 errors of the draws.
+    """
+    empty, visits = faint.maps(), 20_000
     axis = np.arange(-4, 5) * 0.5 * LOD
     places = np.stack(np.meshgrid(axis, axis), axis=-1).reshape(-1, 2)
-    places = places[maps.at(places)[2] == 0]
+    places = places[empty.at(places)[2] == 0]
     images = faint.images(places)
     weights = images / (faint.electrons + faint.read_e**2)[:, None]
-    weights = weights / np.sqrt(np.sum(images * weights, axis=0))
+    root = np.sqrt(np.sum(images * weights, axis=0))
     rng = np.random.default_rng(0)
 
     def significance(electrons):
         noise = faint.read_e * rng.standard_normal((visits, electrons.size))
-        return (rng.poisson(electrons, noise.shape) + noise - faint.electrons) @ weights
+        seen = rng.poisson(electrons, noise.shape) + noise - faint.electrons
+        return seen @ weights / root
 
-    empty = significance(faint.electrons)
-    # The chance at each place falls with the threshold: find where it is 1 percent.
+    best = int(np.argmax(root))
+    bump = 2.6 * images[:, best] / root[best]
+    report = faint.maps(faint.electrons + bump).report(places)
+    assert int(np.argmin(report.chance)) == best
+    chance = float(report.chance[best])
+    # At each place, find the threshold that noise passes as often as this.
     limits = np.linspace(2.0, 3.2, 25)
-    false = [maps.detection_chance(places, 0.0, limit) for limit in limits]
-    limit = [np.interp(-0.01, -one, limits) for one in np.stack(false, axis=1)]
-    passed = empty > limit
-    assert abs(passed.mean(axis=0) - 0.01).max() < 4 * np.sqrt(0.01 / visits)
-    everywhere = 1 - 0.99 ** len(places)
+    false = [empty.detection_chance(places, 0.0, limit) for limit in limits]
+    limit = [np.interp(-chance, -one, limits) for one in np.stack(false, axis=1)]
+    passed = significance(faint.electrons) > limit
+    assert abs(passed.mean(axis=0) - chance).max() < 4 * np.sqrt(chance / visits)
     share = passed.any(axis=1).mean()
-    assert share < everywhere < 2.5 * share
+    assert share < report.anywhere[best] < 2.5 * share
 
-    # A planet of 20 electrons whose photons widen the significance by a third.
-    best = int(np.argmax(np.sum(images * weights, axis=0)))
+    # A planet of 20 electrons, whose own photons scatter too.
     flux = 20 / images[:, best].sum()
     seen = significance(faint.electrons + flux * images[:, best])[:, best]
-    said = float(maps.detection_chance(places[best], flux, 5.0))
+    said = float(empty.detection_chance(places[best], flux, 5.0))
     assert abs(np.mean(seen > 5.0) - said) < 4 * np.sqrt(said * (1 - said) / visits)
 
 
