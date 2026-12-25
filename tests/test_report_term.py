@@ -116,6 +116,10 @@ def test_normalization(dtype):
         # Each branch must use the wide sqrt even if both round the same way.
         np.testing.assert_allclose(null, norm.cdf(a), rtol=0, atol=float(ulps(32, 1.0)))
         np.testing.assert_allclose(mass, norm.sf(a), rtol=0, atol=1e-12)
+    # Without a variance there is no probability, and not that of a variance of one.
+    lost = eqx.tree_at(lambda p: p.variance, prediction, jnp.array(jnp.nan, dtype))
+    assert jnp.isnan(rule.log_null_probability(limit, lost))
+    assert jnp.isnan(rule.log_counts_density(counts, limit, lost))
     for kwargs in ({"threshold": 0.0}, {"kappa": np.nan}, {"corr": 1.0}):
         with pytest.raises(ValueError):
             ReportRule(**kwargs)

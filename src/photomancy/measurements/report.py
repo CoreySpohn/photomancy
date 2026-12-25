@@ -108,8 +108,8 @@ class ReportRule(eqx.Module):
             prediction: Predicted counts and variance for each row.
 
         Returns:
-            Log probability that the counts fall below the detection limit, shape
-            ``(R,)``.
+            Log probability that the counts fall below the detection limit, NaN
+            without a variance above zero. Shape ``(R,)``.
 
         Raises:
             PrecisionError: If float64 is unavailable.
@@ -118,7 +118,8 @@ class ReportRule(eqx.Module):
         variance = _as_wide(prediction.variance)
         noise = jnp.sqrt(jnp.where(variance > 0, variance, 1.0))
         mean = _as_wide(prediction.counts)
-        return log_ndtr((self._null_boundary(limit_counts) - mean) / noise)
+        value = log_ndtr((self._null_boundary(limit_counts) - mean) / noise)
+        return jnp.where(variance > 0, value, jnp.nan)
 
     def log_counts_density(self, counts, limit_counts, prediction):
         """Unconditional counts log density on the detection region, shape (R,).
@@ -130,7 +131,7 @@ class ReportRule(eqx.Module):
 
         Returns:
             Log density of the counts, minus infinity below the detection limit and NaN
-            where ``counts`` is NaN. Shape ``(R,)``.
+            where ``counts`` is NaN or the variance is not above zero. Shape ``(R,)``.
 
         Raises:
             PrecisionError: If float64 is unavailable.
@@ -141,7 +142,7 @@ class ReportRule(eqx.Module):
         mean = _as_wide(prediction.counts)
         value = norm.logpdf(_as_wide(counts), mean, noise)
         return jnp.where(
-            jnp.isnan(counts),
+            jnp.isnan(counts) | ~(variance > 0),
             jnp.nan,
             jnp.where(self._detects(counts, limit_counts), value, -jnp.inf),
         )
