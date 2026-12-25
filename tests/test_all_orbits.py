@@ -226,11 +226,11 @@ def test_a_visit_sees_the_light_of_its_own_date():
     slopes in the elements of both orbits and in the light are those of central
     differences, whose error is below 1e-7.
     """
-    fit, dates_d = _fit(2), (0.0, 130.0, 410.0)
+    fit, dates_d = _asked(2), (0.0, 130.0, 410.0)
     visits = tuple(_visit(2, date) for date in dates_d)
-    x = 0.4 * jax.random.normal(jax.random.key(0), (search._circles(fit).size,))
+    x = 0.4 * jax.random.normal(jax.random.key(0), fit.problem.circles.shape)
     light = eqx.filter_jit(lambda x: search._places_and_light(fit, visits, x)[1])
-    sky = fit._filled(x)[0]["star"]
+    sky = fit.chain_at(x)[0]
     at = np.asarray(sky.ephemeris(jnp.array(dates_d)).position_AU)
     away = at[1:] - at[:1]
     r = np.linalg.norm(away, axis=-1)
