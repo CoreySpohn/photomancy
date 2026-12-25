@@ -276,6 +276,10 @@ def spread(
     log_root = jnp.sum(jnp.log(jnp.diagonal(lower, axis1=1, axis2=2)), axis=1)
 
     which = jnp.arange(size) % _CENTERS
+    if (
+        size % _CENTERS
+    ):  # the first of the ordered centers get no more draws than others
+        which = jax.random.permutation(keys[4], _CENTERS)[which]
     noise = jax.random.normal(keys[2], (size, n))
     chi2 = 2 * jax.random.gamma(keys[3], _TAIL / 2, (size, 1))
     noise = noise * jnp.sqrt(_TAIL / chi2)

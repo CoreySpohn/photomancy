@@ -660,6 +660,7 @@ class _Summary(eqx.Module):
     log_set: Array
     log_total: Array
     log_node: Array
+    log_most: Array
 
 
 @eqx.filter_jit
@@ -692,9 +693,10 @@ def _summarize(sets, log_evidence, log_noise, rates, false, log_silent) -> _Summ
         planets = divisions.both() * share[:, 0] * share[:, 0][:, None]
         number = divisions.number(share[:, 0])
         total = divisions.log_total
-        return total + log_silent, by_origin, number, planets, log_set, total
+        log_prob = total + log_silent
+        return log_prob, by_origin, number, planets, log_set, total, divisions.units
 
-    log_prob, by_origin, number, both, log_set, log_total = jax.lax.map(
+    log_prob, by_origin, number, both, log_set, log_total, log_most = jax.lax.map(
         lambda x: one(*x), (log_evidence, log_silent)
     )
     log_node = log_prob - logsumexp(log_prob)
@@ -713,6 +715,7 @@ def _summarize(sets, log_evidence, log_noise, rates, false, log_silent) -> _Summ
         log_set,
         log_total,
         log_node,
+        log_most,
     )
 
 
@@ -736,6 +739,41 @@ def _apart(engine, both) -> np.ndarray:
             seen = [np.any(visit_of[list(engine.groups[x])] == v) for x in (g, h)]
             pairs[v] += 0.0 if all(seen) else both[g, h] * near[v]
     return pairs
+
+
+def _best_division(found, sets) -> tuple[int, ...]:
+    """Return the most probable division, with the common error summed out.
+
+    It starts from the best one at the most probable error. A division that is begun
+    is given up when it cannot win even with the best rest of its own at each error.
+    """
+    middle = int(jnp.argmax(found.log_node))
+    chosen, _ = Divisions(found.log_set[middle], sets).best()
+    if len(found.log_node) == 1 or not len(sets):
+        return chosen
+
+    weights = np.asarray(found.log_set)
+    base = np.asarray(found.log_node - found.log_total)
+    best = np.logaddexp.reduce(base + weights[:, chosen].sum(axis=1))
+    masks = np.asarray(sets, int) @ (1 << np.arange(sets.shape[1]))
+    tops = np.asarray(found.log_most)
+
+    def visit(left, value, path):
+        nonlocal best, chosen
+        if not left:
+            total = np.logaddexp.reduce(value)
+            if total > best:
+                best, chosen = total, path
+            return
+        first = left & -left
+        for g in np.flatnonzero(((masks & first) != 0) & ((masks & left) == masks)):
+            rest = left ^ int(masks[g])
+            part = value + weights[:, g]
+            if np.logaddexp.reduce(part + tops[:, rest]) > best:
+                visit(rest, part, (*path, int(g)))
+
+    visit((1 << sets.shape[1]) - 1, base, ())
+    return chosen
 
 
 def _collect(engine, key) -> Objects:
@@ -769,9 +807,7 @@ def _collect(engine, key) -> Objects:
     wide = jnp.where(engine.above, jnp.log1p(5 * engine.error), 0.0)
     left_out = ask(evidence + wide, rates).log_prob - found.log_prob
 
-    # The most probable division, with the common error at its most probable value.
-    middle = int(jnp.argmax(found.log_node))
-    chosen, _ = Divisions(found.log_set[middle], sets).best()
+    chosen = _best_division(found, sets)
 
     def best(summary):
         each = summary.log_set[:, np.array(chosen, dtype=int)].sum(axis=1)
@@ -799,7 +835,9 @@ def _collect(engine, key) -> Objects:
         weight = np.exp(row.log_weight - row.log_weight.max())
         snr[g] = weight @ row.snr / weight.sum()
     # The chance to be shown is a mean over draws too.
-    spread = jnp.stack([jnp.std(one[:, middle]) for one in seen])
+    # Each draw is reused at every node. Differentiate the log of
+    # the sum first, then measure the scatter across independent draws.
+    spread = jnp.stack([jnp.std(one @ jnp.exp(found.log_node)) for one in seen])
     errors = jnp.sum((by_kind * engine.error) ** 2)
     errors = errors + jnp.sum((rates * spread) ** 2) / _REACH
     return Objects(

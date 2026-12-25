@@ -15,10 +15,12 @@ from optixstuff import Pointing
 from priorities import LogUniform, Uniform
 from skyscapes.population import OrbitLaw
 
+from photomancy import objects
 from photomancy.detections import Depth, Detections, PlaceErrors, Visit
+from photomancy.infer._carry import Carried, Point, spread
 from photomancy.infer.divisions import Divisions
-from photomancy.kinds import Background, Planets, Speckles, sky_of
-from photomancy.objects import find_objects
+from photomancy.kinds import Background, Path, Planets, Speckles, sky_of
+from photomancy.objects import _collect, _Engine, find_objects
 
 pytestmark = pytest.mark.float64_only(reason="log evidences")
 
@@ -39,6 +41,34 @@ def planets(rate=2.0, law=LAW):
 def speckles(rate):
     """Speckles as bright as any planet here."""
     return Speckles(rate, LogUniform(1e-11, 1e-9))
+
+
+def test_partial_cycle_of_centers_has_the_proposal_shares():
+    """Fails if a short draw uses the first part of a systematic sample.
+
+    With 3:1 weights a batch of 64 should contain 16 from the far group.
+    Four binomial standard deviations allow 14 draws, conservative for
+    sampling without replacement. Centers are over 100 widths apart.
+    """
+    mass = jnp.log(jnp.array([3.0, 1.0]))
+    centers = jnp.array([[[0.0]], [[100.0]]])
+    found = Carried(
+        centers, mass, mass, jnp.array(False), jnp.zeros(2, jnp.int32), jnp.zeros(2)
+    )
+
+    def look(x):
+        return Point(0.0, 0.0, 0.0, jnp.zeros((1, 1)))
+
+    values, _ = spread(
+        jax.random.key(0),
+        found,
+        look,
+        lambda x: -(x[0] ** 2),
+        lambda x: x,
+        jnp.ones(1),
+        64,
+    )
+    assert abs(int(jnp.sum(values[:, 0] > 50)) - 16) <= 14
 
 
 def star(places, error=3e-3, depth=DEPTH, searched=(0.0, REACH), contrasts=None):
@@ -308,6 +338,35 @@ def test_a_source_behind_the_star_may_come_into_the_field_later():
     np.testing.assert_allclose(found.shown[1], expected, rtol=0.05)
 
 
+def test_most_likely_division_averages_over_the_common_error(monkeypatch):
+    """Fails if a pair wins only at the most likely common error.
+
+    Two singletons have joint weight one everywhere. The pair has
+    weights 1.5, 0.1 and 0.1. Allow 16 ulps for sums in log space.
+    """
+    dots = star([[[0.1, 0.0]], [[0.1, 0.0]], []])
+    nodes = jnp.arange(3), jnp.asarray(np.full(3, -math.log(3)))
+    engine = objects._Engine(
+        dots,
+        (planets(1.0),),
+        sky_of(dots),
+        nodes,
+        [None],
+        [(0,), (1,), (0, 1)],
+        np.zeros(2),
+    )
+    engine.log_evidence[2, 0] = 0.0
+    engine.tilt[2, 0] = np.log([1.5, 0.1, 0.1])
+    path = objects.Path(
+        None, None, None, {"x": jnp.arange(4)}, jnp.zeros(4), jnp.ones(4)
+    )
+    monkeypatch.setattr(objects, "_REACH", 4)
+    monkeypatch.setattr(objects, "_unseen", lambda *_: (path, jnp.zeros((4, 3))))
+    result = objects._collect(engine, jax.random.key(0))
+    assert result.division == ((0,), (1,))
+    np.testing.assert_array_max_ulp(np.asarray(result.best), 3 / 4.7, maxulp=16)
+
+
 def test_a_star_without_dots_counts_an_error_that_visits_share():
     """Integrate three empty visits over their common error and over all planets.
 
@@ -345,3 +404,25 @@ def test_a_star_without_dots_counts_an_error_that_visits_share():
     np.testing.assert_allclose(together, found.log_prob, rtol=1e-10)
     with pytest.raises(ValueError, match="error in common"):
         _ = found.posterior
+
+
+def test_shared_error_scatter_uses_the_same_draw_at_every_node(monkeypatch):
+    """Fails if the most likely node alone determines the error.
+
+    Equal prior weights and missed probabilities 0.75 at one node,
+    0.25 or 0.75 at the other. Allow 32 ulps for the log weights.
+    """
+    dots = star([[], [], []])
+    nodes = jnp.arange(2), jnp.asarray(np.full(2, -math.log(2)))
+    engine = _Engine(
+        dots, (planets(1.0),), sky_of(dots), nodes, [None], [], np.zeros(0)
+    )
+    path = Path(None, None, None, {"x": jnp.arange(4)}, jnp.zeros(4), jnp.ones(4))
+    misses = jnp.array([[0.75, 0.25], [0.75, 0.75]] * 2)
+    monkeypatch.setattr("photomancy.objects._REACH", 4)
+    monkeypatch.setattr(
+        "photomancy.objects._unseen", lambda *_: (path, jnp.log(misses))
+    )
+    result = _collect(engine, jax.random.key(0))
+    expected = 0.25 / math.sqrt(4) / (1 + math.exp(0.25))
+    np.testing.assert_array_max_ulp(np.asarray(result.error), expected, maxulp=32)
