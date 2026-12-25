@@ -14,10 +14,11 @@ them among planets, sources behind the star, speckles and noise has a probabilit
 
 **How.** For every set of dots of different visits, and for each kind of source, the
 evidence is the integral over all sources of the kind of the density of these dots times
-the chance to be missed at the other visits. A set that no source can have made is given
-up with an upper bound. The sum over all divisions of the dots takes these evidences
-(:class:`~photomancy.infer.divisions.Divisions`), and what the bounds could add is in
-the error.
+the chance to be missed at the other visits (:mod:`photomancy.infer._carry`). A set
+that no source can have made is given up with an upper bound, and so is one whose draws
+cannot say how good their sum is. The sum over all divisions of the dots takes these
+evidences (:class:`~photomancy.infer.divisions.Divisions`), and what the bounds could
+add is in the error.
 
 **What it cannot know.** The rates of planets, background, speckles and false alarms are
 stated by the user, and two dots alone hardly ever decide between them. So every answer
@@ -44,14 +45,13 @@ from jax import Array
 from jax.scipy.special import log_ndtr, logsumexp
 
 from photomancy.detections import Detections, _Table
-from photomancy.infer._carry import Point, carry, spread
+from photomancy.infer._carry import AbstractSources, Point, carry
 from photomancy.infer.divisions import MOST_THINGS, Divisions
-from photomancy.kinds import AbstractKind, Anchor, Path, Planets, sky_of
-from photomancy.posterior import Draws, Reach, StarLikelihood, Validity, _batch_error
+from photomancy.kinds import AbstractKind, Anchor, Path, Planets, Sky, sky_of
+from photomancy.posterior import Draws, Reach, StarLikelihood, Validity
 
 __all__ = ["Objects", "Sensitivity", "find_objects"]
 
-_POPULATIONS = 8  # tol: statistical, whose scatter is the error of an evidence
 _REACH = 8192  # tol: statistical, draws from which the chance to be shown is told
 _PAIRS = 512  # tol: statistical, draws of two sources that are compared
 _NODE_STEP = 0.4  # tol: algorithm, in standard deviations of the common error
@@ -71,6 +71,11 @@ class _Set(eqx.Module):
     has: Array
     anchor: Anchor
 
+    @property
+    def others(self) -> Array:
+        """Which visits have a dot beside that of the anchor, shape (V,)."""
+        return self.has & (jnp.arange(self.has.size) != self.anchor.visit)
+
 
 def _nodes(depths) -> tuple[Array, Array]:
     """Return values of the error that visits have in common, and their weights."""
@@ -86,44 +91,106 @@ def _nodes(depths) -> tuple[Array, Array]:
     return jnp.asarray(nodes), jnp.asarray(log_weight - logsumexp(log_weight))
 
 
-def _look(kind, sky, table, one: _Set, nodes, values):
-    """Return the path of one draw, and log densities by visit and common error.
+class _Sources(AbstractSources):
+    """Sources of one kind near the anchor of one set of dots.
 
-    Returns:
-        The path, the log density of the reports and that of the misses, both for each
-        value of the common error, and the reports' distance in units of their errors.
+    Attributes:
+        kind: The kind.
+        sky: What it has to know of the visits.
+        table: The visits.
+        one: The set.
+        nodes: Values of the error that visits have in common.
+        log_node: Their log weights.
     """
-    path = kind.path(values, sky, one.anchor)
 
-    def visit(table, dot, place, contrast):
-        def at(common):
-            _, missed = table.chances(place, contrast, common)
-            shown = log_ndtr(table.above(place, contrast, common))
-            off, lower = table.miss(dot, place, contrast, common)
-            density = table.log_norm[dot] + lower - 0.5 * jnp.sum(off**2)
-            return density + jnp.where(table.bright[dot], 0.0, shown), missed
+    kind: AbstractKind
+    sky: Sky
+    table: _Table
+    one: _Set
+    nodes: Array
+    log_node: Array
 
-        return jax.vmap(at)(nodes)
+    def told(self, values) -> tuple[Path, Array, Array, Array]:
+        """Return the path of one source, and log densities by common error.
 
-    reports, misses = jax.vmap(visit)(table, one.dot, path.place, path.contrast)
-    reports = jnp.sum(jnp.where(one.has[:, None], reports, 0.0), axis=0)
-    misses = jnp.sum(jnp.where(one.has[:, None], 0.0, misses), axis=0)
-    # The place of the anchor is in the density of the draw already.
-    u = values[:2]
-    root = jnp.sum(jnp.log(jnp.diag(one.anchor.root)))
-    reports = reports + 0.5 * u @ u + root + math.log(2 * math.pi)
-    return path, reports, misses
+        Returns:
+            The path, the log density of the reports, that of the misses, and that of
+            the anchor by itself.
+        """
+        path = self.kind.path(values, self.sky, self.one.anchor)
 
+        def visit(table, dot, place, contrast):
+            def at(common):
+                _, missed = table.chances(place, contrast, common)
+                shown = log_ndtr(table.above(place, contrast, common))
+                off, lower = table.miss(dot, place, contrast, common)
+                density = table.log_norm[dot] + lower - 0.5 * jnp.sum(off**2)
+                return (
+                    density + jnp.where(table.bright[dot], 0.0, shown),
+                    missed,
+                    density,
+                )
 
-def _distance(kind, sky, table, one: _Set, values) -> Array:
-    """Return the distance of all reports of a set in units of their errors."""
-    path = kind.path(values, sky, one.anchor)
+            return jax.vmap(at)(self.nodes)
 
-    def visit(table, dot, place, contrast):
-        return table.miss(dot, place, contrast, 0.0)[0]
+        reports, misses, alone = jax.vmap(visit)(
+            self.table, self.one.dot, path.place, path.contrast
+        )
+        has = self.one.has
+        reports = jnp.sum(jnp.where(has[:, None], reports, 0.0), axis=0)
+        misses = jnp.sum(jnp.where(has[:, None], 0.0, misses), axis=0)
+        return path, reports, misses, alone[self.one.anchor.visit]
 
-    off = jax.vmap(visit)(table, one.dot, path.place, path.contrast)
-    return jnp.where(one.has[:, None], off, 0.0).ravel()
+    def start(self, key):
+        """Draw one near the anchor."""
+        return self.kind.start(key, self.sky, self.one.anchor)
+
+    def look(self, values):
+        """Return the density of one source and of what it makes the visits show."""
+        path, reports, misses, alone = self.told(values)
+        log_alone = logsumexp(alone + self.log_node)
+        log_reports = logsumexp(reports + self.log_node)
+        both = logsumexp(reports + misses + self.log_node)
+        some = jnp.isfinite(path.log_density)
+        return Point(
+            jnp.where(some, path.log_density + log_alone, -jnp.inf),
+            jnp.where(some, log_reports - log_alone, 0.0),
+            jnp.where(some, both - log_reports, 0.0),
+        )
+
+    def slopes(self, values):
+        """Return the slopes of the reports beside the anchor, and of the misses."""
+
+        def visit(table, dot, place, contrast):
+            off = table.miss(dot, place, contrast, 0.0)[0]
+            # A miss is as far off as the root of twice its log.
+            _, missed = table.chances(place, contrast, 0.0)
+            missed = jnp.sqrt(1 - 2 * jnp.minimum(missed, 0.0))
+            # A dot hides the source within a disk.
+            beside = (place - table.place) / table.apart
+            near = table.exists & (jnp.sum(beside**2, axis=1) < 1)
+            beside = jnp.where(near[:, None], 2 * beside, 0.0)
+            return off, jnp.append(beside.ravel(), missed)
+
+        def far(values):
+            path = self.kind.path(values, self.sky, self.one.anchor)
+            reports, misses = jax.vmap(visit)(
+                self.table, self.one.dot, path.place, path.contrast
+            )
+            reports = jnp.where(self.one.others[:, None], reports, 0.0)
+            misses = jnp.where(self.one.has[:, None], 0.0, misses)
+            return reports.ravel(), misses.ravel()
+
+        slopes = jax.jacfwd(far)(values)
+        return tuple(jnp.where(jnp.all(jnp.isfinite(x)), x, 0.0) for x in slopes)
+
+    def precision(self, bent, straight):
+        """Return the inverse variance of each value."""
+        return self.kind.precision(self.sky, bent, straight)
+
+    def turn(self, step):
+        """Take the step of an angle into half a turn either way."""
+        return self.kind.turn(step)
 
 
 class _Row(eqx.Module):
@@ -131,14 +198,12 @@ class _Row(eqx.Module):
 
     Attributes:
         log_weight: Log weights, whose sum is the evidence, or the bound above it.
-        batch: Which draws depend on each other.
         path: What each draw is.
         snr: Its signal-to-noise ratio at each visit.
         tilt: Log of what each value of the common error does to its likelihood.
     """
 
     log_weight: Array
-    batch: Array
     path: Path
     snr: Array
     tilt: Array
@@ -149,94 +214,29 @@ def _search(kind, sky, table, one, nodes, log_floor, key, size):
     """Find the sources of one kind that can have made one set of dots.
 
     Returns:
-        Whether the set was given up, so that the draws give more than its evidence, the
-        log evidence of the dots without the misses from each population, and the draws.
+        What was found, and its draws with weights that add up to the evidence, or to a
+        bound above it.
     """
-    nodes, log_node = nodes
-
-    def look(values):
-        path, reports, misses = _look(kind, sky, table, one, nodes, values)
-        slope = jax.jacfwd(lambda v: _distance(kind, sky, table, one, v))(values)
-        log_reports = logsumexp(reports + log_node)
-        both = logsumexp(reports + misses + log_node)
-        finite = jnp.isfinite(path.log_density) & jnp.all(jnp.isfinite(slope))
-        slope = jnp.where(finite, slope, 0.0)
-        return Point(
-            jnp.where(finite, path.log_density, -jnp.inf),
-            jnp.where(finite, log_reports, 0.0),
-            jnp.where(finite, both - log_reports, 0.0),
-            slope.T @ slope,
-        )
-
+    sources = _Sources(kind, sky, table, one, *nodes)
     peak = jnp.take_along_axis(table.log_norm, one.dot[:, None], axis=1)[:, 0]
-    root = jnp.sum(jnp.log(jnp.diag(one.anchor.root)))
-    log_peak = jnp.sum(jnp.where(one.has, peak, 0.0)) + root + math.log(2 * math.pi)
+    log_peak = jnp.sum(jnp.where(one.others, peak, 0.0))
     # A frame may speak for a source below the threshold, and then by this at most.
     said = jnp.where(table.imaged & ~one.has, 0.5 * table.threshold**2, 0.0)
-    signs = kind.turn()
-    found = carry(
-        key,
-        lambda key: kind.start(key, sky, one.anchor),
-        look,
-        None if signs is None else lambda v: v.at[: signs.size].multiply(signs),
-        kind.precision(sky),
-        (log_peak, jnp.sum(said)),
-        log_floor,
-        populations=_POPULATIONS,
-        size=size,
-    )
-
-    def target(values):
-        path, reports, misses = _look(kind, sky, table, one, nodes, values)
-        return path.log_density + logsumexp(reports + misses + log_node)
-
-    count = 2 * _POPULATIONS * size
-    near, log_near = spread(
-        jax.random.fold_in(key, 1),
-        found,
-        look,
-        target,
-        kind.wrap,
-        kind.precision(sky),
-        count,
-    )
-    # The carried draws, twice each, or those around them: the better of the two.
-    where = jnp.arange(count) % (_POPULATIONS * size)
-    group = where // size
-    # A source that would be missed may be in a corner that no draw is in. Of what no
-    # draw in N does, the share is below 3 / N at 95 percent. So a set whose evidence is
-    # less than such a corner may hold has a bound and no evidence.
-    corner = logsumexp(found.log_reports) - math.log(_POPULATIONS**2 * size / 3)
-    whole = logsumexp(found.log_evidence) - math.log(_POPULATIONS)
-    above = found.above | (whole < corner)
-    log_z = found.log_evidence
-    log_z = jnp.where(above, jnp.logaddexp(log_z, corner), log_z)
-    share = jnp.exp(log_z - logsumexp(log_z))
-    carried = jnp.sqrt(_POPULATIONS / (_POPULATIONS - 1) * _excess(share))
-    around = jnp.sqrt(_excess(jnp.exp(log_near - logsumexp(log_near))))
-    better = ~above & (around < carried)
-    flat = found.values.reshape(-1, found.values.shape[-1])[where]
-    values = jnp.where(better, near, flat)
-    log_weight = jnp.where(better, log_near, log_z[group]) - math.log(count)
-    batch = jnp.where(better, jnp.arange(count), group)
+    found = carry(key, sources, (log_peak, jnp.sum(said)), log_floor, size=size)
 
     def read(values):
-        path, reports, misses = _look(kind, sky, table, one, nodes, values)
-        both = logsumexp(reports + misses + log_node)
+        path, reports, misses, _ = sources.told(values)
+        each = reports + misses
         snr = jax.vmap(lambda t, *source: t.expected(*source)[0])(
             table, path.place, path.contrast
         )
-        return path, snr, reports + misses - both
+        return path, snr, each - logsumexp(each + sources.log_node)
 
-    path, snr, tilt = jax.vmap(read)(values)
+    path, snr, tilt = jax.vmap(read)(found.values)
     # One value of the common error has at most all of a bound.
-    tilt = jnp.where(above, -log_node, tilt)
-    return above, found.log_reports, _Row(log_weight, batch, path, snr, tilt)
-
-
-def _excess(share) -> Array:
-    """Return the relative variance of the sum of some shares."""
-    return jnp.maximum(jnp.sum(share**2) - 1 / share.size, 0.0)
+    tilt = jnp.where(found.known, tilt, -sources.log_node)
+    total = jnp.where(found.known, found.log_evidence, found.log_most)
+    return found, _Row(found.share + total, path, snr, tilt)
 
 
 @eqx.filter_jit
@@ -286,10 +286,12 @@ class Objects(eqx.Module):
         kinds: The kinds of sources.
         sets: Which dots each set holds, shape (K, D).
         log_evidence: Log evidence of each set for each kind, shape (K, kinds), minus
-            infinity where no source of the kind can have made it. Where ``above`` is
+            infinity where no source that was tried can have made it. Where ``above`` is
             set it is an upper bound.
-        evidence_error: Relative standard error of each.
-        above: Whether an evidence is only an upper bound, shape (K, kinds).
+        evidence_error: Relative standard error of each, 0.06 or less where the search
+            did not run out of rounds. A bound has its errors in it, and zero here.
+        above: Whether an evidence is only an upper bound, shape (K, kinds): the set was
+            given up, or the search did not resolve it.
         log_noise: Log density of a false report at each dot, shape (D,).
         shown: Expected number of sources of each kind that are reported at least once,
             for a rate of one, (kinds,). For planets it is a chance.
@@ -304,7 +306,7 @@ class Objects(eqx.Module):
         blended: Expected number of pairs of planets that are within one lambda/D of
             each other at a visit and did not make two dots there, shape (V,).
         log_prob: Log evidence of all dots, without the sets that were given up.
-        left_out: Most that it would grow with them.
+        left_out: Most that it would grow with all bounds.
         error: Standard error of ``log_prob``, with ``left_out`` in it.
         sensitivity: How the answers move with the stated rates.
         posteriors: What the star hands to a survey, one for each value of the error
@@ -432,13 +434,14 @@ class Objects(eqx.Module):
                 )
         if float(self.left_out) > 0.01:
             out.append(
-                f"sets that were given up could add {float(self.left_out):.2g} to the "
-                "log evidence: ask again with more draws"
+                "sets of which only a bound is known could add "
+                f"{float(self.left_out):.2g} to the log evidence: ask again with a "
+                "larger size"
             )
         poor = np.asarray(self.probability) * np.asarray(self.evidence_error)
         if poor.size and poor.max() > 0.1:
             out.append(
-                "the evidence of a set that matters is rough: ask for more draws"
+                "the evidence of a set that matters is rough: ask with a larger size"
             )
         return out
 
@@ -455,19 +458,29 @@ def _groups(visit_of) -> list[tuple[int, ...]]:
     return sorted(filter(None, sets), key=lambda g: (len(g), g))
 
 
-def _laid_out(group, anchor, dots, wander_arcsec, offsets) -> _Set:
+def _laid_out(group, anchor, dots, kind, offsets) -> _Set:
     """Lay a set out over the visits, with one of its dots for the anchor."""
     visit_of, count = dots.visit_of, len(dots.visits)
     dot, has = np.zeros(count, dtype=np.int32), np.zeros(count, dtype=bool)
     for d in group:
         dot[visit_of[d]], has[visit_of[d]] = d - offsets[visit_of[d]], True
     v = visit_of[anchor]
-    covariance = np.asarray(dots.visits[v].covariance[dot[v], :2, :2])
-    covariance = covariance + wander_arcsec**2 * np.eye(2)
+    visit, covariance, contrast, bright = dots.visits[v], np.eye(3), 0.0, False
+    known = visit.covariance.shape[-1]
+    covariance[:known, :known] = visit.covariance[dot[v], :3, :3]
+    covariance[:2, :2] += float(kind.wander_arcsec) ** 2 * np.eye(2)
+    if visit.contrast is not None:
+        contrast = float(visit.contrast[dot[v], 0])
+        covariance[2, 2] += (float(kind.variability) * contrast) ** 2
+        # A report that says less than the law of the size is no help to a search.
+        bright = math.sqrt(covariance[2, 2]) < contrast * float(kind.spread())
     anchor = Anchor(
-        dots.visits[v].offset_arcsec[dot[v]],
+        visit.offset_arcsec[dot[v]],
+        jnp.asarray(np.array(contrast)),
         jnp.asarray(np.linalg.cholesky(covariance)),
         jnp.asarray(v),
+        jnp.asarray(np.array(dots.bands.index(visit.bands[0]))),
+        jnp.asarray(bright),
     )
     return _Set(jnp.asarray(dot), jnp.asarray(has), anchor)
 
@@ -478,7 +491,7 @@ def find_objects(
     others: Sequence[AbstractKind] = (),
     key: Array | None = None,
     *,
-    size: int = 256,
+    size: int = 4096,
     tolerance: float = 1e-3,
 ) -> Objects:
     """Sum over all ways to divide dots among planets, other sources and noise.
@@ -489,8 +502,9 @@ def find_objects(
         others: Other kinds: sources behind the star, speckles that stay. Leave one out
             only if there can be none: a speckle is then called a planet.
         key: PRNG key.
-        size: Draws in each of 8 populations that search, for each set of dots and kind.
-            Twice as many in all are drawn around what they find.
+        size: Draws of each round of the search for each set of dots and kind, a
+            multiple of four. An evidence gets as many rounds as it needs, up to a
+            limit.
         tolerance: Share of the evidence that may be left out in all, with the sets that
             are given up.
 
@@ -579,7 +593,8 @@ class _Engine:
                         floor = sum(alone[d] for d in group) - np.log(float(kind.rate))
                     floor += log_share
                 if most[g, k] < floor:
-                    self._give_up(g, k, part, most[g, k])
+                    bound = floor if np.isfinite(most[g, k]) else -np.inf
+                    self._give_up(g, k, part, bound)
                     continue
                 key, own = jax.random.split(key)
                 self._look(own, g, k, size, floor, most, peak)
@@ -600,7 +615,6 @@ class _Engine:
     def _give_up(self, g, k, part, bound):
         """Take what a part of a set allows for a bound of the set."""
         self.log_evidence[g, k], self.above[g, k] = bound, np.isfinite(bound)
-        self.error[g, k] = self.error[part, k]
         self.tilt[g, k] = -np.asarray(self.nodes[1])
         if k == 0 and (part, k) in self.rows:
             # Its draws stand for the orbits that these dots allow, near enough for a
@@ -614,39 +628,31 @@ class _Engine:
         kind, group = self.kinds[k], self.groups[g]
         # The dot that leaves the least room is where a search starts best.
         anchor = max(group, key=lambda d: self.told[k, d])
-        one = _laid_out(
-            group, anchor, self.dots, float(kind.wander_arcsec), self.offsets
-        )
+        one = _laid_out(group, anchor, self.dots, kind, self.offsets)
         # A float of Python would be a part of the program, and each floor a new one.
         floor = jnp.asarray(floor)
-        above, reports, row = _search(
+        found, row = _search(
             kind, self.sky, self.tables[k], one, self.nodes, floor, key, size
         )
-        row = jax.tree.map(np.asarray, row)
+        row, known = jax.tree.map(np.asarray, row), bool(found.known)
+        reports, most[g, k] = float(found.log_reports), float(found.log_most_reports)
         self.log_evidence[g, k] = logsumexp(row.log_weight)
         if not np.isfinite(self.log_evidence[g, k]):
             most[g, k] = -np.inf
             return
-        error = _batch_error(row.log_weight, row.batch)
-        self.above[g, k] = bool(above)
+        self.above[g, k] = not known
+        if known:
+            self.error[g, k] = found.error
         self.tilt[g, k] = logsumexp(
             row.log_weight[:, None] + row.tilt - self.log_evidence[g, k], axis=0
         )
-        reports = np.asarray(reports)
-        part = np.exp(reports - reports.max())
-        spread = part.std(ddof=1) / math.sqrt(part.size) / part.mean()
-        reports = logsumexp(reports) - math.log(part.size)
-        most[g, k] = reports + math.log1p(5 * spread)
-        self.error[g, k] = error
-        if not above:
-            corner = math.exp(reports - self.log_evidence[g, k]) / (part.size * size)
-            self.error[g, k] = np.hypot(error, corner)
         if len(group) == 1:
             self.told[k, group[0]] = peak[k][group[0]] - reports
         if k == 0:
             self.rows[g, k] = row
-            if not above:
-                self.missed[g] = math.exp(self.log_evidence[g, k] - reports)
+            if known:
+                missed = math.exp(self.log_evidence[g, k] - reports)
+                self.missed[g] = min(missed, 1.0)
 
 
 class _Summary(eqx.Module):
@@ -804,8 +810,7 @@ def _collect(engine, key) -> Objects:
     found = ask(known, rates)
     if count and not jnp.isfinite(found.log_prob):
         raise ValueError("nothing that was stated can have made these dots")
-    wide = jnp.where(engine.above, jnp.log1p(5 * engine.error), 0.0)
-    left_out = ask(evidence + wide, rates).log_prob - found.log_prob
+    left_out = ask(evidence, rates).log_prob - found.log_prob
 
     chosen = _best_division(found, sets)
 
@@ -881,7 +886,6 @@ def _hand_on(engine, sets, evidence, kept, shown, j) -> StarLikelihood:
             {n: np.stack([r.path.value[n] for r in each]) for n in each[0].path.value},
             np.stack([row.log_weight + row.tilt[:, j] for row in each]),
             np.stack([row.path.log_reference for row in each]),
-            batch=np.stack([row.batch for row in each]),
         )
         made, above = sets[np.array(order)], engine.above[np.array(order), 0]
     rates = np.array([float(kind.rate) for kind in kinds])
