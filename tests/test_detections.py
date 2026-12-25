@@ -324,8 +324,11 @@ def test_dots_that_break_their_own_rule_are_refused():
         _visit(offset_arcsec=[[0.1, 0], [0.2, 0]], contrast=[6e-11, 6e-11],
                covariance=np.concatenate((good, errors)))  # fmt: skip
     errors = np.diag([1e-6, 1e-6, SEEN**2])[None]
-    with pytest.raises(ValueError, match="outside the searched region"):
-        _visit(offset_arcsec=[[0.6, 0]], contrast=[9 * SEEN], covariance=errors)
+    for place in (0.6, np.nan):
+        with pytest.raises(ValueError, match="outside the searched region"):
+            _visit(offset_arcsec=[[place, 0]], contrast=[9 * SEEN], covariance=errors)
+    with pytest.raises(ValueError, match="reports none below 5"):
+        _visit(offset_arcsec=[[0.1, 0]], contrast=[np.nan], covariance=errors)
     dot = {"offset_arcsec": [[0.1, 0]], "contrast": [9 * SEEN], "covariance": errors}
     with pytest.raises(ValueError, match="outside the searched region"):
         _visit(searched=(0.2, 0.5), **dot)
@@ -342,6 +345,16 @@ def test_dots_that_break_their_own_rule_are_refused():
         Depth.from_counts(None, None, None, 1.0, places, reach_arcsec=0.1, common=50.0)
     with pytest.raises(ValueError, match="a name each"):
         Detections((_visit(), _visit()))
+
+
+@pytest.mark.parametrize(
+    ("curve", "message"),
+    [(([0.6, 0.1], [1.0, 1.0]), "increasing"), (([0.1, 0.6], [np.nan, 1.0]), "noise")],
+)
+def test_a_contrast_curve_that_is_none_is_refused(curve, message):
+    """Fails if a curve from outside in, or one with NaN behind the mask, is read."""
+    with pytest.raises(ValueError, match=message):
+        Depth.from_curve(*curve, PlaceErrors.even(0.03, 0.8, 1.0, 0.6))
 
 
 def test_two_visits_that_differ_say_what_each_says_alone():

@@ -118,6 +118,10 @@ def test_normalization(dtype):
         # Each branch must use the wide sqrt even if both round the same way.
         np.testing.assert_allclose(null, norm.cdf(a), rtol=0, atol=float(ulps(32, 1.0)))
         np.testing.assert_allclose(mass, norm.sf(a), rtol=0, atol=1e-12)
+    # Without a variance there is no probability, and not that of a variance of one.
+    lost = eqx.tree_at(lambda p: p.variance, prediction, jnp.array(jnp.nan, dtype))
+    assert jnp.isnan(rule.log_null_probability(limit, lost))
+    assert jnp.isnan(rule.log_counts_density(counts, limit, lost))
     for kwargs in ({"threshold": 0.0}, {"kappa": np.nan}, {"corr": 1.0}):
         with pytest.raises(ValueError):
             ReportRule(**kwargs)
@@ -458,6 +462,17 @@ def test_transformations_and_gradient(report_case):
     central = (score(1.0 + 1e-6) - score(1.0 - 1e-6)) / (2e-6)
     assert np.isfinite(gradient)
     np.testing.assert_allclose(gradient, central, rtol=1e-6)
+
+
+def test_a_table_that_cannot_be_read_is_refused(report_case):
+    """Fails if a falling curve or a mode beyond the bank gives counts of its own."""
+    _, term = report_case
+    table = term.predictor.table
+    for places in (table.separation_arcsec[:, ::-1], table.separation_arcsec * jnp.nan):
+        with pytest.raises(ValueError, match="must rise"):
+            replace(table, separation_arcsec=places)
+    with pytest.raises(IndexError, match="mode must be below 2"):
+        replace(term, data=replace(term.data, mode=jnp.array([0, 2, 0])))
 
 
 def test_reports_that_do_not_fit_together_are_refused(report_case):

@@ -763,6 +763,8 @@ def test_model_reads_the_draw_through_the_fit(cloud):
     assert float(cloud.model_at(jnp.asarray(i)).planets[0].Rp_Rearth[0]) == float(
         cloud.samples[KEY][i, 0]
     )
+    with pytest.raises(IndexError, match="a draw must be below"):
+        cloud.model_at(cloud.log_weights.size)
 
 
 def test_forecast_obeys_the_law_of_total_variance(cloud):

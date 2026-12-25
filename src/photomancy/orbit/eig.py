@@ -10,6 +10,7 @@ applies an optional contrast curve and delegates the analytic EIG to
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from hwoutils.leaves import require_increasing, require_range
 from hwoutils.model_paths import resolve
 from orbix.system import System
 
@@ -93,6 +94,7 @@ def eig_astrometry(
         An :class:`AstrometryEIG`: the :class:`~photomancy.infer.eig.LinearizedEIG` of
         the candidates, and the separation and dMag at each mode mean.
     """
+    require_range("obs_variance_arcsec2", obs_variance_arcsec2, 0.0, open_low=True)
     mixture = cluster_to_mixture(posterior, n_modes, key)
     means = mixture.component_distribution.loc
     _, unravel = ravel_samples(posterior)
@@ -114,6 +116,7 @@ def eig_astrometry(
     detectable_args = ()
     if contrast_curve is not None:
         detectable_args = tuple(map(jnp.asarray, contrast_curve))
+        require_increasing("separations of the contrast curve", detectable_args[0])
 
         def detectable(z, t, csep, cdmag):
             sep, dmag = photometry(z, t)

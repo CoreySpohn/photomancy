@@ -63,6 +63,16 @@ def speckles(rate):
     return Speckles(rate, LogUniform(1e-11, 1e-9))
 
 
+def test_kinds_refuse_what_no_kind_has():
+    """Fails if a distance or a scatter below zero turns into a sky."""
+    with pytest.raises(ValueError, match="rate"):
+        planets(-1.0)
+    with pytest.raises(ValueError, match="dist_pc"):
+        Planets(1.0, LAW, LAW.a_AU, {}, star_mass_Msun=1.0, dist_pc=-10.0)
+    with pytest.raises(ValueError, match="variability"):
+        Speckles(1.0, LAW.a_AU, variability=-0.1)
+
+
 def star(places, error=3e-3, depth=DEPTH, searched=(0.0, REACH), contrasts=None):
     """Three visits with the dots at these places."""
     visits = []

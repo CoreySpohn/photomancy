@@ -1133,6 +1133,8 @@ def test_a_search_from_frames_to_groups():
     np.testing.assert_allclose(best.a_AU, size)
     turns, places = found.tracks(0, 5)
     assert turns.shape == (5, 1, 181, 2) and places.shape == (5, 1, 2, 2)
+    with pytest.raises(IndexError, match="group"):
+        found.tracks(len(found.groups))
     # A turn starts at the first visit, and the picture has a panel for each group.
     np.testing.assert_allclose(turns[:, :, 0], places[:, :, 0], atol=1e-12)
     fig, axes = plot_orbit_groups(found, most=2, tracks=5)

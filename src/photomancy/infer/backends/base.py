@@ -2,6 +2,7 @@
 
 import importlib
 from abc import abstractmethod
+from operator import index
 from typing import Protocol
 
 import equinox as eqx
@@ -86,6 +87,16 @@ class AbstractBackend(eqx.Module):
     not baked-in constants. ``NestedSampling`` closes over the fit in a jaxns model,
     runs one fit at a time and recompiles for a new fit.
     """
+
+    def __check_init__(self):
+        """Refuse a number of draws, chains, modes or steps that is none."""
+        # The error of an evidence is a scatter of draws. Chains have no evidence.
+        draws = 1 if hasattr(self, "n_chains") else 2
+        for name, count in vars(self).items():
+            least = {"n_draws": draws, "n_warmup": 0, "n_steps": 0}.get(name, 1)
+            if name.startswith("n_") and count is not None:
+                if type(count) is bool or index(count) < least:
+                    raise ValueError(f"{name} must be at least {least}, got {count}")
 
     @abstractmethod
     def _run(self, fit, key, *, batch_size: int | None = None) -> BackendDraws:

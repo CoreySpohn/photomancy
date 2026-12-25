@@ -25,7 +25,7 @@ def get_pca_basis(
 
     Args:
         ref_cube: Reference image cube of shape (N_frames, Height, Width).
-        n_modes: Number of principal components (modes) to keep.
+        n_modes: Number of principal components (modes) to keep, 0 for the mean alone.
 
     Returns:
         The top n_modes eigen-images, shape (n_modes, Height*Width), and the mean of
@@ -56,7 +56,7 @@ def get_pca_basis(
     # Basis = (Vectors^T . Centered_Data) / sqrt(Eigenvalues)
     # A mode at the rounding of the largest one is no mode of the data. The limit goes
     # with the data, which can be counts or contrasts.
-    kept = vals > roundoff(jnp.max(vals), n_ops=n_frames)
+    kept = vals > roundoff(jnp.max(vals, initial=0.0), n_ops=n_frames)
     normalization = jnp.where(kept, 1.0 / jnp.sqrt(jnp.where(kept, vals, 1.0)), 0.0)
     basis = jnp.dot(vecs.T, centered) * normalization[:, None]
 

@@ -53,7 +53,7 @@ from coronagraphoto.leftover import Leftover
 from coronagraphoto.observation import place_responses
 from coronagraphoto.visit import FrameScore, law
 from hwoutils.constants import d2s, mas2arcsec
-from hwoutils.leaves import as_array_leaf, as_float_leaf
+from hwoutils.leaves import as_array_leaf, as_float_leaf, require_index
 from hwoutils.model_paths import assign, resolve
 from hwoutils.precision import require_float64
 from hwoutils.status import (
@@ -1389,7 +1389,8 @@ class Orbits(eqx.Module):
         """Return places of the search, drawn by their weights."""
         weight = np.asarray(self.draws.weights)
         if group is not None:
-            weight = weight * (np.asarray(self.group) == group)
+            require_index("group", group, len(self.groups))
+            weight = weight * (np.asarray(self.group) == group % len(self.groups))
         edges = np.cumsum(weight) / weight.sum()
         at = np.searchsorted(edges, (np.arange(count) + 0.5) / count)
         return self._x[np.minimum(at, len(edges) - 1)]

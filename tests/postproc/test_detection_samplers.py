@@ -3,6 +3,7 @@
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 from hwoutils.map_coordinates import map_coordinates
 
 from photomancy.postproc import DetectionEstimator
@@ -182,6 +183,13 @@ class TestAnnulusSampler:
             filtered, pos, filt, jnp.ones((n, n)).at[:50, :].set(0.0), center
         )
         assert int(jnp.sum(mask_half)) < int(jnp.sum(mask_full))
+
+
+@pytest.mark.parametrize("sampler", [ApertureSampler, AnnulusSampler])
+def test_a_width_in_arcsec_is_refused(sampler):
+    """Fails if the references of a planet are read from the planet itself."""
+    with pytest.raises(ValueError, match="fwhm in pixels"):
+        sampler(fwhm=0.05)
 
 
 def test_annulus_uses_propagated_gaussian_validity():

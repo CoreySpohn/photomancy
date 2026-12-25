@@ -14,8 +14,8 @@ normalized log densities, including the ``-log(sigma)`` and shape-dependent cons
 so evidences and model comparisons across likelihoods are meaningful.
 
 Elements with ``mask`` False contribute exactly zero to the value and zero to the
-gradient, even where ``data``, ``sigma`` or ``predicted`` are NaN there. ``sigma`` must
-be positive at the elements that are used.
+gradient, even where ``data``, ``sigma`` or ``predicted`` are NaN there. At the elements
+that are used ``data`` must be finite and ``sigma`` finite and positive.
 
 Available densities:
 
@@ -40,7 +40,13 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.leaves import as_bulk_leaf, as_float_leaf, as_leaf, is_traced
+from hwoutils.leaves import (
+    as_bulk_leaf,
+    as_float_leaf,
+    as_leaf,
+    is_concrete,
+    is_traced,
+)
 from hwoutils.lowrank import solve_modes
 from hwoutils.precision import float_dtype, host_build, like, require_float64
 from hwoutils.quadratic import Quadratic
@@ -152,6 +158,9 @@ def _noise_factors(sigma, mask, basis, log_const):
 
 class _FixedNoiseLikelihood(eqx.Module):
     """Stored observations and the factors of their fixed noise.
+
+    The noise is fixed when the likelihood is built. For another ``sigma`` build a new
+    one: a copy by ``eqx.tree_at`` would keep the normalization of the old noise.
 
     The factors set the precision of every method. The observations are cast
     to it at use, so a likelihood built from float32 observations in a float64
@@ -351,12 +360,9 @@ class LowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
         sigma, mask = (np.broadcast_to(each, data.shape) for each in (sigma, mask))
         if basis.ndim != 2 or basis.shape[0] != data.size:
             raise ValueError("basis must have shape (data.size, rank)")
-        if not np.all(np.isfinite(sigma[mask]) & (sigma[mask] > 0)):
-            raise ValueError("sigma must be finite and positive on the mask")
-        if not np.all(np.isfinite(data[mask])) or not np.all(
-            np.isfinite(basis[mask.ravel()])
-        ):
-            raise ValueError("data and basis must be finite on the mask")
+        _check_used(data, sigma, mask)
+        if not np.all(np.isfinite(basis[mask.ravel()])):
+            raise ValueError("basis must be finite on the mask")
         self.data = jnp.asarray(np.where(mask, data, 0), dtype)
         self.sigma = jnp.asarray(np.where(mask, sigma, 1), dtype)
         self.mask = jnp.asarray(mask)
@@ -487,6 +493,16 @@ def residual_basis(residuals, rank, mask=None):
     return basis, singular
 
 
+def _check_used(data, sigma, mask):
+    """Refuse used elements without a value or a scale; skip traced ones."""
+    if is_concrete(data, sigma, mask):
+        data, sigma = (np.asarray(x)[np.asarray(mask)] for x in (data, sigma))
+        if not np.all(np.isfinite(sigma) & (sigma > 0)):
+            raise ValueError("sigma must be finite and positive on the mask")
+        if not np.all(np.isfinite(data)):
+            raise ValueError("data must be finite on the mask")
+
+
 def _kernel_log_const(kind, shape):
     if kind == "gaussian":
         return -_LOG_SQRT_2PI
@@ -509,6 +525,7 @@ def _build(data, sigma, mask, kind, shape_param=0.0):
     # Not the common shape: a sigma of (n, 1) would count n data n times each.
     sigma = jnp.broadcast_to(sigma, data.shape)
     mask = jnp.broadcast_to(mask, data.shape)
+    _check_used(data, sigma, mask)
 
     data = jnp.where(mask, data, 0)
     sigma = jnp.where(mask, sigma, 1)

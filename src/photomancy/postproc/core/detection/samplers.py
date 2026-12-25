@@ -3,13 +3,16 @@
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from hwoutils.leaves import as_float_leaf
+from hwoutils.leaves import as_float_leaf, require_range
 
 from photomancy.postproc.core.detection.base import AbstractFilter, AbstractSampler
 from photomancy.postproc.core.geometry import (
     generate_aperture_coords,
     n_reference_apertures,
 )
+
+# tol: physical, pixels; a width below it is an angle and no width in an image
+_LEAST_WIDTH_PX = 0.5
 
 
 class ApertureSampler(AbstractSampler):
@@ -45,6 +48,8 @@ class ApertureSampler(AbstractSampler):
             exclusion_buffer: Gap between candidate and first/last reference
                 aperture in units of angular step.
         """
+        require_range("fwhm in pixels", fwhm, _LEAST_WIDTH_PX)
+        require_range("exclusion_buffer", exclusion_buffer, 0.0)
         self.fwhm = fwhm
         self.max_apertures = max_apertures
         self.exclusion_buffer = exclusion_buffer
@@ -145,6 +150,7 @@ class AnnulusSampler(AbstractSampler):
             annulus_inner: Inner radius in pixels; negative means automatic.
             annulus_outer: Outer radius in pixels; negative means automatic.
         """
+        require_range("fwhm in pixels", fwhm, _LEAST_WIDTH_PX)
         self.fwhm = fwhm
         self.annulus_inner = annulus_inner
         self.annulus_outer = annulus_outer

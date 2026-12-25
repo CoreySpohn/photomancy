@@ -179,6 +179,11 @@ def test_noise_and_mask_do_not_repeat_the_data(name):
         build(data, np.ones((3, 1)))
     with pytest.raises(ValueError, match=r"broadcast|dimensions"):
         build(data, 1.0, mask=np.ones((2, 3), bool))
+    # A used element without a value or a scale would make the whole density NaN.
+    build = BUILDERS.get(name, partial(low_rank_gaussian_loglike, basis=np.eye(2, 1)))
+    for data, sigma in ((np.zeros(2), 0.0), (np.zeros(2), -1.0), ([0.0, np.nan], 1.0)):
+        with pytest.raises(ValueError, match="on the mask"):
+            build(data, sigma)
 
 
 @pytest.mark.parametrize("height", [1.0, 1e4, 1e8])

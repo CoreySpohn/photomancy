@@ -125,7 +125,8 @@ def aperture_photometry(
         radius: Radius of aperture in pixels.
 
     Returns:
-        Total flux within the aperture.
+        Total flux of the pixels whose middle is in the aperture, NaN if it holds none:
+        one beside the image or at NaN is not dark.
     """
     mask = circular_aperture_mask(image.shape, center, radius)
-    return jnp.sum(jnp.where(mask, image, 0))
+    return jnp.where(jnp.any(mask), jnp.sum(jnp.where(mask, image, 0)), jnp.nan)

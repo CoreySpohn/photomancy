@@ -36,7 +36,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.leaves import require_range
+from hwoutils.leaves import is_concrete, require_range
 from jax.flatten_util import ravel_pytree
 from jax.scipy.linalg import solve_triangular
 from jax.scipy.special import gammaln, logsumexp
@@ -57,6 +57,7 @@ __all__ = [
 # Target 32 MiB for the main row-dependent density arrays in float64.
 _BLOCK_ELEMENTS = 2**22
 _FAR = 8.5  # tol: algorithm, widths beyond which a normal law is below rounding
+_ADDS_UP = 1e-6  # tol: algorithm, the log of a sum of normalized weights
 
 
 def _period_array(periods):
@@ -355,6 +356,20 @@ class MixtureProposal(AbstractDensityProposal):
         self.log_pi = jax.nn.log_softmax(_as_wide(log_pi))
         self.n_images = n_images
 
+    def __check_init__(self):
+        """Refuse components, matrices and weights that do not pair."""
+        count, d = self.means.shape if self.means.ndim == 2 else (0, 0)
+        # One weight would count for every component, and the density would be K fold.
+        if self.log_pi.shape != (count,) or self.chols.shape not in (
+            (1, d, d),
+            (count, d, d),
+        ):
+            raise ValueError(
+                "a mixture has means (K, d), covariances (K, d, d) or (d, d) and "
+                f"weights (K,), got {self.means.shape}, {self.chols.shape} and "
+                f"{self.log_pi.shape}"
+            )
+
     @property
     def dim(self) -> int:
         """Length of the flat vector."""
@@ -566,6 +581,17 @@ class StudentProposal(AbstractDensityProposal):
     degrees: float = eqx.field(static=True, default=7.0)
     wider: float = eqx.field(static=True, default=1.05)
     n_images: int = eqx.field(static=True, default=2)
+
+    def __check_init__(self):
+        """Refuse other weights than one for each component that add to one."""
+        count, total = self.means.shape[0], logsumexp(self.log_pi)
+        if self.log_pi.shape != (count,) or (
+            is_concrete(total) and not abs(float(total)) < _ADDS_UP
+        ):
+            raise ValueError(
+                f"log_pi needs one weight for each of {count} components, which add to "
+                "one: jax.nn.log_softmax makes them so"
+            )
 
     @classmethod
     def about(cls, peak, fit, **settings) -> "StudentProposal":

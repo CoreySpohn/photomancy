@@ -38,7 +38,7 @@ import jax.numpy as jnp
 import numpy as np
 from coronagraphoto.aperture_counts import Background, Subtraction
 from coronagraphoto.exposure import PreparedExposure
-from hwoutils.leaves import as_float_leaf, require_range
+from hwoutils.leaves import as_float_leaf, require_increasing, require_range
 from hwoutils.status import is_unknown
 from jax import Array
 from jax.scipy.special import log_ndtr, ndtr
@@ -127,6 +127,10 @@ class PlaceErrors(eqx.Module):
         Returns:
             The matrix, on a lattice.
         """
+        for name, value in dict(
+            lod_arcsec=lod_arcsec, along=along, across=across, reach_arcsec=reach_arcsec
+        ).items():
+            require_range(name, value, 0.0, open_low=True)
         step = lod_arcsec / 4
         side = math.ceil(reach_arcsec / step)
         axis = np.arange(-side, side + 1.0)
@@ -233,8 +237,10 @@ class Depth(eqx.Module):
         Returns:
             The depth, round about the star.
         """
+        r = require_increasing("separation_arcsec", separation_arcsec)
+        require_range("noise", noise, 0.0, open_low=True)
         require_range("common", common, 0.0, 1.0)
-        r, noise = np.asarray(separation_arcsec), np.asarray(noise)
+        noise = np.asarray(noise)
         step = float(places.lod_arcsec) / 8
         side = math.ceil(r[-1] / step) + 2
         axis = np.arange(-side, side + 1) * step
@@ -532,6 +538,8 @@ class Visit(eqx.Module):
         if false_alarms is None:
             false_alarms = depth.false_alarms(threshold, searched_arcsec, roll_deg)
         self.false_alarms = as_float_leaf(false_alarms)
+        require_range("time_d", self.time_d)
+        require_range("searched_arcsec", self.searched_arcsec, 0.0)
         require_range("threshold", self.threshold, 0.0, open_low=True)
         require_range("false_alarms", self.false_alarms, 0.0)
         apart = depth.places.lod_arcsec if apart_arcsec is None else apart_arcsec
@@ -566,7 +574,9 @@ class Visit(eqx.Module):
             self._refuse_unlisted(places)
         r = np.hypot(*places.T)
         inner, outer = np.asarray(self.searched_arcsec)
-        if np.any((r < inner) | (r > outer)):
+        if not inner < outer:
+            raise ValueError(f"{identity}: searched_arcsec must rise")
+        if not np.all((r >= inner) & (r <= outer)):  # nor is a NaN inside
             raise ValueError(f"{identity}: a dot is outside the searched region")
         # Variances of arcsec and of contrasts lie many decades apart, so each value is
         # taken in units of its own error first.
@@ -581,7 +591,7 @@ class Visit(eqx.Module):
                 significance = contrast[:, 0] / np.sqrt(covariance[:, 2, 2])
         self.significance = as_float_leaf(np.asarray(significance).reshape(len(places)))
         lowest = float(jnp.min(self.significance, initial=jnp.inf))
-        if lowest < threshold:
+        if not lowest >= threshold:
             raise ValueError(
                 f"{identity}: a dot has a significance of {lowest:.3g}, and the rule "
                 f"reports none below {float(threshold):.3g}"

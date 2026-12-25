@@ -164,6 +164,20 @@ def test_detectability_eig_soft_probabilities_match_direct_sum():
     assert jnp.allclose(eig_detectability(weights, det), direct, rtol=1e-10)
 
 
+def test_weights_that_do_not_add_to_one_are_refused():
+    """Fails if counts taken for shares, or a bare gradient, make a gain."""
+    counts, seen = jnp.array([7.0, 3.0]), jnp.array([0.9, 0.1])
+    assert eig_detectability(counts / 10, seen) > 0.3
+    with pytest.raises(ValueError, match="weights must add to one"):
+        eig_detectability(counts, seen)
+    with pytest.raises(ValueError, match="class_probs must add to one"):
+        eig_detection_class(counts / 10, seen, counts[None] * jnp.ones((2, 1)))
+    with pytest.raises(ValueError, match="one row for each of 2 modes"):
+        eig_detectability(counts / 10, seen[:1])
+    with pytest.raises(ValueError, match="one row for each"):
+        eig_geometric(jnp.eye(2), jnp.array([1.0, 0.0]), 0.5)
+
+
 def test_alias_breaking_eig_capped_at_mode_entropy():
     """Two perfectly resolved 50/50 modes are worth ln 2 nats, not log(separation).
 
@@ -454,6 +468,14 @@ def test_class_eig_saturates_at_class_prior_entropy():
     h_class = -jnp.sum(0.5 * jnp.log(0.5) * jnp.ones(2))
     assert val <= h_class + 1e-9
     assert jnp.allclose(val, LN2, atol=5e-3)
+
+    def gain(apart):
+        return eig_class(
+            weights, class_probs, y_preds * apart, 1.0, key=jax.random.PRNGKey(0)
+        )
+
+    # Modes so far apart rule each other out. That had made the slope NaN.
+    assert jax.grad(gain)(100.0) == 0.0
 
 
 def test_class_eig_identical_predictions_zero():
