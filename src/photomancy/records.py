@@ -1212,6 +1212,14 @@ def _questions(rows: tuple, slopes: Array, curvature: Array, observers) -> dict:
 class RowsExpansion(TermExpansion):
     """Rows about a place. Each observer of them is asked by itself."""
 
+    def upward(self):
+        """Return what the second derivative of the rows has beyond their information.
+
+        Velocities have no slope in the inclination of an orbit seen edge on.
+        """
+        bend = jax.hessian(lambda place: self.trial(place, None)[0])(self.place)
+        return bend + self.exact
+
     def misfits(self, curvature, step):
         """Return the numbers of :func:`_questions` at the top."""
 
@@ -1660,12 +1668,12 @@ class RowsTerm(AbstractLinearGaussianTerm):
         """
         sky, observers, _ = self._seen(model)
         (miss, variance, _, spots), _ = _row_parts(self.data, sky, observers)
+        first, *keys = jax.random.split(key, len(self.data) + 1)
         shared = jnp.zeros_like(miss)
         if spots is not None:
             values, vectors = eigh(spots)
-            numbers = jax.random.normal(jax.random.fold_in(key, 0), miss.shape)
+            numbers = jax.random.normal(first, miss.shape)
             shared = vectors @ (jnp.sqrt(jnp.maximum(values, 0.0)) * numbers)
-        keys = jax.random.split(key, len(self.data))
         data = []
         for one, key, at in zip(self.data, keys, _row_places(self.data), strict=True):
             said = _said(one)

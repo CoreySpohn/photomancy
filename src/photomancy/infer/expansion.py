@@ -135,6 +135,17 @@ class AbstractExpansion(eqx.Module):
                 one gives a width.
         """
 
+    def upward(self) -> Array | None:
+        """Return by how much its log density curves less downward than :meth:`form`.
+
+        An information is never below zero, also where the density has its lowest point.
+
+        Returns:
+            Shape ``(n, n)``, or None for an entry whose form is the curvature itself or
+            that looks for such points on its way (:attr:`can_bend`).
+        """
+        return None
+
     @property
     def can_bend(self) -> bool:
         """Whether the prediction can be flat in a free value, as light at no error."""

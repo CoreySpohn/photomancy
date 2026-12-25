@@ -12,6 +12,8 @@ Every division is met once, by the set that its first thing is in. ``D`` things 
 set is part of the division with the probability ``W(g) f(all less g) / f(all)``.
 """
 
+import math
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -25,23 +27,63 @@ __all__ = ["MOST_THINGS", "Divisions"]
 MOST_THINGS = 20
 """The table of sums has two to the power of the number of things entries."""
 
+_MOST = 700.0  # largest exponent of a number in 64 bits, or nearly
 
-def _sums(weight, mask, count) -> Array:
-    """Return ``f`` for all subsets of the things, whose bits are its place."""
+
+def _places(mask, count):
+    """Yield each thing from the last to the first, and the subsets that begin with it.
+
+    With them what a set of things leaves of each subset, and whether it is in it.
+    """
     first = jnp.where(mask > 0, _lowest(mask), -1)
-    sums = jnp.zeros(1 << count, weight.dtype).at[0].set(1.0)
     for d in reversed(range(count)):
         subsets = (1 << d) | (np.arange(1 << (count - d - 1), dtype=np.int32) << d + 1)
 
-        @jax.checkpoint
-        def add(total, one, d=d, subsets=subsets, sums=sums):
-            weight, mask, first = one
+        def rest_of(mask, first, d=d, subsets=subsets):
             holds = (first == d) & ((subsets & mask) == mask)
-            rest = sums[jnp.where(holds, subsets ^ mask, 0)]
-            return total + jnp.where(holds, weight * rest, 0.0), None
+            return holds, jnp.where(holds, subsets ^ mask, 0)
 
-        nothing = jnp.zeros(len(subsets), weight.dtype)
-        total, _ = jax.lax.scan(add, nothing, (weight, mask, first))
+        yield subsets, rest_of, (mask, first)
+
+
+def _heaviest(log_weight, mask, count) -> Array:
+    """Return the log weight of the heaviest division of each subset."""
+    tops = jnp.full(1 << count, -jnp.inf, log_weight.dtype).at[0].set(0.0)
+    for subsets, rest_of, sets in _places(mask, count):
+
+        def higher(top, one, rest_of=rest_of, tops=tops):
+            log_weight, *one = one
+            holds, rest = rest_of(*one)
+            return jnp.maximum(
+                top, jnp.where(holds, log_weight + tops[rest], top)
+            ), None
+
+        start = jnp.full(len(subsets), -jnp.inf, tops.dtype)
+        top, _ = jax.lax.scan(higher, start, (log_weight, *sets))
+        tops = tops.at[subsets].set(top)
+    return tops
+
+
+def _sums(times, log_weight, units, mask, count) -> Array:
+    """Return ``f`` for all subsets of the things, whose bits are its place.
+
+    Each entry is in a unit of its own, of which ``units`` holds the log.
+    """
+    sums = jnp.zeros(1 << count, times.dtype).at[0].set(1.0)
+    for subsets, rest_of, sets in _places(mask, count):
+
+        @jax.checkpoint
+        def add(total, one, subsets=subsets, rest_of=rest_of, sums=sums):
+            times, log_weight, *one = one
+            holds, rest = rest_of(*one)
+            holds = holds & ~jnp.isneginf(units[rest])
+            size = jnp.where(holds, log_weight + units[rest] - units[subsets], 0.0)
+            # Above zero is only a set with the factor zero, which has a slope alone.
+            size = jnp.exp(jnp.minimum(size, _MOST))
+            return total + jnp.where(holds, times * size * sums[rest], 0), None
+
+        nothing = jnp.zeros(len(subsets), times.dtype)
+        total, _ = jax.lax.scan(add, nothing, (times, log_weight, *sets))
         sums = sums.at[subsets].set(total)
     return sums
 
@@ -58,16 +100,23 @@ class Divisions(eqx.Module):
     set is never used, and a thing that is in no set does not take part, so that tables
     of different sizes can be filled up and mapped.
 
+    Two heavy sets that share a thing cannot both be used, and what is left may be too
+    small for a number. So each sum is in units of the heaviest division of its things.
+
     Attributes:
         sets: Which things each set holds, shape ``(G, D)``.
-        log_scale: Log of the unit of the sums for each thing, shape ``(D,)``.
-        weight: Weight of each set in these units, shape ``(G,)``. None is above one.
+        factor: Factor on the weight of each set, shape ``(G,)``. Zero for an empty one.
+        log_weight: Log weight of each set without it, shape ``(G,)``, and zero where
+            that is impossible.
+        units: Log of the unit of each sum, shape ``(2**D,)``, and minus infinity where
+            the things have no division.
         sums: The table ``f`` in these units, shape ``(2**D,)``.
     """
 
     sets: Array
-    log_scale: Array
-    weight: Array
+    factor: Array
+    log_weight: Array
+    units: Array
     sums: Array
 
     def __init__(self, log_weight: Array, sets: Array, times: Array | float = 1.0):
@@ -92,21 +141,24 @@ class Divisions(eqx.Module):
         count = sets.shape[1]
         if count > MOST_THINGS:
             raise ValueError(f"the sum takes at most {MOST_THINGS} things, got {count}")
-        size = jnp.sum(sets, axis=1)
         times = jnp.broadcast_to(as_float_leaf(times), log_weight.shape)
-        # In units of the best mean share that a thing has in a set, no set weighs more
-        # than one and nothing overflows.
-        full = jnp.where(times > 0, log_weight, -jnp.inf)
-        full = full + jnp.log(jnp.where(times > 0, times, 1.0))
-        each = full[:, None] / jnp.maximum(size, 1)[:, None]
-        scale = jnp.max(jnp.where(sets, each, -jnp.inf), axis=0, initial=-jnp.inf)
-        scale = stop_gradient(jnp.where(jnp.isfinite(scale), scale, 0.0))
-        there = ~jnp.isneginf(log_weight) & (size > 0)
-        power = jnp.where(there, log_weight, 0.0) - sets @ scale
-        self.sets, self.log_scale = sets, scale
-        # Only a set whose factor is zero can be so much above the unit of the others.
-        self.weight = jnp.where(there, times * jnp.exp(jnp.minimum(power, 700)), 0.0)
-        self.sums = _sums(self.weight, self._mask, count)
+        there = ~jnp.isneginf(log_weight) & jnp.any(sets, axis=1)
+        self.sets, self.factor = sets, jnp.where(there, times, 0.0)
+        self.log_weight = jnp.where(there, log_weight, 0.0)
+        # A set with the factor zero is in a unit only where there is no other division.
+        used = self.factor > 0
+        full = jnp.log(jnp.where(used, self.factor, 1.0)) + self.log_weight
+        full = jnp.stack([jnp.where(some, full, -jnp.inf) for some in (used, there)])
+        tops, any_tops = jax.vmap(_heaviest, (0, None, None))(
+            stop_gradient(full), self._mask, count
+        )
+        self.units = jnp.where(jnp.isneginf(tops), any_tops, tops)
+        self.sums = self._table(self.factor)
+
+    def _table(self, times) -> Array:
+        """Return the sums with these factors on the weights."""
+        count = self.sets.shape[1]
+        return _sums(times, self.log_weight, self.units, self._mask, count)
 
     @property
     def _mask(self) -> Array:
@@ -123,28 +175,37 @@ class Divisions(eqx.Module):
         """Log of the sum over all divisions, minus infinity if there is none."""
         total = self.sums[self._all]
         some = total > 0
-        log_total = jnp.log(jnp.where(some, total, 1.0)) + jnp.sum(self.log_scale)
+        log_total = jnp.log(jnp.where(some, total, 1.0)) + self.units[self._all]
         return jnp.where(some | jnp.isnan(total), log_total + 0 * total, -jnp.inf)
 
     @property
     def probability(self) -> Array:
         """Probability that each set is part of the division, shape ``(G,)``."""
-        return self.weight * self._share_without(self._mask)
+        return self.factor * self._share_with(self._mask, self.log_weight)
 
-    def _share_without(self, mask) -> Array:
-        """Return the sum over divisions of all things but some, over the total."""
+    def _share_with(self, mask, log_weight) -> Array:
+        """Return the sum over divisions with some things set apart, over the total.
+
+        Args:
+            mask: The things.
+            log_weight: Log weight of the sets that they are in.
+        """
         everything = self._all
         inside = (mask & everything) == mask
-        rest = self.sums[jnp.where(inside, everything ^ mask, 0)]
-        return jnp.where(inside & (mask > 0), rest, 0.0) / self.sums[everything]
+        rest = jnp.where(inside, everything ^ mask, 0)
+        size = log_weight + self.units[rest] - self.units[everything]
+        share = jnp.exp(jnp.minimum(size, _MOST)) * self.sums[rest]
+        share = share / self.sums[everything]
+        return jnp.where(inside & (mask > 0), share, 0.0)
 
     def both(self) -> Array:
         """Probability that two sets are part of one division, shape ``(G, G)``."""
         mask = self._mask
         one, other = mask[:, None], mask[None, :]
         apart = ((one & other) == 0) & (one > 0) & (other > 0)
-        share = self._share_without(jnp.where(apart, one | other, 0))
-        return self.weight[:, None] * self.weight[None, :] * share
+        log_weight = self.log_weight[:, None] + self.log_weight[None, :]
+        share = self._share_with(jnp.where(apart, one | other, 0), log_weight)
+        return self.factor[:, None] * self.factor[None, :] * share
 
     def number(self, share: Array) -> Array:
         """Probability of the number of sets of one kind in the division.
@@ -159,11 +220,10 @@ class Divisions(eqx.Module):
         # give the coefficients.
         count = self.sets.shape[1]
         turns = jnp.exp(2j * jnp.pi * jnp.arange(count + 1) / (count + 1))
-        mask, everything = self._mask, self._all
+        everything = self._all
 
         def value(turn):
-            weight = self.weight * (1 - share + share * turn)
-            return _sums(weight, mask, count)[everything]
+            return self._table(self.factor * (1 - share + share * turn))[everything]
 
         found = jnp.fft.fft(jax.lax.map(value, turns)).real / (count + 1)
         return jnp.clip(found / self.sums[everything], 0.0, 1.0)
@@ -173,17 +233,19 @@ class Divisions(eqx.Module):
 
         It is an answer for the host, and not for a compiled function.
         """
-        mask, weight = np.asarray(self._mask), np.asarray(self.weight)
+        mask, times = np.asarray(self._mask), np.asarray(self.factor)
         count, everything = self.sets.shape[1], int(self._all)
+        with np.errstate(divide="ignore"):
+            weight = np.log(times) + np.asarray(self.log_weight)
         subsets = np.arange(1 << count)
-        best, by = np.zeros(1 << count), np.full(1 << count, -1)
-        best[0] = 1.0
+        best, by = np.full(1 << count, -np.inf), np.full(1 << count, -1)
+        best[0] = 0.0
         used = np.flatnonzero(mask)
         for g in sorted(used, key=lambda g: -(mask[g] & -mask[g])):
             first = mask[g] & -mask[g]
             holds = ((subsets & mask[g]) == mask[g]) & ((subsets & (first - 1)) == 0)
             into = subsets[holds]
-            value = weight[g] * best[into ^ mask[g]]
+            value = weight[g] + best[into ^ mask[g]]
             better = value > best[into]
             best[into[better]], by[into[better]] = value[better], g
         left, chosen = everything, []
@@ -192,4 +254,4 @@ class Divisions(eqx.Module):
                 return (), 0.0
             chosen.append(int(by[left]))
             left ^= int(mask[by[left]])
-        return tuple(chosen), float(best[everything] / self.sums[everything])
+        return tuple(chosen), math.exp(best[everything] - float(self.log_total))

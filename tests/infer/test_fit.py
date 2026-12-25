@@ -172,8 +172,8 @@ def _densities(fit, x):
     return fit.log_prior(x), fit.log_likelihood(x), fit.log_density(x)
 
 
-def _check_against_old(fit, golden, entries, jacobian, *, constant=None):
-    """New density equals old plus a change-of-variable term and one constant.
+def _check_against_old(fit, golden, entries, jacobian):
+    """New density equals old plus a change-of-variable term, and no constant.
 
     ``entries(i)`` gives the new draw ``x`` of point ``i`` and ``jacobian(x)`` the log
     of ``d(old coordinate) / d(new coordinate)`` inverted (old = new + jacobian).
@@ -188,25 +188,16 @@ def _check_against_old(fit, golden, entries, jacobian, *, constant=None):
     prior, like, total = map(np.asarray, (prior, like, total))
     # The likelihood is the same arithmetic: relative agreement to rounding.
     np.testing.assert_allclose(like, 0.0, atol=1e-12)
-    # The prior differs by one constant per system (zero, once the Jacobian is in).
-    np.testing.assert_allclose(prior, prior[0], rtol=0, atol=1e-9)
+    # The old chart prior was already normalized, and both are against one measure.
+    np.testing.assert_allclose(prior, 0.0, rtol=0, atol=1e-9)
     np.testing.assert_allclose(total, prior, rtol=0, atol=1e-9 + 1e-12 * 1e5)
-    if constant is not None:
-        np.testing.assert_allclose(prior[0], constant, rtol=0, atol=1e-9)
-    return float(prior[0])
 
 
-@pytest.fixture(scope="module")
-def offsets():
-    """The constant by which each golden prior exceeds the new normalized prior."""
-    return {}
-
-
-def test_golden_fixed_mass_astrometry(offsets):
+def test_golden_fixed_mass_astrometry():
     """Fixed mass, relative astrometry: same density up to the chart constant."""
     fit = Fit(_scene(), {"dynamics.orbits": _block()}, (_relative(),))
     golden = GOLDEN["g1"]
-    offsets["g1"] = _check_against_old(
+    _check_against_old(
         fit,
         golden,
         lambda i: {"dynamics.orbits": _coords(golden["points"][i])},
@@ -214,7 +205,7 @@ def test_golden_fixed_mass_astrometry(offsets):
     )
 
 
-def test_golden_free_mass_kinematics(offsets):
+def test_golden_free_mass_kinematics():
     """Free planet mass with positions of the star and its velocities.
 
     The frozen values hold a proper-motion anomaly too, which is taken off by its own
@@ -246,7 +237,7 @@ def test_golden_free_mass_kinematics(offsets):
             "dynamics.orbits": _coords(golden["points"][i], float(mass)),
         }
 
-    offsets["g2"] = _check_against_old(
+    _check_against_old(
         fit,
         golden,
         entries,
@@ -257,7 +248,7 @@ def test_golden_free_mass_kinematics(offsets):
     )
 
 
-def test_golden_free_radius_albedo_photometry(offsets):
+def test_golden_free_radius_albedo_photometry():
     """Free radius and albedo with astrometry and photometry on scene leaves."""
     rp = LogUniform(RADIUS_BOUNDS[0] / Rearth2AU, RADIUS_BOUNDS[1] / Rearth2AU)
     fit = Fit(
@@ -287,17 +278,7 @@ def test_golden_free_radius_albedo_photometry(offsets):
             + jnp.log(x["planets[0].physical_model.Ag"][0])
         ) + _chart_jacobian(x)
 
-    offsets["g3"] = _check_against_old(fit, golden, entries, jacobian)
-
-
-def test_golden_prior_offset_is_zero(offsets):
-    """The old chart prior was already normalized: no constant separates the two.
-
-    Both densities are against the same measure, so the offsets are zero to
-    rounding on every golden system.
-    """
-    values = np.array([offsets[k] for k in ("g1", "g2", "g3")])
-    np.testing.assert_allclose(values, 0.0, rtol=0, atol=1e-9)
+    _check_against_old(fit, golden, entries, jacobian)
 
 
 # ----- refusals -----------------------------------------------------------------

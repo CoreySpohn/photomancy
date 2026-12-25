@@ -131,6 +131,25 @@ def test_derivatives_hold_where_a_factor_is_zero():
     assert float(heavy.log_total) == 0.0
 
 
+@pytest.mark.parametrize("heavy", [10.0, 1500.0])
+def test_two_heavy_sets_that_share_a_thing_leave_a_number(heavy):
+    """Fails if a sum is lost because the heaviest sets cannot all be used.
+
+    Three things, each alone with weight 1, and two pairs that share the second one. By
+    hand the total is ``1 + 2 exp(heavy)``.
+    """
+    sets = np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 0], [0, 1, 1]], bool)
+    found = Divisions(jnp.array([0.0, 0.0, 0.0, heavy, heavy]), sets)
+    alone = 1 / (1 + 2 * np.exp(min(heavy, 700.0)))
+    np.testing.assert_allclose(found.log_total, heavy + math.log(2 + np.exp(-heavy)))
+    half = (1 + alone) / 2
+    expected = [half, alone, half, 1 - half, 1 - half]
+    np.testing.assert_allclose(found.probability, expected, atol=1e-12)
+    assert found.both()[0, 4] == pytest.approx(1 - half)
+    chosen, share = found.best()
+    assert len(chosen) == 2 and share == pytest.approx(1 - half)
+
+
 def test_too_many_things_are_refused():
     """Fails if a table with a million entries or more is made without a word."""
     with pytest.raises(ValueError, match="at most 20"):
