@@ -338,7 +338,8 @@ def test_light_in_32_bits_only_steers():
         near = images.expand(problem, place, images.begin(problem, place), 1.0)
         line = near.line(jnp.zeros(()))
         steers = line.product(jnp.ones_like(place)), near.form(True), near.form(False)
-        return (near.value, line.slope), steers
+        trial = near.trial(place + 0.1, near.state)[0]
+        return (near.value, trial, line.slope), steers
 
     (says, steers), (says_quick, steers_quick) = measure(False), measure(True)
     for a, b in zip(says, says_quick, strict=True):
