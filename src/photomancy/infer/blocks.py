@@ -765,7 +765,7 @@ class LinearBlock(AbstractBlock):
             # Beside a large one nobody would see that a small one does not go with it.
             unit = jnp.max(jnp.abs(root), initial=0.0)
             unit = jnp.where(unit > 0, unit, 1.0)
-            size = jnp.max(jnp.abs(leaf)) + jnp.max(jnp.abs(off))
+            size = sum(jnp.max(jnp.abs(one), initial=0.0) for one in (leaf, off))
             share = max(_OUTSIDE, 8 * float(jnp.finfo(leaf.dtype).eps))
             away.append(off / unit)
             unsure.append(jnp.full(off.shape, share * size / unit))
