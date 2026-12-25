@@ -1612,7 +1612,9 @@ def _marked(result: Orbits, visits) -> np.ndarray:
     return out
 
 
-def _remarked(result: Orbits, visits, size: int, settled: bool) -> tuple[str, ...]:
+def _remarked(
+    result: Orbits, visits, size: int, settled: bool, given: bool
+) -> tuple[str, ...]:
     """Say what a reader has to know before the numbers of a result are used."""
     out, populations = [], int(result.population[-1]) + 1
     for g, group in enumerate(result.groups):
@@ -1632,9 +1634,11 @@ def _remarked(result: Orbits, visits, size: int, settled: bool) -> tuple[str, ..
             f"are rough, and draws.evidence is low by {low}: take a larger size"
         )
     if not settled:
+        turns = "in the end" if given else f"after {_TURNS} searches"
         out.append(
-            f"after {_TURNS} searches there still were groups with more light than the "
-            "noise was formed with, so shares are rough"
+            f"{turns} there still were groups with more light than the noise was "
+            "formed with, so shares are rough"
+            + (". Take the noise_charge of the search that finds more" if given else "")
         )
     for v, visit in enumerate(visits):
         apart = 1 / visit.exact[0].lattice.cutoff  # half a lambda/D
@@ -1748,6 +1752,7 @@ def all_orbits(
     gap_d: float = _GAP_D,
     valley: float = 0.25,
     squares: bool = False,
+    noise_charge: Array | tuple[Array, ...] | None = None,
     tables: Iterable[Responses] = (),
 ) -> Orbits:
     """Return all orbits of the free planets that the data allow, in groups.
@@ -1775,6 +1780,12 @@ def all_orbits(
         squares: Whether every law holds the squares of the drift, as for
             ``coronagraphoto.visit.law``. Take it where a remark says that the starlight
             is no line in the drift.
+        noise_charge: Charge at which the noise is formed, or None for that of the light
+            that this search finds. **To compare two searches of the same frames, such
+            as for one planet and for two, give the light of the one with more in its
+            sky to the other**: its ``draws.noise_charge``. Then
+            :meth:`~photomancy.visit_fit.Draws.gain_over` takes their draws. The sky
+            without the free planets has to be the same in both.
         tables: ``Orbits.tables`` of an earlier search with the same instrument.
 
     Returns:
@@ -1801,7 +1812,11 @@ def all_orbits(
     exchanges = _exchanges(fit)
     circle, dates_d = _circles(fit), _span(fit, visits)
     own = np.repeat(np.arange(populations), size)
-    maps, light, checked, settled, sights = visits, (), None, True, None
+    given = noise_charge is not None
+    light = tuple(noise_charge) if given else ()
+    maps, checked, settled, sights = visits, None, True, None
+    if given and visits:
+        maps, _ = _visits(fit, reach_arcsec, gap_d, tables, about, squares, light)
     for turn in range(_TURNS):
         found = _search(
             fit,
@@ -1824,9 +1839,10 @@ def all_orbits(
         seen = _light(fit, x[some], jnp.asarray(weights), about, squares)
         # The search has to have the noise of the light that it finds.
         settled = turn > 0 and _beyond(seen, light) < _SEEN
-        if settled or turn == _TURNS - 1:
+        if settled or turn == (1 if given else _TURNS - 1):
             break
-        light = tuple(map(jnp.maximum, seen, light)) if light else seen
+        if not given:
+            light = tuple(map(jnp.maximum, seen, light)) if light else seen
         maps, _ = _visits(fit, reach_arcsec, gap_d, tables, about, squares, light)
     parts = _parts(log_w, group, own, populations)
     shares, errors = parts
@@ -1883,4 +1899,4 @@ def all_orbits(
         x,
         (),
     )
-    return replace(result, _remarks=_remarked(result, visits, size, settled))
+    return replace(result, _remarks=_remarked(result, visits, size, settled, given))

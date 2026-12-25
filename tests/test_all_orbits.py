@@ -659,6 +659,12 @@ def test_a_search_from_frames_to_groups():
     np.testing.assert_allclose(
         found.camera.draws.evidence, found.draws.evidence, atol=1e-9
     )
+    # The noise of a second search is that of the first, or the two do not compare.
+    light = found.draws.noise_charge
+    rules = dict(size=256, camera=8, populations=4, tables=found.tables)
+    again = all_orbits(fit, jax.random.key(1), noise_charge=light, **rules)
+    gain = again.draws.gain_over(found.draws)
+    assert abs(gain) < 4 * np.hypot(found.evidence_error, again.evidence_error) + 0.1
     assert "group(s) of orbits" in str(found)
     turns, places = found.tracks(0, 5)
     assert turns.shape == (5, 1, 181, 2) and places.shape == (5, 1, 2, 2)

@@ -234,6 +234,20 @@ A value of 0 says that the images do not care. A value of 5 says that they are a
 times more probable with the planet. As a rule of thumb, below about 3 the groups describe
 noise.
 
+**One planet or two?** Search once for each number of planets, and compare the two
+evidences. Both have to be told at one noise, for the reason that the next section gives. So
+search for more planets first, and give the light that this search found to the other one:
+
+```python
+two = all_orbits(fit_of_two, key)
+one = all_orbits(fit_of_one, key, noise_charge=two.draws.noise_charge)
+gain = two.draws.gain_over(one.draws)  # above 0: the frames ask for the second planet
+error = np.hypot(two.evidence_error, one.evidence_error)
+```
+
+Without `noise_charge` each search takes the light that it finds itself, and `gain_over`
+refuses to compare them.
+
 ## How far to trust it
 
 **The maps and the camera.** Scoring one orbit with the full camera takes a good part of a
