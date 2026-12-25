@@ -297,6 +297,20 @@ def test_a_camera_that_agrees_changes_no_share(monkeypatch):
         np.testing.assert_allclose(evidence, np.log(np.mean(np.exp(log_w))) - 5)
 
 
+@pytest.mark.parametrize("dimensions", [2, 4])
+def test_two_hills_are_one_above_the_stated_valley(dimensions):
+    """Draw two normal hills whose valley is 0.65 or 0.1 of a top, and split at 0.25.
+
+    Fails if the number of dimensions, a power of the density, is told too large.
+    """
+    rng = np.random.default_rng(0)
+    for apart, count in ((3.0, 1), (4.9, 2)):
+        points = rng.normal(size=(3000, dimensions))
+        points[:, 0] += apart / 2 * rng.choice([-1, 1], 3000)
+        _, sizes = np.unique(search._hills(points, 20, 0.25), return_counts=True)
+        assert np.sum(sizes > 300) == count
+
+
 @pytest.mark.medium(reason="a search over two positions")
 def test_an_orbit_and_its_reflection_have_equal_shares():
     """Fails if one side is lost, or a search only ever swaps the two sides.

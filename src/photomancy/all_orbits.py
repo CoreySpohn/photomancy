@@ -891,8 +891,10 @@ def _hills(points, neighbors: int, valley: float) -> np.ndarray:
     Every point climbs to its densest neighbor. Two hills are one if the density on the
     best way between them is more than ``valley`` times that of the lower top. The
     density comes from the distance to the last of the neighbors, and the number of
-    dimensions that the points fill from the distances to all of them.
+    dimensions that the points fill from the distances to all but the nearest of them.
     """
+    if len(points) < 3:
+        return np.zeros(len(points), dtype=int)
     squares = _squares(points, points)
     neighbors = min(neighbors, len(points) - 1)
     near = np.argpartition(squares, neighbors, axis=1)[:, : neighbors + 1]
@@ -901,7 +903,11 @@ def _hills(points, neighbors: int, valley: float) -> np.ndarray:
     near = np.take_along_axis(near, order, axis=1)
     distance = np.maximum(np.take_along_axis(distance, order, axis=1), 1e-12)
     far = distance[:, -1:]
-    dimensions = 1 / np.mean(np.log(far / distance[:, neighbors // 4 : -1]))
+    # In one dimension the log of the last distance over that to neighbor j is, in the
+    # mean, the sum of 1 / i from j to the last but one.
+    first = max(1, neighbors // 4)
+    apart = np.cumsum(1 / np.arange(neighbors - 1, 0, -1))[::-1][first - 1 :]
+    dimensions = np.mean(apart) / np.mean(np.log(far / distance[:, first:-1]))
     height = -dimensions * np.log(far[:, 0])
 
     root = np.arange(len(points))
