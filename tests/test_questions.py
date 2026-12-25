@@ -261,7 +261,8 @@ class Raw(eqx.Module):
 
     def __call__(self, predicted):
         """Return the log density of the known data."""
-        return -0.5 * jnp.nansum((self.data - predicted) ** 2)
+        known = jnp.isfinite(self.data)
+        return -0.5 * jnp.sum((jnp.where(known, self.data, predicted) - predicted) ** 2)
 
     def residual(self, predicted):
         """Return what is left, not a number for an unknown datum."""

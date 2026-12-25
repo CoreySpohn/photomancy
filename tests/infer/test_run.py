@@ -1090,8 +1090,8 @@ def test_a_step_that_leaves_the_minimum_is_not_returned(monkeypatch):
     L-BFGS does when its slopes are rounding alone.
     """
 
-    def update(grad, state, *_, **__):
-        return jnp.where(state < 3, -0.5 * grad, 1e10), state + 1
+    def update(slope, count, *_, **__):
+        return jnp.where(count < 3, -0.5 * slope, 1e10), count + 1
 
     steps = SimpleNamespace(init=lambda z: jnp.zeros((), jnp.int32), update=update)
     fake = SimpleNamespace(lbfgs=lambda: steps, apply_updates=lambda z, step: z + step)
