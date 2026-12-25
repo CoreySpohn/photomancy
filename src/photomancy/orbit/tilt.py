@@ -86,7 +86,7 @@ def _turned(end: Peak, tilt: str, node: str, settings) -> tuple[Peak, Array]:
     starts = starts.at[:, tilt].multiply(-1.0).at[:, node].add(turns)
     cheap = [term for term in problem.fit.terms if not isinstance(term, Images)]
     if cheap:
-        alone = Fit(problem.model, problem.fit.free, cheap)
+        alone = Fit(problem.model, problem.fit.free, cheap, held=problem.fit.held)
         ends = [
             maximize(alone, problem.model_at(start), **settings) for start in starts
         ]
@@ -155,4 +155,4 @@ def at_mean_date(fit: Fit) -> Fit:
         mean_d = jnp.where(jnp.any(said), jnp.mean(dates, where=said), old_d)
         epoch_d = orbits.epoch_d.at[rows].set(mean_d.astype(old_d.dtype))
         model = assign(model, path, at_epoch(orbits, epoch_d))
-    return Fit(model, fit.free, fit.terms)
+    return Fit(model, fit.free, fit.terms, fit._walls, held=fit.held)
