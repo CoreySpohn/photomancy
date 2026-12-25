@@ -143,18 +143,17 @@ def test_orbits_that_cannot_be_free_are_refused():
 
 
 def test_a_draw_far_out_in_the_tail_is_still_a_number():
-    """A law without an end at 9 widths, where its quantile rounds to 1.
+    """A law without an end, where the share below a value rounds to 1.
 
     The wide draws of a fit come there a few times in 100000. Fails if such a draw is
-    infinite, for then so is the mean of all.
+    infinite, for then so is the mean of all, or if it stops where the share rounds,
+    8.2 widths out.
     """
     fit = blank_fit({FLUX: LogNormal(0.0, 0.5)})
     problem, _ = at_model(fit, fit.model)
-    far, near = (
-        problem.model_at(jnp.array([x])).sky["a"].planets[0].flux_scale[0]
-        for x in (9.0, 8.0)
-    )
-    assert near < far < jnp.exp(0.5 * 9.0)
+    for place in (-9.0, 8.0, 9.0):
+        flux = problem.model_at(jnp.array([place])).sky["a"].planets[0].flux_scale
+        np.testing.assert_allclose(flux, np.exp(0.5 * place), rtol=1e-13)
 
 
 def test_a_prior_that_is_a_law_starts_at_the_sky():
