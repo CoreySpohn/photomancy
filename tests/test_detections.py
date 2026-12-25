@@ -229,6 +229,15 @@ def test_dots_that_break_their_own_rule_are_refused():
     errors = np.diag([1e-6, 1e-6, SEEN**2])[None]
     with pytest.raises(ValueError, match="reports none below 5"):
         _visit(offset_arcsec=[[0.1, 0]], contrast=[4.9 * SEEN], covariance=errors)
+    # The error of a faint dot, a part of which goes with the place, is a covariance.
+    errors = np.diag([9e-6, 9e-6, 1e-22])[None]
+    errors[0, 0, 2] = errors[0, 2, 0] = 0.3 * 3e-3 * 1e-11
+    faint = _visit(offset_arcsec=[[0.1, 0]], contrast=[6e-11], covariance=errors)
+    assert faint.count == 1
+    errors[0, 0, 2] = errors[0, 2, 0] = 1.1 * 3e-3 * 1e-11
+    with pytest.raises(ValueError, match="not positive"):
+        _visit(offset_arcsec=[[0.1, 0]], contrast=[6e-11], covariance=errors)
+    errors = np.diag([1e-6, 1e-6, SEEN**2])[None]
     with pytest.raises(ValueError, match="outside the searched region"):
         _visit(offset_arcsec=[[0.6, 0]], contrast=[9 * SEEN], covariance=errors)
     with pytest.raises(ValueError, match="a name each"):

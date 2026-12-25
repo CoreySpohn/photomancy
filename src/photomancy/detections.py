@@ -562,7 +562,12 @@ class Visit(eqx.Module):
         inner, outer = np.asarray(self.searched_arcsec)
         if np.any((r < inner) | (r > outer)):
             raise ValueError(f"{identity}: a dot is outside the searched region")
-        if np.any(np.linalg.eigvalsh(covariance) <= 0):
+        # Variances of arcsec and of contrasts lie many decades apart, so each value is
+        # taken in units of its own error first.
+        sd = np.sqrt(np.maximum(np.diagonal(covariance, axis1=1, axis2=2), 0.0))
+        unit = np.where(sd > 0, sd, 1.0)[..., None]
+        related = covariance / unit / np.swapaxes(unit, 1, 2)
+        if np.any(np.linalg.eigvalsh(related) <= 0):
             raise ValueError(f"{identity}: a covariance is not positive")
         if significance is None:
             significance = np.full(len(places), float(threshold))
