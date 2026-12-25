@@ -22,7 +22,8 @@ a planet holds:
 1. Learn from **another star** how large the unexplained light is, with
    `coronagraphoto.learn_leftover`.
 2. Give what was learned to the law of your own star, as a `Leftover`.
-3. Ask places **without** a planet whether the quoted errors hold there.
+3. Ask places **without** a planet around your own star how far the light there is from none,
+   and make the error of your planet larger by that.
 
 ## A telescope that we know to 90 percent
 
@@ -233,7 +234,8 @@ one = prepare_all(sky, model, exposures["target"])[0]
 light = sources(one.scene, one.passband, one.start_s, one.stop_s)
 planet = np.asarray(light.offset_arcsec[1])  # where the planet is
 reach = 4.8 * lod
-table = Responses.tabulate(one, light.flux[1] / CONTRAST, reach)
+dither = 1.5e-3  # arcsec, the farthest that an exposure points away from the star
+table = Responses.tabulate(one, light.flux[1] / CONTRAST, reach + dither)
 
 
 def map_of(name, leftover=None):
@@ -277,8 +279,12 @@ over its exposures. Three things describe it:
 - **the share**: how large the light is in a pixel, as a part of the modeled starlight around
   it. It is a number for each of a few distances from the star, with a straight line between.
 - **the grain**: how near pixels go together, since a speckle covers several of them.
-- **what it follows**: when the star moves behind the mask, the pattern changes in proportion.
-  `follows="pointing"` says so and lets that part have any size.
+- **what it follows**: when the star moves behind the mask, the pattern changes, in proportion
+  to the step and with its square. The law allows for that by itself wherever the star stands at
+  several places. Without it the errors here would be 10 times too small. A step of one lambda/D
+  changes the pattern by about twice its own size, and the law allows up to 7 times. So a dither
+  leaves little more than the mean of the exposures, and two rolls whose pointings differ by next
+  to nothing can still be compared.
 
 You do not have to know the share or the grain. `learn_leftover` finds those that make the
 frames of the calibrator most likely. It needs a law of these frames with a leftover to start
@@ -288,7 +294,6 @@ from, and the start says at which distances you want the share:
 start = Leftover(
     [exposure.identity for exposure in exposures["calibrator"]],
     share=Share(lod * np.array([1.5, 3.0, 4.5, 6.0]), [0.1, 0.1, 0.1, 0.1]),
-    follows="pointing",
 )
 learned = learn_leftover(
     law(no_planet, model, exposures["calibrator"], image=start), frames["calibrator"]
@@ -312,14 +317,14 @@ leftover = Leftover(
     [exposure.identity for exposure in exposures["target"]],
     share=learned.share,
     grain=learned.grain,
-    follows="pointing",
 )
 maps_told = map_of("target", leftover)
 judge(maps_told)
 ```
 
 The quoted errors are about a hundred times larger, and the real scatter is about twice as
-large as they say, and no longer hundreds of times. The planet that we put in is still there:
+large as they say, and no longer hundreds of times. The planet that we put in is still there,
+with an error that we correct below:
 
 ```{code-cell} ipython3
 b, A, _ = maps_told.at(planet)
@@ -353,19 +358,77 @@ The circle is around the real planet, and the two color scales differ by a facto
 left nearly every place holds a sure planet, or a sure hole. On the right the planet is what
 stands out.
 
-## Do the errors hold for you?
+## Why the errors are still too small
 
-`scatter` in the lines above is the check to make on real frames. It is 1 where quoted errors
-hold. A learned share does not bring it to 1 by itself: speckles are not normal noise, and
-bright ones are more frequent than a normal law has them.
+The quoted errors above are about two times too small, and that is no accident of these two
+stars. Over 48 other pairs of mirrors, with laws learned as above, the real scatter was 1.8 times
+the quoted error at 3 lambda/D and 2.0 times at 4 lambda/D.
 
-So ask it at empty places as far from the star as your planet, and report it beside the error.
-Where it is 2, a planet at ten quoted errors is as sure as one at five. The library does not
-hide such a factor in the law.
+The light that a mirror error leaves is the wave of the star times the wave of the error. So it is
+bright where the star has a speckle, faint between two speckles, and from one speckle to the
+next it changes its sign. `Leftover` knows none of this. Its size is smooth, and how two pixels go
+together depends on their distance alone. No share and no grain can state such a fine structure.
 
-Around your own star a planet that you do not know of may stand at one of these places, and
-light of a known one spills over. Around **another star**, which did not teach the numbers, the
-answer is cleaner.
+## The error to quote
+
+Places without a planet show how far the law is off. Take a ring around **your own star**, as
+far out as the planet, and leave out the part of it that lies within 2.5 lambda/D of the planet.
+`scatter` says by how much light at these places exceeds the quoted error, and that is the factor
+that your planet's error lacks. Never make an error smaller this way: with few places the
+number is below 1 by chance. A second planet in the ring, which you may not know of, makes the
+factor larger.
+
+```{code-cell} ipython3
+ring = np.hypot(*planet) * circle
+away = ring[np.hypot(*(ring - planet).T) > 2.5 * lod]
+factor = max(1.0, float(maps_told.scatter(away)))
+print(f"factor from {len(away)} places: {factor:.1f}")
+print(f"planet: {flux:.1e} +- {factor * error:.1e}, put in: {CONTRAST:.1e}")
+```
+
+We tested this on stars that taught nothing. Each place of a ring in turn played the planet, and
+its factor came from the rest of the ring. The table gives the scatter of its brightness over the
+error, which should be 1:
+
+| light | places | quoted error alone | with the factor |
+| --- | --- | --- | --- |
+| this telescope, 48 pairs of stars | 3 lambda/D | 1.8 | 1.09 |
+| | 4 lambda/D | 2.0 | 1.15 |
+| the same, with a planet of 1.2e-3 | 3 and 4 lambda/D | 1.8, 2.0 | 1.06, 1.04 |
+| random fields, speckles 2.25 to 4 pixels wide | all | 1.14 to 1.23 | 1.00 to 1.04 |
+
+So the corrected error of this telescope is still about 10 percent too small.
+
+**How far in it works.** The factor is as good as the number of places that are left. Places nearer
+than a lambda/D to each other show the same speckle, so 36 places on a ring count as fewer:
+
+| distance | independent places left | the factor is known to |
+| --- | --- | --- |
+| 1.5 lambda/D | 3 | 40 percent |
+| 2 lambda/D | 5 | 30 percent |
+| 3 lambda/D | 11 | 20 percent |
+| 4 lambda/D | 16 | 18 percent |
+
+We tested it at 3 and 4 lambda/D. At 2 lambda/D five places are left, and we would not quote an
+error from them. Below 1.25 lambda/D no place of the ring is far enough from the planet.
+
+**A bright planet** spills light over the whole ring. One of 1.2e-2, ten times the planet here,
+made the factor 3 to 5 and its own error about two times too large. Its brightness was still right
+to 3 percent. So the factor suffers and not the law: the error is safe, and much larger than it
+has to be.
+
+**With two reference stars** the target does not have to judge itself. Learn a law from each
+reference star, ask it at places around the other one, and take the root of the mean of the two
+squares of `scatter`, not below 1. Give your own star a law that is learned from both together,
+with one `Leftover` for the exposures of both and `common=0`.
+On 24 sets of three stars behind this telescope the errors were then 1.1 to 1.2 times too large,
+and on the random fields between right and 1.1 times too large. That is safe, and less sharp than
+the ring of your own star. With one of the 24 stars the real scatter was still above 1.5.
+
+**Do not take the factor from the star that taught the law.** The share and the grain fit that
+star better than any other: around another star behind the same telescope the scatter was a fifth
+to a third larger. Errors that were corrected with the factor of the teaching star were still 1.2
+to 1.7 times too small.
 
 ## Where each number came from
 
@@ -373,8 +436,8 @@ answer is cleaner.
 | --- | --- |
 | noise of each pixel | the detector and the modeled light, in `law` |
 | share and grain | the frames of the calibrator, by `learn_leftover` |
-| how the light goes with the pointing | the five exposures of the target itself; its size is left free |
-| scatter at empty places | the frames of the target, away from the planet |
+| how the light goes with the pointing and its square | the five exposures of the target itself; up to 7 times the pattern for one lambda/D |
+| factor on the quoted error | the scatter at empty places around the target, away from the planet |
 | nothing | the place that is asked about |
 
 The last line matters most. A share that was learned at the place of a planet holds the light
@@ -384,7 +447,6 @@ of that planet, and calls it a speckle. A law refuses that by name:
 own = Leftover(
     [exposure.identity for exposure in exposures["target"]],
     share=Share(lod * np.array([1.5, 3.0, 4.5, 6.0]), [0.1, 0.1, 0.1, 0.1]),
-    follows="pointing",
 )
 own = learn_leftover(
     law(no_planet, model, exposures["target"], image=own), frames["target"], turns=2
@@ -404,6 +466,9 @@ A fit takes the same entry, in `Images(observer, exposures, frames, image=leftov
 [fit a scene](fit-a-scene) shows the rest. The values of the star and of the optics that such a
 fit moves take up a part of the light, so learn with the same values free: give the law of the
 calibrator a `coronagraphoto.visit.Shared` value for each of them.
+
+A fit does not know the factor on the quoted error. Make the maps as above, and put their factor
+on the error of the planet yourself.
 
 **What it costs.** With a grain all pixels are linked, so time grows with the cube of their
 number and memory with the square. A window of 80 by 80 pixels takes about 1 GB, and one of 160 by
