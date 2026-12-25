@@ -180,6 +180,8 @@ A climb on real frames takes minutes to hours. With `maximize(fit, file="star.fi
 written to a file every few steps. If the program is stopped, the same line goes on from
 there and ends where it would have ended. Later `hwoutils.files.load("star.fit")` gives the
 peak back.
+While the climb runs, `load("star.fit").reason` in another program says how many
+steps it has taken. Without a file it is silent until it ends.
 
 ## Ask whether to believe it
 
