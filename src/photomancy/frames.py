@@ -1002,8 +1002,8 @@ def misfits_of(near: FrameExpansion, curvature: Array) -> dict:
         noise = GridNoise(jnp.zeros_like(variance), variance)
         image = each.image
         if image is not None:
-            size = _recorded(image.size, variance)
-            image = Patterns(size, image.loads, image.free)
+            light = _recorded(image.size, variance)
+            image = Patterns(light, image.loads, image.free)
         root = pixel_root(noise, image, ok)
         reads = np.asarray(each.reads, dtype=int)
         shared = jnp.einsum("eyxk,ekm->eyxm", each.response, pixels.belief.root[reads])
