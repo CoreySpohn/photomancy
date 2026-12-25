@@ -49,6 +49,7 @@ self-version constraint on shallow VCS checkouts.
 | pytest-timeout | >=1.3.1 | 1.3.1 | test |
 | pytest-xdist | >=2.5 | 2.5.0 | test |
 | scipy | >=1.13 | 1.13.0 | test |
+| sinchole | >=0.3.0 | not run at the floor (unreleased; sibling pin) | runtime |
 | skyscapes | >=6.0.0 | not run at the floor (unreleased; sibling pin) | runtime |
 | sphinx | >=7.3.7 | 7.3.7 | docs |
 | sphinx-autoapi | >=3.0 | 3.0.0 | docs |
