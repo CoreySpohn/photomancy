@@ -6,6 +6,7 @@ with spots in ``test_spotted_star``.
 """
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import equinox as eqx
 import ineedvalidation as vv
@@ -36,7 +37,14 @@ from system_helpers import (
 
 from photomancy.infer import Fit
 from photomancy.orbit import SheetSum
-from photomancy.records import Astrometer, Positions, RowsTerm, Velocimeter, World
+from photomancy.records import (
+    Astrometer,
+    Positions,
+    RowsExpansion,
+    RowsTerm,
+    Velocimeter,
+    World,
+)
 
 pytestmark = pytest.mark.float64_only(reason="log densities of rows")
 
@@ -87,17 +95,25 @@ def _predicted(kind, time_d):
     return np.stack(predict_stellar_astrometry(*seen, _MASS, 10.0), axis=-1)
 
 
-def _by_hand(term, kind):
+def _by_hand(term, kind, slope=0.0, bend=0.0):
     """Return the density of the rows of a term, each written as a normal law."""
     total = 0.0
+    if kind == "rv":
+        who = np.concatenate([[one.observer] * len(one.time_d) for one in term.data])
+        dates, seen = (
+            np.concatenate([getattr(one, name) for one in term.data])
+            for name in ("time_d", "velocity_m_per_s")
+        )
+        noise = [one.sd_m_per_s**2 + WHO[one.observer].extra_m_per_s**2
+                 for one in term.data]  # fmt: skip
+        noise = np.diag(np.repeat(np.array(noise), [len(e.time_d) for e in term.data]))
+        noise += (who[:, None] == who) * float(term.data[0].zero_sd_m_per_s) ** 2
+        years = dates / 365.25
+        noise += np.outer(slope * years, slope * years)
+        noise += np.outer(bend * years**2, bend * years**2)
+        return multivariate_normal(_predicted(kind, dates), noise).logpdf(seen)
     for one in term.data:
         values = _predicted(kind, np.asarray(one.time_d))
-        if kind == "rv":
-            size, extra = len(one.time_d), WHO[one.observer].extra_m_per_s
-            noise = np.diag(np.full(size, one.sd_m_per_s**2 + extra**2))
-            law = multivariate_normal(values, noise + float(one.zero_sd_m_per_s) ** 2)
-            total += law.logpdf(one.velocity_m_per_s)
-            continue
         for x, y, noise in zip(
             values, one.offset_arcsec, one.covariance_arcsec2, strict=True
         ):
@@ -113,12 +129,18 @@ def test_rows_are_the_normal_law_of_what_elements_predict(kind):
 
     The position of the star is that from the center of mass, and its velocity is
     positive when it recedes. The zeros of the two spectrographs are 1 km/s wide, so
-    that the density written out keeps its digits.
+    that the density written out keeps its digits. A slope and a bend that the entry of
+    the first one states are those of the star, for the second one too.
     """
-    term = _new_term(kind)
+    term, drift = _new_term(kind), {}
     if kind == "rv":
-        term = replace(term, data=[replace(e, zero_sd_m_per_s=1e3) for e in term.data])
-    np.testing.assert_allclose(term(_scene()), _by_hand(term, kind), rtol=1e-9)
+        first, second = (replace(e, zero_sd_m_per_s=1e3) for e in term.data)
+        drift = {"slope": 40.0, "bend": 25.0}
+        first = replace(
+            first, slope_sd_m_per_s_per_yr=40.0, bend_sd_m_per_s_per_yr2=25.0
+        )
+        term = replace(term, data=[first, second])
+    np.testing.assert_allclose(term(_scene()), _by_hand(term, kind, **drift), rtol=1e-9)
 
 
 @vv.case("scene-fits", "code-verification", basis="floating-point")
@@ -160,13 +182,14 @@ def test_a_row_with_an_infinite_error_says_nothing(kind):
 def test_draws_have_the_noise_of_the_rows(kind):
     """Fails if a draw loses an error, a correlation, or touches an empty row.
 
-    2000 draws: a mean and a variance within four of their own errors.
+    Or if two instruments draw one noise. 2000 draws: a mean, a variance and a
+    correlation within four of their own errors.
     """
     term = _new_term(kind)
     term = replace(term, data=[with_empty_rows(one) for one in term.data])
     sky, name = _scene(), "velocity_m_per_s" if kind == "rv" else "offset_arcsec"
     keys = jax.random.split(jax.random.key(0), 2000)
-    drawn = eqx.filter_jit(jax.vmap(lambda key: term.draw(key, sky)))(keys)
+    drawn, noise = eqx.filter_jit(jax.vmap(lambda key: term.draw(key, sky)))(keys), []
     for one, more in zip(term.data, drawn.data, strict=True):
         real = len(one.time_d) - 3
         values = np.asarray(getattr(more, name))
@@ -181,6 +204,9 @@ def test_draws_have_the_noise_of_the_rows(kind):
             assert np.all(np.abs(both) < 4 / np.sqrt(2000))
         assert np.all(np.abs(z.mean(axis=0)) < 4 / np.sqrt(2000))
         assert np.all(np.abs(z.var(axis=0, ddof=1) - 1) < 4 * np.sqrt(2 / 1999))
+        noise.append(z.reshape(2000, -1)[:, 0])
+    if len(noise) > 1:
+        assert abs(np.mean(noise[0] * noise[1])) < 4 / np.sqrt(2000)
 
 
 @vv.case("scene-fits", "code-verification", basis="monte-carlo")
@@ -208,9 +234,11 @@ def test_a_distance_and_an_angle_become_a_position():
 def test_later_rows_join_those_that_they_share_a_zero_with():
     """Fails if a second night of an instrument gets a zero of its own.
 
-    A night alone says nothing of a velocity, since its zero takes it up. Four nights,
-    joined one after another, say what one entry of four does. Another instrument and
-    another planet stay entries of their own.
+    A night alone says nothing of a velocity, since its zero takes it up, and has no
+    residual that is a number. Four nights, joined one after another, say what one entry
+    of four does. Another instrument and another planet stay entries of their own.
+    Joined positions name the frames of both, and a camera of which only the north is
+    unknown asks for later ones to be joined.
     """
     speed = np.array([0.3, 11.0, -4.0, 9.0])
     nights = [RowsTerm((velocities([t], [v], 1.0),), WHO)
@@ -221,12 +249,29 @@ def test_later_rows_join_those_that_they_share_a_zero_with():
     whole = RowsTerm((velocities(_TIMES, speed, 1.0),), WHO)
     assert len(joined.data) == 1
     np.testing.assert_allclose(joined(_scene()), whole(_scene()), rtol=1e-12)
+    for term, told in ((nights[0], False), (joined, True)):
+        near = SimpleNamespace(
+            term=term, problem=SimpleNamespace(model_at=lambda _: _scene()), place=None
+        )
+        assert np.all(np.isfinite(RowsExpansion.residuals(near)["a"]) == told)
     second = RowsTerm((velocities([50.0], [1.0], 1.0, "b"), _data()), WHO)
     more = joined.merged(second).merged(RowsTerm((_data(planet=1),), WHO))
     assert [type(e).__name__ for e in more.data] == ["Velocities"] * 2 + [
         "Positions"
     ] * 2
     assert joined.marginalizes == second.marginalizes[:1]
+    first, then = (
+        replace(_data(), time_d=_TIMES + k, parents=(f"r{k}",)) for k in (1, 2)
+    )
+    both = RowsTerm((first,), WHO).merged(RowsTerm((then,), WHO))
+    assert both.parents[:2] == ("r1", "r2")
+    turned = RowsTerm((first,), {"ccd": Astrometer(north_sd_deg=0.5)})
+    assert turned.marginalizes == ("north and scale of ccd",)
+    assert both.marginalizes == ()
+    # A sum over the two sheets of an orbit holds what its terms do.
+    sheets = SheetSum((turned, RowsTerm((then,), WHO)), "orbits", 0)
+    assert "north:ccd" in sheets.integrates(_scene().dynamics)
+    assert sheets.parents == turned.parents + RowsTerm((then,), WHO).parents
 
 
 def test_rows_that_do_not_belong_together_are_not_joined():
@@ -241,6 +286,8 @@ def test_rows_that_do_not_belong_together_are_not_joined():
         one.merged(RowsTerm((velocities([900.0], [1.0], 1.0),)))
     with pytest.raises(TypeError, match="cannot be joined"):
         one.merged(object())
+    with pytest.raises(ValueError, match="at two places"):
+        one.merged(replace(one, system_path="other"))
 
 
 @pytest.mark.medium(reason="4096 draws of two terms of rows")
