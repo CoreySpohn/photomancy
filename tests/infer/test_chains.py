@@ -78,6 +78,16 @@ def test_chains_that_differ_are_found_and_an_angle_is_a_circle():
     np.testing.assert_array_equal(counted.bulk_draws, plain.bulk_draws)
 
 
+@pytest.mark.parametrize("wrong", [{"n_draws": 0}, {"n_chains": 0}, {"n_draws": 2.5}])
+def test_a_count_that_is_none_is_refused(wrong):
+    """Fails if it is found out by a division by zero after the sampling."""
+    with pytest.raises((ValueError, TypeError), match=r"at least 1|integer"):
+        NUTS(**wrong)
+    if "n_draws" in wrong:
+        with pytest.raises((ValueError, TypeError), match=r"at least 2|integer"):
+            Importance(PriorProposal(), **wrong)
+
+
 class _Place(eqx.Module):
     x: jax.Array
 
