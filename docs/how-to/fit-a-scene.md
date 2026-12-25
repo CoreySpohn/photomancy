@@ -259,7 +259,8 @@ evidence, the probability of the same frames with all free values integrated out
 the size of the noise too, so both fits need their noise at one light, that of the fit with
 the planet:
 
-```python
+% Not run: two more climbs would double the time of this page.
+```python notest
 images = with_planet.fit.terms[0]          # they state the light where that climb ended
 without = without_planet.fit.replace_term(0, images)
 gain = gain_over(

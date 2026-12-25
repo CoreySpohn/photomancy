@@ -111,8 +111,9 @@ constants can be drawn from their exact conditional at each proposed shape.
 `few_epoch` uses the scale-and-rotate move of Blunt et al. (2017). Each draw takes the
 eccentricity, the inclination, the argument of periapsis and the phase from the prior,
 draws a sky position near one measured epoch, and then solves for the size and the node
-that put the orbit through that position. The draws are exact in the prior, so with one
-epoch every weight is equal, and the engine costs about a quarter of `any_epoch`. As more
+that put the orbit through that position. The draws are exact in the prior. So with one
+epoch the weights are nearly equal, with a scatter of twice the relative error of the
+separation, and the engine costs a few times less than `any_epoch`. As more
 epochs arrive the draws spread over orbits that the later epochs rule out, the weights
 concentrate on a few draws, and the evidence is refused under the contract of
 [Fits and posteriors](fit-and-posterior). A fit with a free entry other than the orbit
