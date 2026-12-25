@@ -105,7 +105,7 @@ class Divisions(eqx.Module):
 
     Attributes:
         sets: Which things each set holds, shape ``(G, D)``.
-        factor: Factor on the weight of each set, shape ``(G,)``. Zero for an empty one.
+        factor: Rescaled factor on each weight, shape ``(G,)``. Zero for an empty one.
         log_weight: Log weight of each set without it, shape ``(G,)``, and zero where
             that is impossible.
         units: Log of the unit of each sum, shape ``(2**D,)``, and minus infinity where
@@ -143,8 +143,11 @@ class Divisions(eqx.Module):
             raise ValueError(f"the sum takes at most {MOST_THINGS} things, got {count}")
         times = jnp.broadcast_to(as_float_leaf(times), log_weight.shape)
         there = ~jnp.isneginf(log_weight) & jnp.any(sets, axis=1)
-        self.sets, self.factor = sets, jnp.where(there, times, 0.0)
-        self.log_weight = jnp.where(there, log_weight, 0.0)
+        # Keep nonzero factors near unity, including when two are multiplied.
+        # Hold the units fixed so a factor at zero still has its derivative.
+        scale = stop_gradient(jnp.where(there & (times > 0), times, 1.0))
+        self.sets, self.factor = sets, jnp.where(there, times / scale, 0.0)
+        self.log_weight = jnp.where(there, log_weight + jnp.log(scale), 0.0)
         # A set with the factor zero is in a unit only where there is no other division.
         used = self.factor > 0
         full = jnp.log(jnp.where(used, self.factor, 1.0)) + self.log_weight
