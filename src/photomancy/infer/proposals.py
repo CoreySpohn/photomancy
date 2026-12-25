@@ -56,6 +56,7 @@ __all__ = [
 
 # Target 32 MiB for the main row-dependent density arrays in float64.
 _BLOCK_ELEMENTS = 2**22
+_FAR = 8.5  # tol: algorithm, widths beyond which a normal law is below rounding
 
 
 def _period_array(periods):
@@ -307,17 +308,16 @@ class MixtureProposal(AbstractDensityProposal):
     """A Gaussian mixture; a single Gaussian is one component.
 
     Draws are reduced to the cell of every periodic coordinate and ``log_q`` is the
-    wrapped density (module docstring). Component means are reduced to the cell before
-    the density is taken, which leaves the wrapped density unchanged and keeps the image
-    window centered on the draws. The window is exact while the standard deviation of a
-    component along a periodic coordinate is below about half a period (the window then
-    holds four standard deviations); a wider component loses the mass beyond it.
+    wrapped density (module docstring). For each draw and component the sum over images
+    starts at the image nearest to the component, and takes only those that lie within
+    8.5 standard deviations of it, at most ``n_images`` on each side. So it is exact to
+    rounding while the standard deviation of a component along a periodic coordinate is
+    below about a quarter of a period; a wider component loses the mass beyond.
 
-    With one covariance shared by every component (``from_cloud``) the density takes a
-    fast path: the draws and centers are whitened once and the squared distances come
-    from their differences. The cost is ``n * K * S * d`` for ``n`` draws, ``K``
-    components and ``S = (2 n_images + 1) ** p`` images of ``p`` periodic coordinates,
-    evaluated in blocks of draws so memory stays bounded.
+    The cost is ``n * K * (d + S)`` for ``n`` draws, ``K`` components and ``S`` such
+    images, evaluated in blocks of draws so memory stays bounded. ``S`` is one while
+    every standard deviation along a periodic coordinate is below a seventeenth of a
+    period.
 
     Attributes:
         means: Component means ``(K, d)``.
@@ -427,9 +427,6 @@ class MixtureProposal(AbstractDensityProposal):
         idx = systematic_indices(key, log_w, n_centers)
         return cls(x[idx], cov, None, n_images=n_images)
 
-    def _reduced_means(self, periods):
-        return _wrap_cell(self.means, periods)
-
     def log_prob(self, z, fit):
         """Wrapped mixture log density of ``z (n, d)``, in blocks of draws.
 
@@ -440,52 +437,62 @@ class MixtureProposal(AbstractDensityProposal):
         Returns:
             Wrapped mixture log density of ``z``, shape ``(n,)``.
         """
-        periods = fit.periods()
-        z = _wrap_cell(z, periods)
-        means = self._reduced_means(periods)
-        shifts = _image_shifts(periods, self.n_images)
+        periods, (k, d) = fit.periods(), self.means.shape
+        ring = [i for i, period in enumerate(periods) if period is not None]
+        order = np.array([i for i in range(d) if i not in ring] + ring, dtype=int)
+        plain, turns = d - len(ring), jnp.asarray([1.0 * periods[i] for i in ring])
+        # Whitened with the angles last, no plain coordinate moves with an image, and
+        # an angle moves with its own image and with those of the angles before it.
+        chols = self.chols
+        if ring:
+            turned = jnp.swapaxes(chols[:, order], 1, 2)
+            chols = jnp.swapaxes(jnp.linalg.qr(turned, mode="r"), 1, 2)
+        inv = jax.vmap(lambda c: solve_triangular(c, jnp.eye(d), lower=True))(chols)
+        log_det = jnp.sum(jnp.log(jnp.abs(jnp.diagonal(chols, axis1=1, axis2=2))), -1)
         log_pi = self.log_pi - logsumexp(self.log_pi)
-        k, d = means.shape
-        if self.chols.shape[0] == 1:
-            # Per image: whitened point, distances and log densities.
-            per_image = d + 2 * k
-            chol = self.chols[0]
-            inv = solve_triangular(chol, jnp.eye(d), lower=True)
-            const = (
-                log_pi
-                - jnp.sum(jnp.log(jnp.diag(chol)))
-                - 0.5 * d * math.log(2.0 * math.pi)
-            )
-            centers = (means - means[0]) @ inv.T
-            white_shifts = shifts @ inv.T
+        const = log_pi - log_det - 0.5 * d * math.log(2.0 * math.pi)
+        middle = self.means[0]
+        centers = jnp.einsum("kij,kj->ki", inv, (self.means - middle)[:, order])
+        steps = inv[:, plain:, plain:] * turns
+        # An image so many widths away adds nothing to a kernel of any other draw.
+        widths = jnp.diagonal(steps, axis1=1, axis2=2)
+        most = jnp.max(jnp.floor(_FAR / jnp.abs(widths) + 0.5), axis=0, initial=0.0)
+        most = jnp.minimum(most, self.n_images).astype(jnp.int32)
+        counts = 2 * most + 1
+        strides = jnp.cumprod(counts) // counts
 
-            def block(rows):
-                y = ((rows - means[0]) @ inv.T)[:, None, :] + white_shifts[None]
+        def block(rows):
+            rows = jnp.einsum("kij,bj->bki", inv, (rows - middle)[:, order])
 
-                # Even after centering, two modes may be many widths apart.
-                # Accumulate one coordinate at a time to bound the temporary.
-                def add(i, total):
-                    return total + (y[..., i, None] - centers[:, i]) ** 2
+            # One coordinate at a time, to bound the temporary.
+            def add(i, total):
+                return total + (rows[..., i] - centers[:, i]) ** 2
 
-                d2 = jax.lax.fori_loop(0, d, add, jnp.zeros((*y.shape[:2], k), y.dtype))
-                return logsumexp(-0.5 * d2 + const, axis=(1, 2))
+            still = jax.lax.fori_loop(0, plain, add, jnp.zeros((len(rows), k)))
+            away = [rows[..., i] - centers[:, i] for i in range(plain, d)]
 
-        else:
-            # Per image: shifted point, differences, whitened vectors and scores.
-            per_image = d + (2 * d + 1) * k
-            inv = jax.vmap(lambda c: solve_triangular(c, jnp.eye(d), lower=True))(
-                self.chols
-            )
-            log_det = jnp.sum(jnp.log(jnp.diagonal(self.chols, axis1=1, axis2=2)), -1)
-            const = log_pi - log_det - 0.5 * d * math.log(2.0 * math.pi)
+            def image(at, carry):
+                """Add the image that lies so many turns from the nearest one."""
+                highest, total = carry
+                squares, moved = still, []
+                for a, part in enumerate(away):
+                    for c, turn in enumerate(moved):
+                        part = part + steps[:, a, c] * turn
+                    turn = at // strides[a] % counts[a] - most[a]
+                    turn = turn - jnp.round(part / widths[:, a])
+                    moved.append(turn)
+                    squares = squares + (part + widths[:, a] * turn) ** 2
+                each = const - 0.5 * squares
+                top = jnp.maximum(highest, jnp.max(each, axis=1))
+                safe = jnp.where(jnp.isneginf(top), 0.0, top)
+                kept = total * jnp.exp(highest - safe)
+                return top, kept + jnp.sum(jnp.exp(each - safe[:, None]), axis=1)
 
-            def block(rows):
-                shifted = rows[:, None, :] + shifts[None]
-                diff = shifted[:, :, None, :] - means[None, None]
-                y = jnp.einsum("kij,bskj->bski", inv, diff)
-                return logsumexp(-0.5 * jnp.sum(y**2, axis=-1) + const, axis=(1, 2))
+            none = jnp.full(len(rows), -jnp.inf), jnp.zeros(len(rows))
+            highest, total = jax.lax.fori_loop(0, jnp.prod(counts), image, none)
+            return highest + jnp.log(total)
 
-        return _blockwise(block, z, shifts.shape[0] * per_image)
+        return _blockwise(block, z, (4 + len(ring)) * k + d * len(inv))
 
     def sample(self, key, fit, n):
         """Draw ``n`` points, reduce them to the cell and return the wrapped density.
@@ -515,8 +522,7 @@ class MixtureProposal(AbstractDensityProposal):
             offsets = eps @ self.chols[0].T
         else:
             offsets = jnp.einsum("nij,nj->ni", self.chols[comp], eps)
-        z = self._reduced_means(periods)[comp] + offsets
-        z = _wrap_cell(z, periods)
+        z = _wrap_cell(self.means[comp] + offsets, periods)
         return z, self.log_prob(z, fit)
 
 
