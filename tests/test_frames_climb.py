@@ -539,6 +539,10 @@ def test_what_cannot_be_fitted_is_refused():
 def test_the_reach_of_a_pixel_does_not_depend_on_the_size_of_the_mirror():
     """Fails if a radius in pixels of the drawing is measured in a mirror of a size."""
     radii = []
+    original = telescope()
+    radius = radius_pix(original, visit("one", 0.0, 0.0))
+    expected = 1.5 * original.instruments["band"].optics.lod_arcsec(3400.0) / 0.05
+    np.testing.assert_array_max_ulp(np.asarray(radius), expected, maxulp=8)
     for size in (6.5, 9.0):
         made = telescope()
         sized = replace(made.telescope, area_m2=None, diameter_m=size)

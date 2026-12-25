@@ -419,11 +419,8 @@ class Frames(eqx.Module):
         """
 
         def parts(place):
-            scene = self.problem.model_at(place).sky[target]
-            row = scene.body_index[planet]
-            orbit = jax.tree.map(lambda x: x[row], scene.dynamics.orbits)
-            both = eqx.filter((scene.planets[planet], orbit), eqx.is_inexact_array)
-            return ravel_pytree(both)[0]
+            own = self.problem.model_at(place).sky[target].only_planet(planet)
+            return ravel_pytree(eqx.filter(own, eqx.is_inexact_array))[0]
 
         return jnp.any(jax.jacfwd(parts)(place) != 0, axis=0)
 
@@ -909,12 +906,13 @@ def radius_pix(observatory, exposure) -> Array:
     """Return 1.5 wavelengths over the diameter of one exposure, in pixels."""
     instrument = observatory.instruments[exposure.instrument]
     detector = observatory.detectors[instrument.detector]
-    telescope = observatory.telescope
-    area_m2 = instrument.collecting_area_m2(telescope)
-    if telescope.diameter_m is not None:
-        # Pixels are in the drawing of the optics, and so is this radius.
-        area_m2 = area_m2 * (instrument.optics.diameter_m / telescope.diameter_m) ** 2
-    diameter_m = 2 * jnp.sqrt(area_m2 / jnp.pi)
+    # Pixels are in the drawing of the optics. Obscurations reduce
+    # collecting area without changing that drawing's angular scale.
+    diameter_m = instrument.optics.diameter_m
+    if diameter_m is None:
+        diameter_m = 2 * jnp.sqrt(
+            instrument.collecting_area_m2(observatory.telescope) / jnp.pi
+        )
     band = instrument.passband(detector)
     counted = band.weights_nm * band.response
     wavelength_nm = jnp.sum(counted * band.nodes_nm) / jnp.sum(counted)
@@ -1223,7 +1221,7 @@ def misfits_of(near: FrameExpansion, curvature: Array) -> dict:
 
     sizes = [jnp.abs(jnp.nan_to_num(slope)) for slope in slopes]
     for target, scene in sky.items():
-        for i in range(len(scene.planets)):
+        for i in range(scene.n_planets):
             own = near.frames.moving(near.place, target, i)
             masks = []
             for places, ok, stack in zip(groups, used, sizes, strict=True):
