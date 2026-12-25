@@ -306,6 +306,16 @@ def test_dots_that_break_their_own_rule_are_refused():
         Detections((_visit(), _visit()))
 
 
+@pytest.mark.parametrize(
+    ("curve", "message"),
+    [(([0.6, 0.1], [1.0, 1.0]), "increasing"), (([0.1, 0.6], [np.nan, 1.0]), "noise")],
+)
+def test_a_contrast_curve_that_is_none_is_refused(curve, message):
+    """Fails if a curve from outside in, or one with NaN behind the mask, is read."""
+    with pytest.raises(ValueError, match=message):
+        Depth.from_curve(*curve, PlaceErrors.even(0.03, 0.8, 1.0, 0.6))
+
+
 @pytest.fixture(scope="module")
 def quiet():
     """Two rolls without drift, and the errors of places from the images."""

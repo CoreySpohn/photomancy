@@ -38,7 +38,7 @@ import jax.numpy as jnp
 import numpy as np
 from coronagraphoto.aperture_counts import Background, Subtraction
 from coronagraphoto.exposure import PreparedExposure
-from hwoutils.leaves import as_float_leaf, require_range
+from hwoutils.leaves import as_float_leaf, require_increasing, require_range
 from hwoutils.status import is_unknown
 from jax import Array
 from jax.scipy.special import log_ndtr, ndtr
@@ -127,6 +127,10 @@ class PlaceErrors(eqx.Module):
         Returns:
             The matrix, on a lattice.
         """
+        for name, value in dict(
+            lod_arcsec=lod_arcsec, along=along, across=across, reach_arcsec=reach_arcsec
+        ).items():
+            require_range(name, value, 0.0, open_low=True)
         step = lod_arcsec / 4
         side = math.ceil(reach_arcsec / step)
         axis = np.arange(-side, side + 1.0)
@@ -233,7 +237,10 @@ class Depth(eqx.Module):
         Returns:
             The depth, round about the star.
         """
-        r, noise = np.asarray(separation_arcsec), np.asarray(noise)
+        r = require_increasing("separation_arcsec", separation_arcsec)
+        require_range("noise", noise, 0.0, open_low=True)
+        require_range("common", common, 0.0, 1.0)
+        noise = np.asarray(noise)
         step = float(places.lod_arcsec) / 8
         side = math.ceil(r[-1] / step) + 2
         axis = np.arange(-side, side + 1) * step
