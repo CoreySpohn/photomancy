@@ -47,7 +47,7 @@ from photomancy.detections import Detections, _Table
 from photomancy.infer._carry import Point, carry, spread
 from photomancy.infer.divisions import MOST_THINGS, Divisions
 from photomancy.kinds import AbstractKind, Anchor, Path, Planets, sky_of
-from photomancy.posterior import Draws, Posterior, Reach, Validity, _batch_error
+from photomancy.posterior import Draws, Reach, StarLikelihood, Validity, _batch_error
 
 __all__ = ["Objects", "Sensitivity", "find_objects"]
 
@@ -333,13 +333,13 @@ class Objects(eqx.Module):
     left_out: Array
     error: Array
     sensitivity: Sensitivity
-    posteriors: tuple[Posterior, ...]
+    posteriors: tuple[StarLikelihood, ...]
     log_node: Array
     best: Array
     division: tuple[tuple[int, ...], ...] = eqx.field(static=True)
 
     @property
-    def posterior(self) -> Posterior:
+    def posterior(self) -> StarLikelihood:
         """What the star hands to a survey.
 
         Raises:
@@ -831,7 +831,7 @@ def _collect(engine, key) -> Objects:
     )
 
 
-def _hand_on(engine, sets, evidence, kept, shown, j) -> Posterior:
+def _hand_on(engine, sets, evidence, kept, shown, j) -> StarLikelihood:
     """Make the result of one star for one value of the common error."""
     dots, kinds = engine.dots, engine.kinds
     count = sets.shape[1]
@@ -856,7 +856,7 @@ def _hand_on(engine, sets, evidence, kept, shown, j) -> Posterior:
     log_others = np.concatenate((log_others, np.asarray(rest)[some]))
     paths, missed = kept[0]
     even = jnp.full(_REACH, -math.log(_REACH))
-    return Posterior(
+    return StarLikelihood(
         rows,
         parents=[visit.identity for visit in dots.visits],
         validity=Validity({}, seen_fixed=True, misfit_included=True),

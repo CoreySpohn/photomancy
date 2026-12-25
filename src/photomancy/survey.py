@@ -8,8 +8,8 @@ import numpy as np
 
 from photomancy.posterior import (
     Draws,
-    Posterior,
     Reach,
+    StarLikelihood,
     Validity,
     _widen_factors,
     combined_parents,
@@ -51,7 +51,7 @@ def _no_object(star):
     return Draws(value, jnp.full((1, 1), -jnp.inf), draws.log_reference[:1][None])
 
 
-def stack(stars: Sequence[Posterior]) -> Posterior:
+def stack(stars: Sequence[StarLikelihood]) -> StarLikelihood:
     """Stack stars, to map ``evidence`` over them with ``eqx.filter_vmap``.
 
     All are filled up to the largest number of objects, draws, other origins and
@@ -123,7 +123,7 @@ def stack(stars: Sequence[Posterior]) -> Posterior:
                 star.factor, own.log_weight.shape, factor_names, n_rows
             )
             factor = jax.tree.map(lambda x: _pad(x, rows), factor)
-        return Posterior(
+        return StarLikelihood(
             filled,
             parents=parents,
             factor=factor,

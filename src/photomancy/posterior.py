@@ -444,7 +444,7 @@ class Evidence(eqx.Module):
     left_out: Array = eqx.field(converter=as_float_leaf)
 
 
-class Posterior(eqx.Module):
+class StarLikelihood(eqx.Module):
     """What one star, or one calibration, hands on.
 
     Attributes:
@@ -785,7 +785,7 @@ def handed_on(
     *,
     draws=None,
     parents: Sequence[str] | None = None,
-) -> Posterior:
+) -> StarLikelihood:
     """Return what the data of a fit say about some values, for a later analysis.
 
     ::
@@ -849,7 +849,7 @@ def handed_on(
     if parents is None:
         parents = [name for term in peak.climbed.terms for name in term.parents]
         parents = tuple(dict.fromkeys(parents))
-    return Posterior(parents=parents, factor=factor, validity=validity)
+    return StarLikelihood(parents=parents, factor=factor, validity=validity)
 
 
 def _normal_values(peak, names) -> tuple:

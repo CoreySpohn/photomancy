@@ -27,8 +27,8 @@ from photomancy.posterior import (
     OUTSIDE_RANGE,
     REACH_UNRESOLVED,
     Draws,
-    Posterior,
     Reach,
+    StarLikelihood,
     Validity,
     combined_parents,
 )
@@ -122,7 +122,7 @@ def star(visits, name):
     if objects:
         value = {"u": np.broadcast_to(NODES, shape)}
         rows = Draws(value, log_weight, np.broadcast_to(log_reference, shape))
-    return Posterior(
+    return StarLikelihood(
         rows,
         factor=factor if objects else None,
         validity=OFFSET_STATED,
@@ -206,7 +206,7 @@ def small_or_large(*chances, reports=1, false=0.2, name="star"):
     if not reports:
         rows, parts = None, {}
     parents = [name, *(f"{name}/{i}" for i in range(later))]
-    return Posterior(
+    return StarLikelihood(
         rows,
         reach=reach,
         validity=STATED,
@@ -310,7 +310,7 @@ def orbit_sample(datum=1.2, name="rv", sigma=0.2, width=2.0):
     log_reference = jax.scipy.stats.norm.logpdf(nodes, 0.0, width)
     log_weight = log_reference + jax.scipy.stats.norm.logpdf(datum, nodes, sigma)
     rows = Draws({"u": nodes}, log_weight + math.log(0.01), log_reference)
-    return Posterior(jax.tree.map(lambda x: x[None], rows), parents=[name])
+    return StarLikelihood(jax.tree.map(lambda x: x[None], rows), parents=[name])
 
 
 def test_an_orbit_sample_is_reweighted_to_another_population():
@@ -348,7 +348,7 @@ def offset_reading(datum, slope=1.0):
 
 def measured(one, reading, *names):
     """Return the sample of a known object with a reading added to it."""
-    return Posterior(
+    return StarLikelihood(
         one.rows,
         factor=jax.vmap(jax.vmap(reading))(one.rows.value),
         validity=OFFSET_STATED,
@@ -368,7 +368,7 @@ def test_a_shared_calibration_enters_once():
         stars.append(measured(one, offset_reading(datum + 0.5), f"{name}/2"))
     survey = stack(stars)
     lamp = Factor(("offset",), [0.0], [[2.0]], [0.8], 0.0)
-    lamp = Posterior(factor=lamp, validity=OFFSET_STATED, parents=["lamp"])
+    lamp = StarLikelihood(factor=lamp, validity=OFFSET_STATED, parents=["lamp"])
 
     assert combined_parents(*survey.parents, lamp.parents)[-1] == "lamp"
     lit = measured(orbit_sample(0.9, "a"), offset_reading(1.4), "lamp")
@@ -408,7 +408,7 @@ def test_a_calibration_needs_no_object():
     """
     ranges = {"offset": (-1, 1), "gain": (0, 2)}
     factor = Factor(("offset", "gain"), [0.0, 0.1], [[1.0, 2.0]], [0.7], -0.3)
-    build = partial(Posterior, factor=factor, parents=["flat"])
+    build = partial(StarLikelihood, factor=factor, parents=["flat"])
     flat = build(validity=Validity(ranges, seen_fixed=True, misfit_included=True))
     found = flat.evidence(shared={"offset": 0.4, "gain": 0.6}, **GRID)
     np.testing.assert_allclose(found.log_prob, -0.3 - 0.5 * (1.4 - 0.7) ** 2)
@@ -439,9 +439,9 @@ def test_a_chance_that_depends_on_what_is_shared_is_refused():
     moving = Validity({"offset": (-1, 1)}, seen_fixed=False, misfit_included=True)
     blank = small_or_large((0.5, 0.5), reports=0)
     with pytest.raises(ValueError, match="analyze the star again"):
-        Posterior(reach=blank.reach, validity=moving, parents=["a"])
+        StarLikelihood(reach=blank.reach, validity=moving, parents=["a"])
     with pytest.raises(ValueError, match="statement of its validity"):
-        Posterior(reach=blank.reach, parents=["a"])
+        StarLikelihood(reach=blank.reach, parents=["a"])
     with pytest.raises(ValueError, match="shared needs values"):
         blank.evidence(shared={"offset": 0.1}, rate=1.0, **GRID)
 
@@ -451,7 +451,7 @@ def random_sample(datum, name, n=500):
     draws = datum + 0.2 * jax.random.normal(jax.random.key(0), (1, n))
     log_reference = jnp.full((1, n), -math.log(20.0))
     rows = Draws({"u": draws}, log_reference - math.log(n), log_reference)
-    return Posterior(rows, parents=[name])
+    return StarLikelihood(rows, parents=[name])
 
 
 @pytest.mark.parametrize("edge", ["far", "impossible"])
@@ -547,7 +547,7 @@ def test_a_rare_object_that_a_population_lacks_draws_of_is_bounded(matters):
         np.full((2, n), -math.log(n)),
         np.zeros((2, n)),
     )
-    result = Posterior(
+    result = StarLikelihood(
         rows,
         reach=Reach(Draws({"u": u}, flat - math.log(n), flat), np.full(n, 0.5)),
         validity=STATED,
@@ -587,7 +587,7 @@ def test_the_error_of_draws_that_hang_together_is_that_of_their_batches():
             np.zeros((1, 400)),
             batch=np.repeat(np.arange(8), 50),
         )
-        one = Posterior(rows, parents=["a"])
+        one = StarLikelihood(rows, parents=["a"])
         found = one.evidence(
             lambda d: jnp.log(2 * d["u"]), min_draws=1, max_khat=np.inf
         )
@@ -602,7 +602,9 @@ def test_the_error_of_draws_that_hang_together_is_that_of_their_batches():
             np.zeros((1, 400)),
             batch=np.repeat(np.arange(16), 25),
         )
-        found = Posterior(rows, parents=["a"]).evidence(min_draws=1, max_khat=np.inf)
+        found = StarLikelihood(rows, parents=["a"]).evidence(
+            min_draws=1, max_khat=np.inf
+        )
         pulls.append(float((found.log_prob - math.log(0.5)) / found.object_error))
     assert 0.8 < np.sqrt(np.mean(np.square(pulls))) < 1.4
 
@@ -646,7 +648,7 @@ def test_heavy_weights_are_refused_and_errors_are_honest():
         n = 2000
         value = {"u": jax.random.uniform(key, (1, n))}
         flat = jnp.where(value["u"] < share, -math.log(n), -jnp.inf)
-        sample = Posterior(Draws(value, flat, jnp.zeros((1, n))), parents=["a"])
+        sample = StarLikelihood(Draws(value, flat, jnp.zeros((1, n))), parents=["a"])
 
         def density(draw):
             return jnp.log(power) + (power - 1) * jnp.log(draw["u"])
@@ -665,7 +667,7 @@ def test_heavy_weights_are_refused_and_errors_are_honest():
         jnp.std(cut.log_prob), jnp.mean(cut.object_error), rtol=0.2
     )
     few, many = (
-        Posterior(
+        StarLikelihood(
             Draws({"u": jnp.zeros((1, n))}, weight[None, :n], jnp.zeros((1, n))),
             parents=[str(n)],
         )
@@ -707,7 +709,7 @@ def test_the_reach_resolves_what_could_be_seen():
         seen = (phase < 0.05) * phi((radius - 1.25) / noise)
         draws = {"radius": radius, "phase": phase}
         draws = Draws(draws, log_weight, jnp.full(n, -math.log(20)))
-        star = Posterior(reach=Reach(draws, seen), validity=STATED, parents=["a"])
+        star = StarLikelihood(reach=Reach(draws, seen), validity=STATED, parents=["a"])
         return star.evidence(density, rate=1.0, min_draws=100, max_khat=0.7)
 
     keys = jax.random.split(jax.random.key(0), 64)
@@ -741,7 +743,7 @@ def test_a_population_beyond_the_reach_is_refused():
     n = 4000
     flat = jnp.full(n, -math.log(n))
     draws = Draws({"u": (jnp.arange(n) + 0.5) / n}, flat, jnp.zeros(n))
-    empty = Posterior(
+    empty = StarLikelihood(
         reach=Reach(draws, jnp.full(n, 0.5)), validity=STATED, parents=["v"]
     )
 
@@ -822,7 +824,7 @@ def test_invalid_numbers_are_found_in_compiled_code():
 
     @jax.jit
     def score(rate, seen, log_others, report):
-        rebuilt = Posterior(
+        rebuilt = StarLikelihood(
             result.rows,
             reach=Reach(result.reach.draws, seen),
             validity=STATED,
@@ -856,7 +858,7 @@ def test_invalid_numbers_are_found_in_compiled_code():
     broken = result.evidence(lambda draw: jnp.nan * draw["large"], rate=1.0, **GRID)
     assert broken.status & NONFINITE and jnp.isnan(broken.log_prob)
 
-    rebuild = partial(Posterior, result.rows, reach=result.reach, validity=STATED)
+    rebuild = partial(StarLikelihood, result.rows, reach=result.reach, validity=STATED)
     with pytest.raises(ValueError, match="say which reports"):
         rebuild(parents=["a"])
     with pytest.raises(ValueError, match="without any origin"):
@@ -914,14 +916,14 @@ def random_star(visits, name, rng, reach, n, sigma=0.15):
         **origins(visits, objects, math.log(0.05)),
     }
     if not objects:
-        return Posterior(
+        return StarLikelihood(
             **(stated | {"made": None, "others": None, "log_others": None})
         )
     shape = (len(objects), n)
     draws, weights = np.reshape(draws, shape), np.reshape(weights, shape)
     rows, rhs = np.reshape(columns, (*shape[:1], 2, n)).transpose(1, 0, 2)
     factor = jax.vmap(jax.vmap(lambda a, b: Factor(("offset",), [0.0], [[a]], [b], 0)))
-    return Posterior(
+    return StarLikelihood(
         Draws({"u": draws}, weights, np.log(normal(draws, 0.0, 1.2))),
         factor=factor(rows, rhs),
         **stated,
