@@ -20,6 +20,7 @@ from coronagraphoto.aperture_counts import (
 from coronagraphoto.exposure import prepare_all
 from coronagraphoto.frames import simulate
 from coronagraphoto.observation import place_responses
+from hwoutils.testing import ulps
 from optixstuff import Pointing
 from optixstuff.aperture_table import IdealCircle
 from optixstuff.grids import Frame, PixelGrid
@@ -125,6 +126,30 @@ def test_the_photons_of_an_object_do_not_move_the_threshold():
         dot = {"offset_arcsec": [[0.2, 0.1]], "contrast": [bright]}
         seen = _visit(depth, covariance=covariance, significance=[7.0], **dot)
         np.testing.assert_allclose(seen.quoted_over_stated(), 1.0, rtol=1e-3)
+
+
+def test_miss_slope_without_common_noise():
+    """Fails if differentiating a zero common variance spoils the slope.
+
+    The information root rises by 10 per arcsec. At the threshold the
+    derivative of the log miss probability is -10 times sqrt(2/pi).
+    Allow 64 ulps for interpolation and the normal tail.
+    """
+    axis = np.arange(-4, 5)
+    root = np.broadcast_to(5.0 + 0.1 * axis, (9, 9))
+    zero = np.zeros_like(root)
+    depth = Depth(
+        root**2, zero, zero, None, 0.01, PlaceErrors.even(0.01, 1.0, 1.0, 0.1)
+    )
+    visit = _visit(depth, searched=(0.0, 0.1))
+
+    def missed(east):
+        return visit.trial(jnp.array([east, 0.004]), 1.0).log_missed
+
+    slope = jax.grad(missed)(0.0)
+    np.testing.assert_array_max_ulp(
+        np.asarray(slope), -10 * math.sqrt(2 / math.pi), maxulp=64
+    )
 
 
 def test_an_object_at_the_edge_of_the_region_is_reported_half_of_the_time():
@@ -440,3 +465,17 @@ def test_a_miss_counts_for_what_the_image_says(quiet):
     raw = Depth.from_maps(with_planet, places, numbers=True)
     with pytest.raises(ValueError, match="in no list"):
         Visit("v", 0.0, 0.0, raw, **rule)
+
+
+def test_place_errors_continue_to_the_rim_in_every_direction():
+    """Fails if rounding a place onto the rim erases the covariance.
+
+    A round error stays round under a roll. Allow 16 ulps at unit scale
+    for the rotation and interpolation.
+    """
+    errors = PlaceErrors.even(0.03, 1.0, 1.0, 0.06)
+    places = np.random.default_rng(0).uniform(-1, 1, (600, 2))
+    got = np.asarray(errors.at(places, 15.0)) / 0.03**2
+    np.testing.assert_allclose(
+        got, np.broadcast_to(np.eye(2), got.shape), rtol=0, atol=ulps(16, 1.0)
+    )

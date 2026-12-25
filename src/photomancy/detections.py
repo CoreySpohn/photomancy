@@ -45,7 +45,7 @@ from jax.scipy.special import log_ndtr, ndtr
 from optixstuff.aperture_table import ApertureTable
 from optixstuff.grids import SkyOrientation
 
-from photomancy.points import PointEvidence, Responses
+from photomancy.points import PointEvidence, Responses, _safe_sqrt
 
 __all__ = ["Depth", "Detections", "PlaceErrors", "Trial", "Visit", "find_dots"]
 
@@ -152,7 +152,10 @@ class PlaceErrors(eqx.Module):
             1.0, room / jnp.where(far > 0, far, 1.0)
         )
         fields = jnp.moveaxis(self.matrix.reshape(*self.matrix.shape[:2], 4), -1, 0)
-        read = jnp.moveaxis(_bilinear(fields, on_detector, self.step_arcsec), 0, -1)
+        # Projection to the rim can round a fraction of a step beyond it.
+        read = jnp.moveaxis(
+            _bilinear(fields, on_detector, self.step_arcsec, edge=True), 0, -1
+        )
         return turn.T @ read.reshape(*place.shape[:-1], 2, 2) @ turn
 
 
@@ -163,12 +166,14 @@ def _to_detector(roll_deg) -> Array:
     return jnp.stack((x, y))
 
 
-def _bilinear(fields, places, step) -> Array:
+def _bilinear(fields, places, step, *, edge=False) -> Array:
     """Read fields (F, Y, X) on a lattice about the star at places (..., 2)."""
     ny, nx = fields.shape[1:]
     at = places / step + jnp.array([(nx - 1) / 2, (ny - 1) / 2])
     size = jnp.array([nx, ny])
-    inside = jnp.all((at >= 0) & (at <= size - 1), axis=-1)
+    inside = jnp.all(
+        jnp.isfinite(at) if edge else (at >= 0) & (at <= size - 1), axis=-1
+    )
     at = jnp.clip(jnp.where(jnp.isfinite(at), at, 0.0), 0.0, size - 1.0)
     first = jnp.minimum(jnp.floor(at), size - 2.0).astype(jnp.int32)
     x, y = jnp.moveaxis(at - first, -1, 0)
@@ -829,7 +834,8 @@ class _Table(eqx.Module):
         # The rule knows the noise without the object, and ``snr`` has that with it.
         bright = jnp.maximum(contrast[self.band], 0.0)
         threshold = self.threshold / jnp.sqrt(1 + bright * fields[1])
-        return (snr + jnp.sqrt(shared) * common - threshold) / jnp.sqrt(width)
+        shift = _safe_sqrt(shared)
+        return (snr + shift * common - threshold) / jnp.sqrt(width)
 
     def chances(self, place, contrast, common) -> tuple[Array, Array]:
         """Return the log chance to be shown, and of a miss, in one visit."""
