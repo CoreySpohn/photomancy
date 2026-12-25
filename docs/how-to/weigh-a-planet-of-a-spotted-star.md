@@ -151,35 +151,35 @@ and neither is the zero of the spectrograph. The fit integrates over both.
 
 ## Weigh the planet four times
 
-A fit names the sky, the instruments, the data and what is free. Here the orbit is free with a law
+A fit names the sky with its instruments, what is free, and the data. Here the orbit is free with a law
 of orbits for its prior, and the mass with any size from a third of the Earth to ten Jupiters
 equally likely. The numbers of the spots are held at their true values for now.
 
 ```{code-cell} ipython3
-from photomancy.visit_fit import Fit, Free, FreeOrbit, maximize
+from orbix.system.charts import EccentricityVectorChart
+from photomancy.infer import Fit, maximize
+from photomancy.orbit import OrbitBlock
+from photomancy.records import RowsTerm, World
 
 instruments = {
     "spectrograph": Velocimeter(),
     "photometer": Photometer(),
     "camera": Astrometer(),
 }
-orbit = FreeOrbit("b", "star", 0, OrbitLaw(Uniform(0.0, 0.5), a_AU=LogUniform(1.0, 2.2)))
-mass = Free(
-    "mass", lambda sky, _: sky["star"].dynamics.planets.mass_Msun, LogUniform(1e-6, 1e-2)
-)
-noise = Free(
-    "noise", lambda _, seen: seen["spectrograph"].extra_m_per_s, LogUniform(0.01, 30.0)
-)
+SYSTEM = "sky[star].dynamics"
+PLANET = f"{SYSTEM}.planets.mass_Msun"
+law = OrbitLaw(Uniform(0.0, 0.5), a_AU=LogUniform(1.0, 2.2))
+orbit = OrbitBlock(EccentricityVectorChart(), law, (0,), SYSTEM)
+priors = {orbit.owns: orbit, PLANET: LogUniform(1e-6, 1e-2)}
+
 noisy = instruments | {"spectrograph": Velocimeter(1.0)}
+noise = {"observers[spectrograph].extra_m_per_s": LogUniform(0.01, 30.0)}
 
 
-def weigh(star, seen, data, free):
+def weigh(star, seen, data, free=priors):
     """Climb to the best values, and return the end with the mass and its error."""
-    end = maximize(Fit({"star": star}, seen, data, free), other_tilt=False)
-    belief = end.belief
-    place = [name.startswith("mass") for name in belief.names].index(True)
-    sd = float(jnp.linalg.norm(belief.root[place]))
-    return end, float(belief.mean[place]) / MASS, sd / MASS
+    peak = maximize(Fit(World({"star": star}, seen), free, [RowsTerm(data)]))
+    return peak, float(peak.mean[PLANET][0]) / MASS, float(peak.sd[PLANET][0]) / MASS
 
 
 def four_ways(data):
@@ -187,10 +187,10 @@ def four_ways(data):
     velocities, positions, brightness = data
     first = [velocities, positions]
     return {
-        "no spots": weigh(sky(None), instruments, first, [orbit, mass]),
-        "extra noise": weigh(sky(None), noisy, first, [orbit, mass, noise]),
-        "spots": weigh(truth, instruments, first, [orbit, mass]),
-        "spots and light": weigh(truth, instruments, [*first, brightness], [orbit, mass]),
+        "no spots": weigh(sky(None), instruments, first),
+        "extra noise": weigh(sky(None), noisy, first, priors | noise),
+        "spots": weigh(truth, instruments, first),
+        "spots and light": weigh(truth, instruments, [*first, brightness]),
     }
 
 
@@ -242,20 +242,16 @@ velocities are spread over four years: there it was 1.1.
 ## See what the spots did
 
 The spots are no free value of the fit. They are integrated out, and can be asked for afterwards.
-`RowsTerm` holds the data in the form that the samplers take, and tells what the spots did on any
-day, given the fitted planet.
+The rows tell what the spots did on any day, given the fitted planet.
 
 ```{code-cell} ipython3
-from photomancy.records import RowsTerm
-
 run_days = np.linspace(starts[0] - 5, starts[0] + 15, 81)
 fig, axes = plt.subplots(1, 2, figsize=(9, 3), sharey=True, layout="constrained")
 for ax, entries, name in (
     (axes[0], data[:2], "spots"),
     (axes[1], data, "spots and light"),
 ):
-    fitted = ends[name][0].model()[0]["star"]
-    told = RowsTerm(entries, instruments).spots(fitted, run_days)
+    told = RowsTerm(entries).spots(ends[name][0].model, run_days)
     mean, sd = told["velocity_m_per_s"]
     ax.fill_between(run_days, mean - sd, mean + sd, color="C0", alpha=0.3, lw=0)
     ax.plot(run_days, mean, color="C0")
@@ -274,21 +270,18 @@ the spectrograph.
 Nobody knows the numbers of a real star that well. State what you know as a prior and free them:
 
 ```{code-cell} ipython3
-def spot(name, prior):
-    """Free one number of the law of the spots."""
-    return Free(name, lambda sky, _: getattr(sky["star"].star.spots, name), prior)
-
-
-numbers = [
-    spot("rotation_d", LogNormal(jnp.log(25.0), 0.3)),
-    spot("life_d", LogNormal(jnp.log(40.0), 0.7)),
-    spot("strength", LogNormal(jnp.log(1.5e-3), 1.0)),
-    spot("convection_m_per_s", LogNormal(jnp.log(3000.0), 0.7)),
-]
-end, value, sd = weigh(truth, instruments, data, [orbit, mass, *numbers])
-print(end.reason, "and fits:", bool(end.fits))
-for name, mean, root in zip(end.belief.names, end.belief.mean, end.belief.root, strict=True):
-    print(f"{name:22s} {float(mean):10.4g} +- {float(jnp.linalg.norm(root)):.2g}")
+SPOTS = "sky[star].star.spots"
+numbers = {
+    f"{SPOTS}.rotation_d": LogNormal(jnp.log(25.0), 0.3),
+    f"{SPOTS}.life_d": LogNormal(jnp.log(40.0), 0.7),
+    f"{SPOTS}.strength": LogNormal(jnp.log(1.5e-3), 1.0),
+    f"{SPOTS}.convection_m_per_s": LogNormal(jnp.log(3000.0), 0.7),
+}
+peak, value, sd = weigh(truth, instruments, data, priors | numbers)
+print(peak.reason)
+print(f"mass over the true mass {value:.2f} +- {sd:.2f}")
+for path in numbers:
+    print(f"{path:38s} {float(peak.mean[path]):8.4g} +- {float(peak.sd[path]):.2g}")
 ```
 
 **One of `strength`, `darkness`, `faculae` and `convection_m_per_s` must be held.** The light that is
@@ -315,19 +308,20 @@ quotes an error 1.3 to 1.8 times too small.
 
 ## Quote the draws, and see what they are worth
 
-The error of `belief` is that of a normal law about the best values. It holds the law of the spots at
-its best numbers, and with free numbers that is too good. `draws` takes values
+The error that a climb quotes is that of a normal law about the best values. It holds the law of the
+spots at its best numbers, and where these are free that is too good. `Laplace` takes values
 about the end, the numbers of the spots included, and weights each by how well it explains the data.
 
 ```{code-cell} ipython3
-drawn = end.draws(4000)
-place = [name.startswith("mass") for name in drawn.names].index(True)
-masses, weights = np.asarray(drawn.values[:, place]) / MASS, np.asarray(drawn.weights)
-order = np.argsort(masses)
-low, middle, high = np.interp([0.16, 0.5, 0.84], np.cumsum(weights[order]), masses[order])
+from photomancy.infer import Laplace, kish_ess, run, weighted_quantile
+
+draws = run(peak.fit, Laplace(n_draws=4000, init=peak), jax.random.key(0))
+masses = draws.samples[PLANET][:, 0] / MASS
+points = weighted_quantile(draws.log_weights, masses, jnp.array([0.16, 0.5, 0.84]))
+low, middle, high = map(float, points)
 print(f"normal law: {value:.2f} +- {sd:.2f}")
 print(f"draws:      {middle:.2f}, 68 percent from {low:.2f} to {high:.2f}")
-print(f"worth {float(drawn.effective):.0f} of {weights.size} draws")
+print(f"worth {float(kish_ess(draws.log_weights)):.0f} of {masses.size} draws")
 ```
 
 **Look at the last number before you quote anything.** In a test with 100 stars of this kind, the real
@@ -335,26 +329,26 @@ errors of the mass were 1.3 times those of the normal law. By the draws they wer
 draws were worth some 800 of 4,000. With strong bright regions and `faculae` free too, the
 real errors were 1.6 times those of the normal law and still 1.25 times those of the draws, which
 were worth only 65. So a mass error can be too small by a quarter where the draws are worth some
-tens. Then go on with a sampler, as in [Sample a visit](sample-a-visit). It takes the same data:
+tens. Then go on with a sampler, as in [Sample a visit](sample-a-visit):
 
 ```python
-from photomancy.infer import NUTS, Fit, run
-from photomancy.records import World
+from photomancy.infer import NUTS
 
-fit = Fit(World({"star": truth}, instruments), priors, (RowsTerm(data),))
-samples = run(fit, NUTS(start=end, n_draws=4000), jax.random.key(1))
+samples = run(peak.fit, NUTS(start=peak, n_draws=4000), jax.random.key(1))
 ```
 
 ## What the misfits see, and what they miss
 
 `misfits` asks each instrument three things. Do its rows scatter as they should? Is one row far from
 what all the others predict? Does what it says of the planet agree with what everything else says?
-Each answer is in standard deviations, and one above 3 makes `fits` false.
+Each answer is in standard deviations, and `remarks` names one above 3.
 
 ```{code-cell} ipython3
-for name, number in end.misfits().items():
+from photomancy.infer import misfits, remarks
+
+for name, number in misfits(peak).items():
     print(f"{name:32s} {float(number):+.1f}")
-print("remarks:", end.remarks())
+print("remarks:", *remarks(peak))
 ```
 
 The remark is that of the section above: the numbers of the spots are free here, so quote the
@@ -383,8 +377,8 @@ for title, entries in (
 ):
     print(title)
     for how, those in (("as they are", entries), ("with a drift", with_drift(entries))):
-        found, value, sd = weigh(truth, instruments, those, [orbit, mass])
-        worst = max(map(float, found.misfits().values()))
+        found, value, sd = weigh(truth, instruments, those)
+        worst = max(map(float, misfits(found).values()))
         print(f"  {how:13s} {value:.2f} +- {sd:.2f}, largest misfit {worst:+.1f}")
 ```
 
