@@ -38,6 +38,8 @@ from photomancy.infer import (
     Importance,
     run,
     update,
+    weighted_cov,
+    weighted_mean,
     weighted_quantile,
 )
 from photomancy.orbit import ThieleInnesBlock, eig_astrometry
@@ -362,7 +364,7 @@ def test_a_nan_score_refuses_the_slice(fit):
         KEY,
     )
     assert np.all(np.isnan(np.asarray(post.log_weights)))
-    assert np.isnan(float(post.log_evidence))
+    assert np.isnan(float(post.log_evidence)) and "no number" in post.reason
 
 
 def test_a_star_without_a_position_has_no_weight_and_no_evidence():
@@ -586,6 +588,61 @@ def test_a_short_arc_with_a_law_of_the_axis_matches_a_brute_force():
     # Later rounds hide a wrong density of the first. Alone it is worth 150 draws.
     first = run(fit, replace(ungated, n_rounds=1), KEY)
     np.testing.assert_allclose(first.log_evidence, 6.41, atol=0.4)
+
+
+@pytest.mark.medium(reason="four runs of one engine of 2**12 draws, 18 s cold")
+def test_sharp_places_take_more_rounds_and_a_refusal_says_what_to_do():
+    """Fails if a first round of which one draw holds all the weight ends the search.
+
+    Eight places over 900 days, of the orbit below plus noise of 0.3 mas. Not one shape
+    in thousands from the prior is near it, and three fixed rounds gave NaN for each of
+    20 keys. Now each key gives an evidence, the size within four of its errors and the
+    same evidence as the other within four standard errors.
+
+    Where too few rounds are allowed, the reason names what gives more of them and the
+    draw to climb from. Where the first draws find the data, no round is added: a
+    single place good to 5 mas leaves a twentieth of the shapes.
+    """
+    truth = System.from_classical(
+        Body(1.0),
+        Body([0.0]),
+        SkyFrame(10.0),
+        a_AU=[1.6],
+        e=[0.3],
+        i_rad=[0.9],
+        W_rad=[0.6],
+        w_rad=[0.4],
+        M0_rad=[1.0],
+    )
+    days = np.linspace(0.0, 900.0, 8)
+    law = OrbitLaw(a_AU=LogUniform(0.5, 10.0), eccentricity=Uniform(0.0, 0.9))
+    block = ThieleInnesBlock(law, Uniform(0.5, 2.0), rows=(0,), system="")
+
+    def measured(sd, count=8):
+        noise = sd * np.random.default_rng(0).normal(size=(8, 2))
+        places = np.stack(truth.solve(days).offset_arcsec(1), -1) + noise
+        rows = days[:count], 0, places[:count], sd**2 * np.eye(2)
+        data = Positions("s", "c", *rows)
+        term = RowsTerm((data,), {"c": Astrometer()})
+        return Fit(_system(), {"orbits": block}, (term,))
+
+    few = {"n_draws": 2**12, "n_adapt_draws": 2**12, "n_centers": 64}
+    sharp, evidence = measured(3e-4), []
+    for key in jax.random.split(KEY, 2):
+        post = run(sharp, any_epoch(**few), key)
+        assert int(post.info.n_more) > 0 and "carry an evidence" in post.reason
+        size = jax.vmap(lambda x: sharp.model_at(x).orbits.a_AU[0])(post.samples)
+        mean = weighted_mean(post.log_weights, size)
+        assert abs(mean - 1.6) < 4 * weighted_cov(post.log_weights, size) ** 0.5
+        evidence.append((post.log_evidence, post.log_evidence_se))
+    (one, one_se), (two, two_se) = evidence
+    assert abs(one - two) < 4 * jnp.hypot(one_se, two_se)
+
+    stopped = run(sharp, any_epoch(**few, max_rounds=3), KEY)
+    assert jnp.isnan(stopped.log_evidence)
+    for way in ("max_rounds", "n_adapt_draws", "maximize("):
+        assert way in stopped.reason, stopped.reason
+    assert int(run(measured(5e-3, 1), any_epoch(**few), KEY).info.n_more) == 0
 
 
 def test_any_epoch_refits_with_over_dispersed_kernels_in_every_round():

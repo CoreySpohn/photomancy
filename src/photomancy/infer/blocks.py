@@ -115,6 +115,15 @@ class AbstractBlock(eqx.Module):
         return ()
 
     @property
+    def search(self) -> str:
+        """For a density with many tops, a sentence that says what finds the best one.
+
+        A climb (``photomancy.infer.maximize``) stops at the first top. Where its end
+        does not fit the data, ``Peak.reason`` says this sentence. Empty by default.
+        """
+        return ""
+
+    @property
     def unit_size(self) -> int | None:
         """Length of the unit-cube vector of :meth:`from_unit`; ``None`` if absent.
 

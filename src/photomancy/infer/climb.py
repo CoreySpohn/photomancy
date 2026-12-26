@@ -26,6 +26,8 @@ anew at the same place, and a step still promises less.
 """
 
 import os
+import weakref
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import replace
 from functools import partial, reduce
@@ -47,8 +49,8 @@ from jax.scipy.linalg import solve_triangular
 from priorities import Gaussian
 
 from photomancy.infer._cg import _cg
-from photomancy.infer.expansion import AbstractProblem, downward
-from photomancy.infer.fit import Fit
+from photomancy.infer.expansion import AGAINST, AbstractProblem, downward
+from photomancy.infer.fit import AbstractTerm, Fit
 from photomancy.infer.place import FitProblem, at_model
 
 __all__ = ["REASONS", "ClimbState", "Peak", "maximize"]
@@ -68,6 +70,7 @@ _KEPT = 128  # last steps that the trace holds
 # most of the time in which a climb is compiled. Those of cuBLAS ran as fast in 64 bits.
 _COMPILER = {"xla_gpu_enable_triton_gemm": False}
 _TIED = 1e-7  # tol: algorithm, share of a width at which two values are one
+_last = [lambda: None, None]  # the end that was asked last, and its answer
 
 REASONS = (
     "it has not ended",
@@ -522,11 +525,14 @@ class Peak(eqx.Module):
         curvature: Curvature of minus the log density in the place, ``(n, n)``: what the
             data say with what they integrate integrated, and the prior. None in a file
             of a climb that has not ended.
+        from_fewer: Whether it began at the end of another climb that lacked some of the
+            data, or that itself began so.
     """
 
     problem: FitProblem
     state: ClimbState
     curvature: Array | None = None
+    from_fewer: bool = eqx.field(static=True, default=False)
 
     @property
     def climbed(self) -> Fit:
@@ -560,12 +566,18 @@ class Peak(eqx.Module):
 
     @property
     def reason(self) -> str:
-        """Why the climb ended, in words."""
+        """Why the climb ended, in words.
+
+        With a free block that has many tops, such as an orbit, it asks whether the end
+        fits the data (:func:`~photomancy.infer.misfits`), and if not, names what finds
+        a better start. With frames the first reading then costs an image for each free
+        value, which ``misfits`` does not pay again.
+        """
         words = REASONS[int(self.stop)]
         if self.curvature is None and int(self.state.stop) == 0:
             return f"{REASONS[0]}: {int(self.state.steps)} steps so far"
         if int(self.stop) != 3:
-            return words
+            return words + self._elsewhere()
         found, said = compiled(_faults, self.problem, self.state), []
         for term, (scores, slopes, faults) in zip(
             self.climbed.terms, found, strict=True
@@ -575,6 +587,31 @@ class Peak(eqx.Module):
             elif not bool(scores & slopes):
                 said.append(f"{type(term).__name__} has no slope there")
         return f"{words}: {'; '.join(said) or 'the prior has no density there'}"
+
+    def _elsewhere(self) -> str:
+        """Say where to start instead, if the data do not fit and there is such a place.
+
+        Costs nothing for a fit without a block that has many tops, such as an orbit.
+        """
+        blocks = self.climbed.blocks.values()
+        ways = sorted({block.search for block in blocks if block.search})
+        if not ways:
+            return ""
+        over = {k: float(v) for k, (v, most) in numbers_of(self).items() if v > most}
+        if not over and self.from_fewer:
+            return (
+                ", but it began at the end of a climb that lacked some of these data. "
+                "Another top may be higher now, and no misfit of this one tells. "
+                + " ".join(ways)
+            )
+        if not over:
+            return ""
+        worst = max(over, key=over.get)
+        return (
+            f", but the data do not fit: {worst!r} is {over[worst]:.1f}. "
+            f"{' '.join(ways)} If this climb did start there, the data hold something "
+            "that the model lacks: see photomancy.infer.remarks"
+        )
 
     @property
     def model(self):
@@ -777,6 +814,74 @@ def _faults(problem, state) -> tuple:
     )
 
 
+def kept(end, ask):
+    """Return what is asked of an end, from memory if it was the last one asked."""
+    if _last[0]() is end:
+        return _last[1]
+    out = ask(end)
+    if is_concrete((end, out)):
+        _last[:] = weakref.ref(end, lambda _: _last.__setitem__(1, None)), out
+    return out
+
+
+def numbers_of(peak: Peak) -> dict[str, tuple[Array, float]]:
+    """Return what :func:`~photomancy.infer.misfits` says of an end, with the limits."""
+
+    def ask(peak):
+        curvature = peak.curvature
+        if curvature is None:
+            curvature = compiled(_curvature, peak.problem, peak.state)
+        each = compiled(_misfits, peak.problem, peak.state, curvature)
+        return told(each, peak.problem.terms)
+
+    return kept(peak, ask)
+
+
+def told(each: tuple, terms: tuple) -> dict[str, tuple[Array, float]]:
+    """Put the answers of all entries into one dictionary, without the empty ones.
+
+    Returns:
+        By name the number, and the limit above which it stands out.
+    """
+    counts, out = Counter(name for one in each for name in one), {}
+    for i, (one, term) in enumerate(zip(each, terms, strict=True)):
+        for name, (value, can) in one.items():
+            if is_concrete(can) and not bool(can):
+                continue
+            kind = AbstractTerm if name.endswith(AGAINST) else term
+            name = f"{name} (terms[{i}])" if counts[name] > 1 else name
+            out[name] = value, kind.misfit_limit
+    return out
+
+
+def answers(nears: tuple, slope: Array, curvature: Array) -> tuple:
+    """Ask each entry of the data what ``misfits`` holds, at the top itself.
+
+    Args:
+        nears: The entries about the end of a climb.
+        slope: Slope of the whole log density there. It is small, but not zero.
+        curvature: Curvature of minus the log density there.
+    """
+    step = jnp.linalg.solve(curvature, slope)
+    out = tuple(near.misfits(curvature, step) for near in nears)
+    if sum(name.endswith(AGAINST) for one in out for name in one) > 1:
+        return out
+    # One set of data has nothing beside it but the prior.
+    return by_themselves(out)
+
+
+def by_themselves(each: tuple) -> tuple:
+    """Leave out what holds one set of data against the rest."""
+    return tuple({k: v for k, v in x.items() if not k.endswith(AGAINST)} for x in each)
+
+
+def _misfits(problem, state, curvature) -> tuple:
+    nears = expand(problem, state)
+    slope = jax.grad(problem.log_prior)(state.place)
+    slope += sum(near.line(jnp.zeros(())).slope for near in nears)
+    return answers(nears, slope, curvature)
+
+
 def maximize(
     fit: Fit,
     start: Mapping[str, object] | Peak | eqx.Module | None = None,
@@ -800,6 +905,12 @@ def maximize(
     A climb goes up from where it starts, and stops at the first top. From far away
     that is often a lesser one.
 
+    **An orbit has many tops.** Start it from a search of all orbits:
+    ``all_orbits(fit, key).start()`` on a ``World``, or the best draw of
+    ``photomancy.orbit.any_epoch`` for measured places. Where an orbit is free and the
+    end does not fit the data, :attr:`Peak.reason` says so. With frames it often cannot:
+    a planet that is missed at one visit is lost in the sum of all pixels.
+
     **A long climb goes into a file.** With ``file="star.fit"`` the climb is written
     there every few steps. The same call goes on from the file if the program was
     stopped, and ends where it would have ended: to the last bit on the same processor,
@@ -813,7 +924,8 @@ def maximize(
             light of each place where the climb stands. A stated light is held.
         start: Where to start. None for the values that stand in the model of the fit,
             ``{path: value}`` for others at some paths, a model, or a :class:`Peak`: of
-            the same fit to go on with its climb, or of another one to start there.
+            the same fit to go on with its climb, or of another one to start there. An
+            orbit that gets new data needs a new search, and not its old peak.
             A value in the outermost 1e-4 of its prior starts at the edge of that part.
         file: Where to write the climb, or None.
         save_every: Steps between two writes.
@@ -857,7 +969,7 @@ def maximize(
         else:
             # A fit that no file can hold is refused now, and not after some steps.
             save(file, before)
-    same = before.problem.quick == quick
+    from_fewer, same = before.from_fewer, before.problem.quick == quick
     problem, state = replace(before.problem, quick=quick), before.state
     if before.curvature is not None and is_concrete(state):
         ended, left = int(state.stop), float(state.left)
@@ -874,11 +986,11 @@ def maximize(
         state = climb(problem, state, until=until, **settings)
         if file is None or int(state.stop) or int(state.steps) >= max_steps:
             break
-        save(file, Peak(problem, state))
+        save(file, Peak(problem, state, from_fewer=from_fewer))
     curvature = compiled(_curvature, problem, state)
     low = (state.stop == 1) & compiled(_lowest, problem, state, curvature)
     state = replace(state, stop=jnp.where(low, 7, state.stop))
-    peak = Peak(problem, state, curvature)
+    peak = Peak(problem, state, curvature, from_fewer)
     if file is not None:
         save(file, peak)
     return peak
@@ -886,9 +998,13 @@ def maximize(
 
 def _begun(fit: Fit, start, flat: bool) -> Peak:
     """Return a climb of no steps."""
-    model = fit.model
+    model, fewer = fit.model, False
     if isinstance(start, Peak):
         model = fit.model_at(fit.from_flat(start.place_in(fit)[0])[0])
+        now, then = (
+            {n for t in f.terms for n in t.parents} for f in (fit, start.climbed)
+        )
+        fewer = start.from_fewer or not now <= then
     elif isinstance(start, Mapping):
 
         def alike(new, old):
@@ -901,7 +1017,7 @@ def _begun(fit: Fit, start, flat: bool) -> Peak:
     elif start is not None:
         model = start
     problem, place = at_model(fit, model, flat)
-    return Peak(problem, begin(problem, place))
+    return Peak(problem, begin(problem, place), from_fewer=fewer)
 
 
 def _same(one: Fit, other: Fit) -> bool:

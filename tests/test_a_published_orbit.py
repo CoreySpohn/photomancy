@@ -116,8 +116,8 @@ def fitted(seed=0):
         M0_rad=[0.0],
     )
     block = ThieleInnesBlock(law, Uniform(0.2, 10.0), rows=(0,), system="")
-    # One round of 65,536 shapes. No more: next to places this good a shape from the
-    # prior has no weight, so there is no cloud that a second round could be drawn from.
+    # One round of 65,536 shapes. Its best one is enough for a climb to start from, and
+    # what the orbits are worth is not asked here.
     search = any_epoch(n_rounds=1)
     key = jax.random.key(seed)
     found = run(Fit(nothing, {"orbits": block}, (places,)), search, key)

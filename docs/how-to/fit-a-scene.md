@@ -165,11 +165,15 @@ A value that is made of others has a quoted error too:
 A climb goes up from where it starts. Started far from the planet, it can end on a lesser
 peak, so give it a start near the answer when you have one: `maximize(fit, {FLUX: 1.3})`.
 
-**An orbit needs such a start,** also where only velocities and measured places are fitted. From a
-poor first guess the climb went wrong for six of six made-up stars, and for one of them it said
-`converged`. Only the misfits of the next section told. [`all_orbits`](all-orbits) looks at all orbits
-of a planet of the `World` and gives the start. It takes nothing of the star or the telescope as free,
-so leave those values out of its fit, as you believe them to be, and free them for the climb:
+**An orbit needs such a start,** also where only velocities and measured places are fitted: its
+density has many tops. Of 64 climbs to four places of a made-up planet, each from an orbit drawn from
+the prior, 30 said `converged` on a wrong orbit. Where the end does not fit the data, `peak.reason`
+says so and names the search to start from. With frames it often cannot tell. A planet that is missed
+at one visit is too little light for the misfits of so many pixels: of 12 climbs to four visits that
+converged on a wrong orbit, 5 were named. So start from the search in any case. That is
+[`all_orbits`](all-orbits), which looks at all orbits of a planet of the `World`. It takes nothing of
+the star or the telescope as free, so leave those values out of its fit, as you believe them to be,
+and free them for the climb:
 
 % Not run: the orbit is held on this page.
 ```python notest
@@ -177,9 +181,14 @@ found = all_orbits(Fit(world, {ORBIT: orbit, FLUX: law_of_flux}, data), key)
 peak = maximize(Fit(world, {ORBIT: orbit, FLUX: law_of_flux, STATIC: law_of_modes}, data), found.start(0))
 ```
 
-**When a visit is added, search again** and do not go on from the old peak. A fourth visit after four
-years, fitted from the peak of the first three, ended with a size of the orbit of 2.89 +- 0.05 AU. The
-truth was 2.6, and no misfit told of it.
+For measured places of a model without a `World`, start from the best draw of
+[`any_epoch`](../explanation/orbital-parameterizations): `maximize(fit, found.model_at(jnp.nanargmax(found.log_target)))`.
+
+**When a visit is added, search again** and do not go on from the old peak. We drew a fourth visit
+after four years sixteen times, and fitted it from the peak of the first three. All sixteen climbs
+converged on a wrong orbit, such as 2.9 +- 0.05 AU where the truth was 2.6, which has no planet where
+the new visit shows one. No misfit told of it. So `peak.reason` says when a climb began at the end of
+one with fewer data.
 
 A climb on real frames takes minutes to hours. With `maximize(fit, file="star.fit")` it is
 written to a file every few steps. If the program is stopped, the same line goes on from

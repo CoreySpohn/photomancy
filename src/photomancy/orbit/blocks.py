@@ -164,6 +164,14 @@ class _SystemRowsBlock(AbstractBlock):
         return join(self.system, "orbits")
 
     @property
+    def search(self) -> str:
+        """What finds the best orbit, where a climb stops on a lesser top."""
+        way = "the best draw of photomancy.orbit.any_epoch, for measured places"
+        if self.system.startswith("sky["):
+            way = "photomancy.all_orbits.all_orbits(fit, key).start()"
+        return f"An orbit has many lesser tops, so start from a search of all: {way}."
+
+    @property
     def _star_mass(self) -> str:
         return join(self.system, "star.mass_Msun")
 

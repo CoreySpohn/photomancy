@@ -460,11 +460,17 @@ class Posterior(eqx.Module):
 
     @property
     def reason(self) -> str:
-        """What the chains behind the draws say of each other, in words."""
+        """What the chains behind the draws say of each other, in words.
+
+        For weighted draws, what they are worth, and why they carry no evidence.
+        """
         self._require_slice("reason")
         agreement = getattr(self.info, "agreement", None)
         if agreement is not None:
             return agreement.reason
+        weighted = getattr(self.info, "importance", self.info)
+        if hasattr(weighted, "in_words"):
+            return weighted.in_words(self.log_weights)
         if not is_unknown(self.status):
             return "no chains were compared, and none is marked"
         if hasattr(self.info, "agreement"):

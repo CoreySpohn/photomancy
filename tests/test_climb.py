@@ -33,7 +33,15 @@ from test_rows_in_a_climb import (
     STAR as MASS_MSUN,
 )
 
-from photomancy.infer import AbstractTerm, Fit, ForwardTerm, Laplace, maximize, run
+from photomancy.infer import (
+    AbstractTerm,
+    Fit,
+    ForwardTerm,
+    Laplace,
+    maximize,
+    misfits,
+    run,
+)
 from photomancy.infer.climb import REASONS, begin, climb, compiled, placed, unsettled
 from photomancy.infer.expansion import (
     AbstractExpansion,
@@ -98,6 +106,51 @@ def test_orbits_alone_end_at_the_top_of_their_density(kind):
     # And both know the integral of one normal law.
     found = info.mode_log_evidence[0]
     np.testing.assert_allclose(peak.log_evidence, found, atol=0.2)
+
+
+@pytest.mark.medium(reason="climbs of rows to two tops, and their misfits, 12 s cold")
+def test_an_orbit_that_misses_the_data_says_where_to_start(monkeypatch):
+    """Fails if a lesser top is called converged and nothing else, or a fit pays for it.
+
+    Of two starts on the same circle of 1.5 AU one ends at the orbit of 2.2 AU that made
+    the data, and one at 1.28 AU, where no step helps and the data are 64 standard
+    deviations off. An end that was reached from that of fewer data says so, since it
+    can fit and be a lesser top. A fit without a free orbit is not asked how well it
+    fits.
+    """
+    fit, mu = orbit_fit(), sky()["a"].dynamics.orbits.mu_AU3_per_d2
+
+    def climbed(phase):
+        shape = jnp.array([1.5]), 0.1, 1.0, 0.7, 1.0, phase
+        return maximize(
+            fit, {ORBITS: FrameOrbit.from_classical(*shape, mu_AU3_per_d2=mu)}
+        )
+
+    right, lost = climbed(4.2), climbed(2.2)
+    assert bool(right.converged) and right.reason == "converged"
+    assert bool(lost.converged) and misfits(lost)["hwo"] > 50
+    for word in ("converged, but", "'hwo'", "all_orbits(fit, key).start()", "remarks"):
+        assert word in lost.reason
+    bare = OrbitBlock(EccentricityVectorChart(), ORBIT.law, (0,), "")
+    assert "any_epoch" in bare.search
+
+    # On from the peak of the velocities alone, a top is not known to be the highest.
+    before = maximize(Fit(fit.model, fit.free, (RowsTerm(fit.terms[0].data[:1]),)))
+    more, again = maximize(fit, before), maximize(before.climbed, before)
+    assert bool(more.converged) and "lacked some of these data" in more.reason
+    assert "all_orbits" in more.reason and again.reason == "converged"
+    assert maximize(fit, more).reason == more.reason
+
+    def refuse(peak):
+        raise AssertionError("asked")
+
+    held = maximize(
+        Fit(fit.model, {f"{SYSTEM}.frame.dist_pc": Uniform(9, 11)}, fit.terms)
+    )
+    monkeypatch.setattr("photomancy.infer.climb.numbers_of", refuse)
+    assert held.reason == "converged"
+    with pytest.raises(AssertionError, match="asked"):
+        _ = right.reason
 
 
 @pytest.mark.medium(reason="a climb of rows, and the volume of its coordinates")
