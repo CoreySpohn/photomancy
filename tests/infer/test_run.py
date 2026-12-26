@@ -22,6 +22,7 @@ from hwoutils.constants import two_pi
 from hwoutils.leaves import as_float_leaf
 from hwoutils.precision import PrecisionError
 from hwoutils.status import OBJECT_UNRESOLVED
+from hwoutils.testing import ulps
 from jax.flatten_util import ravel_pytree
 from priorities import Normal, Uniform
 from skyscapes.physical_model import LambertianPhysicalModel
@@ -270,6 +271,24 @@ def test_cluster_to_mixture_follows_the_modes(split_cloud):
         np.sort(np.exp(np.asarray(jax.nn.log_softmax(mixture.mixing_logits)))),
         [0.25, 0.75],
         atol=1e-6,
+    )
+
+
+def test_the_returned_mixture_has_the_highest_mean_log_density():
+    """Fails if each draw is scored against only its most likely component.
+
+    For cuts after 2, 3 and 5, the mean log densities plus log(6 sqrt(2 pi))
+    are 0.14716, 0.15193 and 0.16340. The last cut gives N(2.5, 3.25)
+    and N(8, 4) with masses 2/3 and 1/3. Hard scores favor the middle cut.
+    """
+    cloud = SimpleNamespace(
+        samples={KEY: jnp.array([0.0, 2.0, 3.0, 5.0, 6.0, 10.0])},
+        log_weights=jnp.zeros(6),
+        fit=SimpleNamespace(periods=lambda: (None,)),
+    )
+    law = cluster_to_mixture(cloud, 2, jax.random.key(0)).component_distribution
+    np.testing.assert_allclose(
+        jnp.sort(law.loc[:, 0]), [2.5, 8.0], rtol=0, atol=ulps(8, 8.0)
     )
 
 
