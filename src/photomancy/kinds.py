@@ -714,7 +714,11 @@ def sky_of(dots) -> Sky:
     """Return what the kinds have to know of the visits of a star."""
     visits = dots.visits
     searched = np.array([np.asarray(visit.searched_arcsec) for visit in visits])
-    errors = [jnp.sqrt(visit._spread()) / visit.threshold for visit in visits]
+    middle = searched.mean(axis=1, keepdims=True) * np.array([1.0, 0.0])
+    errors = [
+        visit._radial(place) / visit.threshold
+        for visit, place in zip(visits, middle, strict=True)
+    ]
     return Sky(
         jnp.stack([visit.time_d for visit in visits]),
         jnp.stack([_to_detector(visit.roll_deg) for visit in visits]),

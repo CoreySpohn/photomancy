@@ -159,12 +159,14 @@ def test_miss_slope_without_common_noise():
 def test_an_object_at_the_edge_of_the_region_is_reported_half_of_the_time():
     """Put a bright object on the outer edge of the region, and some errors beyond it.
 
-    The dot has to be in the region, and its place has an error of 0.9 lambda/D over
-    the signal-to-noise ratio of 100.
+    The dot has to be in the region, and its place has an error along the radius of 0.8
+    lambda/D over the signal-to-noise ratio of 100. That across it, which is 1.0,
+    carries no dot over the edge.
 
-    Fails if the edge of the region is hard, or as wide as lambda/D.
+    Fails if the edge of the region is hard, or as wide as lambda/D, or if one error
+    stands for both directions.
     """
-    seen, error = _visit(), 0.03 * math.sqrt((0.8**2 + 1) / 2) / 100
+    seen, error = _visit(), 0.03 * 0.8 / 100
     for away in (-2.0, 0.0, 2.0):
         found = seen.trial([0.0, 0.5 + away * error], 100 * SEEN)
         np.testing.assert_allclose(jnp.exp(found.log_shown), _phi(-away), rtol=0.01)
@@ -178,13 +180,14 @@ def test_places_alone_add_up_to_the_chance_at_the_edge_too():
 
     Fails if the chance that the dot is in the region is taken twice.
     """
-    error = 0.03 * math.sqrt((0.8**2 + 1) / 2) / 10
+    error = 0.03 * 0.8 / 10
     steps = (np.arange(60) - 29.5) * 0.2 * error  # the edge runs between two cells
     for away in (-3.0, 0.0, 1.0):
         place = np.array([0.0, 0.5 + away * error])
         dots = place + np.stack(np.meshgrid(steps, steps), axis=-1).reshape(-1, 2)
         dots = dots[np.hypot(*dots.T) <= 0.5]
-        errors = np.broadcast_to(error**2 * np.eye(2), (len(dots), 2, 2))
+        # Along the radius, which is north here, and across it.
+        errors = np.broadcast_to(np.diag([1 / 0.8**2, 1]) * error**2, (len(dots), 2, 2))
         seen = _visit(offset_arcsec=dots, covariance=errors)
         found = seen.trial(place, 10 * SEEN)
         total = np.exp(found.log_density).sum() * (steps[1] - steps[0]) ** 2

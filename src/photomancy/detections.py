@@ -622,10 +622,19 @@ class Visit(eqx.Module):
         """Number of dots."""
         return self.offset_arcsec.shape[0]
 
-    def _spread(self) -> Array:
-        """Return the mean variance of a place for a signal-to-noise ratio of one."""
-        middle = jnp.array([jnp.mean(self.searched_arcsec), 0.0])
-        return jnp.trace(self.depth.places.at(middle, 0.0)) / 2
+    def _radial(self, place_arcsec) -> Array:
+        """Return the error of a place along the radius for a signal-to-noise of one.
+
+        It is that toward and from the star, which decides on which side of an edge of
+        the region a report falls. At the star itself it is the mean of two axes.
+        """
+        place = jnp.asarray(place_arcsec)
+        matrix = self.depth.places.at(place, self.roll_deg)
+        r2 = jnp.sum(place**2, axis=-1)
+        some = r2 > 0
+        along = jnp.einsum("...i,...ij,...j->...", place, matrix, place)
+        mean = jnp.trace(matrix, axis1=-2, axis2=-1) / 2
+        return jnp.sqrt(jnp.where(some, along / jnp.where(some, r2, 1.0), mean))
 
     def quoted_over_stated(self) -> np.ndarray:
         """Return the quoted errors over those that the depth gives, shape (n, 2).
@@ -746,7 +755,8 @@ class _Table(eqx.Module):
         step_arcsec: Its step, shape (V,).
         floor: Least information that counts, shape (V,).
         imaged: Whether a miss counts for what the image says, shape (V,).
-        spread: Mean variance of a place for a signal-to-noise ratio of one, (V,).
+        radial: Error of a place along the radius for a signal-to-noise ratio of one,
+            on the lattice of the fields, shape (V, 1, Y, X).
         threshold: Shape (V,).
         searched: Inner and outer radius, shape (V, 2).
         band: Which contrast the rule looks at, shape (V,).
@@ -769,7 +779,7 @@ class _Table(eqx.Module):
     step_arcsec: Array
     floor: Array
     imaged: Array
-    spread: Array
+    radial: Array
     threshold: Array
     searched: Array
     band: Array
@@ -821,7 +831,7 @@ class _Table(eqx.Module):
             columns["step_arcsec"].append(step)
             columns["floor"].append(depth._floor)
             columns["imaged"].append(depth.score is not None)
-            columns["spread"].append(visit._spread())
+            columns["radial"].append(visit._radial(at)[None])
             columns["threshold"].append(visit.threshold)
             columns["searched"].append(visit.searched_arcsec)
             columns["band"].append(bands.index(visit.bands[0]))
@@ -858,7 +868,8 @@ class _Table(eqx.Module):
         snr, _ = self.expected(place, contrast)
         above = self.above(place, contrast, common)
         # The measured place decides whether a dot is in the region.
-        error = jnp.sqrt(self.spread) / jnp.maximum(snr, self.threshold)
+        radial = _bilinear(self.radial, place, self.step_arcsec, edge=True)[0]
+        error = radial / jnp.maximum(snr, self.threshold)
         r2 = jnp.sum(place**2)
         r = jnp.where(r2 > 0, jnp.sqrt(jnp.where(r2 > 0, r2, 1.0)), 0.0)
         inner, outer = self.searched
