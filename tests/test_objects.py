@@ -6,6 +6,7 @@ A star at 10 pc is seen three times, 90 and 110 days apart, with the telescope r
 
 import math
 from dataclasses import replace
+from types import SimpleNamespace
 
 import equinox as eqx
 import jax
@@ -98,8 +99,8 @@ class _Asked(Exception):
 def test_what_cannot_be_answered_is_refused():
     """Fails if two kinds share a name, a rate is negative, or the sets take hours.
 
-    Or if the track of the sky lacks a visit, if a color is stated of an unknown band,
-    or if dots that nothing can have made have an answer.
+    Or if the track of the sky lacks a visit, or if a color is stated of an unknown
+    band.
     """
     dots = star([[[0.1, 0.0]], [], []])
     with pytest.raises(ValueError, match="a name of its own"):
@@ -632,7 +633,8 @@ def test_a_result_says_what_its_evidences_rest_on(monkeypatch):
 
     Fails if the bound is no error, if nothing says that an evidence is rough or that
     the quoted errors are far too small, if the S/N is not weighted, if the planets that
-    are missed are those that are found, or if one visit with an image is none.
+    are missed are those that are found, if one visit with an image is none, or if dots
+    that nothing can have made have an answer.
     """
     at = [[[0.1, 0.0]], [[0.1, 0.0]], []]
     visits = star(at, 1e-4, contrasts=[[[2e-10]], [[2e-10]], []]).visits
@@ -668,6 +670,35 @@ def test_a_result_says_what_its_evidences_rest_on(monkeypatch):
     assert found.posterior.reach.from_images
     assert "a set that matters is rough" in str(found)
     assert "visit 0: the quoted errors of a dot are not those" in str(found)
+    engine.log_evidence[:] = -np.inf
+    with pytest.raises(ValueError, match="nothing that was stated can have made these"):
+        _collect(engine, KEY)
+
+
+def test_dots_that_no_orbit_joins_are_joined_in_no_larger_set(monkeypatch):
+    """Search three dots of three visits, two of which no orbit goes through.
+
+    Fails if the three together are searched, or have a bound as if they could be one.
+    """
+    dots = star([[[0.1, 0.0]], [[0.1, 0.0]], [[0.1, 0.0]]])
+    nothing, asked = (jnp.zeros(1), jnp.zeros(1)), []
+    groups = [(0,), (1,), (2,), (0, 1), (0, 2), (1, 2), (0, 1, 2)]
+    kinds, table = (planets(1.5),), _Table.of(dots)
+    engine = _Engine(dots, kinds, sky_of(dots), nothing, [table], groups, np.zeros(3))
+
+    def search(kind, sky, table, group, *_):
+        asked.append(group)
+        log_weight = jnp.zeros(2) - (jnp.inf if group == (0, 1) else 0.0)
+        found = {"known": True, "log_reports": 0.0, "log_most_reports": 50.0}
+        row = _Row(log_weight, None, jnp.zeros((2, 3)), jnp.zeros((2, 1)))
+        return SimpleNamespace(error=0.1, **found), row
+
+    monkeypatch.setattr(objects, "_laid_out", lambda group, *_: group)
+    monkeypatch.setattr(objects, "_search", search)
+    engine.run(KEY, 4, 1e-3)
+    assert asked == groups[:-1]
+    assert np.isneginf(engine.log_evidence[[3, 6], 0]).all()
+    assert not engine.above.any()
 
 
 def test_a_bound_holds_what_an_image_can_say_for_a_planet(monkeypatch):
