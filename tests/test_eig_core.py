@@ -165,7 +165,7 @@ def test_detectability_eig_soft_probabilities_match_direct_sum():
 
 
 def test_weights_that_do_not_add_to_one_are_refused():
-    """Fails if counts taken for shares, or a bare gradient, make a gain."""
+    """Fails if counts taken for shares, a bare gradient or a spare axis make a gain."""
     counts, seen = jnp.array([7.0, 3.0]), jnp.array([0.9, 0.1])
     assert eig_detectability(counts / 10, seen) > 0.3
     with pytest.raises(ValueError, match="weights must add to one"):
@@ -174,6 +174,10 @@ def test_weights_that_do_not_add_to_one_are_refused():
         eig_detection_class(counts / 10, seen, counts[None] * jnp.ones((2, 1)))
     with pytest.raises(ValueError, match="one row for each of 2 modes"):
         eig_detectability(counts / 10, seen[:1])
+    # One prediction of each mode, with an axis too many, had told nothing of a class.
+    with pytest.raises(ValueError, match=r"y_preds needs .* shape \(K, n_obs\)"):
+        apart = jnp.array([[[0.0]], [[200.0]]])
+        eig_class(counts / 10, jnp.eye(2), apart, 1.0, key=jax.random.key(0))
     with pytest.raises(ValueError, match="one row for each"):
         eig_geometric(jnp.eye(2), jnp.array([1.0, 0.0]), 0.5)
 

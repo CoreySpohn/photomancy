@@ -64,13 +64,26 @@ def _require_shares(**shares):
                 raise ValueError(f"{name} must add to one, got a sum of {total}")
 
 
+_AXES = {
+    "det_weights": "K",
+    "class_probs": "K, C",
+    "y_preds": "K, n_obs",
+    "means": "K, d",
+    "covs": "K, d, d",
+}
+
+
 def _require_modes(weights, **arrays):
-    """Refuse arrays without one row for each mode, which would be taken for all."""
+    """Refuse arrays without one row for each mode, which would be taken for all.
+
+    Or with an axis more, over which a sum would run as over another one.
+    """
     for name, value in arrays.items():
-        if value.ndim < 1 or value.shape[0] != weights.size:
+        axes = _AXES[name]
+        if value.ndim != len(axes.split()) or value.shape[0] != weights.size:
             raise ValueError(
-                f"{name} needs one row for each of {weights.size} modes, got shape "
-                f"{value.shape}"
+                f"{name} needs one row for each of {weights.size} modes, shape "
+                f"({axes}), got shape {value.shape}"
             )
 
 
