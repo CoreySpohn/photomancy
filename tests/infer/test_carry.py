@@ -10,7 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from jax.scipy.special import log_ndtr
+from jax.scipy.special import log_ndtr, logsumexp
 from scipy.special import ndtr
 
 from photomancy.infer._carry import AbstractSources, Point, carry
@@ -20,6 +20,8 @@ ERROR = 3e-3
 
 
 class _Sheet(AbstractSources):
+    renewed = False
+
     def start(self, key):
         values = jax.random.normal(key, (4,))
         return values, -0.5 * values @ values - 2 * jnp.log(2 * jnp.pi)
@@ -27,6 +29,9 @@ class _Sheet(AbstractSources):
     def _far(self, values):
         a, b, c, d = values
         return jnp.stack((a + b**2 / 2 + 0.3 * c - 0.4, b * c + d / 2 - 0.3)) / ERROR
+
+    def log_start(self, values, point):
+        return jnp.nan
 
     def look(self, values):
         log_prior = -0.5 * values @ values - 2 * jnp.log(2 * jnp.pi)
@@ -37,13 +42,20 @@ class _Sheet(AbstractSources):
         def miss(values):
             return jnp.sqrt(1 - 2 * log_ndtr(-14 - 4 * values[2:3]))
 
-        return jax.jacfwd(self._far)(values), jax.jacfwd(miss)(values)
+        none = jnp.zeros((0, 4))
+        return none, jax.jacfwd(self._far)(values), jax.jacfwd(miss)(values)
 
     def precision(self, bent, straight):
         return jnp.ones(4) / bent**2
 
     def turn(self, step):
         return step
+
+    def blocks(self, n):
+        return ((np.arange(n),),)
+
+    def other(self, key, values, log_weight):
+        return values
 
 
 class _Nowhere(_Sheet):
@@ -82,7 +94,8 @@ def test_a_source_that_can_be_nowhere_has_no_evidence():
     """Fails if a start without a source gives a number, or none at all."""
     found = carry(jax.random.key(0), _Nowhere(), jnp.zeros(2), -jnp.inf, size=256)
     assert not found.known and found.log_most == found.log_most_reports == -jnp.inf
-    assert np.all(np.isfinite(found.share)) and np.all(np.isfinite(found.values))
+    np.testing.assert_allclose(np.exp(found.share).sum(), 1.0)
+    assert np.all(np.isfinite(found.values))
 
 
 def test_a_bound_is_above():
@@ -102,21 +115,32 @@ def test_a_bound_is_above():
 class _Dial(AbstractSources):
     """An angle within 0.3 of zero, of which the start knows one side only."""
 
+    renewed = False
+
     def start(self, key):
         return jax.random.uniform(key, (1,)), jnp.zeros(())
+
+    def log_start(self, values, point):
+        return jnp.nan
 
     def look(self, values):
         off = 2 * jnp.sin(values[0] / 2) / 0.3
         return Point(-jnp.log(2 * jnp.pi), -0.5 * off**2, jnp.zeros(()))
 
     def slopes(self, values):
-        return jnp.cos(values / 2)[None] / 0.3, jnp.zeros((1, 1))
+        return jnp.zeros((0, 1)), jnp.cos(values / 2)[None] / 0.3, jnp.zeros((0, 1))
 
     def precision(self, bent, straight):
         return jnp.ones(1) / bent**2
 
     def turn(self, step):
         return jnp.mod(step + jnp.pi, 2 * jnp.pi) - jnp.pi
+
+    def blocks(self, n):
+        return ((np.arange(n),),)
+
+    def other(self, key, values, log_weight):
+        return values
 
 
 def test_draws_go_through_the_cut_of_an_angle():
@@ -136,11 +160,16 @@ class _Islands(AbstractSources):
     CENTERS = np.array([[0.2, 0.3], [0.7, 0.8]])
     RADIUS = 6e-3
 
+    renewed = False
+
     def start(self, key):
         return jax.random.uniform(key, (2,)), jnp.zeros(())
 
     def _near(self, values):
         return jnp.sum((values - self.CENTERS) ** 2, axis=1) < self.RADIUS**2
+
+    def log_start(self, values, point):
+        return jnp.nan
 
     def look(self, values):
         inside = jnp.all((values > 0) & (values < 1))
@@ -151,13 +180,19 @@ class _Islands(AbstractSources):
     def slopes(self, values):
         inside = self._near(values)[:, None, None]
         disks = jnp.where(inside, 2 * jnp.eye(2) / self.RADIUS, 0.0)
-        return jnp.zeros((1, 2)), disks.reshape(4, 2)
+        return jnp.zeros((0, 2)), jnp.zeros((0, 2)), disks.reshape(4, 2)
 
     def precision(self, bent, straight):
         return 12 * jnp.ones(2) / bent**2
 
     def turn(self, step):
         return step
+
+    def blocks(self, n):
+        return ((np.arange(n),),)
+
+    def other(self, key, values, log_weight):
+        return values
 
 
 def test_a_part_that_few_draws_reach_is_not_lost():
@@ -173,3 +208,114 @@ def test_a_part_that_few_draws_reach_is_not_lost():
     for key in jax.random.split(jax.random.key(0), 4):
         found = search(key)
         assert abs(found.log_evidence - exact) < 4 * found.error < 0.3
+
+
+class _Pair(AbstractSources):
+    """Two sources of two values each, of which a report holds the sum of the firsts.
+
+    What a report says of each alone is in the start: the first value is near one or
+    minus one, and the start draws the side of minus one for one draw in a thousand.
+    """
+
+    renewed = True
+    SPREAD = 0.05
+
+    def _of_start(self, value):
+        off = -0.5 * ((value[0] - jnp.array([1.0, -1.0])) / self.SPREAD) ** 2
+        first = logsumexp(off + jnp.log(jnp.array([0.999, 0.001])))
+        return first - 0.5 * value[1] ** 2 - jnp.log(2 * jnp.pi * self.SPREAD)
+
+    def start(self, key):
+        normal, side = jax.random.normal(key, (2, 2)), jax.random.split(key)[0]
+        side = jnp.where(jax.random.uniform(side, (2,)) < 0.999, 1.0, -1.0)
+        normal = normal.at[:, 0].multiply(self.SPREAD).at[:, 0].add(side)
+        return normal.ravel(), None
+
+    def log_start(self, values, point):
+        return point.log_prior
+
+    def look(self, values):
+        start = sum(map(self._of_start, values.reshape(2, 2)))
+        # Both sides are alike, and the sum of the squares is known to a tenth of what
+        # the start says of it.
+        prior = -0.5 * values[jnp.array([1, 3])] @ values[jnp.array([1, 3])]
+        off = (jnp.abs(values[::2]) - 1) / self.SPREAD
+        both = (jnp.sum(off) + values[1] - values[3]) / 0.1
+        told = prior - 0.5 * off @ off - 0.5 * both**2
+        return Point(start, told - start, jnp.zeros(()))
+
+    def slopes(self, values):
+        def both(values):
+            off = (jnp.abs(values[::2]) - 1) / self.SPREAD
+            return jnp.append(off, (jnp.sum(off) + values[1] - values[3]) / 0.1)
+
+        moves = jax.jacfwd(both)(values)
+        return moves[:2], moves, jnp.zeros((0, 4))
+
+    def precision(self, bent, straight):
+        return jnp.ones(4) / bent**2
+
+    def turn(self, step):
+        return step
+
+    def blocks(self, n):
+        return (np.arange(2), np.arange(2, 4)), (np.arange(n),)
+
+    def other(self, key, values, log_weight):
+        which = 2 * jax.random.randint(key, (), 0, 2)
+        return values.at[which].multiply(-1.0)
+
+
+def test_two_blocks_and_a_part_that_the_start_hardly_knows():
+    """Fails if the density of a round leaves out one of its ways, or the start.
+
+    Or if no cloud stands where a center could be as well. In units of the spread the
+    exact value is a normal integral on each of four sides: with the sum ``s`` of four
+    normal numbers of variance one, that of ``exp(-s**2 / 0.02)``.
+    """
+    sides = 4 * (2 * np.pi) ** 2 * _Pair.SPREAD**2
+    exact = np.log(sides / np.sqrt(1 + 4 / 0.1**2))
+    search = jax.jit(
+        lambda key: carry(key, _Pair(), jnp.zeros(2) + 1e3, -jnp.inf, size=4096)
+    )
+    for key in jax.random.split(jax.random.key(0), 3):
+        found = search(key)
+        assert found.known
+        assert abs(found.log_evidence - exact) < 4 * found.error < 0.2
+        side = np.sign(np.asarray(found.values)[..., ::2]) @ [2, 1]
+        share = np.bincount((side.ravel() + 3).astype(int), np.exp(found.share).ravel())
+        np.testing.assert_allclose(share[::2], 0.25, atol=0.08)
+
+
+class _Listed(_Pair):
+    """Five normal numbers, and a start that is a list of 2000 draws of them."""
+
+    def start(self, key):
+        listed = jax.random.normal(jax.random.key(5), (2000, 5))
+        return listed[jax.random.randint(key, (), 0, 2000)], jnp.zeros(())
+
+    def look(self, values):
+        log_start = -0.5 * values @ values - 2.5 * jnp.log(2 * jnp.pi)
+        return Point(log_start, jnp.zeros(()), jnp.zeros(()))
+
+    def slopes(self, values):
+        return (jnp.zeros((0, 5)),) * 3
+
+    def precision(self, bent, straight):
+        return jnp.ones(5) / bent**2
+
+    def blocks(self, n):
+        return ((np.arange(n),),)
+
+    def other(self, key, values, log_weight):
+        return values
+
+
+def test_a_draw_that_is_a_center_does_not_count_its_own_cloud():
+    """Fails if draws of a listed start stand under the tops of clouds around them.
+
+    The data say nothing, so the evidence is one. With the clouds around
+    themselves it comes out 0.14 too low in log, and else within 0.01.
+    """
+    found = carry(jax.random.key(0), _Listed(), jnp.zeros(2), -jnp.inf, size=4096)
+    assert abs(found.log_evidence) < 0.04

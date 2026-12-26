@@ -34,6 +34,7 @@ close (``blended``). Where that is likely, take the images
 import itertools
 import math
 from collections.abc import Sequence
+from typing import ClassVar
 
 import equinox as eqx
 import jax
@@ -44,7 +45,7 @@ from jax import Array
 from jax.scipy.special import log_ndtr, logsumexp
 
 from photomancy.detections import Detections, _Table
-from photomancy.infer._carry import AbstractSources, Point, carry
+from photomancy.infer._carry import AbstractSources, Point, carry, thinned
 from photomancy.infer.divisions import MOST_THINGS, Divisions
 from photomancy.kinds import AbstractKind, Anchor, Path, Planets, Sky, sky_of
 from photomancy.posterior import Draws, Reach, StarLikelihood, Validity
@@ -108,6 +109,7 @@ class _Sources(AbstractSources):
     one: _Set
     nodes: Array
     log_node: Array
+    renewed: ClassVar[bool] = False
 
     def told(self, values) -> tuple[Path, Array, Array, Array]:
         """Return the path of one source, and log densities by common error.
@@ -180,8 +182,12 @@ class _Sources(AbstractSources):
             misses = jnp.where(self.one.has[:, None], 0.0, misses)
             return reports.ravel(), misses.ravel()
 
-        slopes = jax.jacfwd(far)(values)
+        slopes = jnp.zeros((0, values.size)), *jax.jacfwd(far)(values)
         return tuple(jnp.where(jnp.all(jnp.isfinite(x)), x, 0.0) for x in slopes)
+
+    def log_start(self, values, point):
+        """Return nothing: a source beside a report is drawn once."""
+        return jnp.nan
 
     def precision(self, bent, straight):
         """Return the inverse variance of each value."""
@@ -190,6 +196,14 @@ class _Sources(AbstractSources):
     def turn(self, step):
         """Take the step of an angle into half a turn either way."""
         return self.kind.turn(step)
+
+    def blocks(self, n):
+        """Return one block: what one source is hangs together."""
+        return ((np.arange(n),),)
+
+    def other(self, key, values, log_weight):
+        """Return the same source."""
+        return values
 
 
 class _Row(eqx.Module):
@@ -231,11 +245,13 @@ def _search(kind, sky, table, one, nodes, log_floor, key, size):
         )
         return path, snr, each - logsumexp(each + sources.log_node)
 
-    path, snr, tilt = jax.vmap(read)(found.values)
+    some = jax.random.fold_in(key, 1)
+    values, share = thinned(some, found.values, found.share, size)
+    path, snr, tilt = jax.vmap(read)(values)
     # One value of the common error has at most all of a bound.
     tilt = jnp.where(found.known, tilt, -sources.log_node)
     total = jnp.where(found.known, found.log_evidence, found.log_most)
-    return found, _Row(found.share + total, path, snr, tilt)
+    return found, _Row(share + total, path, snr, tilt)
 
 
 @eqx.filter_jit
