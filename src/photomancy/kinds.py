@@ -177,14 +177,145 @@ def _scatter(law) -> Array:
     return (jnp.log(high) - jnp.log(low)) / 2
 
 
-def _near(key) -> tuple[Array, Array]:
+def near_report(key) -> tuple[Array, Array]:
     """Draw place and contrast by what a report says, and return their log density.
+
+    They are three numbers in units of the errors of the report.
 
     The contrast has the longer tails that a scatter between visits gives it.
     """
     first, second = jax.random.split(key)
     u, z = jax.random.normal(first, (2,)), jax.random.t(second, _TAIL)
     return jnp.append(u, z), _log_normal(u) + t.logpdf(z, _TAIL)
+
+
+def widest_AU(law: OrbitLaw, mu_AU3_per_d2) -> Array:
+    """Return the largest distance from the star that a planet of a law can have."""
+    edges = law.edges()
+    if "a_AU" in edges:
+        size = edges["a_AU"][1]
+    else:
+        size = (mu_AU3_per_d2 * (edges["period_d"][1] / two_pi) ** 2) ** (1 / 3)
+    return size * (1 + edges["e"][1])
+
+
+def draw_beside(keys, across_AU, widest_AU, e) -> tuple[Array, Array]:
+    """Draw an orbit through a place on the sky, at any depth along the line of sight.
+
+    For planets that are even in the log of their size, the depth is drawn from its law
+    given the place.
+
+    Args:
+        keys: Three PRNG keys.
+        across_AU: Distance of the place from the star.
+        widest_AU: Largest distance that a planet can have.
+        e: The eccentricity, drawn from its law.
+
+    Returns:
+        The four numbers that :func:`orbit_beside` takes, and their log density over
+        that of ``e``. It is infinite where no planet gets this far.
+    """
+    near = 1 - (across_AU / widest_AU) ** 2
+    room = jnp.sqrt(jnp.where(near > 0, near, 1.0))
+    slant = room * jax.random.uniform(keys[0], minval=-1.0, maxval=1.0)
+    turned = jax.random.uniform(keys[1], maxval=two_pi)
+    anomaly = jax.random.uniform(keys[2], maxval=two_pi)
+    root = jnp.sqrt(e)
+    own = jnp.arctanh(slant), turned, root * jnp.cos(anomaly), root * jnp.sin(anomaly)
+    own = jnp.stack(own)
+    log_q = log_beside(own, across_AU, widest_AU)
+    return own, jnp.where(jnp.isfinite(log_q), log_q, jnp.inf)
+
+
+def log_beside(values, across_AU, widest_AU) -> Array:
+    """Return the log density with which :func:`draw_beside` draws some orbit.
+
+    That is the density over that of the eccentricity, and minus infinity for a planet
+    that is farther than any can be.
+    """
+    slant = jnp.tanh(values[0])
+    near = 1 - (across_AU / widest_AU) ** 2
+    room = jnp.sqrt(jnp.where(near > 0, near, 1.0))
+    log_q = jnp.log1p(-(slant**2)) - jnp.log(2 * room) - jnp.log(two_pi)
+    some = (near > 0) & (jnp.abs(slant) <= room)
+    return jnp.where(some, log_q - jnp.log(jnp.pi), -jnp.inf)
+
+
+def orbit_beside(place_AU, values, mu_AU3_per_d2, epoch_d) -> tuple[FrameOrbit, Array]:
+    """Return the orbit that goes through a place on the sky at some date.
+
+    In these numbers what a report of a planet allows is smooth, and no orbit stands at
+    a pole of them.
+
+    Args:
+        place_AU: The place (east, north), shape (2,).
+        values: The depth ``asinh(z / across)``, the turn of the orbit about the line
+            from the star to the planet, and the root of the eccentricity times cosine
+            and sine of the eccentric anomaly then. With the root, an even law of the
+            eccentricity is an even density.
+        mu_AU3_per_d2: Gravitational parameter.
+        epoch_d: The date.
+
+    Returns:
+        The orbit, and the log of how much of the reference measure of orbits one unit
+        of the place in AU and of the values stands for. It is minus infinity where the
+        planet is not bound.
+    """
+    depth, turned, near, moving = values
+    e = near**2 + moving**2
+    bound = (e > 0) & (e < 1)
+    e = jnp.where(bound, e, 0.5)
+    root = jnp.sqrt(e)
+    near, moving = (jnp.where(bound, root * x, 0.0) for x in (near, moving))
+    x, y = place_AU
+    across = jnp.hypot(x, y)
+    r = across * jnp.cosh(depth)
+    out = jnp.stack((x, y, across * jnp.sinh(depth))) / r
+    level = jnp.stack((-y, x, 0.0 * x)) / across
+    other = jnp.cross(out, level)
+    a = r / (1 - near)
+    speed = jnp.sqrt(mu_AU3_per_d2 * a) / r
+    along = jnp.cos(turned) * level + jnp.sin(turned) * other
+    v = speed * (moving * out + jnp.sqrt(1 - e**2) * along)
+    orbit = FrameOrbit.from_cartesian(
+        r * out, v, mu_AU3_per_d2=mu_AU3_per_d2, epoch_d=epoch_d
+    )
+    # From the measure of the law to that of the place, the depth, the turn and the
+    # eccentricity then: 1 / (8 pi^2 a r^2), r for the depth, and 2 e for the root.
+    log_measure = jnp.log(2 * e) - jnp.log(8 * jnp.pi**2 * a * r)
+    return orbit, jnp.where(bound, log_measure, -jnp.inf)
+
+
+def shape_beside(position_AU, velocity_AU_per_d, mu_AU3_per_d2) -> Array:
+    """Return the four numbers of :func:`orbit_beside` for an orbit at that date.
+
+    Args:
+        position_AU: Position (east, north, away), shape (3,).
+        velocity_AU_per_d: Velocity, shape (3,).
+        mu_AU3_per_d2: Gravitational parameter.
+    """
+    x, y, z = position_AU
+    across, r = jnp.hypot(x, y), jnp.linalg.norm(position_AU)
+    out, level = position_AU / r, jnp.stack((-y, x, 0.0 * x)) / across
+    a = 1 / (2 / r - velocity_AU_per_d @ velocity_AU_per_d / mu_AU3_per_d2)
+    near = 1 - r / a
+    moving = (position_AU @ velocity_AU_per_d) / jnp.sqrt(mu_AU3_per_d2 * a)
+    root = (near**2 + moving**2) ** 0.25
+    turned = jnp.arctan2(
+        velocity_AU_per_d @ jnp.cross(out, level), velocity_AU_per_d @ level
+    )
+    return jnp.stack((jnp.arcsinh(z / across), turned, near / root, moving / root))
+
+
+def precision_beside(e, bent) -> Array:
+    """Return the inverse variance of these four numbers for clouds of some length.
+
+    Args:
+        e: Some eccentricities that stand for their law.
+        bent: Length of the clouds as a share of the prior.
+    """
+    shape = 2 / jnp.mean(e)
+    return jnp.stack((jnp.array(1.0), jnp.array(0.3), shape, shape)) / bent**2
 
 
 def _size(law, z, contrast, unit, power, anchor) -> tuple[Array, Array]:
@@ -280,12 +411,7 @@ class Planets(AbstractKind):
 
     def _widest_AU(self) -> Array:
         """Largest distance from the star that a planet can have."""
-        edges = self.law.edges()
-        if "a_AU" in edges:
-            size = edges["a_AU"][1]
-        else:
-            size = (self._mu * (edges["period_d"][1] / two_pi) ** 2) ** (1 / 3)
-        return size * (1 + edges["e"][1])
+        return widest_AU(self.law, self._mu)
 
     def _count(self, sky) -> int:
         """Return how many numbers the colors of a planet have."""
@@ -327,75 +453,36 @@ class Planets(AbstractKind):
         return jax.vmap(one)(orbit, free)
 
     def start(self, key, sky, anchor):
-        """Draw a planet that is near the anchor, at any depth along the line of sight.
-
-        For planets that are even in the log of their size, the depth is drawn from its
-        law given the place.
-        """
+        """Draw a planet near the anchor, at any depth along the line of sight."""
         keys = jax.random.split(key, 6)
-        report, log_q = _near(keys[0])
+        report, log_q = near_report(keys[0])
         across = jnp.linalg.norm(anchor.at(report)[0]) * self.dist_pc
-        near = 1 - (across / self._widest_AU()) ** 2
-        room = jnp.sqrt(jnp.where(near > 0, near, 1.0))
-        slant = room * jax.random.uniform(keys[1], minval=-1.0, maxval=1.0)
-        turned = jax.random.uniform(keys[2], maxval=two_pi)
         e = self.law.eccentricity.sample(keys[3])
-        anomaly = jax.random.uniform(keys[4], maxval=two_pi)
+        three = keys[np.array([1, 2, 4])]
+        orbit, more = draw_beside(three, across, self._widest_AU(), e)
+        more = more + self.law.eccentricity.log_prob(e)
         colors = jax.random.normal(keys[5], (self._count(sky),))
-        root = jnp.sqrt(e)
-        own = (
-            jnp.arctanh(slant),
-            turned,
-            root * jnp.cos(anomaly),
-            root * jnp.sin(anomaly),
-        )
-        own = jnp.stack(own)
-        log_q = log_q + _log_normal(colors) + jnp.log1p(-(slant**2))
-        log_q = log_q - jnp.log(2 * room) - jnp.log(two_pi)
-        log_q = log_q + self.law.eccentricity.log_prob(e) - jnp.log(jnp.pi)
-        values = jnp.concatenate((report, own, colors))
-        return values, jnp.where(near > 0, log_q, jnp.inf)
+        values = jnp.concatenate((report, orbit, colors))
+        return values, log_q + _log_normal(colors) + more
 
     def path(self, values, sky, anchor):
         """Return the path of the planet that these values describe.
 
-        After what the anchor gives come the depth ``asinh(z / across)``, the turn of
-        the orbit about the line from the star to the planet, the root of the
-        eccentricity times cosine and sine of the eccentric anomaly then, and the
-        colors. With the root, an even law of the eccentricity is an even density.
+        After what the anchor gives come those of :func:`orbit_beside`, and the colors.
         """
-        (depth, turned, near, moving), colors = values[3:7], values[7:]
-        e = near**2 + moving**2
-        bound = (e > 0) & (e < 1)
-        e = jnp.where(bound, e, 0.5)
-        root = jnp.sqrt(e)
-        near, moving = (jnp.where(bound, root * x, 0.0) for x in (near, moving))
+        colors = values[7:]
         place, bright = anchor.at(values)
-        x, y = place * self.dist_pc
-        across = jnp.hypot(x, y)
-        r = across * jnp.cosh(depth)
-        out = jnp.stack((x, y, across * jnp.sinh(depth))) / r
-        level = jnp.stack((-y, x, 0.0 * x)) / across
-        other = jnp.cross(out, level)
-        a = r / (1 - near)
-        speed = jnp.sqrt(self._mu * a) / r
-        along = jnp.cos(turned) * level + jnp.sin(turned) * other
-        v = speed * (moving * out + jnp.sqrt(1 - e**2) * along)
-        orbit = FrameOrbit.from_cartesian(
-            r * out, v, mu_AU3_per_d2=self._mu, epoch_d=sky.time_d[anchor.visit]
+        orbit, log_measure = orbit_beside(
+            place * self.dist_pc, values[3:7], self._mu, sky.time_d[anchor.visit]
         )
         position = orbit.at(sky.time_d)[0]
         light = self._light(position, colors, sky.bands)
         unit = light[anchor.visit, anchor.band]
         radius, log_size = _size(self.radius_Rearth, values[2], bright, unit, 2, anchor)
         value, log_reference = self._value(orbit, radius)
-        # From the measure of the law to that of the place, the depth, the turn and the
-        # eccentricity at the anchor: 1 / (8 pi^2 a r^2), r for the depth, and 2 e for
-        # the root.
-        log_density = self.law.log_prob(orbit) - jnp.log(8 * jnp.pi**2 * a * r)
-        log_density = log_density + 2 * jnp.log(self.dist_pc) + jnp.log(2 * e)
-        log_density = log_density + anchor.log_area() + log_size + _log_normal(colors)
-        log_density = jnp.where(bound, log_density, -jnp.inf)
+        log_density = self.law.log_prob(orbit) + log_measure
+        log_density = log_density + 2 * jnp.log(self.dist_pc) + anchor.log_area()
+        log_density = log_density + log_size + _log_normal(colors)
         place, one = position[:, :2] / self.dist_pc, jnp.ones(())
         return Path(place, radius**2 * light, log_density, value, log_reference, one)
 
@@ -405,9 +492,8 @@ class Planets(AbstractKind):
 
     def precision(self, sky, bent, straight):
         """Return the inverse variance of each value. Those of the orbit bend."""
-        q = self.law.eccentricity.icdf(jnp.linspace(0.05, 0.95, 10))
-        shape = 2 / jnp.mean(q)
-        orbit = jnp.stack((jnp.array(1.0), jnp.array(0.3), shape, shape)) / bent**2
+        some = self.law.eccentricity.icdf(jnp.linspace(0.05, 0.95, 10))
+        orbit = precision_beside(some, bent)
         report, colors = (jnp.ones(n) / straight**2 for n in (3, self._count(sky)))
         return jnp.concatenate((report, orbit, colors))
 
@@ -499,7 +585,7 @@ class _Still(AbstractKind):
     def start(self, key, sky, anchor):
         """Draw a source near the anchor, with any brightness."""
         first, second = jax.random.split(key)
-        report, log_q = _near(first)
+        report, log_q = near_report(first)
         own = jax.random.normal(second, (1 + len(sky.bands),))
         return jnp.concatenate((report, own)), log_q + _log_normal(own)
 
