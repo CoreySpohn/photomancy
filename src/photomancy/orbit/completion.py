@@ -154,12 +154,11 @@ class Completion(eqx.Module):
             )
         target = resolve(fit.model, block.system)
         for term in linear:
-            stars, _, paths = term._seen(fit.model)
-            for name, star in stars.items():
+            for path, star in term.systems(fit.model).items():
                 dynamics = star if isinstance(star, System) else star.dynamics
                 if dynamics is not target:
                     raise ValueError(
-                        f"term system_path {paths[name]!r} does not resolve to the "
+                        f"term system_path {path!r} does not resolve to the "
                         f"system {block.system!r} of the orbit block {key!r}"
                     )
         rest = tuple(

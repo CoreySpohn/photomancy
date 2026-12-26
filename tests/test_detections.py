@@ -111,7 +111,8 @@ def test_the_photons_of_an_object_do_not_move_the_threshold():
     that variance. The rule compares with the noise that is there without them.
 
     Fails if an object is held against a threshold that its own photons raise, or if a
-    dot that such a search quotes is said to have other errors than the depth.
+    dot that such a search quotes is said to have other errors than the depth,
+    including at the edge of the search.
     """
     places, bright = PlaceErrors.even(0.03, 0.8, 1.0, 0.6), 7 * SEEN
     drawn = np.random.default_rng(0).normal(size=100_000)
@@ -130,6 +131,15 @@ def test_the_photons_of_an_object_do_not_move_the_threshold():
         rough = _visit(depth, covariance=covariance, significance=[14.0], **dot)
         twice = [[2.0, 0.5]]  # the same place of a dot that is twice as sure
         np.testing.assert_allclose(rough.quoted_over_stated(), twice, rtol=1e-3)
+
+    # At the threshold, four times the variance halves the effective SNR to 2.5.
+    # One position error beyond the edge, half pass the brightness cut.
+    flux = 5 * SEEN
+    depth = replace(depth, own=jnp.full_like(depth.own, 3 / flux))
+    found = _visit(depth).trial([0.0, 0.5 + 0.024 / 2.5], flux)
+    np.testing.assert_allclose(
+        jnp.exp(found.log_shown), 0.5 * _phi(-1.0), rtol=0, atol=ulps(32, 1.0)
+    )
 
 
 def test_miss_slope_without_common_noise():
@@ -164,12 +174,31 @@ def test_an_object_at_the_edge_of_the_region_is_reported_half_of_the_time():
     carries no dot over the edge.
 
     Fails if the edge of the region is hard, or as wide as lambda/D, or if one error
-    stands for both directions.
+    stands for both directions or the error at the star dilutes the radial one.
     """
     seen, error = _visit(), 0.03 * 0.8 / 100
     for away in (-2.0, 0.0, 2.0):
         found = seen.trial([0.0, 0.5 + away * error], 100 * SEEN)
         np.testing.assert_allclose(jnp.exp(found.log_shown), _phi(-away), rtol=0.01)
+
+    # Halfway to the first east node, one east error outside the search.
+    matrix = np.broadcast_to(np.diag([1.0, 100.0]) / 256**2, (3, 3, 2, 2))
+    places = PlaceErrors(matrix, 0.125, 0.03)
+    zero = jnp.zeros((3, 3))
+    depth = Depth(zero + 1, zero, zero, None, 0.125, places)
+    seen = _visit(depth, searched=(0.0, 0.0625))
+
+    def log_shown(away):
+        return seen.trial([0.0625 + away / (256 * 64), 0.0], 64.0).log_shown
+
+    # At ten errors the chance of falling outside rounds to one.
+    away = jnp.array([1.0, 10.0])
+    logs, slopes = jax.jit(jax.vmap(jax.value_and_grad(log_shown)))(away)
+    expected = norm.logcdf(-away)
+    np.testing.assert_allclose(logs, expected, rtol=0, atol=ulps(32, 54.0))
+    np.testing.assert_allclose(
+        slopes, -np.exp(norm.logpdf(away) - expected), rtol=0, atol=ulps(128, 11.0)
+    )
 
 
 def test_places_alone_add_up_to_the_chance_at_the_edge_too():
@@ -178,7 +207,7 @@ def test_places_alone_add_up_to_the_chance_at_the_edge_too():
     The object has ten times the noise, and stands some errors within the region, on its
     edge, and beyond it.
 
-    Fails if the chance that the dot is in the region is taken twice.
+    Fails if the region is counted twice or wander widens only the density.
     """
     error = 0.03 * 0.8 / 10
     steps = (np.arange(60) - 29.5) * 0.2 * error  # the edge runs between two cells
@@ -192,6 +221,15 @@ def test_places_alone_add_up_to_the_chance_at_the_edge_too():
         found = seen.trial(place, 10 * SEEN)
         total = np.exp(found.log_density).sum() * (steps[1] - steps[0]) ** 2
         np.testing.assert_allclose(total, jnp.exp(found.log_shown), rtol=0.02)
+
+    # Independent wander of 3 mas and measurement error of 4 mas give 5 mas.
+    table = _Table.of(Detections((_visit(),)), wander_arcsec=0.003)
+    one = jax.tree.map(lambda a: a[0], table)
+    shown, missed = one.chances(jnp.array([0.0, 0.505]), jnp.array([6 * SEEN]), 0.0)
+    chance = _phi(1.0) * _phi(-1.0)
+    np.testing.assert_allclose(
+        np.exp([shown, missed]), [chance, 1 - chance], rtol=0, atol=ulps(32, 1.0)
+    )
 
 
 @pytest.mark.parametrize(("share", "true"), [(0.5, 0.0214), (0.9, 0.0868)])
@@ -311,8 +349,10 @@ def test_false_reports_follow_the_peaks_of_noise():
 def test_dots_that_break_their_own_rule_are_refused():
     """Fails if a dot below the threshold, or outside the region, is taken.
 
-    Or a list, a rule or a depth that says what cannot be.
+    Or a list, a rule, a roll or a depth that says what cannot be.
     """
+    with pytest.raises(ValueError, match="roll_deg must be finite"):
+        replace(_visit(), roll_deg=np.nan)
     errors = np.diag([1e-6, 1e-6, SEEN**2])[None]
     with pytest.raises(ValueError, match="reports none below 5"):
         _visit(offset_arcsec=[[0.1, 0]], contrast=[4.9 * SEEN], covariance=errors)

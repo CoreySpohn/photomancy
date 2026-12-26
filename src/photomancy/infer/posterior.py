@@ -1034,12 +1034,15 @@ def cluster_to_mixture(posterior, n_modes, key, *, keys=None, init=None, n_steps
     Distances are taken in standardized coordinates (each coordinate divided by the
     weighted standard deviation of the cloud) and wrapped on the periodic coordinates
     of ``posterior.fit``, so a coordinate with a large range does not outweigh one
-    that separates the modes. From one start two centers can end on one mode, or one
-    between two modes of equal mass. So the rounds are made from many random starts, and
-    the one whose Gaussians give the draws the largest density counts. A mode that few
-    of the starts have a draw of, of less than a hundredth of the mass, can still be
-    missed: pass the modes as ``init`` if they are known (``Laplace``'s ``info.modes``,
-    rows selected by ``info.kept``, is one such set).
+    that separates the modes. For two modes, besides the random starts, one start
+    splits the coordinate whose draws lie most nearly at equal distances on either
+    side of its mean. The fit with the highest weighted mean log density under the
+    returned mixture wins.
+
+    A rare mode can escape the random starts. Even two equally common modes can
+    be missed if they overlap on every coordinate or another coordinate shows
+    a cleaner split. Pass the modes as ``init`` if they are known (``Laplace``'s
+    ``info.modes``, rows selected by ``info.kept``, is one such set).
 
     Args:
         posterior: An unbatched :class:`Posterior` (one slice; map over worlds).
@@ -1078,8 +1081,9 @@ def cluster_to_mixture(posterior, n_modes, key, *, keys=None, init=None, n_steps
     turn = two_pi * x / safe
     round_mean = safe / two_pi * jnp.arctan2(w @ jnp.sin(turn), w @ jnp.cos(turn))
     mean = jnp.where(period > 0, round_mean, w @ x)
-    sd = jnp.sqrt(w @ offset(x, mean) ** 2)
-    scale = jnp.where(sd > 0, sd, 1.0)
+    centered = offset(x, mean)
+    variance = w @ centered**2
+    scale = jnp.sqrt(jnp.where(variance > 0, variance, 1.0))
     if init is not None:
         wanted = sorted(posterior.samples if keys is None else keys)
         if sorted(init) != wanted:
@@ -1095,9 +1099,7 @@ def cluster_to_mixture(posterior, n_modes, key, *, keys=None, init=None, n_steps
             [jnp.reshape(leaf, (n_modes, -1)) for leaf in leaves], axis=-1
         )
 
-    floor = (1e-2 * scale) ** 2
-
-    def moments(centers, mass_w):
+    def moments(centers, mass_w, floor):
         mass = jnp.sum(mass_w, axis=0)
         shift = jnp.einsum(
             "nk,nkd->kd", mass_w, offset(x[:, None, :], centers[None, :, :])
@@ -1113,7 +1115,7 @@ def cluster_to_mixture(posterior, n_modes, key, *, keys=None, init=None, n_steps
             diff = offset(x, mu)
             return (diff * wcol[:, None]).T @ diff / jnp.maximum(jnp.sum(wcol), 1e-30)
 
-        covs = jax.vmap(cov)(means, mass_w.T) + jnp.diag(floor)
+        covs = jax.vmap(cov)(means, mass_w.T) + jnp.diag((floor * scale) ** 2)
         return means, covs, mass
 
     def scores(centers, covs, mass):
@@ -1130,10 +1132,10 @@ def cluster_to_mixture(posterior, n_modes, key, *, keys=None, init=None, n_steps
 
     def assign(*modes):
         best = jnp.argmax(scores(*modes), axis=0)
-        return jax.nn.one_hot(best, n_modes) * w[:, None]
+        return jax.nn.one_hot(best, n_modes, dtype=w.dtype) * w[:, None]
 
     covs0 = jnp.broadcast_to(jnp.diag(scale**2), (n_modes, d, d))
-    mass0 = jnp.full(n_modes, 1.0 / n_modes)
+    mass0 = jnp.full(n_modes, 1.0 / n_modes, dtype=w.dtype)
 
     def step(carry, i):
         centers, covs, mass = carry
@@ -1144,34 +1146,40 @@ def cluster_to_mixture(posterior, n_modes, key, *, keys=None, init=None, n_steps
         mass_w = assign(
             centers, jnp.where(place, covs0, covs), jnp.where(place, mass0, mass)
         )
-        return moments(centers, mass_w), None
+        return moments(centers, mass_w, 1e-2), None
 
     def rounds(centers):
         state = (centers, covs0, mass0)
         modes, _ = jax.lax.scan(step, state, jnp.arange(n_steps))
         each = assign(*modes)
         count = jnp.sum(each > 0, axis=0)
-        return modes, each, jnp.any((count > 0) & (count <= d))
+        # The floor that stabilizes assignment can span many widths of a mode.
+        means, covs, mass = moments(modes[0], each, 1e-6)
+        log_mass = jnp.log(jnp.maximum(mass, 1e-30))
+        law = Mixture(log_mass, MultivariateNormal(means, jnp.linalg.cholesky(covs)))
+        return law, jnp.any((count > 0) & (count <= d))
 
-    def fits(picked):
-        modes, _, few = rounds(x[picked])
-        return jnp.where(few, -jnp.inf, w @ jnp.max(scores(*modes), axis=0))
+    def fits(start):
+        law, few = rounds(start)
+        score = w @ jnp.where(w > 0, law.log_prob(x), 0.0)
+        return jnp.where(few | jnp.isnan(score), -jnp.inf, score)
 
     if init is None:
         picked = jax.vmap(lambda k: jax.random.choice(k, n, (n_modes,), p=w))(
             jax.random.split(key, _STARTS)
         )
-        centers = x[picked[jnp.argmax(jax.lax.map(fits, picked))]]
-    (centers, _, _), each, few = rounds(centers)
-    each = eqx.error_if(
-        each,
+        starts = x[picked]
+        if n_modes == 2:
+            # Mean absolute deviation reaches the RMS for two equal point masses.
+            axis = jnp.argmax((w @ jnp.abs(centered)) / scale)
+            shift = jax.nn.one_hot(axis, d, dtype=x.dtype) * scale
+            pair = jnp.stack((mean - shift, mean + shift))
+            starts = jnp.concatenate((starts, pair[None]))
+        centers = starts[jnp.argmax(jax.lax.map(fits, starts))]
+    law, few = rounds(centers)
+    return eqx.error_if(
+        law,
         few,
         f"a mode has too few draws for its widths along {d} coordinates, and would be "
         "taken for known where nothing is: ask for fewer modes, or take more draws",
     )
-    means, covs, mass = moments(centers, each)
-    # The floor of the rounds keeps an assignment stable. It is a hundredth of the
-    # whole cloud, which can be many widths of a mode, so the law has a millionth.
-    covs = covs - jnp.diag(floor - (1e-6 * scale) ** 2)
-    log_mass = jnp.log(jnp.maximum(mass, 1e-30))
-    return Mixture(log_mass, MultivariateNormal(means, jnp.linalg.cholesky(covs)))

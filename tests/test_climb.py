@@ -34,6 +34,7 @@ from test_rows_in_a_climb import (
 )
 
 from photomancy.infer import (
+    AbstractLinearGaussianTerm,
     AbstractTerm,
     Fit,
     ForwardTerm,
@@ -173,16 +174,38 @@ def test_an_orbit_that_misses_the_data_says_where_to_start(monkeypatch):
         _ = right.reason
 
 
-def test_places_in_a_world_find_their_star():
-    """Fails if the engine for measured places stops at the rows of a World.
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_places_in_a_world_find_their_star(wrapped):
+    """Fails if completion asks for an unobserved star or a private row method.
 
     The constants of an orbit have the same normal law whether the rows say who measured
     them, or the World does.
     """
+
+    class PositionsTerm(AbstractLinearGaussianTerm):
+        rows: RowsTerm
+        reads = ()
+        system_path = "sky[a]"
+
+        @property
+        def widest_arcsec(self):
+            return self.rows.widest_arcsec
+
+        def linear_gaussian(self, model, planet=0):
+            return self.rows.linear_gaussian(model, planet)
+
+        def __call__(self, model):
+            return self.rows(model)
+
+        def draw(self, key, model):
+            return PositionsTerm(self.rows.draw(key, model))
+
     alone = orbit_fit("constants")
     places = RowsTerm(alone.terms[0].data)
     alone = Fit(alone.model, {ORBITS: alone.free[ORBITS]}, alone.terms[:1])
-    world = Fit(World(sky(), OBSERVERS), alone.free, (places,))
+    stars = {**sky(), "b": sky(20.0)["a"]}
+    term = PositionsTerm(places) if wrapped else places
+    world = Fit(World(stars, OBSERVERS), alone.free, (term,))
     shape = jnp.array([-5.0, 0.1, 0.2])
     due, told = (Completion.from_fit(fit).conditional(shape) for fit in (alone, world))
     assert jnp.isfinite(due[-1])

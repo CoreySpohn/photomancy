@@ -45,6 +45,7 @@ from jax.scipy.special import log_ndtr, ndtr
 from optixstuff.aperture_table import ApertureTable
 from optixstuff.grids import SkyOrientation
 
+from photomancy.infer.fit import _log_normal_mass
 from photomancy.points import PointEvidence, Responses, _safe_sqrt
 
 __all__ = ["Depth", "Detections", "PlaceErrors", "Trial", "Visit", "find_dots"]
@@ -416,15 +417,15 @@ def _counted(around, table, left, visit_s, places) -> tuple[Array, ...]:
     return jax.lax.map(one, places, batch_size=_BATCH)
 
 
-def _snr(fields, contrast, floor) -> tuple[Array, Array]:
-    """Return the signal-to-noise ratio, and the share of variance all visits have."""
+def _snr(fields, contrast, floor) -> tuple[Array, Array, Array]:
+    """Return the SNR, common share and variance factor from the object's light."""
     root, own, lasting, _ = fields
     information = root**2
     some = information > floor
     safe = jnp.where(some, information, 1.0)
     noise = 1 + jnp.maximum(contrast, 0.0) * own
     snr = jnp.where(some, contrast * jnp.sqrt(safe / noise), 0.0)
-    return snr, jnp.where(some, lasting / noise, 0.0)
+    return snr, jnp.where(some, lasting / noise, 0.0), noise
 
 
 class Trial(eqx.Module):
@@ -533,6 +534,7 @@ class Visit(eqx.Module):
         """
         self.identity, self.depth = identity, depth
         self.time_d, self.roll_deg = as_float_leaf(time_d), as_float_leaf(roll_deg)
+        require_range("roll_deg", self.roll_deg)
         self.threshold = as_float_leaf(threshold)
         self.searched_arcsec = as_float_leaf(searched_arcsec)
         if false_alarms is None:
@@ -632,20 +634,6 @@ class Visit(eqx.Module):
         """Number of dots."""
         return self.offset_arcsec.shape[0]
 
-    def _radial(self, place_arcsec) -> Array:
-        """Return the error of a place along the radius for a signal-to-noise of one.
-
-        It is that toward and from the star, which decides on which side of an edge of
-        the region a report falls. At the star itself it is the mean of two axes.
-        """
-        place = jnp.asarray(place_arcsec)
-        matrix = self.depth.places.at(place, self.roll_deg)
-        r2 = jnp.sum(place**2, axis=-1)
-        some = r2 > 0
-        along = jnp.einsum("...i,...ij,...j->...", place, matrix, place)
-        mean = jnp.trace(matrix, axis1=-2, axis2=-1) / 2
-        return jnp.sqrt(jnp.where(some, along / jnp.where(some, r2, 1.0), mean))
-
     def quoted_over_stated(self) -> np.ndarray:
         """Return the quoted errors over those that the depth gives, shape (n, 2).
 
@@ -708,6 +696,9 @@ class Visit(eqx.Module):
     def trial(self, place_arcsec, contrast, common=0.0) -> Trial:
         """Say what this visit would do with an object.
 
+        The search treats each circular edge as its tangent line. This is accurate
+        when the radius of the edge is much larger than the position error.
+
         Args:
             place_arcsec: Its place (east, north), shape (2,).
             contrast: Its contrast in each band, shape (B,).
@@ -765,8 +756,8 @@ class _Table(eqx.Module):
         step_arcsec: Its step, shape (V,).
         floor: Least information that counts, shape (V,).
         imaged: Whether a miss counts for what the image says, shape (V,).
-        radial: Error of a place along the radius for a signal-to-noise ratio of one,
-            on the lattice of the fields, shape (V, 1, Y, X).
+        covariance: Position covariance on the sky at unit signal-to-noise,
+            flattened on the lattice of the fields, shape (V, 4, Y, X).
         threshold: Shape (V,).
         searched: Inner and outer radius, shape (V, 2).
         band: Which contrast the rule looks at, shape (V,).
@@ -783,13 +774,14 @@ class _Table(eqx.Module):
         shift: Change of the first contrast for one unit of the common error, (V, n).
         error: Error of the first contrast of each dot, shape (V, n).
         variability: Scatter of the brightness of a source between visits, shape (V,).
+        wander_arcsec: Scatter of each position coordinate between visits, shape (V,).
     """
 
     fields: Array
     step_arcsec: Array
     floor: Array
     imaged: Array
-    radial: Array
+    covariance: Array
     threshold: Array
     searched: Array
     band: Array
@@ -804,6 +796,7 @@ class _Table(eqx.Module):
     shift: Array
     error: Array
     variability: Array
+    wander_arcsec: Array
 
     @classmethod
     def of(cls, dots: Detections, variability=0.0, wander_arcsec=0.0) -> Self:
@@ -841,13 +834,17 @@ class _Table(eqx.Module):
             columns["step_arcsec"].append(step)
             columns["floor"].append(depth._floor)
             columns["imaged"].append(depth.score is not None)
-            columns["radial"].append(visit._radial(at)[None])
+            matrix = depth.places.at(at, visit.roll_deg)
+            columns["covariance"].append(
+                matrix.reshape(*at.shape[:2], 4).transpose(2, 0, 1)
+            )
             columns["threshold"].append(visit.threshold)
             columns["searched"].append(visit.searched_arcsec)
             columns["band"].append(bands.index(visit.bands[0]))
             columns["lod"].append(depth.places.lod_arcsec)
             columns["apart"].append(visit.apart_arcsec)
             columns["variability"].append(variability)
+            columns["wander_arcsec"].append(wander_arcsec)
             for name, value in one.items():
                 columns[name].append(value)
         return cls(**{name: jnp.asarray(x) for name, x in columns.items()})
@@ -855,7 +852,15 @@ class _Table(eqx.Module):
     def expected(self, place, contrast) -> tuple[Array, Array]:
         """Return the signal-to-noise ratio, and the share of variance in common."""
         fields = _bilinear(self.fields, place, self.step_arcsec)
-        return _snr(fields, contrast[self.band], self.floor)
+        return _snr(fields, contrast[self.band], self.floor)[:2]
+
+    def _selection(self, fields, bright, common) -> tuple[Array, Array]:
+        """Return the margin above threshold and the SNR of a reported position."""
+        snr, shared, noise = _snr(fields, bright, self.floor)
+        threshold = self.threshold / jnp.sqrt(noise)
+        width = jnp.maximum(1 - shared, 1e-9) + (self.variability * snr) ** 2
+        above = (snr + _safe_sqrt(shared) * common - threshold) / jnp.sqrt(width)
+        return above, jnp.maximum(snr, threshold)
 
     def above(self, place, contrast, common) -> Array:
         """Return how far a source is above the threshold of one visit, in its errors.
@@ -863,35 +868,32 @@ class _Table(eqx.Module):
         The normal distribution function of it is the chance of a report at any place.
         """
         fields = _bilinear(self.fields, place, self.step_arcsec)
-        snr, shared = self.expected(place, contrast)
-        width = 1 - jnp.minimum(shared, 1 - 1e-9) + (self.variability * snr) ** 2
-        # The rule knows the noise without the object, and ``snr`` has that with it.
-        bright = jnp.maximum(contrast[self.band], 0.0)
-        threshold = self.threshold / jnp.sqrt(1 + bright * fields[1])
-        shift = _safe_sqrt(shared)
-        return (snr + shift * common - threshold) / jnp.sqrt(width)
+        return self._selection(fields, contrast[self.band], common)[0]
 
     def chances(self, place, contrast, common) -> tuple[Array, Array]:
         """Return the log chance to be shown, and of a miss, in one visit."""
         fields = _bilinear(self.fields, place, self.step_arcsec)
         bright = contrast[self.band]
-        snr, _ = self.expected(place, contrast)
-        above = self.above(place, contrast, common)
+        above, snr = self._selection(fields, bright, common)
         # The measured place decides whether a dot is in the region.
-        radial = _bilinear(self.radial, place, self.step_arcsec, edge=True)[0]
-        error = radial / jnp.maximum(snr, self.threshold)
+        matrix = _bilinear(self.covariance, place, self.step_arcsec, edge=True)
+        matrix = matrix.reshape(2, 2)
         r2 = jnp.sum(place**2)
-        r = jnp.where(r2 > 0, jnp.sqrt(jnp.where(r2 > 0, r2, 1.0)), 0.0)
+        along = place @ matrix @ place / jnp.where(r2 > 0, r2, 1.0)
+        variance = jnp.where(r2 > 0, along, jnp.trace(matrix) / 2)
+        error = jnp.sqrt(variance / snr**2 + self.wander_arcsec**2)
+        r = _safe_sqrt(r2)
         inner, outer = self.searched
-        beyond = ndtr((r - outer) / error)
-        beyond = beyond + jnp.where(inner > 0, ndtr((inner - r) / error), 0.0)
-        beyond = jnp.clip(beyond, 0.0, 1.0)
+        lo, hi = (inner - r) / error, (outer - r) / error
+        # Either side of the edge can have a probability that rounds to one.
+        within = jnp.where(inner > 0, _log_normal_mass(lo, hi), log_ndtr(hi))
+        beyond = ndtr(-hi) + jnp.where(inner > 0, ndtr(lo), 0.0)
         some = beyond > 0
-        log_shown = log_ndtr(above) + jnp.log1p(-jnp.minimum(beyond, 1 - 1e-16))
+        log_shown = log_ndtr(above) + within
         out = log_ndtr(above) + jnp.log(jnp.where(some, beyond, 1.0))
         log_missed = log_ndtr(-above)
         log_missed = jnp.where(some, jnp.logaddexp(log_missed, out), log_missed)
-        log_missed = jnp.minimum(log_missed, 0.0)  # of roundoff
+        log_missed = jnp.where(log_missed > 0, 0.0, log_missed)  # roundoff
         # The number in the image, except in the light of a dot.
         each = jnp.where(
             self.exists, jnp.sum((place - self.place) ** 2, axis=-1), jnp.inf
@@ -904,7 +906,9 @@ class _Table(eqx.Module):
         fainter = ndtr((self.contrast[:, self.band] - bright) / self.error)
         fainter = jnp.where(self.bright, fainter, 1.0)
         hidden = jnp.max(jnp.where(each < self.apart**2, fainter, 0.0))
-        alone = said + jnp.log1p(-jnp.minimum(hidden, 1 - 1e-16))
+        alone = said + jnp.log1p(
+            -jnp.minimum(hidden, 1 - jnp.finfo(hidden.dtype).epsneg)
+        )
         some = hidden > 0
         both = jnp.logaddexp(jnp.log(jnp.where(some, hidden, 1.0)), alone)
         both = jnp.where(self.imaged, both, jnp.minimum(both, 0.0))  # of roundoff
@@ -979,13 +983,13 @@ def _dots(visit, bands, number: int, size: int, variability, wander_arcsec) -> d
             depth = visit.depth
             fields = _bilinear(depth._fields, visit.offset_arcsec[d], depth.step_arcsec)
             bright = visit.contrast[d, 0]
-            shared = float(_snr(fields, bright, depth._floor)[1])
+            _, shared, more = _snr(fields, bright, depth._floor)
             error[d] = math.hypot(math.sqrt(covariance[2, 2]), variability * bright)
             # A share of the noise is common, and none of what a place adds.
             noise = float(bright / visit.significance[d]) ** 2
-            whole = noise * (1 + float(jnp.maximum(bright, 0.0) * fields[1]))
+            whole = noise * float(more)
             # Without a stated significance the noise is that of the dot's light too.
-            common = shared * min(whole, covariance[2, 2])
+            common = float(shared) * min(whole, covariance[2, 2])
             shift[d] = math.sqrt(common)
             covariance[2, 2] -= common
         lower = np.linalg.cholesky(covariance)
