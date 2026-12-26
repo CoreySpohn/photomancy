@@ -15,6 +15,7 @@ from coronagraphoto.frames import simulate
 from coronagraphoto.leftover import Follows, Leftover
 from coronagraphoto.observation import collect, read
 from coronagraphoto.visit import Shared, law, settled
+from hwoutils.status import REJECTED
 from optixstuff import FramePlan
 from optixstuff.history import WavefrontHistory
 from optixstuff.light import Wavefront
@@ -500,6 +501,39 @@ def test_a_climb_is_told_of_starlight_that_no_model_explains():
     asked = misfits(peak)
     assert set(asked) == {"hwo", "hwo differences", "hwo planet a.0"}
     assert max(abs(float(value)) for value in asked.values()) < 3, asked
+
+
+@pytest.mark.medium(reason="laws of two and of three frames, compiled twice each")
+def test_a_frame_without_data_changes_no_fit():
+    """Fails if the place of the star in a rejected frame counts in its mean place.
+
+    Two exposures stand 0.08 lambda/D apart, and one of which every pixel is rejected 3
+    lambda/D away. The density of the frames, and the law of a climb, are those of the
+    two alone: the density was off by 170. Tolerance basis: floating point.
+    """
+    observatory = telescope(modes=(), pixels=7, order=24, nodes=1)
+    exposures = []
+    for i, east_mas in enumerate((0.0, 8.0, 300.0)):
+        one = visit(f"e{i}", 1100.0 * i, 70)
+        pointing = replace(one.pointing, offset_mas=jnp.array([east_mas, 0.0]))
+        exposures.append(replace(one, pointing=pointing))
+    world = World({"a": system(3e3, 1e-4)}, {"hwo": observatory})
+    frames = simulate(world.sky, observatory, exposures[:2], jax.random.key(0))
+    lost = Frame("e2", jnp.zeros((7, 7)), REJECTED)
+
+    def densities(count):
+        names = [one.identity for one in exposures[:count]]
+        some = (*frames, lost)[:count]
+        images = Images("hwo", exposures[:count], some, image=Leftover(names, 0.05))
+        images = images.lit_by(world)
+        fit = Fit(world, {FLUX: Normal(1.0, 1.0)}, (images,))
+        problem, place = at_model(fit, world)
+        climbed = Frames(images, problem)
+        joint = climbed.law(place)
+        scored = joint.pixels.given(*climbed.data(joint.groups))
+        return float(eqx.filter_jit(images)(world)), float(scored.log_prob)
+
+    np.testing.assert_allclose(densities(3), densities(2), rtol=1e-10)
 
 
 @pytest.mark.medium(reason="two laws of three exposures, and their light")

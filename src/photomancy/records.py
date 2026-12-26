@@ -207,6 +207,7 @@ class Images(AbstractTerm):
             noise_charge=self.noise_charge,
             time_bins=self.time_bins,
         )
+        joint = joint.for_status(joint.ordered(self.frames)[1])
         return with_light_of_image(joint, self.image_light)
 
     def lit_by(self, model) -> "Images":
@@ -232,12 +233,7 @@ class Images(AbstractTerm):
         """
         self._require_light()
         joint = self._law(model)
-        frames = {frame.exposure: frame for frame in self.frames}
-        data, status = (
-            joint.arrange([getattr(frames[name], field) for name in joint.exposures])
-            for field in ("data", "status")
-        )
-        return joint.pixels.given(data, status).log_prob
+        return joint.pixels.given(*joint.ordered(self.frames)).log_prob
 
     def draw(self, key, model) -> "Images":
         """Return these images with frames drawn from the law of the visit.

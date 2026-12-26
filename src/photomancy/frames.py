@@ -295,6 +295,7 @@ class Frames(eqx.Module):
             noise_charge=charge,
             time_bins=self.images.time_bins,
         )
+        joint = joint.for_status(self.data(joint.groups)[1])
         return with_light_of_image(joint, self.images.image_light)
 
     def camera(
@@ -871,6 +872,7 @@ def law_with(images, end, centers, state: FrameState, shared) -> FrameLaw:
         noise_charge=state.charge,
         time_bins=images.time_bins,
     )
+    joint = joint.for_status(joint.ordered(images.frames)[1])
     return with_light_of_image(joint, images.image_light)
 
 

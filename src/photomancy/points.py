@@ -1097,6 +1097,7 @@ def point_evidence(
     else:
         by_name = {frame.exposure: frame for frame in frames}
         frames, seen = [by_name[name] for name in law.exposures], True
+        law = law.for_status(law.ordered(frames)[1])
     shape = frames[0].data.shape
 
     # A telescope s times as wide as the drawing sees detail s times as fine on the sky.
@@ -1343,6 +1344,7 @@ def shared_light(
         planets = planets[:1]
     by_name = {frame.exposure: frame for frame in frames}
     frames = [by_name[name] for name in law.exposures]
+    law = law.for_status(law.ordered(frames)[1])
     scored, _ = law.given(frames)
     cutoff = max(maps.lattice.cutoff for _, maps in planets) / 2
     reach = max(maps.reach_arcsec for _, maps in planets)
