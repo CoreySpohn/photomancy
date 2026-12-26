@@ -257,51 +257,82 @@ def test_spectra_from_counted_frames_scatter_as_quoted():
 
 
 def test_a_level_that_the_data_leave_open_is_refused():
-    """Fails if a fit may score plus infinity."""
+    """Fails if a fit may score plus infinity, or minus infinity everywhere.
+
+    The second is what a law leaves that refused its frames.
+    """
     rule = BandRule.from_band(BAND)
-    factor = Factor(
-        ("a.flux[0]", "dust"), np.zeros(2), np.diag([1.0, 0.0]), [1.0, 0.0], 0.0
-    )
     responses = np.zeros((2, rule.nodes_nm.size))
-    one = Measurement(
-        "a",
-        factor,
-        rule,
-        responses,
-        [600.0, 720.0],
-        [[0.0, 1.0]],
-        ("one",),
-        responses[0],
-    )
-    with pytest.raises(ValueError, match="open"):
-        SpectrumTerm(Spectrum((one,)))
+    for known, constant, said in ((0.0, 0.0, "open"), (1.0, -np.inf, "not finite")):
+        names, rows = ("a.flux[0]", "dust"), np.diag([1.0, known])
+        one = Measurement(
+            "a",
+            Factor(names, np.zeros(2), rows, [1.0, 0.0], constant),
+            rule,
+            responses,
+            [600.0, 720.0],
+            [[0.0, 1.0]],
+            ("one",),
+            responses[0],
+        )
+        with pytest.raises(ValueError, match=said):
+            SpectrumTerm(Spectrum((one,)))
+
+
+class Brighter(eqx.Module):
+    """A flat spectrum of three times a number."""
+
+    def __call__(self, model):
+        """Return the spectrum of a model."""
+        return lambda nm: 3.0 * model + 0.0 * nm
 
 
 def test_a_drawn_copy_holds_data_of_the_model():
-    """Fails if a draw leaves the data, misses the model or has another scatter."""
+    """Fails if a draw leaves the data, misses the model or has another scatter.
+
+    Three measurements see one, two and three times the light of the model, which a
+    forward makes. Each has noise of its own. A row that says nothing stays empty, or
+    the copy would be less likely than any model can make it.
+
+    The likelihood is that of the data with the level integrated out: over rows ``R``
+    of a level and of a flux it is what is left of the rows beside those of the level.
+    """
     rule = BandRule.from_band(BAND)
-    rows = np.array([[2.0, 1.0], [0.0, 3.0]])
-    factor = Factor(("a.flux[0]", "dust"), [0.5, 0.0], rows, [7.0, 7.0], 0.0)
-    responses = np.ones((2, rule.nodes_nm.size)) / rule.nodes_nm.size
-    one = Measurement(
-        "a",
-        factor,
-        rule,
-        responses,
-        [600.0, 720.0],
-        [[0.0, 1.0]],
-        ("one",),
-        responses[0],
-    )
-    term = SpectrumTerm(Spectrum((one,)))
+    rows = np.array([[2.0, 1.0], [0.0, 3.0], [0.0, 0.0]])
+    responses, parts = np.ones((2, rule.nodes_nm.size)) / rule.nodes_nm.size, []
+    for k in range(3):
+        names, point = (f"{'abc'[k]}.flux[0]", "dust"), [0.5 + k, 0.0]
+        parts.append(
+            Measurement(
+                "abc"[k],
+                Factor(names, point, rows, [7.0, 7.0, 0.0], 0.0),
+                rule,
+                (k + 1) * responses,
+                [600.0, 720.0],
+                [[0.0, 1.0]],
+                (f"data {k}",),
+                responses[0],
+            )
+        )
+    term, model = SpectrumTerm(Spectrum(parts), Brighter()), jnp.array(4.0)
+    expected = 12.0 * np.repeat([1.0, 2.0, 3.0], 2)
+    np.testing.assert_allclose(term.predict(model), expected, rtol=1e-12)
+    away = expected.reshape(3, 2) - [[0.5, 0.0], [1.5, 0.0], [2.5, 0.0]]
 
-    def model(nm):
-        return 4.0 + 0.0 * nm
-
+    @jax.vmap
     def data(key):
-        return term.draw(key, model).spectrum.measurements[0].factor.rhs
+        made = term.draw(key, model).spectrum.measurements
+        return jnp.stack([one.factor.rhs for one in made])
 
-    drawn = jax.vmap(data)(jax.random.split(jax.random.key(0), 20000))
-    due = rows @ (np.asarray(term.predict(model)) - [0.5, 0.0])
-    np.testing.assert_allclose(drawn.mean(0), due, atol=0.03)
-    np.testing.assert_allclose(np.cov(drawn.T), np.eye(2), atol=0.04)
+    drawn = np.asarray(data(jax.random.split(jax.random.key(0), 20000)))
+    np.testing.assert_allclose(drawn.mean(0), away @ rows.T, atol=0.03)
+    assert np.all(drawn[..., 2] == 0)
+    np.testing.assert_allclose(
+        np.cov(drawn[..., :2].reshape(-1, 6).T), np.eye(6), atol=0.04
+    )
+
+    left = (np.array([7.0, 7.0, 0.0]) - away @ rows.T).ravel()
+    level = np.tile(rows[:, 1], 3)
+    alone = left - level * (level @ left) / (level @ level)
+    due = -0.5 * alone @ alone + 0.5 * np.log(2 * np.pi / (level @ level))
+    np.testing.assert_allclose(term(model), due, rtol=1e-12)

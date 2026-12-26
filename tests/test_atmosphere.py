@@ -94,15 +94,25 @@ def test_abundance_paths_name_each_species_log_mmr():
 
 
 def test_default_abundance_prior_is_uniform_over_range():
-    """default_abundance_prior is one Uniform per path, of the leaf's shape."""
+    """default_abundance_prior is one Uniform per path, of the leaf's shape.
+
+    Fails if a gas with a value for each of three layers gets the law of the first gas,
+    or if the default leaves out abundances from 1e-12 on.
+    """
     pm = _atmo(-0.7, -1.6)
-    prior = default_abundance_prior(pm, log_mmr_range=(-12.0, 0.0))
-    assert tuple(prior) == abundance_paths(pm)
-    for law in prior.values():
-        assert isinstance(law, Uniform)
-        assert law.low.shape == (1,)
-        assert jnp.allclose(law.low, -12.0)
-        assert jnp.allclose(law.high, 0.0)
+    pm = eqx.tree_at(
+        lambda pm: pm.atmosphere.species[1].profile.log_mmr, pm, jnp.full(3, -1.6)
+    )
+    for stated, (low, high) in (
+        ({}, (-12.0, 0.0)),
+        ({"log_mmr_range": (-9.0, -1.0)}, (-9.0, -1.0)),
+    ):
+        prior = default_abundance_prior(pm, **stated)
+        assert tuple(prior) == abundance_paths(pm)
+        for law, size in zip(prior.values(), (1, 3), strict=True):
+            assert isinstance(law, Uniform)
+            np.testing.assert_array_equal(law.low, np.full(size, low))
+            np.testing.assert_array_equal(law.high, np.full(size, high))
     only = default_abundance_prior(pm, paths=abundance_paths(pm)[:1])
     assert tuple(only) == abundance_paths(pm)[:1]
 
