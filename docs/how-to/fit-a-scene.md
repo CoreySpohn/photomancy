@@ -181,7 +181,7 @@ found = all_orbits(Fit(world, {ORBIT: orbit, FLUX: law_of_flux}, data), key)
 peak = maximize(Fit(world, {ORBIT: orbit, FLUX: law_of_flux, STATIC: law_of_modes}, data), found.start(0))
 ```
 
-For measured places of a model without a `World`, start from the best draw of
+For measured places alone, whose orbit is freed with a `ThieleInnesBlock`, start from the best draw of
 [`any_epoch`](../explanation/orbital-parameterizations): `maximize(fit, found.model_at(jnp.nanargmax(found.log_target)))`.
 
 **When a visit is added, search again** and do not go on from the old peak. We drew a fourth visit

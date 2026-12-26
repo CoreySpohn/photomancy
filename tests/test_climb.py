@@ -53,6 +53,7 @@ from photomancy.infer.likelihoods import gaussian_loglike
 from photomancy.infer.place import at_model
 from photomancy.orbit import OrbitBlock, SheetSum, ThieleInnesBlock
 from photomancy.orbit.blocks import at_epoch
+from photomancy.orbit.completion import Completion
 from photomancy.records import Images, Positions, RowsTerm, World
 
 pytestmark = pytest.mark.float64_only(reason="log densities of millions of electrons")
@@ -151,6 +152,22 @@ def test_an_orbit_that_misses_the_data_says_where_to_start(monkeypatch):
     assert held.reason == "converged"
     with pytest.raises(AssertionError, match="asked"):
         _ = right.reason
+
+
+def test_places_in_a_world_find_their_star():
+    """Fails if the engine for measured places stops at the rows of a World.
+
+    The constants of an orbit have the same normal law whether the rows say who measured
+    them, or the World does.
+    """
+    alone = orbit_fit("constants")
+    places = RowsTerm(alone.terms[0].data)
+    alone = Fit(alone.model, {ORBITS: alone.free[ORBITS]}, alone.terms[:1])
+    world = Fit(World(sky(), OBSERVERS), alone.free, (places,))
+    shape = jnp.array([-5.0, 0.1, 0.2])
+    due, told = (Completion.from_fit(fit).conditional(shape) for fit in (alone, world))
+    assert jnp.isfinite(due[-1])
+    assert eqx.tree_equal(due, told)
 
 
 @pytest.mark.medium(reason="a climb of rows, and the volume of its coordinates")
