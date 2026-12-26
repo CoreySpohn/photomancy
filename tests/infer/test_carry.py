@@ -11,9 +11,10 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax.scipy.special import log_ndtr, logsumexp
+from jax.scipy.stats import t
 from scipy.special import ndtr
 
-from photomancy.infer._carry import AbstractSources, Point, carry
+from photomancy.infer._carry import AbstractSources, Point, _told, carry, thinned
 
 pytestmark = pytest.mark.float64_only(reason="log evidences")
 ERROR = 3e-3
@@ -70,6 +71,12 @@ def _search(key, log_floor):
     return carry(key, _Sheet(), jnp.zeros(2), log_floor, size=4096)
 
 
+def _counted(found):
+    """Return how many rounds count, and what their weights say."""
+    share = found.share[np.isfinite(found.share).any(axis=1)]
+    return len(share), _told(share, share.size)
+
+
 def _exact(missed=True):
     x = np.linspace(-8, 8, 3201)
     b, c = np.meshgrid(x, x)
@@ -81,13 +88,24 @@ def _exact(missed=True):
 
 @pytest.mark.medium(reason="eight searches, each from a start of 16 rounds of draws")
 def test_an_evidence_is_off_by_what_it_says():
-    """Fails if draws miss a part of the sheet, or if their error leaves that out."""
+    """Fails if draws miss a part of the sheet, or if their error leaves that out.
+
+    The error is that of the weights that are handed on, and larger by the shape of
+    their tail. Beside the evidence stands that of the reports without the visit that
+    has none.
+    """
     found = [_search(key, -jnp.inf) for key in jax.random.split(jax.random.key(0), 8)]
     assert all(bool(one.known) for one in found)
     log_evidence = np.array([float(one.log_evidence) for one in found])
     error = np.array([float(one.error) for one in found])
     assert error.max() < 0.15
     assert 0.5 < np.sqrt(np.mean(((log_evidence - _exact()) / error) ** 2)) < 1.4
+    reports = np.array([float(one.log_reports) for one in found])
+    np.testing.assert_allclose(reports, _exact(missed=False), atol=0.3)
+    for one in found:
+        _, told = _counted(one)
+        due = told.error * (1 + max(told.tail, 0.0))
+        np.testing.assert_allclose(one.error, due, rtol=1e-6)
 
 
 def test_a_source_that_can_be_nowhere_has_no_evidence():
@@ -110,6 +128,66 @@ def test_a_bound_is_above():
             assert exact < found.log_most_reports < exact + max(more, 1.0)
             if more > 0:
                 assert not found.known and found.log_most == exact + more
+    # The visit without a report makes the source far less likely than the reports. So
+    # a search between the two goes to its end, and is not to tell what is too little.
+    floor = _exact() + 3.0
+    found = _search(jax.random.key(2), floor)
+    assert floor + 3 < found.log_most_reports
+    assert not found.known and found.log_most == floor
+
+
+class _Spoken(_Sheet):
+    """The same sheet, with likelihoods above one, also where nothing was reported."""
+
+    def look(self, values):
+        point, one = super().look(values), jnp.ones(())
+        return point._replace(log_reports=point.log_reports + 7, log_misses=5 * one)
+
+
+def test_likelihoods_above_one_lift_the_bound():
+    """Fails if a bound at a small power leaves out what is not yet turned on.
+
+    Or if it leaves out how much a visit without a report can speak for a source.
+    """
+    peak = 7 * jnp.ones(()), 5 * jnp.ones(())
+    found = carry(jax.random.key(0), _Spoken(), peak, -jnp.inf, size=1024)
+    assert _exact(missed=False) + 12 < found.log_most_reports
+
+
+def test_an_error_is_the_scatter_of_a_mean():
+    """Fails if an error leaves out that four numbers know their own mean.
+
+    Or if a bound is not as far away as it says. Of 4000 means over 256 weights with a
+    lognormal law whose log scatters by 0.7, hardly one is four errors from the truth.
+    """
+    normal = np.random.default_rng(0).normal(size=(4000, 256))
+    told = jax.vmap(lambda x: _told(x, x.size))(jnp.asarray(0.7 * normal))
+    truth, good = 0.5 * 0.7**2, np.asarray(told.good)
+    assert good.mean() > 0.9
+    off = np.expm1(np.asarray(told.log_evidence) - truth)
+    np.testing.assert_allclose(off.std(), np.mean(told.error), rtol=0.04)
+    assert np.mean(np.asarray(told.log_most)[good] < truth) < 0.005
+    assert np.mean(np.asarray(told.log_least)[good] > truth) < 0.005
+
+
+def test_fewer_draws_have_the_weight_of_many():
+    """Fails if a heavy draw that comes several times has its whole weight each time.
+
+    Or if light ones are not made as heavy as they can be: of draws that weigh the same
+    each one that is kept stands for as many.
+    """
+    values, weight = jnp.arange(10.0)[:, None], np.zeros(10)
+    weight[[2, 5, 6]] = 0.5, 0.3, 0.2
+    kept, share = thinned(jax.random.key(0), values, jnp.log(weight), 8)
+    again = np.bincount(np.asarray(kept[:, 0], int), np.exp(share), minlength=10)
+    np.testing.assert_allclose(again, weight, atol=1e-12)
+
+    values, log_weight = jnp.arange(1000.0)[:, None], jnp.zeros(1000).at[7].set(5.0)
+    kept, share = thinned(jax.random.key(0), values, log_weight, 100)
+    heavy = np.exp(5) / (999 + np.exp(5))
+    due = np.where(kept[:, 0] == 7, heavy, (1 - heavy) / 99)
+    assert np.sum(kept == 7) == 1 and len(np.unique(kept)) == 100
+    np.testing.assert_allclose(np.exp(share), due, rtol=1e-9)
 
 
 class _Dial(AbstractSources):
@@ -152,6 +230,102 @@ def test_draws_go_through_the_cut_of_an_angle():
     exact = np.log(np.mean(np.exp(-0.5 * (2 * np.sin(angle / 2) / 0.3) ** 2)))
     found = carry(jax.random.key(0), _Dial(), jnp.zeros(2), -jnp.inf, size=1024)
     assert abs(found.log_evidence - exact) < 4 * found.error < 0.2
+
+
+class _Long(_Dial):
+    """One value with the long tails of a t law, and clouds with shorter ones."""
+
+    def start(self, key):
+        values = jax.random.t(key, 1.5, (1,))
+        return values, self.look(values).log_prior
+
+    def look(self, values):
+        return Point(t.logpdf(values[0], 1.5), jnp.zeros(()), jnp.zeros(()))
+
+    def slopes(self, values):
+        return (jnp.zeros((0, 1)),) * 3
+
+    def turn(self, step):
+        return step
+
+
+@pytest.mark.parametrize(("sources", "size"), [(_Dial(), 64), (_Long(), 1024)])
+def test_a_search_does_not_end_where_its_error_happens_to_look_small(sources, size):
+    """Fails if a search looks at its error after each round, or at a long tail.
+
+    It looks after 2, 4, 8 and 16 rounds that count and ends there only if the variance
+    of the weights is finite, or after 16 if they tell an evidence at all. If not, up to
+    17 new ones count alone, and are looked at in the same way. To stop where the error
+    looks small favors the searches that missed the heavy draws. One that does not know
+    its evidence has made all 34.
+    """
+    search = jax.jit(lambda key: carry(key, sources, jnp.zeros(2), -jnp.inf, size=size))
+    for key in jax.random.split(jax.random.key(1), 12):
+        found = search(key)
+        if not found.known:
+            assert found.rounds == 34
+            continue
+        rounds, told = _counted(found)
+        whole = rounds == (16 if found.rounds == 17 else 17)
+        assert whole or (rounds in (2, 4, 8, 16) and told.tail < 0.5)
+
+
+class _Unknown(_Dial):
+    """The same angle, of which no report says anything, and clouds as wide as it."""
+
+    def look(self, values):
+        return Point(-jnp.log(2 * jnp.pi), jnp.zeros(()), jnp.zeros(()))
+
+    def slopes(self, values):
+        return (jnp.zeros((0, 1)),) * 3
+
+    def precision(self, bent, straight):
+        return jnp.ones(1) / (3 * bent) ** 2
+
+
+def test_an_angle_counts_once_however_wide_the_clouds_are():
+    """Fails if a draw that went more than half a turn counts as one near its center.
+
+    A tenth of the draws do, and the evidence of an angle that nobody measured is one.
+    """
+    found = carry(jax.random.key(0), _Unknown(), jnp.zeros(2), -jnp.inf, size=4096)
+    assert found.known and found.error < 0.02
+    assert abs(found.log_evidence) < 4 * found.error
+
+
+WIDTH = 1e-9  # of a thread that no cloud meets
+
+
+class _Thread(_Unknown):
+    """Two values, half of them in a square and half on a thread that no cloud meets."""
+
+    def start(self, key):
+        x, y, side = jax.random.uniform(key, (3,))
+        values = jnp.where(side < 0.5, jnp.stack((x, y)), jnp.stack((x + 5, WIDTH * y)))
+        return values, self.look(values).log_prior
+
+    def look(self, values):
+        x, y = values
+        square = (0 < x) & (x < 1) & (0 < y) & (y < 1)
+        thread = (5 < x) & (x < 6) & (0 < y) & (y < WIDTH)
+        density = 0.5 * jnp.ones(()) * (square + thread / WIDTH)
+        return Point(jnp.log(density), jnp.zeros(()), jnp.zeros(()))
+
+    def slopes(self, values):
+        return (jnp.zeros((0, 2)),) * 3
+
+    def precision(self, bent, straight):
+        return 12 * jnp.ones(2) / bent**2
+
+    def turn(self, step):
+        return step
+
+
+def test_a_search_that_lost_what_its_start_knew_tells_nothing():
+    """Fails if half of the sources is lost, and what is left is told as all of them."""
+    found = carry(jax.random.key(0), _Thread(), jnp.zeros(2), -jnp.inf, size=1024)
+    np.testing.assert_allclose(found.log_evidence, np.log(0.5), atol=0.1)
+    assert not found.known
 
 
 class _Islands(AbstractSources):
@@ -199,7 +373,8 @@ def test_a_part_that_few_draws_reach_is_not_lost():
     """Fails if one of two separate parts is missed, and the error does not say so.
 
     Each disk has one in 9000 draws of the start, and no draw between them tells
-    where they are.
+    where they are. A part that none of the 65,536 has met could hold one of them, which
+    is 0.067 of the evidence, and the error says so.
     """
     search = jax.jit(
         lambda key: carry(key, _Islands(), jnp.zeros(2), -jnp.inf, size=4096)
@@ -208,6 +383,7 @@ def test_a_part_that_few_draws_reach_is_not_lost():
     for key in jax.random.split(jax.random.key(0), 4):
         found = search(key)
         assert abs(found.log_evidence - exact) < 4 * found.error < 0.3
+        assert found.error > np.exp(-exact) / 65536
 
 
 class _Pair(AbstractSources):
