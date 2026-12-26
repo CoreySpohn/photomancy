@@ -451,27 +451,6 @@ class AbstractTerm(eqx.Module):
             model: The model to test, with concrete values.
         """
 
-    def observers(self, model) -> tuple:
-        """The observers the term's data were taken from, as the term reads them.
-
-        An observer is the trajectory a prediction is seen from (an
-        ``orbix.observatory.AbstractObserver``): it sets the parallax of every source
-        the term places on the sky. The terms of one fit may state different
-        observers (images from one facility, astrometry from another), and each
-        applies the parallax of its own. The default returns every observer the
-        term holds in its fields, at any depth, and asks each module it holds that
-        defines ``observers`` (a forward, a render, another term). A term that reads
-        its observer from the model by path (an image term with
-        ``observatory_path``) overrides this to read it there.
-
-        Args:
-            model: The model to read on, with concrete values.
-
-        Returns:
-            The observers, in field order; empty for a term that sees no sky.
-        """
-        return _held_observers(self, model)
-
     def information_unavailable(self, model, free_paths):
         """Check whether this likelihood has expected information.
 
@@ -975,38 +954,6 @@ def _root_hint(model, path):
     if not root or root in names:
         return ""
     return f"; the model has no field {root!r}, its fields are {names}"
-
-
-_OBSERVER_TYPE = "orbix.observatory.observer.AbstractObserver"
-
-
-def _is_observer(node):
-    """Whether ``node`` is an observer trajectory (by qualified name)."""
-    return any(
-        f"{cls.__module__}.{cls.__qualname__}" == _OBSERVER_TYPE
-        for cls in type(node).__mro__
-    )
-
-
-def _states_observers(node):
-    """Whether ``node`` is a module that answers ``observers(model)`` itself."""
-    return isinstance(node, eqx.Module) and callable(getattr(node, "observers", None))
-
-
-def _held_observers(term, model):
-    """The observers ``term`` holds, and those stated by the modules it holds."""
-    found = []
-    for field in fields(term):
-        nodes = jax.tree_util.tree_leaves(
-            getattr(term, field.name),
-            is_leaf=lambda n: _is_observer(n) or _states_observers(n),
-        )
-        for node in nodes:
-            if _is_observer(node):
-                found.append(node)
-            elif _states_observers(node):
-                found.extend(node.observers(model))
-    return tuple(found)
 
 
 def _explained(lookup, model, path, who):
