@@ -39,6 +39,7 @@ from photomancy.detections import _to_detector
 __all__ = ["AbstractKind", "Background", "Planets", "Speckles"]
 
 _TAIL = 5.0  # tol: algorithm, degrees of freedom of the contrasts that are tried
+_BEYOND = 5.0  # tol: statistical, errors of a place by which a report may be off
 
 
 class Sky(NamedTuple):
@@ -49,12 +50,15 @@ class Sky(NamedTuple):
         to_detector: From (east, north) to the axes of the detector, shape (V, 2, 2).
         bands: Names of the bands.
         field_arcsec: Inner and outer radius of all that was searched.
+        beyond_arcsec: How far outside of it a source can be and make a dot inside, by
+            the error of the faintest dot.
     """
 
     time_d: Array
     to_detector: Array
     bands: tuple[str, ...]
     field_arcsec: Array
+    beyond_arcsec: Array
 
 
 class Anchor(NamedTuple):
@@ -209,6 +213,12 @@ def _size(law, z, contrast, unit, power, anchor) -> tuple[Array, Array]:
     log_density = jnp.where(some, log_density, -jnp.inf)
     size = jnp.where(anchor.bright, size, law.icdf(ndtr(z)))
     return size, jnp.where(anchor.bright, log_density, _log_normal(z))
+
+
+def _area(ring) -> Array:
+    """Return the area between two radii."""
+    inner, outer = ring
+    return jnp.pi * (outer**2 - inner**2)
 
 
 class Planets(AbstractKind):
@@ -417,7 +427,10 @@ class Planets(AbstractKind):
 
 
 class _Still(AbstractKind):
-    """A source that stands still in some frame, spread evenly over the field.
+    """A source that stands still in some frame, spread evenly over the sky.
+
+    ``rate`` counts those inside the field. They are as many for each piece of the sky
+    beyond its edge, since one just outside can be measured inside.
 
     Attributes:
         brightness: Law of the contrast in the first band.
@@ -455,25 +468,22 @@ class _Still(AbstractKind):
             scale.append(self.colors[band] * jnp.exp(self.color_scatter * free[k]))
         return jnp.stack(scale)
 
-    def _log_area(self, sky) -> Array:
+    def _ring(self, sky) -> tuple[Array, Array]:
+        """Return the inner and outer radius within which a source can make a dot."""
         inner, outer = sky.field_arcsec
-        return jnp.log(jnp.pi * (outer**2 - inner**2))
-
-    def _inside(self, places, sky) -> Array:
-        """Return at which visits a source is in the field."""
-        inner, outer = sky.field_arcsec
-        r = jnp.hypot(*places.T)
-        return (r >= inner) & (r <= outer)
+        beyond = sky.beyond_arcsec + _BEYOND * self.wander_arcsec
+        return jnp.maximum(inner - beyond, 0.0), outer + beyond
 
     def sample(self, key, sky, n):
-        """Draw ``n`` sources that are in the field at one visit or more.
+        """Draw ``n`` sources that can make a dot at one visit or more.
 
         The sky is even, and a field that moves on it meets new sources. So each is
         drawn over the field of some visit. One that many visits have in their field is
         drawn more often, and stands for fewer.
         """
         keys = jax.random.split(key, 5)
-        inner, outer = sky.field_arcsec
+        ring = inner, outer = self._ring(sky)
+        wider = _area(ring) / _area(sky.field_arcsec)
         r = jnp.sqrt(
             jax.random.uniform(keys[0], (n,), minval=inner**2, maxval=outer**2)
         )
@@ -489,8 +499,9 @@ class _Still(AbstractKind):
             first = self.brightness.icdf(ndtr(free[0]))
             contrast = jnp.tile(first * self._light(free[1:], sky), (count, 1))
             log_reference = self.brightness.log_prob(first)
-            inside = self._inside(places, sky).at[visit].set(True)  # but for roundoff
-            number = count / jnp.sum(inside)
+            r = jnp.hypot(*places.T)
+            inside = ((r >= inner) & (r <= outer)).at[visit].set(True)  # of roundoff
+            number = wider * count / jnp.sum(inside)
             value = {"contrast": first}
             return Path(places, contrast, log_reference, value, log_reference, number)
 
@@ -513,9 +524,7 @@ class _Still(AbstractKind):
             self.brightness, values[2], bright, light[anchor.band], 1, anchor
         )
         log_density = _log_normal(values[3:]) + log_size
-        log_density = log_density + anchor.log_area() - self._log_area(sky)
-        inside = jnp.any(self._inside(places, sky))
-        log_density = jnp.where(inside, log_density, -jnp.inf)
+        log_density = log_density + anchor.log_area() - jnp.log(_area(sky.field_arcsec))
         log_reference = self.brightness.log_prob(first)
         value, one = {"contrast": first}, jnp.ones(())
         contrast = jnp.tile(first * light, (len(places), 1))
@@ -619,9 +628,11 @@ def sky_of(dots) -> Sky:
     """Return what the kinds have to know of the visits of a star."""
     visits = dots.visits
     searched = np.array([np.asarray(visit.searched_arcsec) for visit in visits])
+    errors = [jnp.sqrt(visit._spread()) / visit.threshold for visit in visits]
     return Sky(
         jnp.stack([visit.time_d for visit in visits]),
         jnp.stack([_to_detector(visit.roll_deg) for visit in visits]),
         dots.bands,
         as_array_leaf(np.array([searched[:, 0].min(), searched[:, 1].max()])),
+        _BEYOND * jnp.max(jnp.stack(errors)),
     )

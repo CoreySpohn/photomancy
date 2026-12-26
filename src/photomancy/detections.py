@@ -622,6 +622,11 @@ class Visit(eqx.Module):
         """Number of dots."""
         return self.offset_arcsec.shape[0]
 
+    def _spread(self) -> Array:
+        """Return the mean variance of a place for a signal-to-noise ratio of one."""
+        middle = jnp.array([jnp.mean(self.searched_arcsec), 0.0])
+        return jnp.trace(self.depth.places.at(middle, 0.0)) / 2
+
     def quoted_over_stated(self) -> np.ndarray:
         """Return the quoted errors over those that the depth gives, shape (n, 2).
 
@@ -810,15 +815,13 @@ class _Table(eqx.Module):
             fields = depth._fields
             if not (same and float(depth.step_arcsec) == step):
                 fields = _bilinear(fields, at, depth.step_arcsec)
-            middle = jnp.array([jnp.mean(visit.searched_arcsec), 0.0])
-            spread = jnp.trace(depth.places.at(middle, 0.0)) / 2
             extra = float(variability), float(wander_arcsec)
             one = _dots(visit, bands, number, size, *extra)
             columns["fields"].append(fields)
             columns["step_arcsec"].append(step)
             columns["floor"].append(depth._floor)
             columns["imaged"].append(depth.score is not None)
-            columns["spread"].append(spread)
+            columns["spread"].append(visit._spread())
             columns["threshold"].append(visit.threshold)
             columns["searched"].append(visit.searched_arcsec)
             columns["band"].append(bands.index(visit.bands[0]))

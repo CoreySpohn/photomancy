@@ -140,6 +140,7 @@ HOLED = Sky(
     jnp.tile(jnp.eye(2), (3, 1, 1)),
     ("g", "z"),
     jnp.array([0.5 * REACH, REACH]),
+    jnp.array(0.15),
 )
 
 
@@ -153,7 +154,8 @@ def test_sources_near_a_dot_are_as_many_as_among_plain_draws(kind):
     later count for more. 4 errors of the draws, which are below 2 percent.
 
     Fails if a source is not at the place or as bright as its dot says, if the hole in
-    the field counts for the field, or if the search does not reach as far as orbits do.
+    the field counts for the field, if a source beyond the edges is left out of one of
+    the two, or if the search does not reach as far as orbits do.
     """
     root = jnp.diag(jnp.array([0.03, 0.03, 1e-10]))
     dot = jnp.array([0.13, 0.05]), jnp.asarray(2e-10), root
@@ -193,8 +195,9 @@ def test_sources_near_a_dot_are_as_many_as_among_plain_draws(kind):
     # One source stands for more where fewer visits have it in their field.
     r = np.hypot(*np.moveaxis(np.asarray(path.place), -1, 0))
     if kind is BEHIND:
-        inside = (r >= 0.5 * REACH) & (r <= REACH)
-        np.testing.assert_allclose(path.number * inside.sum(axis=1), 3.0, rtol=1e-12)
+        inside = r <= REACH + 0.15
+        due = 3 * (REACH + 0.15) ** 2 / (0.75 * REACH**2)
+        np.testing.assert_allclose(path.number * inside.sum(axis=1), due, rtol=1e-12)
     else:
         # The farthest planet of many is near the end of the longest orbits.
         widest = 1.5 * (900 / 365.25) ** (2 / 3) / 10
@@ -204,6 +207,28 @@ def test_sources_near_a_dot_are_as_many_as_among_plain_draws(kind):
     np.testing.assert_allclose(color.std(), 0.3, rtol=0.01)
     ratio = 0.5 if kind is TWO_BANDS else 3.0
     np.testing.assert_allclose(color.mean(), math.log(ratio), atol=0.003)
+
+
+@pytest.mark.medium(reason="searches of two kinds for two dots")
+def test_a_dot_at_the_edge_has_as_many_sources_as_one_inside():
+    """Fails if a source beyond the edge of the field cannot make a dot inside.
+
+    Stars behind and speckles are as many on both sides of the edge, so a dot of one
+    visit has the evidence ``law(contrast) / area`` wherever it lies. One 0.2 mas inside
+    the edge with an error of 3 mas had 0.53 of it. The integral over the error of the
+    contrast, a tenth, is made here by the trapezoid rule.
+    """
+    places = [[0.1, 0.0], [REACH - 2e-4, 0.0]]
+    dots = star([places, [], []], contrasts=[[2e-10, 2e-10], [], []])
+    kinds = [Background(0.3, LogUniform(1e-11, 1e-9), [[0.0, 0.0]]), speckles(0.3)]
+    found = find_objects(Detections(dots.visits[:1]), planets(), kinds)
+    c = np.linspace(1e-10, 3e-10, 2001)
+    seen = np.exp(-0.5 * ((c - 2e-10) / 2e-11) ** 2) / math.sqrt(2 * math.pi) / 2e-11
+    due = np.trapezoid(seen / (c * math.log(100)), c) / (math.pi * REACH**2)
+    for d in range(2):
+        g = found.find(d)
+        off = found.log_evidence[g, 1:] - math.log(due)
+        assert np.all(np.abs(off) < 4 * found.evidence_error[g, 1:] + 1e-3)
 
 
 def test_the_field_of_a_star_holds_that_of_each_visit():
