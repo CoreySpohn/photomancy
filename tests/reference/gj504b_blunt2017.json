@@ -1,0 +1,39 @@
+{
+ "source": "Blunt et al. (2017), AJ 153, 229, doi 10.3847/1538-3881/aa6930, tables of GJ 504 b: seven places measured by Kuzuhara et al. (2013), ApJ 774, 11, and the median with the 68 and 95 percent ranges that OFTI gives for the orbit. Dates to a fraction of a day: example_data/GJ504.csv of orbitize! 4.1.0 (BSD 3-Clause).",
+ "places": {
+  "columns": ["date (MJD)", "separation (mas)", "error (mas)", "position angle (deg)", "error (deg)"],
+  "rows": [
+   [55645.95, 2479, 16, 327.94, 0.39],
+   [55702.89, 2483, 8, 327.45, 0.19],
+   [55785.015, 2481, 33, 326.84, 0.94],
+   [55787.935, 2448, 24, 325.82, 0.66],
+   [55985.19400184, 2483, 15, 326.46, 0.36],
+   [56029.11400323, 2487, 8, 326.54, 0.18],
+   [56072.30200459, 2499, 26, 326.14, 0.61]
+  ]
+ },
+ "assumed": {
+  "mass (Msun)": [1.22, 0.08],
+  "parallax (mas)": [56.95, 0.26],
+  "slope of the law of eccentricities": -2.18
+ },
+ "shares": [0.025, 0.16, 0.5, 0.84, 0.975],
+ "published": {
+  "a (AU)": [31, 39, 48, 69, 129],
+  "P (yr)": [155, 218, 299, 523, 1332],
+  "e": [0.01, 0.05, 0.19, 0.4, 0.62],
+  "i (deg)": [111, 125, 140, 157, 171],
+  "w (deg, mod 180)": [4, 31, 95, 151, 176],
+  "W (deg, mod 180)": [8, 46, 97, 146, 173],
+  "periastron after 1995 (yr)": [2005.07, 2068.06, 2145.1, 2310.13, 2825.03]
+ },
+ "last_digit": {
+  "a (AU)": 1,
+  "P (yr)": 1,
+  "e": 0.01,
+  "i (deg)": 1,
+  "w (deg, mod 180)": 1,
+  "W (deg, mod 180)": 1,
+  "periastron after 1995 (yr)": 0.01
+ }
+}
