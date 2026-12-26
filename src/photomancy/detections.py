@@ -533,6 +533,7 @@ class Visit(eqx.Module):
         """
         self.identity, self.depth = identity, depth
         self.time_d, self.roll_deg = as_float_leaf(time_d), as_float_leaf(roll_deg)
+        require_range("roll_deg", self.roll_deg)
         self.threshold = as_float_leaf(threshold)
         self.searched_arcsec = as_float_leaf(searched_arcsec)
         if false_alarms is None:

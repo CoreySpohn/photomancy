@@ -311,8 +311,10 @@ def test_false_reports_follow_the_peaks_of_noise():
 def test_dots_that_break_their_own_rule_are_refused():
     """Fails if a dot below the threshold, or outside the region, is taken.
 
-    Or a list, a rule or a depth that says what cannot be.
+    Or a list, a rule, a roll or a depth that says what cannot be.
     """
+    with pytest.raises(ValueError, match="roll_deg must be finite"):
+        replace(_visit(), roll_deg=np.nan)
     errors = np.diag([1e-6, 1e-6, SEEN**2])[None]
     with pytest.raises(ValueError, match="reports none below 5"):
         _visit(offset_arcsec=[[0.1, 0]], contrast=[4.9 * SEEN], covariance=errors)
