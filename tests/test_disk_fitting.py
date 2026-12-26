@@ -219,7 +219,8 @@ def test_fit_density_matches_the_prior_adjusted_golden(make_system):
     leaves (peak radius, shifted slopes, e-folding height) make the init and between
     scenes different images from the legacy init and between images, not a
     regression. The truth moved by 0.03 nats.
-    Tolerance basis: floating-point (rtol 1e-12, float64).
+    Tolerance basis: 31 nodes along a line of sight give this disk to 8e-11 of its
+    peak, so a change of the nodes may move the last digits (rtol 1e-11).
     Fails if: a path, a law, a scale or the forward changed in the port.
     """
     forward = radiance_forward(WL, TIME, grid=GRID)
@@ -234,7 +235,7 @@ def test_fit_density_matches_the_prior_adjusted_golden(make_system):
         np.testing.assert_allclose(
             float(fit.log_density(x)) - constant,
             GOLDEN["log_density"][name],
-            rtol=1e-12,
+            rtol=1e-11,
         )
 
 
