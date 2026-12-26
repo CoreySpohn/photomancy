@@ -589,7 +589,7 @@ def test_a_noise_that_grew_is_told():
 def test_what_rows_cannot_be_is_refused():
     """Fails if a position counts twice, or data lack their observer."""
     velocities, positions = drawn()
-    with pytest.raises(ValueError, match="count twice"):
+    with pytest.raises(ValueError, match=r"two times\. Leave one out, or name two obs"):
         row_fit([positions, positions])
     named = replace(positions, parents=("r1",))
     later = replace(positions, time_d=positions.time_d + 1.0, parents=("r1",))

@@ -1176,9 +1176,13 @@ class Fit(eqx.Module):
                 )
             for name in term.parents:
                 if name in holders:
+                    where = f"in terms[{holders[name]}] and again in terms[{i}]"
+                    way = "Hold it in one term"
+                    if holders[name] == i:
+                        where = f"in terms[{i}] two times"
+                        way = "Leave one out, or name two observers if it is two data"
                     raise ValueError(
-                        f"{name!r} would count twice: it is in terms[{holders[name]}] "
-                        f"and again in terms[{i}]. Hold it in one term"
+                        f"{name!r} would count twice: it is {where}. {way}"
                     )
                 holders[name] = i
             for read in term.resolved_reads(self.model):
