@@ -273,6 +273,26 @@ def test_cluster_to_mixture_follows_the_modes(split_cloud):
     )
 
 
+def test_modes_of_equal_mass_are_told_apart_from_any_key():
+    """Fails if a mode stands between two clouds that differ in one value of six.
+
+    Seen in all six values the two are only twice as far apart as each is wide, once
+    each value has its own unit. From one start 19 of 40 keys ended between them.
+    """
+    x = 0.01 * np.random.default_rng(0).normal(size=(400, 6))
+    x[::2, 5] += 3.0
+    cloud = SimpleNamespace(
+        samples={KEY: jnp.asarray(x)},
+        log_weights=jnp.zeros(400),
+        fit=SimpleNamespace(periods=lambda: (None,) * 6),
+    )
+    for seed in range(4):
+        law = cluster_to_mixture(cloud, 2, jax.random.key(seed)).component_distribution
+        np.testing.assert_allclose(np.sort(law.loc[:, 5]), [0.0, 3.0], atol=0.003)
+        variance = np.sum(np.asarray(law.scale_tril)[:, 5] ** 2, axis=-1)
+        np.testing.assert_allclose(variance, 1e-4, rtol=0.3)
+
+
 class _Turn(AbstractBlock):
     """One angle with a flat law over its period, written to the radius of a planet."""
 

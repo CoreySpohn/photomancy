@@ -431,8 +431,8 @@ def carry(
     the error looks small favors the same ones. So the error is looked at after 2, 4, 8
     and 16 rounds only, has to be that of many draws that count, and ends a search only
     if the tail of the weights says that their variance is finite. After 16 rounds the
-    evidence is told as it is. Where it cannot be told, up to 16 more are made, and only
-    these count.
+    evidence is told as it is. Where it cannot be told, up to 17 more are made, and only
+    these count. They are looked at in the same way.
 
     Args:
         key: PRNG key.
@@ -574,7 +574,8 @@ def carry(
         some = jnp.where(s.last < 0, possible, some)
         some = some & (s.log_most_reports >= log_floor)
         some = some & (s.rounds < _ROUNDS)
-        most = jnp.where(s.together.good, _LAST, 2 * _LAST)
+        # One that began again is looked at as before, and not as soon as it looks good.
+        most = jnp.where((s.ended <= _LAST) & s.together.good, _LAST, 2 * _LAST)
         return ~enough & (s.ended < most) & some
 
     if size % _EACH:

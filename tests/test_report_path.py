@@ -191,6 +191,8 @@ def test_the_leaf_record_never_enters_the_fit_density(fit):
 def test_unproposed_free_entries_are_refused_by_name():
     """Fails if a free leaf no term proposes is drawn, or few_epoch takes a free leaf.
 
+    Or if of a leaf with two radii the first is proposed for both.
+
     A completion has no way to draw such a leaf, and scale-and-rotate draws only the
     orbit block; both refusals name the leaf. Fails also if a second ``SheetSum`` over
     the orbit row is accepted (a product of two sheet sums); the refusal names the
@@ -205,6 +207,9 @@ def test_unproposed_free_entries_are_refused_by_name():
     twice = Fit(whole.model, whole.free, (*whole.terms, later))
     with pytest.raises(ValueError, match="two terms propose the leaf"):
         Completion.from_fit(twice)
+    two = eqx.tree_at(lambda s: s.planets[0].Rp_Rearth, whole.model, jnp.ones(2))
+    with pytest.raises(ValueError, match="must hold a single value"):
+        report_term().leaf_proposal(two)
     bare = build_fit(report_term(leaf=None))
     with pytest.raises(ValueError, match=r"planets\[0\]\.Rp_Rearth"):
         Completion.from_fit(bare)

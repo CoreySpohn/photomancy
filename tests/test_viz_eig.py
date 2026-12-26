@@ -22,7 +22,7 @@ def _close_figures():
 
 def _result(n=40):
     """A synthetic eig_linearized-shaped result with a known argmax."""
-    t = np.linspace(0.0, 400.0, n)
+    t = np.linspace(30.0, 430.0, n)
     geometric = 0.2 + 0.1 * np.sin(t / 60.0)
     alias = np.exp(-0.5 * ((t - 250.0) / 40.0) ** 2)
     zeros = jnp.zeros((n, 1))
@@ -36,16 +36,22 @@ def _result(n=40):
 
 
 def test_plot_eig_draws_components_and_marks_best():
-    """All three components draw; the best epoch gets a dashed vline."""
+    """All three components draw; the best epoch gets a dashed vline.
+
+    Fails too if the gain of astrometry, which holds these numbers one level down, gives
+    an empty panel, or if the epochs do not stand at their days.
+    """
     import eyepiece as ep
 
     from photomancy.viz import plot_eig
 
     t, result_dict = _result()
-    result = plot_eig(t, result_dict, epochs_d=[0.0, 100.0])
-    assert isinstance(result, ep.PlotResult)
-    assert len(result.artists["lines"]) == 4
-    assert len(result.artists["line"]) == 2
+    for one in (result_dict, SimpleNamespace(eig=result_dict)):
+        result = plot_eig(t, one, epochs_d=[0.0, 100.0])
+        assert isinstance(result, ep.PlotResult)
+        assert len(result.artists["lines"]) == 4
+        days = [line.get_xdata()[0] for line in result.artists["line"]]
+        assert days == [0.0, 100.0]
 
     best_line = result.artists["lines"][-1]
     expected = t[int(np.argmax(result_dict.total))]

@@ -42,8 +42,20 @@ from photomancy.infer import (
     misfits,
     run,
 )
-from photomancy.infer.climb import REASONS, begin, climb, compiled, placed, unsettled
+from photomancy.infer.climb import (
+    REASONS,
+    _off,
+    _top,
+    begin,
+    climb,
+    compiled,
+    kept,
+    placed,
+    told,
+    unsettled,
+)
 from photomancy.infer.expansion import (
+    AGAINST,
     AbstractExpansion,
     AbstractProblem,
     Line,
@@ -132,6 +144,11 @@ def test_an_orbit_that_misses_the_data_says_where_to_start(monkeypatch):
     assert bool(lost.converged) and misfits(lost)["hwo"] > 50
     for word in ("converged, but", "'hwo'", "all_orbits(fit, key).start()", "remarks"):
         assert word in lost.reason
+    # The words name the largest of several misfits, and none that is below its limit.
+    each = {"near": (4.0, 3.0), "far": (9.0, 3.0), "fine": (12.0, 13.0)}
+    with monkeypatch.context() as patched:
+        patched.setattr("photomancy.infer.climb.numbers_of", lambda peak: each)
+        assert "'far' is 9.0" in lost.reason
     bare = OrbitBlock(EccentricityVectorChart(), ORBIT.law, (0,), "")
     assert "any_epoch" in bare.search
 
@@ -141,6 +158,8 @@ def test_an_orbit_that_misses_the_data_says_where_to_start(monkeypatch):
     assert bool(more.converged) and "lacked some of these data" in more.reason
     assert "all_orbits" in more.reason and again.reason == "converged"
     assert maximize(fit, more).reason == more.reason
+    wider = Fit(fit.model, {**fit.free, MASS: LogUniform(1e-6, 2e-2)}, fit.terms)
+    assert maximize(wider, more, max_steps=1).from_fewer
 
     def refuse(peak):
         raise AssertionError("asked")
@@ -221,6 +240,7 @@ def test_a_climb_goes_on_from_its_file_to_the_last_bit(tmp_path):
     maximize(fit, start, file=file, save_every=1, max_steps=2)
     cut = load(file)
     assert int(cut.state.steps) == 2 and cut.reason == "too many steps"
+    assert int(maximize(fit, start, max_steps=2).state.steps) == 2
     assert difference(maximize(fit, start, file=file, save_every=3), whole) is None
     assert difference(load(file), whole) is None
     assert difference(maximize(fit, cut), whole) is None
@@ -229,9 +249,17 @@ def test_a_climb_goes_on_from_its_file_to_the_last_bit(tmp_path):
     fine = maximize(fit, rough, tol=1e-7)
     assert rough.converged and fine.converged and fine.state.left < 1e-7
 
+    # The trace says what the last step left.
+    left = whole.state.trace["left"][int(whole.state.steps) - 1]
+    assert left == whole.state.left
+    # Widths from light in 32 bits are not those of a climb that was asked for in 64.
+    quick = maximize(fit, whole, quick=True)
+    assert quick.problem.quick and not maximize(fit, quick).problem.quick
+
     # One that has converged goes on if less is to be left.
-    finer = maximize(fit, whole, tol=1e-9)
-    assert finer.converged and whole.state.left > 1e-9 > finer.state.left
+    least = 0.9 * float(whole.state.left)
+    finer = maximize(fit, whole, tol=least)
+    assert finer.converged and whole.state.left > least > finer.state.left
 
     wider = Fit(fit.model, {**fit.free, MASS: LogUniform(1e-6, 1e-1)}, fit.terms)
     with pytest.raises(ValueError, match=r"another fit: \.free\[.*mass_Msun"):
@@ -330,6 +358,7 @@ def test_a_circular_orbit_has_a_slope_in_a_chart_that_has_none():
     root = ForwardTerm(Bent(), gaussian_loglike(jnp.zeros(1), 1.0))
     lost = maximize(Fit(fit.model, fit.free, (*fit.terms, root)))
     assert lost.reason == "the score is refused: ForwardTerm has no slope there"
+    assert np.isnan(lost.curvature).all()
 
 
 class Timed(ForwardTerm):
@@ -437,6 +466,77 @@ class Numbers(AbstractProblem):
     def log_prior(self, place):
         """Return the log density of the prior."""
         return -0.5 * jnp.sum((place - jnp.array([0.0, 3.0])) ** 2)
+
+
+class Flat(Numbers):
+    """The same, whose prior has no constant in it."""
+
+    log_volume = 0.0
+
+
+def test_the_evidence_is_that_of_the_top_from_any_place_beside_it():
+    """Fails if what a last step left out counts twice, or not at all.
+
+    The prior alone is a normal law without its constant, so the integral over its
+    square root of two pi is one, wherever the climb stands.
+    """
+    problem = Flat(())
+    for start in ([0.0, 3.0], [0.4, 1.5]):
+        state = begin(problem, jnp.array(start))
+        evidence, way = _top(problem, state, jnp.eye(2))
+        np.testing.assert_allclose(evidence, 0.0, atol=1e-12)
+        np.testing.assert_allclose(way, np.array([0.0, 3.0]) - start, atol=1e-12)
+
+
+class Bends:
+    """Light that is flat in the first of two numbers, and more likely above zero."""
+
+    can_bend, state = True, None
+
+    def line(self, damping):
+        """Return the slope: none in the first number, and a steep fall in the other."""
+        return Line(jnp.array([0.0, -5.0]), None, None)
+
+    def bends(self, unit):
+        """Return an information of the second order only, and an upward curvature."""
+        return jnp.zeros(()), 4.0 * jnp.ones(()), 3.0 * jnp.ones(())
+
+    def trial(self, place, state):
+        """Return a density that is higher above zero than below."""
+        return 0.1 * place[0], state
+
+
+def test_a_start_on_a_flat_spot_leaves_to_the_better_side():
+    """Fails if a step off a saddle goes down, or moves a value that has a slope.
+
+    By hand it is the root of twice the upward curvature, less the one of the prior,
+    over the curvature of the second order: the root of 2 * (3 - 1) / 4.
+    """
+    problem = Numbers(())
+    state = begin(problem, jnp.zeros(2))
+    moves = _off(problem, [Bends()], state, jnp.eye(2), jnp.zeros(2), 1e-3)
+    np.testing.assert_allclose(moves, [1.0, 0.0], rtol=1e-12)
+
+
+def test_what_is_told_of_an_end_is_its_own():
+    """Fails if a second end gets the answer of the first, or a number a wrong limit.
+
+    What two sets of data have against each other has one limit, whatever theirs are.
+    """
+    ends, asked = (begin(Numbers(()), jnp.zeros(2)) for _ in range(2)), []
+    first, second = ends
+    for end in (first, first, second):
+        answer = kept(end, lambda end: asked.append(end) or len(asked))
+    assert answer == 2 and asked[0] is first and asked[1] is second
+
+    class Loose(ForwardTerm):
+        misfit_limit = 7.0
+
+    terms = tuple(Loose(Bent(), gaussian_loglike(jnp.zeros(1), 1.0)) for _ in range(2))
+    each = {"a": (1.0, True), f"a{AGAINST}": (2.0, True), "b": (3.0, False)}
+    found = told((each, {"c": (4.0, True)}), terms)
+    limit = AbstractTerm.misfit_limit
+    assert found == {"a": (1.0, 7.0), f"a{AGAINST}": (2.0, limit), "c": (4.0, 7.0)}
 
 
 def climbed(term, start, max_steps=60):

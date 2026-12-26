@@ -59,6 +59,18 @@ def test_labels_work_without_eyepiece(without_eyepiece):
     assert without_eyepiece["corner_params"]
 
 
+def test_labels_have_the_unit_of_their_key():
+    """Fails if an angle is told in degrees, or two angles change names."""
+    from photomancy.viz import PARAM_LABELS
+
+    units = {"_d": "[days]", "_AU": "(AU)", "_rad": "[rad]"}
+    for key, label in PARAM_LABELS.items():
+        for end, unit in units.items():
+            assert not key.endswith(end) or label.endswith(unit), key
+    names = {key: PARAM_LABELS[key].split()[0] for key in ("W_rad", "w_rad", "M0_rad")}
+    assert names == {"W_rad": "Omega", "w_rad": "omega", "M0_rad": "M0"}
+
+
 def test_viz_function_without_eyepiece_names_the_extra(without_eyepiece):
     """Touching a plot function without eyepiece names the viz extra."""
     error = without_eyepiece["plot_error"]

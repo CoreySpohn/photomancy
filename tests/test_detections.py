@@ -26,7 +26,7 @@ from optixstuff import Pointing
 from optixstuff.aperture_table import IdealCircle
 from optixstuff.grids import Frame, PixelGrid
 from scipy.special import erf, logsumexp
-from scipy.stats import multivariate_normal
+from scipy.stats import multivariate_normal, norm
 from test_points import BAND, EXPOSURES, LOD, REACH, Setting, _skies
 
 from photomancy import point_evidence
@@ -348,6 +348,8 @@ def test_dots_that_break_their_own_rule_are_refused():
     with pytest.raises(ValueError, match="need one shape"):
         replace(_depth(), own=jnp.zeros((3, 3)))
     places = PlaceErrors.even(0.03, 0.8, 1.0, 0.6)
+    with pytest.raises(ValueError, match="maps of one flux"):
+        Depth.from_maps(SimpleNamespace(fluxes=("g", "z")), places)
     with pytest.raises(ValueError, match="common"):
         _depth(common=50.0)
     with pytest.raises(ValueError, match="common"):
@@ -415,7 +417,8 @@ def test_an_image_speaks_only_where_it_was_searched():
     """Hold an image with light at one place against a search with a hole.
 
     Fails if light in the hole has to be in the list, if a dot in the list lets other
-    light pass, or if a miss counts for what the image says where nobody looked.
+    light pass, if a miss counts for what the image says where nobody looked, or if the
+    noise of an object's own light does not make its law wider.
     """
 
     def light(at):
@@ -431,6 +434,11 @@ def test_an_image_speaks_only_where_it_was_searched():
     # Three errors of light where the image is empty, and where nobody looked.
     empty, hole = (seen.trial([0.0, r], 3 * SEEN).log_missed for r in (0.3, 0.1))
     np.testing.assert_allclose([empty, hole], [-4.5, 0.0], atol=1e-9)
+    # An object whose own light adds half as much to the variance.
+    own = jnp.full_like(image.own, 0.5 / (3 * SEEN))
+    lit = _visit(replace(image, own=own), **ring).trial([0.0, 0.3], 3 * SEEN)
+    expected = norm.logpdf(0.0, 3.0, math.sqrt(1.5)) - norm.logpdf(0.0)
+    np.testing.assert_allclose(lit.log_missed, expected, rtol=1e-9)
 
 
 def test_dots_are_measured_on_a_map_made_by_hand(monkeypatch):

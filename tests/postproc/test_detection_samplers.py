@@ -150,7 +150,8 @@ class TestAnnulusSampler:
         """Look at planets 20 and 6 pixels from the star, in rings that are stated.
 
         Fails if either radius is not the stated one, if pixels within 1.5 widths of the
-        planet, which hold its light, count as noise, or if the core of the star does.
+        planet, which hold its light, count as noise, or if the core of the star does
+        where nobody asked for it.
         """
         ones = jnp.ones((101, 101))
         y, x = np.mgrid[:101, :101] - 50.0
@@ -159,6 +160,7 @@ class TestAnnulusSampler:
             (20.0, (15.0, None), (15.0, 24.0)),
             (20.0, (None, 23.0), (16.0, 23.0)),
             (6.0, (None, None), (4.0, 10.0)),
+            (6.0, (0.0, 9.0), (0.0, 9.0)),
         ):
             inner, outer = stated
             estimator = DetectionEstimator.matched_filter(

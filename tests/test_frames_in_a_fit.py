@@ -176,6 +176,9 @@ def test_a_free_drift_has_the_law_that_the_visit_integrates(settle_s):
         covariance = (block.root_nm @ block.root_nm.T)[np.ix_(moving, moving)]
         np.testing.assert_allclose(covariance, belief.root @ belief.root.T, atol=1e-9)
         assert block.unit_size == 3  # defocus is one number for both exposures
+        wider = replace(block, root_nm=2 * block.root_nm)
+        assert block.same_map(replace(block)) and wider.same_layout(block)
+        assert not wider.same_map(block)
         [written] = block.forward({"x": jnp.zeros(3)}, None).values()
         window = written.over(*block.windows_s[1]).match(block.names)
         inside = window.spread_nm @ window.spread_nm.T
