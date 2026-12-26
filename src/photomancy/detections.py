@@ -416,15 +416,15 @@ def _counted(around, table, left, visit_s, places) -> tuple[Array, ...]:
     return jax.lax.map(one, places, batch_size=_BATCH)
 
 
-def _snr(fields, contrast, floor) -> tuple[Array, Array]:
-    """Return the signal-to-noise ratio, and the share of variance all visits have."""
+def _snr(fields, contrast, floor) -> tuple[Array, Array, Array]:
+    """Return the SNR, common share and variance factor from the object's light."""
     root, own, lasting, _ = fields
     information = root**2
     some = information > floor
     safe = jnp.where(some, information, 1.0)
     noise = 1 + jnp.maximum(contrast, 0.0) * own
     snr = jnp.where(some, contrast * jnp.sqrt(safe / noise), 0.0)
-    return snr, jnp.where(some, lasting / noise, 0.0)
+    return snr, jnp.where(some, lasting / noise, 0.0), noise
 
 
 class Trial(eqx.Module):
@@ -851,7 +851,15 @@ class _Table(eqx.Module):
     def expected(self, place, contrast) -> tuple[Array, Array]:
         """Return the signal-to-noise ratio, and the share of variance in common."""
         fields = _bilinear(self.fields, place, self.step_arcsec)
-        return _snr(fields, contrast[self.band], self.floor)
+        return _snr(fields, contrast[self.band], self.floor)[:2]
+
+    def _selection(self, fields, bright, common) -> tuple[Array, Array]:
+        """Return the margin above threshold and the SNR of a reported position."""
+        snr, shared, noise = _snr(fields, bright, self.floor)
+        threshold = self.threshold / jnp.sqrt(noise)
+        width = 1 - jnp.minimum(shared, 1 - 1e-9) + (self.variability * snr) ** 2
+        above = (snr + _safe_sqrt(shared) * common - threshold) / jnp.sqrt(width)
+        return above, jnp.maximum(snr, threshold)
 
     def above(self, place, contrast, common) -> Array:
         """Return how far a source is above the threshold of one visit, in its errors.
@@ -859,29 +867,20 @@ class _Table(eqx.Module):
         The normal distribution function of it is the chance of a report at any place.
         """
         fields = _bilinear(self.fields, place, self.step_arcsec)
-        snr, shared = self.expected(place, contrast)
-        width = 1 - jnp.minimum(shared, 1 - 1e-9) + (self.variability * snr) ** 2
-        # The rule knows the noise without the object, and ``snr`` has that with it.
-        bright = jnp.maximum(contrast[self.band], 0.0)
-        threshold = self.threshold / jnp.sqrt(1 + bright * fields[1])
-        shift = _safe_sqrt(shared)
-        return (snr + shift * common - threshold) / jnp.sqrt(width)
+        return self._selection(fields, contrast[self.band], common)[0]
 
     def chances(self, place, contrast, common) -> tuple[Array, Array]:
         """Return the log chance to be shown, and of a miss, in one visit."""
         fields = _bilinear(self.fields, place, self.step_arcsec)
         bright = contrast[self.band]
-        snr, _ = self.expected(place, contrast)
-        above = self.above(place, contrast, common)
+        above, snr = self._selection(fields, bright, common)
         # The measured place decides whether a dot is in the region.
         matrix = _bilinear(self.covariance, place, self.step_arcsec, edge=True)
         matrix = matrix.reshape(2, 2)
         r2 = jnp.sum(place**2)
         along = place @ matrix @ place / jnp.where(r2 > 0, r2, 1.0)
         variance = jnp.where(r2 > 0, along, jnp.trace(matrix) / 2)
-        error = jnp.sqrt(
-            variance / jnp.maximum(snr, self.threshold) ** 2 + self.wander_arcsec**2
-        )
+        error = jnp.sqrt(variance / snr**2 + self.wander_arcsec**2)
         r = _safe_sqrt(r2)
         inner, outer = self.searched
         beyond = ndtr((r - outer) / error)
@@ -980,13 +979,13 @@ def _dots(visit, bands, number: int, size: int, variability, wander_arcsec) -> d
             depth = visit.depth
             fields = _bilinear(depth._fields, visit.offset_arcsec[d], depth.step_arcsec)
             bright = visit.contrast[d, 0]
-            shared = float(_snr(fields, bright, depth._floor)[1])
+            _, shared, more = _snr(fields, bright, depth._floor)
             error[d] = math.hypot(math.sqrt(covariance[2, 2]), variability * bright)
             # A share of the noise is common, and none of what a place adds.
             noise = float(bright / visit.significance[d]) ** 2
-            whole = noise * (1 + float(jnp.maximum(bright, 0.0) * fields[1]))
+            whole = noise * float(more)
             # Without a stated significance the noise is that of the dot's light too.
-            common = shared * min(whole, covariance[2, 2])
+            common = float(shared) * min(whole, covariance[2, 2])
             shift[d] = math.sqrt(common)
             covariance[2, 2] -= common
         lower = np.linalg.cholesky(covariance)

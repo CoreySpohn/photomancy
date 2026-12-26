@@ -111,7 +111,8 @@ def test_the_photons_of_an_object_do_not_move_the_threshold():
     that variance. The rule compares with the noise that is there without them.
 
     Fails if an object is held against a threshold that its own photons raise, or if a
-    dot that such a search quotes is said to have other errors than the depth.
+    dot that such a search quotes is said to have other errors than the depth,
+    including at the edge of the search.
     """
     places, bright = PlaceErrors.even(0.03, 0.8, 1.0, 0.6), 7 * SEEN
     drawn = np.random.default_rng(0).normal(size=100_000)
@@ -130,6 +131,15 @@ def test_the_photons_of_an_object_do_not_move_the_threshold():
         rough = _visit(depth, covariance=covariance, significance=[14.0], **dot)
         twice = [[2.0, 0.5]]  # the same place of a dot that is twice as sure
         np.testing.assert_allclose(rough.quoted_over_stated(), twice, rtol=1e-3)
+
+    # At the threshold, four times the variance halves the effective SNR to 2.5.
+    # One position error beyond the edge, half pass the brightness cut.
+    flux = 5 * SEEN
+    depth = replace(depth, own=jnp.full_like(depth.own, 3 / flux))
+    found = _visit(depth).trial([0.0, 0.5 + 0.024 / 2.5], flux)
+    np.testing.assert_allclose(
+        jnp.exp(found.log_shown), 0.5 * _phi(-1.0), rtol=0, atol=ulps(32, 1.0)
+    )
 
 
 def test_miss_slope_without_common_noise():
