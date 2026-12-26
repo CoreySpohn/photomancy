@@ -1,4 +1,4 @@
-"""The orbit of alpha Centauri, fitted to published data, against the published one."""
+"""Orbits fitted to published data, against the published ones."""
 
 import json
 from pathlib import Path
@@ -17,7 +17,7 @@ from orbix.system import (
     System,
     reflect_line_of_sight,
 )
-from priorities import LogUniform, Uniform
+from priorities import LogUniform, Normal, TruncatedDistribution, Uniform
 from skyscapes.population import OrbitLaw
 
 from photomancy.infer import AbstractTerm, Fit, maximize, run
@@ -26,6 +26,9 @@ from photomancy.records import Astrometer, Positions, RowsTerm
 
 PAPER = json.loads(
     (Path(__file__).parent / "reference/alpha_cen_akeson2021.json").read_text()
+)
+SHORT_ARC = json.loads(
+    (Path(__file__).parent / "reference/gj504b_blunt2017.json").read_text()
 )
 
 
@@ -179,3 +182,73 @@ def test_alpha_centauri_has_its_published_orbit_masses_and_distance():
     # known together. With that they are half as large, so they are not compared.
     scaled = error * reduced_chi_square(peak.model) ** 0.5
     np.testing.assert_allclose((scaled / published_sd)[:9], 1, atol=0.15)
+
+
+def elements(system):
+    """Return the numbers of the table for GJ 504 b. Day 0 is the start of 2011."""
+    orbit = system.orbits.to_classical()
+    names = ("a_AU", "e", "i_rad", "w_rad", "W_rad", "M0_rad")
+    a, e, i, w, W, M0 = (orbit[name][0] for name in names)
+    years = system.orbits.period_d[0] / 365.25
+    passed = 2011 + system.orbits.epoch_d[0] / 365.25 - M0 / (2 * jnp.pi) * years
+    after_1995 = 1995 + (passed - 1995) % years
+    i, w, W = jnp.rad2deg(jnp.stack([i, w, W]))
+    return jnp.stack([a, years, e, i, w % 180, W % 180, after_1995])
+
+
+@pytest.mark.medium(reason="three rounds of orbits, 131,072 in the last, 15 s")
+@vv.case("scene-fits", "cross-code-benchmark", reference_code="OFTI, Blunt et al. 2017")
+def test_seven_places_of_gj_504_b_leave_the_published_range_of_orbits():
+    """Blunt et al. (2017): 35 percent points of an orbit of which 0.4 percent is seen.
+
+    The paper draws orbits from its priors and keeps those that pass the seven places.
+    Here each published point has to stand in the cloud of ``any_epoch`` at its own
+    share. It may be off by half of its last printed digit, and by four standard errors
+    of a share among as many draws as the cloud is worth (monte-carlo).
+
+    The law of eccentricities of the paper falls in a line to zero at 0.958. The cloud
+    is drawn with an even law up to there and weighed by the line. Fails if the weight,
+    the prior of the size or an orientation is wrong: without the line the median of e
+    is 0.26 for 0.19. A cloud of this fit carries no evidence, and none is asked for.
+    """
+    date, far, far_sd, angle, angle_sd = np.array(SHORT_ARC["places"]["rows"]).T
+    given = SHORT_ARC["assumed"]
+    places = Positions.from_separation_pa(
+        "star", "camera", date - 55562, 0, far / 1e3, far_sd / 1e3, angle, angle_sd
+    )
+    start = System.from_classical(
+        Body(1.22),
+        Body([0.0]),
+        SkyFrame(1000 / given["parallax (mas)"][0]),
+        a_AU=[50.0],
+        e=[0.1],
+        i_rad=[1.0],
+        W_rad=[0.0],
+        w_rad=[0.0],
+        M0_rad=[0.0],
+    )
+    top, slope = 2.088, given["slope of the law of eccentricities"]
+    law = OrbitLaw(Uniform(0.0, -top / slope), a_AU=LogUniform(5.0, 5000.0))
+    mass = TruncatedDistribution(Normal(*given["mass (Msun)"]), 0.8, 1.64)
+    block = ThieleInnesBlock(law, mass, rows=(0,), system="")
+    fit = Fit(start, {"orbits": block}, (RowsTerm([places], {"camera": Astrometer()}),))
+    cloud = run(fit, any_epoch(n_draws=2**17), jax.random.key(0))
+    found = np.asarray(
+        jax.lax.map(
+            lambda one: elements(fit.model_at(one)), cloud.samples, batch_size=4096
+        )
+    )
+    weight = np.exp(np.asarray(cloud.log_weights)) * (top + slope * found[:, 2])
+    weight /= weight.sum()
+    worth = 1 / np.sum(weight**2)
+    assert worth > 1000
+    share = np.array(SHORT_ARC["shares"])
+    slack = 4 * np.sqrt(share * (1 - share) / worth)
+    for column, name in zip(found.T, SHORT_ARC["published"], strict=True):
+        point = np.array(SHORT_ARC["published"][name])
+        half = SHORT_ARC["last_digit"][name] / 2
+        low, high = (
+            weight @ (column[:, None] <= point + side) for side in (-half, half)
+        )
+        assert np.all(low < share + slack), name
+        assert np.all(high > share - slack), name
