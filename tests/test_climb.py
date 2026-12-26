@@ -232,7 +232,9 @@ def test_a_climb_goes_on_from_its_file_to_the_last_bit(tmp_path):
     """Fails if a file lacks a part of the state, or is taken for another fit.
 
     The climb is cut after two of its steps. A file of another prior, and one that began
-    elsewhere, are refused by name.
+    elsewhere, are refused by name. Fails if two starts in the same units
+    are treated as the same start, or if the cut supplies a sampler start
+    before the climb has converged.
     """
     fit, start = orbit_fit(), {ORBITS: another_orbit()}
     whole = maximize(fit, start)
@@ -240,6 +242,8 @@ def test_a_climb_goes_on_from_its_file_to_the_last_bit(tmp_path):
     maximize(fit, start, file=file, save_every=1, max_steps=2)
     cut = load(file)
     assert int(cut.state.steps) == 2 and cut.reason == "too many steps"
+    with pytest.raises(ValueError, match="nothing to start from"):
+        cut.place_in(fit)
     assert int(maximize(fit, start, max_steps=2).state.steps) == 2
     assert difference(maximize(fit, start, file=file, save_every=3), whole) is None
     assert difference(load(file), whole) is None
@@ -268,6 +272,8 @@ def test_a_climb_goes_on_from_its_file_to_the_last_bit(tmp_path):
         maximize(fit, file=file, flat=True)
     with pytest.raises(ValueError, match="began at another place"):
         maximize(fit, {MASS: jnp.array([1e-4])}, file=file)
+    with pytest.raises(ValueError, match="began at another place"):
+        maximize(fit, {**start, MASS: jnp.array([1e-4])}, file=file)
 
 
 @pytest.mark.medium(reason="three climbs of rows")
@@ -371,10 +377,11 @@ class Timed(ForwardTerm):
 
 @pytest.mark.parametrize("kind", [ForwardTerm, Timed])
 def test_an_entry_that_needs_its_numbers_has_them(kind):
-    """Fails if a problem that is built into a program is traced inside of it."""
+    """Fails if one term needing concrete numbers is ignored beside a plain one."""
     entry = kind(Bent(), gaussian_loglike(jnp.zeros(1), 1.0))
     model = World(sky(), OBSERVERS)
-    problem, _ = at_model(Fit(model, {STAR: Normal(1.0, 1.0)}, (entry,)), model)
+    plain = ForwardTerm(Even(), gaussian_loglike(jnp.ones(1), 1.0))
+    problem, _ = at_model(Fit(model, {STAR: Normal(1.0, 1.0)}, (entry, plain)), model)
 
     def known(problem):
         return is_concrete(problem)
@@ -383,10 +390,13 @@ def test_an_entry_that_needs_its_numbers_has_them(kind):
 
 
 def test_a_start_without_density_is_named():
-    """Fails if a climb begins outside of its priors, or with nothing to move."""
+    """Fails if a climb has nothing to move or one coordinate starts outside its law."""
     fit = orbit_fit()
     with pytest.raises(ValueError, match=r"no density at the start: \['sky.*mass_Msun"):
         maximize(fit, {MASS: jnp.array([1.0])})
+    pair = Fit(Few(jnp.ones(2)), {"x": Uniform(0.0, 2.0)})
+    with pytest.raises(ValueError, match="no density at the start"):
+        at_model(pair, Few(jnp.array([1.0, 3.0])))
     with pytest.raises(ValueError, match="nothing is free"):
         maximize(Fit(fit.model, {}, fit.terms))
 
@@ -418,14 +428,15 @@ def test_a_lowest_point_is_not_called_a_top():
 
     The mass of the planet is held, so velocities give the sine of the inclination. It
     has no slope at an orbit seen edge on, where the density is lowest between the two
-    tilts that fit.
+    tilts that fit. Fails if a shallower minimum with noisier velocities
+    passes as a maximum.
     """
     fit = orbit_fit()
     fit = Fit(fit.model, {ORBITS: fit.free[ORBITS]}, (RowsTerm([drawn()[0]]),))
     view = resolve(fit.model, ORBITS).to_classical()
     names = ("a_AU", "e", "i_rad", "W_rad", "w_rad", "M0_rad")
 
-    def climb(i_rad):
+    def climb(i_rad, fit=fit):
         elements = [view[name] for name in names]
         elements[2] = jnp.array([i_rad])
         mu = resolve(fit.model, ORBITS).mu_AU3_per_d2
@@ -436,6 +447,8 @@ def test_a_lowest_point_is_not_called_a_top():
     edge = climb(np.pi / 2)
     assert not edge.converged and "start beside it" in edge.reason
     assert climb(1.2).converged
+    weaker = Fit(fit.model, fit.free, (RowsTerm([drawn(noise=1.0)[0]]),))
+    assert "start beside it" in climb(np.pi / 2, weaker).reason
 
 
 @pytest.mark.medium(reason="a climb of rows")
@@ -491,15 +504,15 @@ def test_the_evidence_is_that_of_the_top_from_any_place_beside_it():
 class Bends:
     """Light that is flat in the first of two numbers, and more likely above zero."""
 
-    can_bend, state = True, None
+    can_bend, state, first = True, None, 0.0
 
     def line(self, damping):
         """Return the slope: none in the first number, and a steep fall in the other."""
         return Line(jnp.array([0.0, -5.0]), None, None)
 
     def bends(self, unit):
-        """Return an information of the second order only, and an upward curvature."""
-        return jnp.zeros(()), 4.0 * jnp.ones(()), 3.0 * jnp.ones(())
+        """Return the first and second order information and upward curvature."""
+        return jnp.asarray(self.first), 4.0 * jnp.ones(()), 3.0 * jnp.ones(())
 
     def trial(self, place, state):
         """Return a density that is higher above zero than below."""
@@ -507,7 +520,7 @@ class Bends:
 
 
 def test_a_start_on_a_flat_spot_leaves_to_the_better_side():
-    """Fails if a step off a saddle goes down, or moves a value that has a slope.
+    """Fails if a step off a saddle goes down, or moves a linear value.
 
     By hand it is the root of twice the upward curvature, less the one of the prior,
     over the curvature of the second order: the root of 2 * (3 - 1) / 4.
@@ -516,6 +529,10 @@ def test_a_start_on_a_flat_spot_leaves_to_the_better_side():
     state = begin(problem, jnp.zeros(2))
     moves = _off(problem, [Bends()], state, jnp.eye(2), jnp.zeros(2), 1e-3)
     np.testing.assert_allclose(moves, [1.0, 0.0], rtol=1e-12)
+    linear = Bends()
+    linear.first = 8.0
+    moves = _off(problem, [linear], state, jnp.eye(2), jnp.zeros(2), 1e-3)
+    np.testing.assert_array_equal(moves, [0.0, 0.0])
 
 
 def test_what_is_told_of_an_end_is_its_own():
@@ -569,12 +586,25 @@ class Steep(AbstractTerm):
 def test_a_step_that_is_held_back_does_not_end_a_climb():
     """Fails if a damped step that promises little is taken for a top.
 
-    One number can move by tiny steps only, because its data hide how much they know.
-    The damping that this needs holds the other one too, which is three widths off.
+    The data hide how tightly they constrain the first number. Damping its
+    steps also holds back the second number, which is three widths off.
+    Fails if a single quiet step ends the climb before rechecking the entries,
+    or if a small loss is accepted in place of a gain.
     """
+    problem = Numbers((Steep(),))
+    top = begin(problem, jnp.array([0.0, 3.0]))
+    first = climb(problem, top, until=1, tol=1e-3, formed=True, max_products=20)
+    assert not first.stop
     place, why = climbed(Steep(), [0.01, 0.0])
     assert why == "converged"
     np.testing.assert_allclose(place, [0.0, 3.0], atol=0.05)
+
+    # At half the true curvature the trial reflects x to -x with zero gain.
+    # Just under half it overshoots, so the first accepted step must be shorter.
+    start = begin(problem, jnp.array([0.01, 3.0]))
+    start = replace(start, damping=jnp.full_like(start.damping, 499999.0))
+    end = climb(problem, start, until=1, tol=1e-3, formed=True, max_products=20)
+    assert abs(end.place[0]) < start.place[0]
 
 
 class EchoExpansion(AbstractExpansion):
@@ -650,13 +680,13 @@ class JumpExpansion(AbstractExpansion):
     place: jax.Array
     variance: jax.Array
     value: jax.Array
-    matrix: jax.Array
+    matrix: jax.Array | None
     state: None = None
 
     def line(self, damping):
         """Return the line at this place."""
         slope = jax.grad(lambda place: self.trial(place, None)[0])(self.place)
-        return Line(slope, lambda v: self.matrix @ v, lambda v: (None, 0.0))
+        return Line(slope, lambda v: self.form(False) @ v, lambda v: (None, 0.0))
 
     def trial(self, place, state):
         """Return the density of another place with the noise held."""
@@ -665,11 +695,13 @@ class JumpExpansion(AbstractExpansion):
 
     def form(self, coarse):
         """Return the information."""
-        return self.matrix
+        return jnp.diag(jnp.array([100.0 * (1 + 1 / self.variance), 0.0]))
 
 
 class Jump(Echo):
     """Data whose noise is a little larger where the first number is below 0.012."""
+
+    by_product: bool = eqx.field(static=True, default=False)
 
     def begin(self, problem, place):
         """Return nothing: the noise is formed anew at each place."""
@@ -677,8 +709,9 @@ class Jump(Echo):
     def expand(self, problem, place, state, share):
         """Return the data with the noise of this place."""
         variance = jnp.where(place[0] < 0.012, 1.05, 1.0).astype(place.dtype)
-        matrix = jnp.diag(jnp.array([100.0 * (1 + 1 / variance), 0.0]))
-        near = JumpExpansion(place, variance, place[0], matrix)
+        near = JumpExpansion(place, variance, place[0], None)
+        if not self.by_product:
+            near = replace(near, matrix=near.form(False))
         return replace(near, value=near.trial(place, None)[0])
 
 
@@ -691,6 +724,18 @@ def test_a_climb_between_two_places_that_send_it_to_each_other_ends():
     place, said = climbed(Jump(jnp.zeros(2)), [0.3, 0.0])
     assert "to and fro" in said
     assert 0 <= place[0] < 0.025
+
+
+def test_an_unfinished_solve_cannot_end_a_climb():
+    """Fails if a capped solve certifies convergence under a loose tolerance.
+
+    Both slopes are nonzero and the curvatures differ, so one product cannot
+    solve the two directions. The unmeasured second coordinate must move toward 3.
+    """
+    problem = Numbers((Jump(jnp.zeros(2), by_product=True),))
+    start = begin(problem, jnp.zeros(2))
+    end = climb(problem, start, until=1, tol=100.0, formed=False, max_products=1)
+    assert end.place[1] > 0 and jnp.isposinf(end.left)
 
 
 def test_a_climb_held_back_as_far_as_it_goes_does_not_ask_for_more_steps():

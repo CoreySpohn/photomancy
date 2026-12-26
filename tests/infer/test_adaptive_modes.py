@@ -173,6 +173,7 @@ def test_rounds_from_the_prior_weigh_what_they_drew():
 def test_modes_that_are_given_up_take_no_draws():
     """Fails if a lost mode stays in the mixture, or if an angle is narrowed wrongly.
 
+    Fails too if dropping every mode leaves the evidence of a fallback proposal.
     The one that is kept is the posterior itself, so all of its draws weigh the same. An
     angle is narrowed to half of its period, and keeps its correlation.
     """
@@ -183,6 +184,11 @@ def test_modes_that_are_given_up_take_no_draws():
         fit, jax.random.key(0), means, covs, jnp.zeros(2), kept, 200, None
     )
     np.testing.assert_allclose(out.info.n_eff_per_round, 200, rtol=1e-9)
+
+    none = modes_importance(
+        fit, jax.random.key(0), means, covs, jnp.zeros(2), kept & False, 200, None
+    )
+    assert jnp.isnan(none.log_evidence)
 
     angle = SimpleNamespace(periods=lambda: (6.0, None))
     wide = jnp.array([[[25.0, 7.0], [7.0, 4.0]], [[1.0, 0.2], [0.2, 4.0]]])

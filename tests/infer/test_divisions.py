@@ -128,6 +128,15 @@ def test_derivatives_hold_where_a_factor_is_zero():
     np.testing.assert_allclose(jax.grad(total)(0.0), 5 / 6, rtol=1e-13)
     np.testing.assert_allclose(jax.hessian(total)(0.0), -25 / 36, rtol=1e-13)
     check_grads(total, (0.7,), order=2, modes=("fwd", "rev"), eps=1e-4)
+
+    # The pair weighs 5 and the two singletons weigh 6 t. The first has
+    # to enter the derivative even while its partner has zero weight.
+    def one_missing(t):
+        return Divisions(log_weight, sets, jnp.array([1.0, t, 1.0])).log_total
+
+    np.testing.assert_array_max_ulp(
+        np.asarray(jax.grad(one_missing)(0.0)), 6 / 5, maxulp=8
+    )
     # However much such a set would weigh.
     heavy = Divisions(jnp.array([0.0, 800.0]), np.ones((2, 1)), jnp.array([1.0, 0.0]))
     assert float(heavy.log_total) == 0.0

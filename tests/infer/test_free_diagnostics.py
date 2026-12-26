@@ -328,7 +328,7 @@ def test_weighted_moments_match_numpy_and_offsets():
 
 
 def test_no_support_gives_nan_and_zero_weight_values_are_ignored():
-    """No support gives NaN; zero-weight draws cannot poison a result."""
+    """Fails if a NaN with no weight poisons the mean or covariance."""
     log_w = jnp.full(5, -jnp.inf)
     vals = jnp.arange(5.0)
     assert jnp.isnan(weighted_mean(log_w, vals))
@@ -338,6 +338,7 @@ def test_no_support_gives_nan_and_zero_weight_values_are_ignored():
     poisoned = jnp.array([1.0, jnp.nan, 3.0])
     log_w = jnp.array([0.0, -jnp.inf, 0.0])
     assert weighted_mean(log_w, poisoned) == 2.0
+    assert weighted_cov(log_w, poisoned) == 1.0
 
 
 def test_khat_rounding_flat_weights_are_flat():

@@ -169,9 +169,13 @@ def test_widening_is_refused_and_the_walled_mass_is_read_from_the_info(
     every draw for log-uniform laws, so the Monte Carlo error is zero). The wide
     cloud need only contain draws on both sides of the narrower support.
     Fails if: the support test is missing (the evidence of the swap is reported as the
-    new fit's), ``log_mass_ratio`` is NaN on refusal, the Jacobian of the
+    new fit's), an unchanged size law hides a wider eccentricity law,
+    ``log_mass_ratio`` is NaN on refusal, the Jacobian of the
     re-expression is dropped or doubled, or a draw is left in the old coordinates.
     """
+    wider_e = OrbitLaw(Uniform(0.0, 0.9), a_AU=LogUniform(0.8, 3.0))
+    changed = narrow_prior_cloud.with_priors({KEY: _block(wider_e)}, **GATE)
+    assert changed.info.refused and not changed.info.support_covered
     out = narrow_prior_cloud.with_priors({KEY: _block(_law(0.5, 6.0))}, **GATE)
     assert bool(out.info.refused) and not bool(out.info.support_covered)
     assert np.all(np.isnan(out.log_weights)) and np.isnan(out.log_evidence)

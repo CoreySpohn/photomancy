@@ -73,7 +73,9 @@ from photomancy.infer.blocks import AbstractBlock
 from photomancy.infer.diagnostics import khat_threshold, pareto_khat
 from photomancy.infer.evidence import importance_evidence
 from photomancy.infer.likelihoods import gaussian_loglike
+from photomancy.infer.place import at_model
 from photomancy.infer.posterior import cluster_to_mixture, ravel_samples
+from photomancy.infer.questions import _precision_of
 
 KEY = "planets[0].Rp_Rearth"
 HIGH = 4.0
@@ -325,17 +327,25 @@ def test_a_mode_has_its_own_width_on_the_seam_and_beside_another(split_cloud, mi
     """Two draws at +-0.01 of a point give a width of 0.01, wherever the point is.
 
     Fails if the first mean of an angle is that of the numbers, which stands half a
-    period from a mode at 0 = 2 pi, or if the floor of the clustering, a hundredth of
+    period from a mode at 0 = 2 pi. The final floor of a millionth of the width
+    changes the width by half a part in 1e12, so allow one part in 1e11.
+    Fails too if the floor of the clustering, a hundredth of
     the whole cloud, stays in the law: two modes at distance 2.5 are then 0.011 wide.
+    Fails if the precision of the same draws counts distances the long way around
+    the circle. Allow 1024 ulps for subtracting a full turn before squaring.
     """
     both = jnp.repeat(jnp.array([-0.01, 0.01]), 8)
     fit = Fit(_radius_model(), {KEY: _Turn()})
     x = {KEY: {"t": jnp.mod(middle + both, two_pi)}}
     fields = dict(samples=x, fit=fit, log_target=fit.log_density(x))
     turned = replace(split_cloud, **fields)
+    problem, _ = at_model(fit, fit.model, flat=True)
+    about = {KEY: {"t": jnp.asarray(middle)}}
+    precision = _precision_of(problem, about, x, turned.log_weights)
+    np.testing.assert_array_max_ulp(np.asarray(precision[0, 0]), 1e4, maxulp=1024)
     law = cluster_to_mixture(turned, 1, jax.random.key(0))
     width = law.component_distribution.scale_tril[0, 0, 0]
-    np.testing.assert_allclose(width, 0.01, rtol=1e-6)
+    np.testing.assert_allclose(width, 0.01, rtol=1e-11)
 
     x = {KEY: split_cloud.samples[KEY] + 0.001 * jnp.sign(both)[:, None]}
     pair = replace(split_cloud, samples=x)
@@ -1592,7 +1602,8 @@ def test_laplace_with_no_surviving_mode_returns_a_nan_slice():
     """A fit whose only mode fails the guard gives NaN draws, weights and evidence.
 
     The term is NaN everywhere, so no mode has a finite position and none is kept.
-    Fails if: the guard returns a clean-looking posterior.
+    Fails if the guard returns a clean-looking posterior, keeps a stationary
+    minimum between two bumps, or accepts a start still on a slope.
     """
     fit = Fit(
         _radius_model(), {KEY: Uniform(0.0, HIGH)}, (_AlwaysNan(jnp.asarray(1.5)),)
@@ -1602,6 +1613,13 @@ def test_laplace_with_no_surviving_mode_returns_a_nan_slice():
     assert np.all(np.isnan(np.asarray(post.log_weights)))
     assert np.isnan(float(post.log_evidence))
     assert np.all(np.isnan(post.samples[KEY])) and np.all(np.isnan(post.log_target))
+
+    # The bumps at 1 and 3 have equal height. At 2 their slopes cancel, while
+    # at 0.8 both pull right. With no steps neither start is a mode.
+    starts = {KEY: jnp.array([[2.0], [0.8]])}
+    backend = Laplace(n_modes=2, n_steps=0, n_draws=16, init=starts, max_decrement=0.01)
+    rejected = run(_bimodal_fit(), backend, jax.random.key(0))
+    np.testing.assert_array_equal(rejected.info.kept, [False, False])
 
 
 def _golden_fit():

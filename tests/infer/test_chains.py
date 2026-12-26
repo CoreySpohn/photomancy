@@ -37,7 +37,7 @@ def _r_hat(chains):
 
 
 def test_chains_that_differ_are_found_and_an_angle_is_a_circle():
-    """Fails if draws and chains are mixed up, or a way to disagree is missed.
+    """Fails if draws and chains are mixed up, or a missing R-hat passes.
 
     Four chains of 500 independent draws. One value is as it should be. In others one
     chain sits elsewhere, or is wider, or all chains move halfway. An angle agrees if a
@@ -77,6 +77,10 @@ def test_chains_that_differ_are_found_and_an_angle_is_a_circle():
         ("a", "b", "c"), 4, one, 1e3 * one, jnp.array([1e3, 100.0, 390.0])
     )
     np.testing.assert_array_equal(short.agree, [True, False, False])
+    stuck = ChainAgreement(
+        ("fixed",), 4, jnp.array([jnp.nan]), 1e3 * one[:1], 1e3 * one[:1]
+    )
+    assert not stuck.agree[0]
     # Whole numbers of a period that is not whole are the same numbers.
     whole = jnp.asarray(rng.integers(0, 15, size=2000))
     counted, plain = (

@@ -304,13 +304,14 @@ def test_a_climb_knows_its_frames_by_name_and_says_what_it_lost(monkeypatch):
 
     Or if pixels that no frame has count among those that the law lost, if one that the
     law lost has a residual, or if a misfit that is no number is left out as one that
-    cannot be asked.
+    cannot be asked. Fails if a fit passes without any pixel contributing.
     """
     frames = [
         Frame(one.identity, jnp.full((2, 2), 1.0 * k), jnp.zeros((2, 2), int))
         for k, one in enumerate(EXPOSURES)
     ]
-    data, _ = Frames(Images("hwo", EXPOSURES, frames[::-1]), None).data(None)
+    term = Images("hwo", EXPOSURES, frames[::-1])
+    data, _ = Frames(term, None).data(None)
     np.testing.assert_array_equal(data[:, 0, 0], np.arange(len(EXPOSURES)))
 
     recorded = PIXEL_UNKNOWN * np.array([[[0, 1], [0, 1]], [[0, 0], [0, 0]]])
@@ -335,6 +336,17 @@ def test_a_climb_knows_its_frames_by_name_and_says_what_it_lost(monkeypatch):
     value, can = _asked(2.0, 1.0, jnp.array([0.5, 0.01, jnp.nan]))
     np.testing.assert_array_equal(can, [True, False, True])
     assert jnp.isnan(value[2]) and jnp.isfinite(value[0])
+
+    # A quiet second instrument cannot speak for the missing frames.
+    problem = SimpleNamespace(terms=(term,))
+    end = SimpleNamespace(status=jnp.zeros((), jnp.int32))
+    numbers = {"other": (0.0, 5.0)}
+    monkeypatch.setattr(
+        "photomancy.infer.questions._numbers", lambda _: (numbers, problem, None)
+    )
+    assert not fits(end)
+    numbers["hwo"] = (0.0, 5.0)
+    assert fits(end)
 
 
 @pytest.mark.medium(reason="one law of two frames, compiled")

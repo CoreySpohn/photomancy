@@ -352,9 +352,14 @@ def test_refuses_unknown_paths_and_bad_entries():
 
     A path the model lacks, a node that is not an array leaf, a wrong kind, and a draw
     with a leaf that the fit holds, whose value would change nothing.
+    Fails if a scalar support broadcasts for a law with a vector event.
     """
     radius = "planets[0].Rp_Rearth"
     fit = Fit(_scene(), {radius: LogUniform(0.5, 4.0)})
+    vector = Normal(0.0, 1.0)
+    object.__setattr__(vector, "event_dim", 1)
+    with pytest.raises(ValueError, match="parameter shape"):
+        Fit(_scene(), {radius: vector})
     with pytest.raises(ValueError, match="extra keys"):
         fit.log_density({radius: jnp.ones(()), "star.radius": jnp.ones(())})
     with pytest.raises(ValueError, match="unknown model path"):
@@ -477,6 +482,7 @@ def test_a_caller_defined_term_adds_only_its_own_value():
     plus that term's value at the draw's model, to 1e-12. Two fits whose terms hold
     different observations each get their own term's value, and their densities
     differ by more than 1e-6, so a term's data never leaks into another fit.
+    Fails if an undefined likelihood outside the prior overrides zero density.
     """
     x = {"planets[0].Rp_Rearth": jnp.array([[1.3], [2.2], [3.1]])}
     densities = []
@@ -488,6 +494,10 @@ def test_a_caller_defined_term_adds_only_its_own_value():
         np.testing.assert_allclose(density, fit.log_prior(x) + own, rtol=0, atol=1e-12)
         densities.append(density)
     assert np.min(np.abs(densities[0] - densities[1])) > 1e-6
+    undefined = _simple_fit(terms=(_RadiusReading(jnp.nan),))
+    assert jnp.isneginf(
+        undefined.log_density({"planets[0].Rp_Rearth": jnp.array([0.1])})
+    )
 
 
 @pytest.fixture(scope="module")
@@ -621,7 +631,7 @@ def test_density_is_normalized_prior_draws_agree(mixed_draws):
 
 
 def test_prior_draws_do_not_depend_on_the_insertion_order_of_free():
-    """A pytree round trip sorts the free keys; the draws must not change."""
+    """Fails if sorting changes prior draws or two leaves share a random key."""
     free = {
         "planets[0].physical_model.Ag": Uniform(0.05, 0.9),
         "dynamics.frame.dist_pc": Uniform(5.0, 15.0),
@@ -632,7 +642,11 @@ def test_prior_draws_do_not_depend_on_the_insertion_order_of_free():
     crossed = jax.tree.unflatten(treedef, leaves)
     assert list(crossed.free) != list(fit.free)
     key = jax.random.key(11)
-    for name, value in fit.sample_prior(key, (3,)).items():
+    draws = fit.sample_prior(key, (3,))
+    albedo = (draws["planets[0].physical_model.Ag"].ravel() - 0.05) / 0.85
+    distance = (draws["dynamics.frame.dist_pc"].ravel() - 5.0) / 10.0
+    assert np.any(np.abs(albedo - distance) > ulps(8, 1.0))
+    for name, value in draws.items():
         np.testing.assert_array_equal(value, crossed.sample_prior(key, (3,))[name])
 
 
@@ -1040,6 +1054,7 @@ def test_walls_follow_a_law_edited_in_place_and_survive_replace(walled_fits):
     removes it; swapping the classical block for the Cartesian one adds walls on
     ``a_AU`` and ``e``. NUTS follows: it refuses the walled edit before sampling.
     A dynamic fit argument and a captured edited fit are both refused.
+    Fails if a compiled check requires all possible walls to be present.
     ``dataclasses.replace`` builds a fit with the same walls. Truth: the walls of a
     fit built afresh from the edited entries. No sampling.
     """
@@ -1087,6 +1102,10 @@ def test_walls_follow_a_law_edited_in_place_and_survive_replace(walled_fits):
         eqx.EquinoxRuntimeError, match=r"NUTS needs .*'dynamics.orbits'.*e"
     ):
         jax.block_until_ready(compiled(raised, key))
+    # Cartesian coordinates leave both bounds unmapped, but only size has a wall.
+    one = eqx.tree_at(law_e, walled_fits["cartesian"][0], Uniform(0.0, 1.0))
+    with pytest.raises(eqx.EquinoxRuntimeError, match=r"NUTS needs .*a_AU"):
+        jax.block_until_ready(compiled(one, key))
     lowered = eqx.tree_at(law_e, raised, Uniform(0.0, 0.95))
     assert lowered.walls == {}
     np.testing.assert_array_equal(
@@ -1316,15 +1335,15 @@ class _DtypeProbeBlock(_FloatWritingBlock):
 
     def log_prob(self, x, model):
         self._record(model)
-        return -0.5 * x["u"] ** 2
+        return -0.5 * (x["u"] - model.a) ** 2
 
     def sample(self, key, model):
         self._record(model)
-        return {"u": jax.random.normal(key)}
+        return {"u": model.a + jax.random.normal(key)}
 
     def from_unit(self, c, model):
         self._record(model)
-        return {"u": c[0] - 0.5}
+        return {"u": model.a + c[0] - 0.5}
 
 
 class _Written(eqx.Module):
@@ -1438,7 +1457,8 @@ def test_values_written_by_a_block_enter_the_model_as_strong_float_arrays(dtype)
 
     The block writes a float32 array and a Python float at either width. Both writes
     must be strongly typed through density evaluation, prior sampling, the unit
-    cube and model reconstruction.
+    cube and model reconstruction. Fails if the second block scores b about
+    the original a instead of the value written by the first block.
     """
     seen = []
     probe = _DtypeProbeBlock()
@@ -1446,7 +1466,7 @@ def test_values_written_by_a_block_enter_the_model_as_strong_float_arrays(dtype)
     model = _Written(jnp.asarray(0.0, dtype), jnp.asarray(0.0), jnp.asarray(0.0, dtype))
     fit = Fit(model, {"a": _FloatWritingBlock(), "b": probe})
     x = {"a": {"u": jnp.asarray(0.25)}, "b": {"u": jnp.asarray(0.5)}}
-    fit.log_density(x)
+    assert fit.log_density(x) == -0.5 * (0.25**2 + (0.5 - 0.25) ** 2)
     prior = fit.sample_prior(jax.random.key(0))
     unit = fit.from_unit({"a": jnp.asarray([0.6]), "b": jnp.asarray([0.7])})
     for record in (prior, unit, fit.draw_schema()):

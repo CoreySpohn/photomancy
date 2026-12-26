@@ -386,18 +386,21 @@ class _Defocus(eqx.Module):
 
 
 def test_a_linear_block_writes_each_leaf_through_its_own_matrix():
-    """Fails on a wrong sign, a leaf with the matrix of another, or a moved prior.
+    """Fails on a wrong sign, a changed matrix read as the same map, or a moved prior.
 
     Two numbers move three modes in front, and a fraction 0.8 of them is taken out in a
     table of 3 by 1 behind. The leaves are sums written out. Before the data the two
     leaves go against each other with the covariance of the matrices. A fit that is
     built again on a drawn model keeps the center of the first. Fails too if a small
     leaf that is seven times off is lost beside a large one, or if the rounding of a
-    leaf in single precision is taken for a leaf that is off.
+    leaf in single precision is taken for a leaf that is off. Fails if the smaller
+    leaf loses its own direction or one matching row hides a wrong one.
     """
     root = np.array([[2.0, 0.0], [0.5, 1.0], [0.0, -3.0]])
     model = _Defocus(jnp.array([10.0, 20.0, 30.0]), jnp.array([[1.0], [2.0], [3.0]]))
     block = LinearBlock.about(model, {"front": root, "behind": -0.8 * root})
+    reversed_back = LinearBlock.about(model, {"front": root, "behind": 0.8 * root})
+    assert not block.same_map(reversed_back)
     fit = Fit(model, {"front": block})
     x = {"front": {"x": jnp.array([1.0, -2.0])}}
     there = fit.model_at(x)
@@ -432,6 +435,17 @@ def test_a_linear_block_writes_each_leaf_through_its_own_matrix():
     for behind, x in ((1e-9, 1.0), (7e-9, np.nan)):
         there = _Defocus(jnp.array([1500.0]), jnp.array([behind]))
         np.testing.assert_allclose(pair.inverse(there)["x"], [x], rtol=1e-12)
+    # Each leaf fixes one number. The last row must stay at its center.
+    separate = LinearBlock.about(
+        _Defocus(jnp.zeros(1), jnp.zeros(2)),
+        {"front": [[1e3, 0.0]], "behind": [[0.0, 3e-12], [0.0, 0.0]]},
+    )
+    values = _Defocus(jnp.array([1e3]), jnp.array([6e-12, 0.0]))
+    np.testing.assert_array_max_ulp(
+        np.asarray(separate.inverse(values)["x"]), [1.0, 2.0]
+    )
+    wrong = eqx.tree_at(lambda m: m.behind, values, jnp.array([6e-12, 3e-12]))
+    assert jnp.isnan(separate.inverse(wrong)["x"]).all()
     single = _Defocus(*(jnp.array([v], jnp.float32) for v in (500.0, 0.1)))
     one = jnp.asarray(one, jnp.float32)
     pair = LinearBlock.about(single, {"front": one, "behind": one * jnp.float32(0.3)})

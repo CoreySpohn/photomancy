@@ -170,7 +170,8 @@ def test_noise_and_mask_do_not_repeat_the_data(name):
     """A column of sigmas or two masks for three data are refused.
 
     Fails if each datum is counted three times or twice, which makes the errors of a
-    fit too small by the root of that number.
+    fit too small by the root of that number. Fails if finite data hide a
+    nonfinite basis on a used pixel.
     """
     build, data = BUILDERS.get(name), np.array([0.2, -1.0, 0.7])
     if name == "low_rank":
@@ -179,6 +180,9 @@ def test_noise_and_mask_do_not_repeat_the_data(name):
         build(data, np.ones((3, 1)))
     with pytest.raises(ValueError, match=r"broadcast|dimensions"):
         build(data, 1.0, mask=np.ones((2, 3), bool))
+    if name == "low_rank":
+        with pytest.raises(ValueError, match="basis must be finite"):
+            low_rank_gaussian_loglike(data, 1.0, np.array([[0.0], [np.nan], [1.0]]))
     # A used element without a value or a scale would make the whole density NaN.
     build = BUILDERS.get(name, partial(low_rank_gaussian_loglike, basis=np.eye(2, 1)))
     for data, sigma in ((np.zeros(2), 0.0), (np.zeros(2), -1.0), ([0.0, np.nan], 1.0)):

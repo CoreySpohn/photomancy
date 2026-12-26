@@ -10,7 +10,7 @@ import pytest
 from hwoutils.epoch import Epoch
 from orbix.system import FrameOrbit
 from orbix.system.charts import EccentricityVectorChart
-from priorities import LogNormal, LogUniform, Normal, Uniform
+from priorities import LogNormal, LogUniform, Normal, Rayleigh, Uniform
 from scipy.stats import ks_2samp
 from skyscapes.population import OrbitLaw
 from system_helpers import with_empty_rows
@@ -173,8 +173,15 @@ def test_a_draw_far_out_in_the_tail_is_still_a_number():
 
     The wide draws of a fit come there a few times in 100000. Fails if such a draw is
     infinite, for then so is the mean of all, or if it stops where the share rounds,
-    8.2 widths out.
+    8.2 widths out. Fails if the Rayleigh quantile reads a probability of one
+    instead of the largest representable probability below one.
     """
+    fit = blank_fit({FLUX: Rayleigh(1.0)})
+    problem, _ = at_model(fit, fit.model)
+    [tail] = problem.values(jnp.array([9.0]))
+    expected = np.sqrt(-2 * np.log(np.finfo(tail.dtype).epsneg))
+    np.testing.assert_array_max_ulp(np.asarray(tail), expected, maxulp=2)
+
     fit = blank_fit({FLUX: LogNormal(0.0, 0.5)})
     problem, _ = at_model(fit, fit.model)
     for place in (-9.0, 8.0, 9.0):

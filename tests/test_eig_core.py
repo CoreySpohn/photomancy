@@ -1,6 +1,7 @@
 """Tests for the domain-agnostic EIG layer."""
 
 import json
+import math
 from pathlib import Path
 
 import equinox as eqx
@@ -610,18 +611,26 @@ def test_ep_probit_update_flat_site_is_identity():
     assert jnp.allclose(cov_new, cov, rtol=1.0e-3)
 
 
-@pytest.mark.parametrize("z", [-39.0, -41.0, -1e3, -1e5])
+@pytest.mark.parametrize("z", [-5.0, -39.0, -41.0, -1e3, -1e5])
 def test_ep_probit_update_far_in_the_tail(z):
     """A site far below zero cuts the width as its limit does.
 
     One prior width and a slope of 3 give ``t^2 = 10`` and a variance of
     ``1 - 0.9 (1 - 1 / z^2 + 6 / z^4 - ...)``, by hand from the series of the
-    hazard. The next term is ``45 / z^6``, 1.3e-8 at the nearest point. Fails if the
+    hazard. The next term is ``45 / z^6``, 1.3e-8 at -39. Fails if the
     hazard and the offset are subtracted where they agree to all digits.
+    Fails if the far-tail series is used at five sigma, where erfc still
+    gives the mean directly. Allow 64 ulps for the exponential and quotient.
     """
     _, mean, cov = _ep_probit_update(
         jnp.zeros(1), jnp.eye(1), z * jnp.sqrt(10.0), jnp.array([3.0])
     )
+    if z == -5:
+        hazard = math.sqrt(2 / math.pi) * math.exp(-12.5) / math.erfc(5 / math.sqrt(2))
+        np.testing.assert_array_max_ulp(
+            np.asarray(mean[0]), 3 * hazard / math.sqrt(10), maxulp=64
+        )
+        return
     q = 1.0 / z**2
     np.testing.assert_allclose(cov[0, 0], 0.1 + 0.9 * (q - 6 * q**2), atol=2e-8)
     np.testing.assert_allclose(
@@ -934,14 +943,14 @@ def test_covariance_bound_capped_at_mode_entropy():
 
 
 def test_covariance_bound_ignores_zero_mass_components():
-    """A zero-weight component is absent: adding one leaves the bound unchanged."""
+    """Fails if an absent mode changes the bound with a NaN prediction."""
     weights = jnp.array([0.4, 0.6])
     means = jnp.array([[0.0, 0.0], [0.8, -0.3]])
     covs = OPPOSITE_COVS + OPPOSITE_NOISE * jnp.eye(2)
     base = eig_alias_breaking_from_covariances(weights, means, covs)
     padded = eig_alias_breaking_from_covariances(
         jnp.array([0.4, 0.0, 0.6]),
-        jnp.array([[0.0, 0.0], [1.0e6, -1.0e6], [0.8, -0.3]]),
+        jnp.array([[0.0, 0.0], [jnp.nan, -1.0e6], [0.8, -0.3]]),
         jnp.stack([covs[0], 1.0e-6 * jnp.eye(2), covs[1]]),
     )
     assert jnp.allclose(base, padded, rtol=1e-12)

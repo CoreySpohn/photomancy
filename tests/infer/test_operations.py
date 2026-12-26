@@ -624,9 +624,10 @@ def test_a_block_refuses_a_change_it_cannot_show_is_contained():
 
 
 def test_gate_arguments_follow_the_kind_and_a_nan_term_refuses(cloud):
-    """Missing thresholds raise on the host; a NaN term value refuses its slice."""
-    with pytest.raises(ValueError, match="required"):
-        cloud.with_priors({KEY: Uniform(1.0, 3.0)}, min_n_eff=None, max_khat=None)
+    """Fails if a single threshold suffices or a NaN term passes its slice."""
+    for limit in (None, 0.7):
+        with pytest.raises(ValueError, match="required"):
+            cloud.with_priors({KEY: Uniform(1.0, 3.0)}, min_n_eff=None, max_khat=limit)
     with pytest.raises(ValueError, match="cannot change the free set"):
         cloud.with_priors(
             {"planets[0].physical_model.Ag": Uniform(0.0, 1.0)},
@@ -815,7 +816,7 @@ def test_a_dead_draw_is_evaluated_at_a_live_one():
     theta).
     Tolerance basis: floating-point, 1e-12.
     Fails if: the models are built at the stored coordinates (0 times NaN is NaN in the
-    weighted sums).
+    weighted sums). Fails if an infinite ratio at a dead draw vetoes a live one.
     """
     fit = Fit(_Toy(jnp.zeros(())), {"theta": Normal(0.0, 1.0)})
 
@@ -832,6 +833,10 @@ def test_a_dead_draw_is_evaluated_at_a_live_one():
         )
 
     two = cloud_of([1.0, jnp.nan], [0.0, -jnp.inf])
+    ratio = jnp.array([0.0, jnp.inf])
+    same = two._reweighted(fit, ratio, 1.0, jnp.inf)
+    assert not same.info.refused and same.log_evidence == 0.0
+    assert two._reweighted(fit, ratio[::-1], 1.0, jnp.inf).info.refused
     out = eqx.filter_jit(lambda c: c.forecast(lambda m: (m.theta, jnp.asarray(1.0))))(
         two
     )
@@ -1017,13 +1022,16 @@ def test_nested_eig_inner_draws_exclude_the_outer_draw():
     Tolerance basis: threshold 180, 26 nats under the spike value and 56 above the
     contaminated value (the Monte Carlo error of the mean over 400 outer draws is
     about 8).
-    Fails if: ``eig_nested`` draws the inner set from the whole cloud.
+    Fails if the inner set includes the outer draw or the bias loses its factor
+    of one half. A single dominant likelihood gives the largest possible squared
+    change from equal masses, (31/32)^2 + 31/32^2 = 31/32.
     """
     post, term, _ = _gaussian_channel(n=64, sigma=0.01)
     est = _eig_nested(
         post, term, jax.random.key(0), n_outer=400, n_inner=32, min_n_eff=1.0
     )
     assert float(est.eig) > 180.0
+    assert est.bias_scale <= 0.5 * (31 / 32)
 
 
 @pytest.mark.slow(
@@ -1052,7 +1060,7 @@ def test_a_prior_swap_on_an_orbit_block_keeps_log_target_equal_to_the_density():
 
 
 def test_constant_ratio_preserves_a_separate_evidence_error():
-    """Fails if unequal quadrature volumes are mistaken for importance noise."""
+    """Fails if a constant factor changes the error through rounded weights."""
     fit = _leaf_fit()
     samples = {KEY: jnp.arange(1.0, 4.0)[:, None]}
     weights = jnp.log(jnp.array([0.2, 0.3, 0.5]))
@@ -1061,6 +1069,8 @@ def test_constant_ratio_preserves_a_separate_evidence_error():
     )
     same = post.with_priors(fit.free, min_n_eff=1.0, max_khat=jnp.inf)
     assert same.log_evidence_se == post.log_evidence_se
+    shifted = post._reweighted(fit, jnp.full_like(weights, 1000.0), 1.0, jnp.inf)
+    assert shifted.log_evidence_se == post.log_evidence_se
     # Weights that become more even leave no less error than theirs.
     sure = eqx.tree_at(lambda post: post.log_evidence_se, post, jnp.zeros(()))
     after = np.array([0.3, 0.3, 0.4])

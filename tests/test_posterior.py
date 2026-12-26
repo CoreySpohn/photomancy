@@ -361,7 +361,7 @@ def test_a_shared_calibration_enters_once():
 
     Fails if a star and the lamp may list the same data, if two stars with the same
     data can be stacked, if a mark is lost in a stack, or if the survey differs from its
-    joint normal law.
+    joint normal law. Fails if one named result lets an unnamed result through.
     """
     stars = []
     for datum, name in ((0.9, "a"), (-0.3, "b")):
@@ -372,6 +372,8 @@ def test_a_shared_calibration_enters_once():
     lamp = StarLikelihood(factor=lamp, validity=OFFSET_STATED, parents=["lamp"])
 
     assert combined_parents(*survey.parents, lamp.parents)[-1] == "lamp"
+    with pytest.raises(ValueError, match="must name the data"):
+        combined_parents(lamp.parents, ())
     lit = measured(orbit_sample(0.9, "a"), offset_reading(1.4), "lamp")
     with pytest.raises(ValueError, match=r"counted twice: \['lamp'\]"):
         combined_parents(*stack([lit, stars[1]]).parents, lamp.parents)
@@ -412,11 +414,14 @@ def test_a_calibration_needs_no_object():
     It is ``L_cal`` of equation (6).
 
     Fails if a calibration needs a dummy draw, if names are mixed up, or if a missing
-    name, a value outside the range or a misfit left out goes unreported.
+    range, a value outside the range or a misfit left out goes unreported.
+    Fails if joining two ranges admits an offset allowed by just one of them.
     """
     ranges = {"offset": (-1, 1), "gain": (0, 2)}
     factor = Factor(("offset", "gain"), [0.0, 0.1], [[1.0, 2.0]], [0.7], -0.3)
     build = partial(StarLikelihood, factor=factor, parents=["flat"])
+    with pytest.raises(ValueError, match="no range"):
+        build(validity=OFFSET_STATED)
     flat = build(validity=Validity(ranges, seen_fixed=True, misfit_included=True))
     found = flat.evidence(shared={"offset": 0.4, "gain": 0.6}, **GRID)
     np.testing.assert_allclose(found.log_prob, -0.3 - 0.5 * (1.4 - 0.7) ** 2)
@@ -427,6 +432,12 @@ def test_a_calibration_needs_no_object():
         lambda gain: flat.evidence(shared={"offset": 0, "gain": gain}, **GRID)
     )
     assert outside(3.0).status == OUTSIDE_RANGE and jnp.isnan(outside(3.0).log_prob)
+
+    shifted = Validity({"offset": (0, 2)}, seen_fixed=True, misfit_included=True)
+    joint = build(validity=flat.validity.join(shifted))
+    for offset in (-0.5, 1.5):
+        denied = joint.evidence(shared={"offset": offset, "gain": 0.6}, **GRID)
+        assert denied.status == OUTSIDE_RANGE
 
     poor = build(validity=Validity(ranges, seen_fixed=True, misfit_included=False))
     reported = poor.evidence(shared={"offset": 0.4, "gain": 0.6}, **GRID)
@@ -873,7 +884,8 @@ def test_invalid_numbers_are_found_in_compiled_code():
 
     None of them can stand in equation (1).
 
-    Fails if any of them comes back as a likelihood, or passes on the host.
+    Fails if an infinite noise weight, a fractional draw minimum below one,
+    mismatched coordinates or zero reference density at a live draw pass.
     """
     result = small_or_large((0.2, 0.8))
 
@@ -899,12 +911,14 @@ def test_invalid_numbers_are_found_in_compiled_code():
         "report": 0,
     }
     assert score(**good)[1] == 0 and jnp.isfinite(score(**good)[2])
-    faults = {
-        "rate": -1.0,
-        "seen": jnp.array([-0.1, 0.5]),
-        "log_others": jnp.array([jnp.nan]),
-    }
-    for name, value in faults.items():
+    with pytest.raises(ValueError, match="at least one"):
+        result.evidence(rate=1.0, min_draws=0.5, max_khat=jnp.inf)
+    for name, value in (
+        ("rate", -1.0),
+        ("seen", jnp.array([-0.1, 0.5])),
+        ("log_others", jnp.array([jnp.nan])),
+        ("log_others", jnp.array([jnp.inf])),
+    ):
         value, status, weights = score(**(good | {name: value}))
         assert status & INVALID_INPUT, name
         assert jnp.isnan(value) and jnp.isnan(weights)
@@ -915,6 +929,12 @@ def test_invalid_numbers_are_found_in_compiled_code():
     assert broken.status & NONFINITE and jnp.isnan(broken.log_prob)
 
     rebuild = partial(StarLikelihood, result.rows, reach=result.reach, validity=STATED)
+    extra = dict(result.rows.value, mass=jnp.ones_like(result.rows.log_weight))
+    rows = Draws(extra, result.rows.log_weight, result.rows.log_reference)
+    with pytest.raises(ValueError, match="same coordinates"):
+        StarLikelihood(
+            rows, reach=result.reach, validity=STATED, made=[[True]], parents=["a"]
+        )
     with pytest.raises(ValueError, match="say which reports"):
         rebuild(parents=["a"])
     with pytest.raises(ValueError, match="without any origin"):
@@ -933,6 +953,8 @@ def test_invalid_numbers_are_found_in_compiled_code():
         Validity(ranges, seen_fixed=True, misfit_included=True)
     with pytest.raises(ValueError, match="finite weight"):
         Draws({"u": [0.0]}, [jnp.nan], [0.0])
+    with pytest.raises(ValueError, match="finite weight and density"):
+        Draws({"u": [0.0]}, [0.0], [-jnp.inf])
     with pytest.raises(ValueError, match="batch below"):
         Draws({"u": [0.0, 1.0]}, [0.0, 0.0], [0.0, 0.0], batch=[1, 2])
     with pytest.raises(PrecisionError):
@@ -1158,7 +1180,8 @@ def test_image_reach_error_counts_the_sign_of_each_draw():
     """Fails if opposite image scores cancel in the error as well as the sum.
 
     The plug-in error uses eight independent draws or four batch sums
-    with the sample correction, and one batch says nothing. Allow eight ulps for logs
+    with the sample correction, and one batch says nothing. Fails if a constant
+    image score contributes its mean to the error. Allow eight ulps for logs
     and sums.
     """
     seen = jnp.repeat(jnp.array([-0.5, -0.5, 0.5, 0.5]), 2)
@@ -1177,3 +1200,6 @@ def test_image_reach_error_counts_the_sign_of_each_draw():
         np.testing.assert_array_max_ulp(
             np.asarray(found.reach_error), expected, maxulp=8
         )
+        if labels is None:
+            constant = eqx.tree_at(lambda s: s.reach.seen, star, jnp.abs(seen))
+            assert constant.evidence(rate=2.0, **GRID).reach_error == 0.0

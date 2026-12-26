@@ -29,8 +29,9 @@ from photomancy.infer import (
     residuals,
     run,
 )
-from photomancy.infer.expansion import disagreement
+from photomancy.infer.expansion import against_the_rest, disagreement
 from photomancy.infer.likelihoods import gaussian_loglike
+from photomancy.infer.place import at_model
 from photomancy.infer.questions import _held, in_words
 from photomancy.posterior import handed_on
 from photomancy.records import RowsTerm
@@ -99,13 +100,33 @@ def test_what_the_prior_holds_and_what_is_put_into_words():
 
 
 def test_what_rounding_leaves_is_no_datum():
-    """Fails if a value that some data do not see counts as something that they say."""
+    """Fails if a weak entry is asked or a step away from the top adds to its pull.
+
+    At the information threshold of 1e-6 the variance including the prior
+    is just above the threshold, but the entry itself still says too little.
+    A unit measurement of 2 against a unit prior at 0 gives chi-square 2.
+    Both have their joint maximum one step from zero for unit sensitivity.
+    """
     pull = jnp.array([1.0, 2.0, 3e-12])
     spread = jnp.diag(jnp.array([4.0, 1.0, 1e-24]))
     found, asked = disagreement(pull, spread)
     expected, _ = disagreement(pull[:2], spread[:2, :2])
     assert asked and found == expected
     assert not disagreement(pull[2:], spread[2:, 2:])[1]
+
+    model = Three(jnp.zeros(1))
+    for sensitivity in (1e-3, 1.0):
+        term = Loose(Straight(jnp.array([[sensitivity]])), gaussian_loglike([2.0], 1.0))
+        fit = Fit(model, {"x": Normal(0.0, 1.0)}, (term,))
+        problem, start = at_model(fit, model)
+        near = term.expand(problem, start, None, 1.0)
+        curvature = jnp.eye(1) * (1 + sensitivity**2)
+        step = jnp.array([2 * sensitivity / (1 + sensitivity**2)])
+        value, asked = against_the_rest(near, curvature, step)
+        if sensitivity == 1.0:
+            assert asked and value == chi_square_sd(2.0, 1.0, 2.0)
+        else:
+            assert not asked
 
 
 @pytest.fixture(scope="module")
