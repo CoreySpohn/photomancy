@@ -181,9 +181,11 @@ peak = maximize(Fit(world, {ORBIT: orbit, FLUX: law_of_flux, STATIC: law_of_mode
 For measured places of a model without a `World`, start from the best draw of
 [`any_epoch`](../explanation/orbital-parameterizations): `maximize(fit, found.model_at(jnp.nanargmax(found.log_target)))`.
 
-**When a visit is added, search again** and do not go on from the old peak. A fourth visit after four
-years, fitted from the peak of the first three, ended with a size of the orbit of 2.89 +- 0.05 AU. The
-truth was 2.6, and no misfit told of it.
+**When a visit is added, search again** and do not go on from the old peak. We drew a fourth visit
+after four years sixteen times, and fitted it from the peak of the first three: all sixteen climbs
+converged on a wrong orbit, such as 2.89 +- 0.05 AU where the truth was 2.6. The planet was then
+missing at the new place, and that is too little light for the misfits of so many pixels. So
+`peak.reason` says when a climb began at the end of one with fewer data.
 
 A climb on real frames takes minutes to hours. With `maximize(fit, file="star.fit")` it is
 written to a file every few steps. If the program is stopped, the same line goes on from

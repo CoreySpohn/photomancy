@@ -525,11 +525,14 @@ class Peak(eqx.Module):
         curvature: Curvature of minus the log density in the place, ``(n, n)``: what the
             data say with what they integrate integrated, and the prior. None in a file
             of a climb that has not ended.
+        from_fewer: Whether it began at the end of another climb that lacked some of the
+            data, or that itself began so.
     """
 
     problem: FitProblem
     state: ClimbState
     curvature: Array | None = None
+    from_fewer: bool = eqx.field(static=True, default=False)
 
     @property
     def climbed(self) -> Fit:
@@ -595,6 +598,12 @@ class Peak(eqx.Module):
         if not ways:
             return ""
         over = {k: float(v) for k, (v, most) in numbers_of(self).items() if v > most}
+        if not over and self.from_fewer:
+            return (
+                ", but it began at the end of a climb that lacked some of these data. "
+                "Another top may be higher now, and no misfit of this one tells. "
+                + " ".join(ways)
+            )
         if not over:
             return ""
         worst = max(over, key=over.get)
@@ -914,7 +923,8 @@ def maximize(
             light of each place where the climb stands. A stated light is held.
         start: Where to start. None for the values that stand in the model of the fit,
             ``{path: value}`` for others at some paths, a model, or a :class:`Peak`: of
-            the same fit to go on with its climb, or of another one to start there.
+            the same fit to go on with its climb, or of another one to start there. An
+            orbit that gets new data needs a new search, and not its old peak.
             A value in the outermost 1e-4 of its prior starts at the edge of that part.
         file: Where to write the climb, or None.
         save_every: Steps between two writes.
@@ -958,7 +968,7 @@ def maximize(
         else:
             # A fit that no file can hold is refused now, and not after some steps.
             save(file, before)
-    same = before.problem.quick == quick
+    from_fewer, same = before.from_fewer, before.problem.quick == quick
     problem, state = replace(before.problem, quick=quick), before.state
     if before.curvature is not None and is_concrete(state):
         ended, left = int(state.stop), float(state.left)
@@ -975,11 +985,11 @@ def maximize(
         state = climb(problem, state, until=until, **settings)
         if file is None or int(state.stop) or int(state.steps) >= max_steps:
             break
-        save(file, Peak(problem, state))
+        save(file, Peak(problem, state, from_fewer=from_fewer))
     curvature = compiled(_curvature, problem, state)
     low = (state.stop == 1) & compiled(_lowest, problem, state, curvature)
     state = replace(state, stop=jnp.where(low, 7, state.stop))
-    peak = Peak(problem, state, curvature)
+    peak = Peak(problem, state, curvature, from_fewer)
     if file is not None:
         save(file, peak)
     return peak
@@ -987,9 +997,13 @@ def maximize(
 
 def _begun(fit: Fit, start, flat: bool) -> Peak:
     """Return a climb of no steps."""
-    model = fit.model
+    model, fewer = fit.model, False
     if isinstance(start, Peak):
         model = fit.model_at(fit.from_flat(start.place_in(fit)[0])[0])
+        now, then = (
+            {n for t in f.terms for n in t.parents} for f in (fit, start.climbed)
+        )
+        fewer = start.from_fewer or not now <= then
     elif isinstance(start, Mapping):
 
         def alike(new, old):
@@ -1002,7 +1016,7 @@ def _begun(fit: Fit, start, flat: bool) -> Peak:
     elif start is not None:
         model = start
     problem, place = at_model(fit, model, flat)
-    return Peak(problem, begin(problem, place))
+    return Peak(problem, begin(problem, place), from_fewer=fewer)
 
 
 def _same(one: Fit, other: Fit) -> bool:

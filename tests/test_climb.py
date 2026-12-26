@@ -114,7 +114,9 @@ def test_an_orbit_that_misses_the_data_says_where_to_start(monkeypatch):
 
     Of two starts on the same circle of 1.5 AU one ends at the orbit of 2.2 AU that made
     the data, and one at 1.28 AU, where no step helps and the data are 64 standard
-    deviations off. A fit without a free orbit is not asked how well it fits.
+    deviations off. An end that was reached from that of fewer data says so, since it
+    can fit and be a lesser top. A fit without a free orbit is not asked how well it
+    fits.
     """
     fit, mu = orbit_fit(), sky()["a"].dynamics.orbits.mu_AU3_per_d2
 
@@ -131,6 +133,13 @@ def test_an_orbit_that_misses_the_data_says_where_to_start(monkeypatch):
         assert word in lost.reason
     bare = OrbitBlock(EccentricityVectorChart(), ORBIT.law, (0,), "")
     assert "any_epoch" in bare.search
+
+    # On from the peak of the velocities alone, a top is not known to be the highest.
+    before = maximize(Fit(fit.model, fit.free, (RowsTerm(fit.terms[0].data[:1]),)))
+    more, again = maximize(fit, before), maximize(before.climbed, before)
+    assert bool(more.converged) and "lacked some of these data" in more.reason
+    assert "all_orbits" in more.reason and again.reason == "converged"
+    assert maximize(fit, more).reason == more.reason
 
     def refuse(peak):
         raise AssertionError("asked")
