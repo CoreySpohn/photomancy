@@ -22,7 +22,7 @@ from coronagraphoto.visit import law
 from hwoutils.constants import Rearth2AU
 from hwoutils.epoch import Epoch
 from hwoutils.testing import ulps
-from jax.scipy.special import ndtr
+from jax.scipy.special import logsumexp, ndtr
 from optixstuff import FramePlan, Pointing
 from orbix.system.charts import EccentricityVectorChart
 from priorities import Gaussian, LogUniform, Normal, Uniform
@@ -724,6 +724,15 @@ def test_two_searches_have_to_find_the_most():
     assert lonely[1:] == (False, 4)
     # One that says nothing at all agrees with nobody.
     assert asked(*((False, 9.0, 50.0), (True, 3.0, 0.05)) * 2)[1:] == (True, 4)
+    # What was given up, and what is not known, may be there: the error holds both.
+    draws = jnp.zeros((64, 1)), jnp.full(64, -np.log(64.0))
+    parts = [
+        (known, log_z, 0.05, *draws) for known, log_z in ((True, 3.0), (False, 1.0))
+    ]
+    found = search_of(jax.random.key(0), parts, [0.5], 64)
+    np.testing.assert_allclose(np.mean(np.exp(found.log_weight)), np.exp(3.0))
+    missing = np.exp(1.0 - 3.0) + np.exp(0.5 - 3.0)
+    np.testing.assert_allclose(found.error, np.hypot(0.05, missing), rtol=1e-9)
 
 
 @pytest.mark.slow(reason="a search over two planets")
@@ -819,6 +828,8 @@ def test_a_reader_is_told_what_a_result_rests_on():
     assert told() == ()
     draws = search.OrbitDraws(("a",), jnp.zeros((2, 1)), jnp.zeros(2), (), False)
     assert np.isnan(draws.evidence) and replace(draws, known=True).evidence == 0
+    apart = replace(draws, log_weight=jnp.log(jnp.array([3.0, 1.0])))
+    np.testing.assert_allclose(apart.effective, 1 / (0.75**2 + 0.25**2))
     lost = jnp.zeros(8).at[jnp.array([1, 4, 6])].set(jnp.nan)
     for said, parts in (
         ("cannot tell the evidence", {"evidence_error": np.inf}),
@@ -830,6 +841,16 @@ def test_a_reader_is_told_what_a_result_rests_on():
         assert said in one
     _, marked = told(camera=None, first={"misfit": jnp.asarray(np.array(10.0))}.items())
     assert "at visit 1, 100% of the orbits stand where the errors" in marked
+    # Two groups take another source for the planet at the second of three visits.
+    seen = np.zeros((1, 3, 4))
+    seen[0, 1, 0] = 1.0
+    sides = [np.tile([0.0, north], (1, 3, 1)) for north in (0.13, -0.13)]
+    both = tuple(
+        group(share=0.5, fate=seen, place_arcsec=one, place_sd_arcsec=np.zeros((1, 3)))
+        for one in sides
+    )
+    [one] = told(groups=both)
+    assert "at visit 2, planet 0 could be 2 different sources: (0.000, 0.130)" in one
 
 
 def test_zero_weight_orbits_cannot_widen_an_interval():
@@ -843,6 +864,10 @@ def test_zero_weight_orbits_cannot_widen_an_interval():
     values = np.array([[1.0], [2.0], [3.0]])
     bounds = search._quantiles(values, np.array([0.0, 1.0, 0.0]), [False])
     np.testing.assert_array_equal(bounds, 2.0)
+    # Between the ends lie 68 percent, whatever the order of the draws is.
+    even = np.random.default_rng(0).permutation(1000)[:, None]
+    bounds = search._quantiles(even, np.full(1000, 1e-3), [False])[:, 0]
+    np.testing.assert_allclose(bounds, [159.5, 499.5, 839.5], atol=1e-6)
 
 
 def test_a_bright_planet_behind_the_mask_is_not_unknown():
@@ -870,6 +895,33 @@ def test_a_bright_planet_behind_the_mask_is_not_unknown():
     assert search.FATES[int(fate[0, 0, 0])] == "hidden" and np.isnan(shown).all()
     far = _visit(1, 0.0).maps[0].read(jnp.array([0.0, 1.2 * REACH]))
     np.testing.assert_array_equal(far, 0.0)
+
+
+def test_a_visit_shows_hides_or_misses_a_planet():
+    """Fails if a planet beyond the maps is told as hidden, or seen without its noise.
+
+    The maps have no mask, and a flux of ``CONTRAST`` has 10 sigma. At 0.4 of that a
+    planet has 4, and 2.8 where its photons double the variance. What orbits lose that
+    leave the maps is ``f A f / 2`` there, over those that do.
+    """
+    maps, _ = _written(0.0, (0.1, 0.0, 6.0))
+    A = 100 / CONTRAST**2
+    noisy = replace(maps, own=jnp.full_like(maps.b, A / (0.4 * CONTRAST)))
+    quiet = _visit(1, 0.0, (0.1, 0.0, 6.0))
+    loud = replace(quiet, maps=(search._Map.of(noisy),))
+    places = np.array([[0.1, 0.0], [0.1, 0.0], [0.0, 1.5 * REACH], [0.0, 1.2 * REACH]])
+    light = CONTRAST * np.array([0.4, 0.2, 0.4, 0.8])
+    sights = places[:, None, None], light[:, None, None]
+    told = [search._fates((one,), *sights) for one in (quiet, loud)]
+    assert told[0][0].ravel().tolist() == [0, 2, 3, 3]
+    assert told[1][0].ravel().tolist() == [1, 2, 3, 3]
+    np.testing.assert_allclose(told[0][1][0], 6.0, rtol=1e-3)
+
+    log_w = np.log([0.5, 0.2, 0.1, 0.2])
+    [(reach, share, adds)] = search._at_the_edge((quiet,), *sights, log_w)
+    np.testing.assert_allclose((reach, share), (REACH, 0.3), rtol=1e-12)
+    due = 0.5 * 100 * (0.1 * 0.4**2 + 0.2 * 0.8**2) / 0.3
+    np.testing.assert_allclose(adds, due, rtol=1e-3)
 
 
 def test_first_visit_of_a_track_is_relative_to_the_star():
@@ -905,6 +957,240 @@ def test_planets_that_change_names_keep_their_orbits():
     np.testing.assert_allclose(twice, x, atol=1e-12)
 
 
+def _pool_over(fit, visits, which, draws):
+    """Return the pool of a planet whose sets have their evidences over some draws."""
+    alone = tuple(visit.alone(which) for visit in visits)
+    dots = search._dots_of(alone, several=True)
+    sets = jnp.asarray(search._sets_of(dots, several=True)[0])
+    assert jnp.min(sets) < -1 and len(sets) > 9
+    own, nothing = fit.values_of(fit.orbits[which]), jnp.zeros(len(sets))
+    parts = nothing, nothing, jnp.zeros(()), draws[None, :, own]
+    pool = search._Pool(alone, dots, sets, *parts, tuple(own.tolist()), which)
+
+    @eqx.filter_jit
+    def mean(pool):
+        """Return the log of the mean of the pool over the prior."""
+
+        def one(x):
+            return pool.log_ratio(fit, x, *search._places_and_light(fit, visits, x))
+
+        return logsumexp(jax.lax.map(one, draws)) - jnp.log(len(draws))
+
+    alone = jnp.log(jnp.eye(len(sets)))
+    each = jnp.stack([mean(replace(pool, log_share=one)) for one in alone])
+    share = jax.nn.log_softmax(jnp.arange(len(sets)) / 5)
+    pool = replace(pool, log_evidence=each, log_share=share)
+    np.testing.assert_allclose(mean(pool), 0.0, atol=1e-9)
+    return pool
+
+
+@pytest.mark.medium(
+    reason="pools of two planets, and slopes of their orbits, 15 s cold"
+)
+def test_two_planets_have_the_density_of_their_priors_in_the_numbers_of_a_search(
+    monkeypatch,
+):
+    """Fails if a place, a light or a turn of one of them has no volume, or a wrong one.
+
+    Or if the numbers of a draw are not those of its orbits, if the start is not taken
+    off the data that are turned on, or if a pool counts each of its sets in full: with
+    the evidences of its sets over some draws, its mean over these is one. The volume is
+    the determinant of the slopes. The start is known no better than its pools, and what
+    is found from it has their errors too.
+    """
+    fit = _asked(2)
+    visits = tuple(
+        _visit(2, day, (0.12, 0.05, 6.0), (-0.1, 0.1, 5.5)) for day in DATES_D
+    )
+    draws = jax.vmap(fit.draw)(jax.random.split(jax.random.key(0), 512))
+    pools = tuple(_pool_over(fit, visits, k, draws) for k in (0, 1))
+    sources = search._Several(fit, visits, pools, None, visits[0].time_d, 0, ())
+    u = sources.values_of(draws[3])
+    x, density, *seen = sources._seen(u)
+    np.testing.assert_allclose(x, draws[3], atol=1e-9)
+    volume = jnp.linalg.slogdet(jax.jacfwd(lambda u: sources._seen(u)[0])(u))[1]
+    np.testing.assert_allclose(density, fit.log_prior(x) + volume, atol=1e-8)
+    start = sum(pool.log_ratio(fit, x, *seen) for pool in pools)
+    data = jnp.sum(search._log_ratios(fit, visits, x))
+    point = sources.look(u)
+    np.testing.assert_allclose(point.log_prior, density + start, atol=1e-8)
+    np.testing.assert_allclose(sum(point), density + data, atol=1e-8)
+
+    noisy = tuple(
+        replace(pool, error=jnp.asarray(np.array(error)))
+        for pool, error in zip(pools, (0.03, 0.04), strict=True)
+    )
+    told = SimpleNamespace(log_evidence=1.0, error=0.05, known=True), draws[:64]
+    even = jnp.full(64, -np.log(64.0))
+    monkeypatch.setattr(search, "_all_drawn", lambda sources: None)
+    monkeypatch.setattr(search, "_search_all", lambda *_: (*told, even))
+    found = search._planets(fit, visits, noisy, (), jax.random.key(0), 64)
+    np.testing.assert_allclose(found.error, np.hypot(0.05, 0.05 / 2**0.5), rtol=1e-6)
+
+
+FLUX, MASS = "sky[star].planets[0].flux_scale", "sky[star].dynamics.planets.mass_Msun"
+
+
+@pytest.mark.medium(reason="slopes of orbits in the numbers of a search, 12 s cold")
+@pytest.mark.parametrize(
+    ("planets", "free"),
+    [
+        (1, {FLUX: Normal(1.0, 0.2)}),
+        (2, {FLUX: Normal(1.0, 0.2), MASS: LogUniform(1e-4, 1e-2)}),
+        (2, {}),
+    ],
+)
+def test_the_numbers_of_a_search_have_the_density_of_the_priors(planets, free):
+    """Fails if a light with a normal prior, a free mass or a held light is misplaced.
+
+    One planet is described beside a dot, and two by where they are at a visit. By the
+    rule for a change of variables the density in these numbers is that of the priors
+    times the determinant of the slopes.
+    """
+    fit = _asked(planets, {**_orbits(planets), **free})
+    visits = (_visit(planets, 30.0, (0.08, 0.04, 8.0)),)
+    if planets == 1:
+        dots, zero = search._dots_of(visits, several=False), jnp.zeros(1, int)
+        alone = fit, visits, dots, zero, jnp.asarray(np.array(0)), 0
+        one, u = search._Alone(*alone), jnp.full(len(fit.names), 0.3)
+
+        def numbers(u):
+            x, *_, density = one._model_values(u)
+            return x, density
+
+    else:
+        sources = search._Several(fit, visits, (), None, visits[0].time_d, 0, ())
+        x = 0.3 * jax.random.normal(jax.random.key(1), (len(fit.names),))
+        u = sources.values_of(x)
+
+        def numbers(u):
+            return sources._seen(u)[:2]
+
+        np.testing.assert_allclose(numbers(u)[0], x, atol=1e-9)
+    x, density = numbers(u)
+    slopes = jax.jacfwd(lambda u: numbers(u)[0])(u)
+    due = fit.log_prior(x) + jnp.linalg.slogdet(slopes)[1]
+    np.testing.assert_allclose(density, due, atol=1e-8)
+
+
+def test_the_faintest_of_too_many_dots_are_left_to_be_met(monkeypatch):
+    """Fails if bright dots are left out, or if there are more sets than are looked for.
+
+    Of three visits with six dots each those above some height stay. Of four visits one
+    is left out whole, which is that with the fewest dots.
+    """
+
+    def tops(heights):
+        n, heights = len(heights), np.sort(heights)[::-1]
+        return np.zeros((n, 2)), np.ones(n), np.tile(np.eye(3), (n, 1, 1)), heights
+
+    monkeypatch.setattr(search, "_tops", tops)
+    three = np.random.default_rng(0).uniform(5, 100, (3, 6))
+    held = np.asarray(search._dots_of(three, several=False).height)
+    held = [np.sort(one[np.isfinite(one)]) for one in held]
+    left = min(one[0] for one in held)
+    for one, every in zip(held, three, strict=True):
+        np.testing.assert_array_equal(one, np.sort(every[every >= left]))
+    sets = np.prod([len(one) + 1 for one in held])
+    assert 64 < sets <= 128
+    held = search._dots_of([*three[:, :3], np.array([99.0, 98.0])], several=False)
+    assert np.isfinite(held.height).sum(axis=1).tolist() == [3, 3, 3, 0]
+
+
+def test_a_set_that_may_still_matter_is_looked_for(monkeypatch):
+    """Fails if a set is given up by its dots alone.
+
+    Each visit without a dot may speak for a planet too, by light below 3 sigma, that
+    is by 4.5. Two visits have a dot of 8 and one of 5 sigma, and nobody can be both. So
+    a planet that is the fainter one, by 12.5 and up to 21.5, is not known to be less
+    than one in 600 of the brighter one, whose evidence is 20.
+    """
+    visits = tuple(
+        _visit(1, day, (0.1, 0.1, high))
+        for day, high in zip(DATES_D, (8.0, 5.0), strict=True)
+    )
+    evidence = {(0, 0): -90.0, (0, -1): 20.0, (-1, 0): 14.0, (-1, -1): -9.0}
+
+    def told(sources, key, floor, size):
+        log_z = evidence[tuple(sources.chosen.tolist())]
+        draws = jnp.zeros((size, 7)), jnp.full(size, -np.log(size))
+        return (True, log_z, 0.01, *draws), log_z
+
+    monkeypatch.setattr(search, "_told", told)
+    monkeypatch.setattr(search, "_again", lambda sources, part, *_: [part])
+    found = search._one_planet(_asked(), visits, jax.random.key(0), 64)
+    log_z = np.log(np.mean(np.exp(np.asarray(found.log_weight))))
+    np.testing.assert_allclose(log_z, np.logaddexp(20.0, 14.0), rtol=1e-6)
+
+
+def test_a_set_has_the_column_of_its_dot():
+    """Fails if a planet in the lobe of a dot is taken for one at another dot.
+
+    The columns are none of the dots, each of three dots, and none in each of three
+    lobes; the numbers of a set are those that ``_Pool.chosen`` states.
+    """
+    chosen = jnp.array([-1, 0, 1, 2, -2, -3, -4])
+    columns = search._column(chosen, jnp.zeros((1, 7)))
+    np.testing.assert_array_equal(columns, np.arange(7))
+
+
+@pytest.mark.parametrize("beside", [False, True])
+def test_the_other_side_of_the_sky_has_the_same_track(beside):
+    """Fails if a search reflects an orbit into another one than its mirror image.
+
+    What the images show of both is alike, and so neither must be lost.
+    """
+    fit, visits = _asked(), (_visit(1, 30.0, (0.08, 0.04, 8.0)),)
+    dots, zero = search._dots_of(visits, several=False), jnp.zeros(1, int)
+    anchor = jnp.asarray(np.array(0)) if beside else None
+    one = search._Alone(fit, visits, dots, zero, anchor, 0)
+    u = one.start(jax.random.key(5))[0]  # the light of both sides is in the prior
+    keys = jax.random.split(jax.random.key(0), 8)
+    there = jax.vmap(lambda key: one.other(key, u, lambda u: 0.0 * u[0]))(keys)
+    [there] = np.unique(there[np.any(there != u, axis=1)], axis=0)
+    dates = jnp.linspace(0.0, 400.0, 5)
+    here, new = (
+        np.asarray(search._paths(fit, one._model_values(v)[0][None], dates))[0, 0]
+        for v in (u, jnp.asarray(there))
+    )
+    np.testing.assert_allclose(new, here * [1, 1, -1], atol=1e-9)
+    assert np.abs(here[:, 2]).max() > 0.1
+
+
+def test_light_beyond_a_known_one_is_told_in_sigmas():
+    """Fails if the square of a significance is told: 2 in each of four pixels are 4."""
+    known = jnp.full((2, 2), 100.0), jnp.zeros((1, 1))
+    new = known[0] + 20.0, known[1] - 5.0
+    np.testing.assert_allclose(search._beyond(new, known), 4.0)
+
+
+def test_the_light_of_a_planet_is_weighed_as_the_camera_counts_it(monkeypatch):
+    """Fails if the color of a planet is weighed without the filter.
+
+    By hand: of a star with 2 and 4 behind a filter that passes 0.9 and 0.1, over nodes
+    of 10 and 30 nm, 18 and 12 are counted. The planet is three times as bright at the
+    second node, and its contrast in the band is one.
+    """
+    star = SimpleNamespace(flux=jnp.array([[2.0, 4.0]]))
+    monkeypatch.setattr(search, "sources", lambda *_: star)
+    passband = SimpleNamespace(
+        nodes_nm=np.array([3350.0, 3450.0]),
+        weights_nm=jnp.array([10.0, 30.0]),
+        response=jnp.array([0.9, 0.1]),
+    )
+    ready = SimpleNamespace(
+        passband=passband,
+        telescope=SimpleNamespace(observer=None),
+        start_s=0.0,
+        stop_s=1000.0,
+    )
+    color = jnp.array([1.0, 3.0])[:, None, None]
+    scene = SimpleNamespace(contrast_cube=lambda nm, day: color)
+    flux, _, weights = search._spectrum(scene, 0, ready)
+    np.testing.assert_allclose(weights, [0.6, 0.4], rtol=1e-12)
+    np.testing.assert_allclose(flux, np.array([2.0, 12.0]) / 1.8, rtol=1e-12)
+
+
 @pytest.mark.parametrize("known", ["nothing", "radius", "positions"])
 def test_a_planet_keeps_its_name_where_the_data_know_it(known):
     """Fails if a draw changes its likelihood with the names of its planets.
@@ -928,6 +1214,9 @@ def test_a_planet_keeps_its_name_where_the_data_know_it(known):
         world = World(fit.model.sky, observers)
         fit = Fit(world, fit.free, (*fit.terms, RowsTerm([measured])))
     fit = search._Asked.of(fit)
+    # What is measured of one planet alone belongs to the search for this one.
+    rows = [len(fit.rest_of(k)) for k in (0, 1)]
+    assert rows == ([1, 0] if known == "positions" else [0, 0])
     both = (0.0, 0.13, 7.0), (0.0, -0.13, 7.0)
     visits = tuple(_visit(2, date, *both) for date in DATES_D)
     x = jax.random.normal(jax.random.key(0), (64, 14))
@@ -1308,3 +1597,63 @@ def test_a_single_date_keeps_the_sense_of_an_orbit():
     np.testing.assert_array_equal(group.near_side, [[1.0, 0.0]])
     assert group.turns[0] == 0
     assert group.counterclockwise[0] == 1
+
+
+def test_a_group_is_described_by_its_own_draws():
+    """Fails if a number of a group is that of another, or has another unit.
+
+    The second group has the draws 1, 3 and 4 of five, at places on a slanted line whose
+    scatter by hand is 0.05 arcsec along it and none across. From the first datum to the
+    last are one and a half periods.
+    """
+    fit = _asked()
+    x = jnp.full((5, len(fit.names)), 0.3)
+    period_d = float(fit.chain_at(x[0])[1].period_d[0])
+    turned = search._motions(fit, x, jnp.array([0.0, 1.5 * period_d]))
+    along = np.array([9.0, -0.05, 9.0, 0.0, 0.05]) * np.sqrt(1.5)
+    places = 0.2 + along[:, None, None, None] * np.array([0.6, 0.8])
+    dark = np.zeros((5, 1, 1))
+    sights = places, dark, dark, dark
+    height, log_w = np.array([9.0, 1.0, 9.0, 3.0, 2.0]), np.zeros(5)
+    rest = np.asarray(x), height, log_w, np.array([0, 1, 0, 1, 1]), 1
+    group = search._described(
+        fit, sights, tuple(map(np.asarray, turned)), *rest, [0.4, 0.6], [0.1, 0.2]
+    )
+    assert group.best_draw == 3 and group.share == 0.6 and group.share_error == 0.2
+    np.testing.assert_allclose(group.place_arcsec, 0.2)
+    np.testing.assert_allclose(group.place_sd_arcsec, 0.05, rtol=1e-12)
+    np.testing.assert_allclose(group.turns, 1.5, rtol=1e-12)
+
+
+@pytest.mark.medium(
+    reason="searches for one and for two planets from places, 45 s cold"
+)
+def test_two_planets_that_share_nothing_have_the_evidence_of_each():
+    """Fails if two planets are weighed otherwise than one after the other.
+
+    Each has three measured places, and nothing that is known of one says anything about
+    the other. So the evidence of both is the product of what each has alone. Places do
+    not tell the two sides of the sky apart, so there are four groups of a quarter.
+    """
+    days, scene = jnp.array([0.0, 150.0, 400.0]), _scene(2)
+    seen = np.asarray(scene.positions(days))
+
+    def asked(sky, planets, *rows):
+        entries = [
+            Positions("star", "camera", days, own, seen[:, planet].T, 1e-4 * np.eye(2))
+            for own, planet in rows
+        ]
+        world = World({"star": sky}, {"camera": Astrometer()})
+        fit = Fit(world, _orbits(planets), (RowsTerm(entries),))
+        return all_orbits(fit, jax.random.key(0), size=1024)
+
+    alone = [asked(_scene(1), 1, (0, planet)) for planet in (0, 1)]
+    both = asked(scene, 2, (0, 0), (1, 1))
+    due = sum(float(one.draws.evidence) for one in alone)
+    error = np.linalg.norm([float(one.evidence_error) for one in (*alone, both)])
+    assert abs(both.draws.evidence - due) < 4 * error < 0.4
+    assert len(both.groups) == 4
+    for group in both.groups:
+        assert abs(group.share - 0.25) < 4 * group.share_error < 0.2
+    places = both.of_each(lambda world: world.sky["star"].positions(days), 200)
+    assert np.sqrt(np.mean((np.asarray(places) - seen) ** 2)) < 0.015
