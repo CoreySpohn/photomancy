@@ -55,6 +55,9 @@ _ADDS_UP = 1e-6  # tol: algorithm, sum of shares that were made in 32 bits, less
 
 def _require_shares(**shares):
     """Refuse known shares that do not add to one along their last axis."""
+    weights = shares["weights"]
+    if weights.ndim != 1:
+        raise ValueError(f"weights must have shape (K,), got {weights.shape}")
     for name, value in shares.items():
         if is_concrete(value):
             require_range(name, value, 0.0)

@@ -170,6 +170,12 @@ def test_weights_that_do_not_add_to_one_are_refused():
     assert eig_detectability(counts / 10, seen) > 0.3
     with pytest.raises(ValueError, match="weights must add to one"):
         eig_detectability(counts, seen)
+    with pytest.raises(ValueError, match=r"weights.*shape"):
+        eig_class(
+            counts[None] / 10, jnp.eye(2), seen[:, None], 1.0, key=jax.random.key(0)
+        )
+    with pytest.raises(ValueError, match=r"weights.*shape"):
+        jax.jit(eig_detectability)(counts[:, None] / 10, seen)
     with pytest.raises(ValueError, match="class_probs must add to one"):
         eig_detection_class(counts / 10, seen, counts[None] * jnp.ones((2, 1)))
     with pytest.raises(ValueError, match="one row for each of 2 modes"):
