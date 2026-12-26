@@ -533,7 +533,16 @@ class AbstractLinearGaussianTerm(AbstractTerm):
     selects terms with ``isinstance``. ``linear_gaussian`` is exact only where the
     term's records depend on the constants through the planet's own orbit; a term
     refuses the models for which that fails.
+
+    A term names its star or system by ``system_path``. A term whose rows name
+    their own targets overrides :meth:`systems`.
     """
+
+    system_path: eqx.AbstractVar[str]
+
+    def systems(self, model) -> dict[str, object]:
+        """Return the stars or systems measured by the term, keyed by model path."""
+        return {self.system_path: resolve(model, self.system_path)}
 
     @property
     @abstractmethod

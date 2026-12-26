@@ -1528,6 +1528,11 @@ class RowsTerm(AbstractLinearGaussianTerm):
             if not isinstance(observers.get(one.observer), kind):
                 raise TypeError(f"observer {one.observer!r} must be a {kind.__name__}")
 
+    def systems(self, model) -> dict[str, object]:
+        """Return only the stars named by rows, keyed by model path."""
+        sky, _, paths = self._seen(model)
+        return {path: sky[name] for name, path in paths.items()}
+
     def _seen(self, model) -> tuple[Mapping, Mapping, dict[str, str]]:
         """Return the stars and the observers of the rows, and the path of each star."""
         targets = dict.fromkeys(one.target for one in self.data)
