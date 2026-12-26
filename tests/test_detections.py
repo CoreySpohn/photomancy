@@ -187,9 +187,17 @@ def test_an_object_at_the_edge_of_the_region_is_reported_half_of_the_time():
     zero = jnp.zeros((3, 3))
     depth = Depth(zero + 1, zero, zero, None, 0.125, places)
     seen = _visit(depth, searched=(0.0, 0.0625))
-    found = seen.trial([0.0625 + 1 / (256 * 64), 0.0], 64.0)
+
+    def log_shown(away):
+        return seen.trial([0.0625 + away / (256 * 64), 0.0], 64.0).log_shown
+
+    # At ten errors the chance of falling outside rounds to one.
+    away = jnp.array([1.0, 10.0])
+    logs, slopes = jax.jit(jax.vmap(jax.value_and_grad(log_shown)))(away)
+    expected = norm.logcdf(-away)
+    np.testing.assert_allclose(logs, expected, rtol=0, atol=ulps(32, 54.0))
     np.testing.assert_allclose(
-        jnp.exp(found.log_shown), _phi(-1.0), rtol=0, atol=ulps(16, 1.0)
+        slopes, -np.exp(norm.logpdf(away) - expected), rtol=0, atol=ulps(128, 11.0)
     )
 
 

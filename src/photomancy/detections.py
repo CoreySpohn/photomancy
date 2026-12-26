@@ -45,6 +45,7 @@ from jax.scipy.special import log_ndtr, ndtr
 from optixstuff.aperture_table import ApertureTable
 from optixstuff.grids import SkyOrientation
 
+from photomancy.infer.fit import _log_normal_mass
 from photomancy.points import PointEvidence, Responses, _safe_sqrt
 
 __all__ = ["Depth", "Detections", "PlaceErrors", "Trial", "Visit", "find_dots"]
@@ -857,7 +858,7 @@ class _Table(eqx.Module):
         """Return the margin above threshold and the SNR of a reported position."""
         snr, shared, noise = _snr(fields, bright, self.floor)
         threshold = self.threshold / jnp.sqrt(noise)
-        width = 1 - jnp.minimum(shared, 1 - 1e-9) + (self.variability * snr) ** 2
+        width = jnp.maximum(1 - shared, 1e-9) + (self.variability * snr) ** 2
         above = (snr + _safe_sqrt(shared) * common - threshold) / jnp.sqrt(width)
         return above, jnp.maximum(snr, threshold)
 
@@ -883,15 +884,16 @@ class _Table(eqx.Module):
         error = jnp.sqrt(variance / snr**2 + self.wander_arcsec**2)
         r = _safe_sqrt(r2)
         inner, outer = self.searched
-        beyond = ndtr((r - outer) / error)
-        beyond = beyond + jnp.where(inner > 0, ndtr((inner - r) / error), 0.0)
-        beyond = jnp.clip(beyond, 0.0, 1.0)
+        lo, hi = (inner - r) / error, (outer - r) / error
+        # Either side of the edge can have a probability that rounds to one.
+        within = jnp.where(inner > 0, _log_normal_mass(lo, hi), log_ndtr(hi))
+        beyond = ndtr(-hi) + jnp.where(inner > 0, ndtr(lo), 0.0)
         some = beyond > 0
-        log_shown = log_ndtr(above) + jnp.log1p(-jnp.minimum(beyond, 1 - 1e-16))
+        log_shown = log_ndtr(above) + within
         out = log_ndtr(above) + jnp.log(jnp.where(some, beyond, 1.0))
         log_missed = log_ndtr(-above)
         log_missed = jnp.where(some, jnp.logaddexp(log_missed, out), log_missed)
-        log_missed = jnp.minimum(log_missed, 0.0)  # of roundoff
+        log_missed = jnp.where(log_missed > 0, 0.0, log_missed)  # roundoff
         # The number in the image, except in the light of a dot.
         each = jnp.where(
             self.exists, jnp.sum((place - self.place) ** 2, axis=-1), jnp.inf
@@ -904,7 +906,9 @@ class _Table(eqx.Module):
         fainter = ndtr((self.contrast[:, self.band] - bright) / self.error)
         fainter = jnp.where(self.bright, fainter, 1.0)
         hidden = jnp.max(jnp.where(each < self.apart**2, fainter, 0.0))
-        alone = said + jnp.log1p(-jnp.minimum(hidden, 1 - 1e-16))
+        alone = said + jnp.log1p(
+            -jnp.minimum(hidden, 1 - jnp.finfo(hidden.dtype).epsneg)
+        )
         some = hidden > 0
         both = jnp.logaddexp(jnp.log(jnp.where(some, hidden, 1.0)), alone)
         both = jnp.where(self.imaged, both, jnp.minimum(both, 0.0))  # of roundoff
