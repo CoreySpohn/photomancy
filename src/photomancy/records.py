@@ -635,6 +635,9 @@ _TREND = ("slope_sd_m_per_s_per_yr", "bend_sd_m_per_s_per_yr2")
 class Velocities(eqx.Module):
     """Velocities of a star along the line of sight, positive when it recedes.
 
+    They are those of the scene's star. For the lines of its companion in a double star
+    write a term of your own (:class:`~photomancy.infer.AbstractTerm`).
+
     The sky predicts the motion of the star about the barycenter of its system. The
     velocity of the system and the zero of the instrument are seen only as their sum:
     one constant for each entry of this kind, integrated out with the width
