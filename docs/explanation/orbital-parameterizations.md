@@ -125,6 +125,12 @@ constants from their exact conditional (a collapsed, or Rao-Blackwellized, propo
 `AdaptiveImportance` refits a Gaussian mixture to the weighted cloud over the following
 rounds. The returned draws and the evidence come from the last round alone.
 
+It takes three rounds, and more where the places are so good that hardly a draw of the prior lies
+near them. Then the next proposal is fitted to the data as if their errors were larger, and round by
+round these shrink to what they are. Eight places good to 0.3 mas of an orbit of 160 mas take three
+more rounds of two seconds each. `posterior.reason` says what the draws are worth, and if they carry no
+evidence, why and what to do.
+
 **This is the way for few epochs.** Its draws are independent, so none can be stuck. For
 three positions good to 12 mas over a third of an orbit, with semi-major axes from 0.5 to
 10 AU and eccentricities to 0.9, the 16, 50 and 84 percent points were:

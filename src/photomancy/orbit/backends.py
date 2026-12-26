@@ -39,11 +39,16 @@ def any_epoch(n_draws=2**16, n_rounds=3, **adaptive):
     The general engine: any number of epochs, radial velocity, a report, a free leaf a
     term proposes. Round zero draws the nonlinear coordinates from the block's own law
     (:class:`ShapePriorProposal`) and every round refits a kernel mixture on them, with
-    a defensive share of that law. The returned cloud and the evidence come from the
-    last round alone. The refit kernels are over-dispersed: twice the Silverman
-    bandwidth in every round (``ShapePriorProposal.bandwidth``), because the Silverman
-    width leaves the proposal lighter-tailed than the posterior where the centers are
-    sparse, and the weights then have a heavy tail that the Pareto k-hat gate refuses.
+    a defensive share of that law. Where hardly a draw of the law comes near the data,
+    as with places good to a thousandth of the orbit, the first mixtures are fitted to
+    the data with their errors enlarged, and rounds are added until the draws have found
+    them as they are. The returned cloud and the evidence come from the last round
+    alone, and ``Posterior.reason`` says what they are worth.
+
+    The refit kernels are over-dispersed: twice the Silverman bandwidth in every round
+    (``ShapePriorProposal.bandwidth``), because the Silverman width leaves the proposal
+    lighter-tailed than the posterior where the centers are sparse, and the weights then
+    have a heavy tail that the Pareto k-hat gate refuses.
 
     Two sizes set the cost. ``n_draws`` is the size of the returned cloud, the last
     round. Every earlier round draws ``n_adapt_draws`` points, the default of
@@ -66,10 +71,10 @@ def any_epoch(n_draws=2**16, n_rounds=3, **adaptive):
 
     Args:
         n_draws: Draws of the last round, the returned cloud.
-        n_rounds: Number of rounds (the last is the returned cloud).
+        n_rounds: Least number of rounds (the last is the returned cloud).
         **adaptive: Further settings of
             :class:`~photomancy.infer.AdaptiveImportance` (``n_adapt_draws``,
-            ``n_centers``, ``defensive_fraction``, ``target_cess``).
+            ``max_rounds``, ``n_centers``, ``defensive_fraction``, ``target_cess``).
 
 
     Returns:

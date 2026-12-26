@@ -157,7 +157,8 @@ A finite `log_evidence` means that three things held. The same statement is on
    cut by its sample cap, no NaN weight) and every later gate passed.
 
 When any of the three fails, the backend returns NaN for the evidence and its error and
-still returns the draws and their weights.
+still returns the draws and their weights. `posterior.reason` says in words which one
+failed, and what to do.
 
 No check can see what no draw has reached. A fit that misses a mode entirely, because no
 start or proposal ever visited it, or a long tail, gives a finite evidence that is wrong.
@@ -354,7 +355,7 @@ how the draws are made and in whether an evidence comes with them.
 | Backend | How it draws | Evidence |
 |---|---|---|
 | `Importance(proposal)` | independent draws from one proposal, weighted to the fit | importance mean, refused under the contract above |
-| `AdaptiveImportance(proposal)` | rounds of Gaussian mixtures refitted to the weighted cloud, tempered when the proposal is the prior | importance mean of the last round, refused under the contract above |
+| `AdaptiveImportance(proposal)` | rounds of Gaussian mixtures refitted to the weighted cloud, tempered from the prior or where few draws find the data | importance mean of the last round, refused under the contract above |
 | `Laplace()` | a Gaussian at each mode, weighted to the fit | importance mean, refused under the contract above |
 | `Pathfinder()` | Pathfinder Gaussians along the optimizer path, weighted to the fit | importance mean, refused under the contract above |
 | `NUTS()`, `MCLMC()` | Markov chains with equal weights | none (NaN) |
