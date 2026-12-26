@@ -30,16 +30,42 @@ def _samples(n=200, seed=3):
 
 
 def test_plot_corner_samples_door_excludes_ll_total():
-    """Default params keep the curated order and never show ll_total."""
+    """Default params keep the curated order and never show ll_total.
+
+    Fails too if the planets of a batch are mixed in one panel, or if a true value is
+    not drawn where it is stated.
+    """
     import eyepiece as ep
 
     from photomancy.viz import plot_corner
 
-    result = plot_corner(_samples())
+    samples = {**_samples(), "a_AU": np.ones((200, 2))}
+    result = plot_corner(samples, truths={"e": 0.3})
     assert isinstance(result, ep.MosaicResult)
     assert result.axes.shape == (3, 3)
     labels = [result.axes[2, j].get_xlabel() for j in range(3)]
     assert labels == ["P [days]", "e", "cos i"]
+    guides = [
+        [line for line in ax.lines if np.all(np.asarray(line.get_xdata()) == 0.3)]
+        for ax in result.axes.diagonal()
+    ]
+    assert [len(one) for one in guides] == [0, 1, 0]
+
+
+def test_plot_corner_draws_as_many_samples_as_it_is_asked_for(monkeypatch):
+    """Fails if ``n`` or the path of the orbits does not reach the draws."""
+    from photomancy.viz import corner, plot_corner
+
+    asked = []
+
+    def elements(posterior, key, n, *, orbit_path):
+        asked.append((posterior, key, n, orbit_path))
+        return _samples(n)
+
+    monkeypatch.setattr(corner, "Posterior", str)
+    monkeypatch.setattr(corner, "classical_elements", elements)
+    plot_corner("draws", key=5, n=57, orbit_path="dynamics.orbits")
+    assert asked == [("draws", 5, 57, "dynamics.orbits")]
 
 
 @pytest.fixture(scope="module")
@@ -140,17 +166,23 @@ def test_plot_corner_ranges_pin_the_grid():
 
 
 def test_plot_corner_overlay_names_and_ranges():
-    """Overlay takes a list of dicts, shares labels and pinned ranges."""
+    """Overlay takes a list of dicts, shares labels and pinned ranges.
+
+    Fails too if the sets lose their names, or if the panels are not those of the first.
+    """
     from photomancy.viz import plot_corner_overlay
 
     result = plot_corner_overlay(
-        [_samples(seed=3), _samples(seed=4)],
+        [_samples(seed=3), {**_samples(seed=4), "a_AU": np.ones(200)}],
         names=["run a", "run b"],
         ranges={"period_d": (600.0, 1600.0)},
     )
     assert result.axes.shape == (3, 3)
     assert result.axes[2, 0].get_xlim() == (600.0, 1600.0)
     assert len(result.artists["hist"]) == 6
+    legends = [*result.fig.legends, *(ax.get_legend() for ax in result.axes.flat)]
+    said = [text.get_text() for one in legends if one for text in one.get_texts()]
+    assert said == ["run a", "run b"]
 
 
 @pytest.mark.medium(
