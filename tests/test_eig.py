@@ -10,8 +10,8 @@ import pytest
 from hwoutils.constants import G, Msun2kg, Rearth2AU, two_pi
 from kinematics import predict_photometry, predict_relative_astrometry
 from orbix.equations import period_a
-from orbix.system import ClassicalChart
-from priorities import LogUniform
+from orbix.system import ClassicalChart, FrameOrbit
+from priorities import LogUniform, Mixture, MultivariateNormal
 from skyscapes.physical_model import LambertianPhysicalModel
 from skyscapes.population import OrbitLaw, kipping_eccentricity
 from skyscapes.scene import FlatStar, Planet, Scene
@@ -20,6 +20,7 @@ from test_frames_climb import telescope
 from photomancy.infer import Fit, Posterior
 from photomancy.infer.eig import eig_geometric
 from photomancy.orbit import OrbitBlock, eig_astrometry
+from photomancy.orbit.eig import _astrometry, _draws_of_modes
 from photomancy.records import World
 
 DIST_PC = 10.0
@@ -41,12 +42,13 @@ def test_geometric_eig_matches_analytic_gaussian_update():
     assert eig_precise > eig  # a more precise measurement is more informative
 
 
-def _one_mode_posterior():
-    """Draws placed symmetrically about one orbit, so one mode's mean is the truth.
+def _posterior(turns=(0.0,)):
+    """Draws placed symmetrically about some orbits, so each mode's mean is one of them.
 
     A planet of mass ratio 0.1 on the ``ELEMENTS`` orbit at ten parsecs, with
-    ``Ag Rp^2 = LAMBDA``. Twelve draws at plus and minus 0.01 along each block
-    coordinate have exactly that orbit as their weighted mean.
+    ``Ag Rp^2 = LAMBDA``, and the same orbit some turns later. Twelve draws at plus and
+    minus 0.01 along each block coordinate have exactly that orbit as their weighted
+    mean.
     """
     a, e, i, W, w, M0 = ELEMENTS
     planet = Planet(
@@ -72,11 +74,16 @@ def _one_mode_posterior():
     )
     block = OrbitBlock(ClassicalChart(), law, rows=(0,), system="dynamics")
     fit = Fit(model, {"dynamics.orbits": block}, ())
-    truth = block.chart.unconstrain(
-        block.chart.from_orbit(model.dynamics.orbits), block.chart_support(model)
-    )[0]
-    steps = 0.01 * jnp.concatenate([jnp.eye(truth.size), -jnp.eye(truth.size)])
-    y = truth + steps
+    later = model.dynamics.orbits.to_classical()
+    later["mu_AU3_per_d2"] = model.dynamics.orbits.mu_AU3_per_d2
+    truths = []
+    for turn in turns:
+        shifted = {**later, "M0_rad": later["M0_rad"] + two_pi * turn}
+        coordinates = block.chart.from_orbit(FrameOrbit.from_classical(**shifted))
+        [one] = block.chart.unconstrain(coordinates, block.chart_support(model))
+        truths.append(one)
+    steps = 0.01 * jnp.concatenate([jnp.eye(truths[0].size), -jnp.eye(truths[0].size)])
+    y = jnp.concatenate([truth + steps for truth in truths])
     draws = {
         "dynamics.orbits": {
             name: y[:, k][:, None] for k, name in enumerate(block.coordinate_names)
@@ -107,7 +114,7 @@ def _truth_elements():
 @pytest.fixture(scope="module")
 def one_mode():
     """The one-mode posterior shared by the contrast-curve tests."""
-    return _one_mode_posterior()
+    return _posterior()
 
 
 @eqx.filter_jit
@@ -128,6 +135,10 @@ def _score(posterior, epochs, curve, iwa_arcsec=None, planet=0):
 def test_predictions_are_the_orbit_at_the_total_mass(one_mode):
     """Fails if the EIG forward drops the planet mass, the scale or the epoch axis.
 
+    Or if the gain is not that of a visit of the stated variance: half the log of the
+    determinant of one plus the scatter of the predicted places over it. The draws are
+    so near each other that this scatter is linear in them to a percent.
+
     At the mode mean (the truth) the predicted east and north offsets, separation and
     dMag equal the independent single-orbit kinematics at total mass ``Ms + Mp`` with
     ``Ag Rp^2 = LAMBDA`` read from the scene, to rtol 1e-12, at two epochs.
@@ -145,6 +156,91 @@ def test_predictions_are_the_orbit_at_the_total_mass(one_mode):
     np.testing.assert_allclose(result.separation_arcsec[:, 0], sep, rtol=1e-12)
     np.testing.assert_allclose(result.dmag[:, 0], dmag, rtol=1e-12)
     np.testing.assert_array_equal(result.eig.detectability, jnp.ones((2, 1)))
+    seen = jax.vmap(lambda x: one_mode.fit.model_at(x).positions(epochs)[:, 0])(
+        one_mode.samples
+    )
+    for v, places in enumerate(np.moveaxis(np.asarray(seen), -1, 0)):
+        spread = np.eye(2) + np.cov(places.T, bias=True) / 1e-6
+        due = 0.5 * np.linalg.slogdet(spread)[1]
+        assert due > 0.3
+        np.testing.assert_allclose(result.eig.total[v], due, rtol=0.02)
+
+
+def test_the_places_are_those_of_the_asked_planet():
+    """Fails if the first planet is scored for the second, or one that is not there."""
+    size = jnp.array([1.0, 2.0])
+    model = LambertianPhysicalModel(Ag=jnp.full(2, 0.3))
+    orbits = dict(a_AU=size, e=0.1, i_rad=0.5, W_rad=1.0, w_rad=2.0, M0_rad=size)
+    pair = Scene.from_classical(
+        FlatStar(1.0),
+        Planet(jnp.ones(2), model),
+        star_mass_Msun=1.0,
+        planet_mass_Msun=0.0,
+        dist_pc=DIST_PC,
+        dust_free=True,
+        **orbits,
+    )
+    due = pair.positions(jnp.array([30.0]))[:, :, 0].T
+    for planet in (0, 1):
+        np.testing.assert_allclose(_astrometry(pair, 30.0, planet), due[planet])
+    with pytest.raises(ValueError, match="Planet index 2"):
+        _astrometry(pair, 30.0, 2)
+
+
+def test_a_mode_answers_with_draws_of_its_own():
+    """Fails if a draw goes to a mode that is wide, or that is near the other way round.
+
+    Or if one that has no weight counts, if all count alike, or if a mode that no draw
+    belongs to has none: it takes those of all.
+    """
+    draws = {
+        "angle": jnp.array([two_pi - 0.08, 0.1, 3.0, jnp.nan]),
+        "size": jnp.array([0.0, 0.1, 1.0, jnp.nan]),
+    }
+    weights = np.array([0.1, 0.3, 0.6, 0.0])
+    posterior = SimpleNamespace(
+        samples=draws,
+        log_weights=jnp.log(weights),
+        fit=SimpleNamespace(periods=lambda: (two_pi, None)),
+    )
+    middles = jnp.array([[0.1, 0.0], [3.0, 0.0], [1.5, 50.0]])
+    widths = jnp.array([0.2, 2.0, 0.1])[:, None, None] * jnp.eye(2)
+    modes = Mixture(jnp.zeros(3), MultivariateNormal(middles, scale_tril=widths))
+    own = np.asarray(_draws_of_modes(posterior, modes, KEY))
+    share = np.mean(own[..., 0, None] == np.asarray(draws["angle"][:3]), axis=1)
+    due = [[0.25, 0.75, 0.0], [0.0, 0.0, 1.0], [0.1, 0.3, 0.6]]
+    # tol: statistical, a systematic draw of 512 is off by one of them at most
+    np.testing.assert_allclose(share, due, atol=1 / 512 + 1e-12)
+
+
+@pytest.mark.medium(reason="one EIG evaluation of two modes")
+def test_each_mode_has_its_own_chance_to_be_seen():
+    """Fails if a mode is asked with the draws of another one, or at a stated area.
+
+    Two orbits are half a turn apart. When one is nearest to the star the other is
+    farthest, and only this one is on the grid of the curve. The planet has the light
+    of one square AU, which a value of the model states.
+    """
+    [*_, tp] = _truth_elements()
+    period = period_a(ELEMENTS[0], G * Msun2kg * (1.0 + MASS_RATIO))
+    epochs = jnp.array([tp, tp + period / 2])
+    sep, dmag = predict_photometry(
+        epochs, *_truth_elements(), Msun2kg, 1.0, DIST_PC, Mp=MASS_RATIO * Msun2kg
+    )
+    between = jnp.array([jnp.sqrt(sep[0] * sep[1]), 10.0])
+    found = eig_astrometry(
+        _posterior((0.0, 0.5)),
+        epochs[:1],
+        1e-6,
+        key=KEY,
+        n_modes=2,
+        contrast_curve=(between, jnp.full(2, 80.0)),
+        area_path="planets[0].flux_scale",
+    )
+    order = np.argsort(found.separation_arcsec[0])
+    np.testing.assert_allclose(found.separation_arcsec[0][order], sep, rtol=1e-9)
+    np.testing.assert_allclose(found.dmag[0][order], dmag, rtol=1e-9)
+    np.testing.assert_array_equal(found.eig.detectability[0][order], [0.0, 1.0])
 
 
 @pytest.mark.medium(reason="three EIG evaluations on the shared posterior")
