@@ -773,6 +773,7 @@ class _Table(eqx.Module):
         shift: Change of the first contrast for one unit of the common error, (V, n).
         error: Error of the first contrast of each dot, shape (V, n).
         variability: Scatter of the brightness of a source between visits, shape (V,).
+        wander_arcsec: Scatter of each position coordinate between visits, shape (V,).
     """
 
     fields: Array
@@ -794,6 +795,7 @@ class _Table(eqx.Module):
     shift: Array
     error: Array
     variability: Array
+    wander_arcsec: Array
 
     @classmethod
     def of(cls, dots: Detections, variability=0.0, wander_arcsec=0.0) -> Self:
@@ -841,6 +843,7 @@ class _Table(eqx.Module):
             columns["lod"].append(depth.places.lod_arcsec)
             columns["apart"].append(visit.apart_arcsec)
             columns["variability"].append(variability)
+            columns["wander_arcsec"].append(wander_arcsec)
             for name, value in one.items():
                 columns[name].append(value)
         return cls(**{name: jnp.asarray(x) for name, x in columns.items()})
@@ -875,8 +878,10 @@ class _Table(eqx.Module):
         matrix = matrix.reshape(2, 2)
         r2 = jnp.sum(place**2)
         along = place @ matrix @ place / jnp.where(r2 > 0, r2, 1.0)
-        radial = jnp.sqrt(jnp.where(r2 > 0, along, jnp.trace(matrix) / 2))
-        error = radial / jnp.maximum(snr, self.threshold)
+        variance = jnp.where(r2 > 0, along, jnp.trace(matrix) / 2)
+        error = jnp.sqrt(
+            variance / jnp.maximum(snr, self.threshold) ** 2 + self.wander_arcsec**2
+        )
         r = _safe_sqrt(r2)
         inner, outer = self.searched
         beyond = ndtr((r - outer) / error)

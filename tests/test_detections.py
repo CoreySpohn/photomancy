@@ -189,7 +189,7 @@ def test_places_alone_add_up_to_the_chance_at_the_edge_too():
     The object has ten times the noise, and stands some errors within the region, on its
     edge, and beyond it.
 
-    Fails if the chance that the dot is in the region is taken twice.
+    Fails if the region is counted twice or wander widens only the density.
     """
     error = 0.03 * 0.8 / 10
     steps = (np.arange(60) - 29.5) * 0.2 * error  # the edge runs between two cells
@@ -203,6 +203,15 @@ def test_places_alone_add_up_to_the_chance_at_the_edge_too():
         found = seen.trial(place, 10 * SEEN)
         total = np.exp(found.log_density).sum() * (steps[1] - steps[0]) ** 2
         np.testing.assert_allclose(total, jnp.exp(found.log_shown), rtol=0.02)
+
+    # Independent wander of 3 mas and measurement error of 4 mas give 5 mas.
+    table = _Table.of(Detections((_visit(),)), wander_arcsec=0.003)
+    one = jax.tree.map(lambda a: a[0], table)
+    shown, missed = one.chances(jnp.array([0.0, 0.505]), jnp.array([6 * SEEN]), 0.0)
+    chance = _phi(1.0) * _phi(-1.0)
+    np.testing.assert_allclose(
+        np.exp([shown, missed]), [chance, 1 - chance], rtol=0, atol=ulps(32, 1.0)
+    )
 
 
 @pytest.mark.parametrize(("share", "true"), [(0.5, 0.0214), (0.9, 0.0868)])
