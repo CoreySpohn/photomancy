@@ -908,7 +908,8 @@ def maximize(
     **An orbit has many tops.** Start it from a search of all orbits:
     ``all_orbits(fit, key).start()`` on a ``World``, or the best draw of
     ``photomancy.orbit.any_epoch`` for measured places. Where an orbit is free and the
-    end does not fit the data, :attr:`Peak.reason` says so.
+    end does not fit the data, :attr:`Peak.reason` says so. With frames it often cannot:
+    a planet that is missed at one visit is lost in the sum of all pixels.
 
     **A long climb goes into a file.** With ``file="star.fit"`` the climb is written
     there every few steps. The same call goes on from the file if the program was
