@@ -164,12 +164,23 @@ def test_an_object_at_the_edge_of_the_region_is_reported_half_of_the_time():
     carries no dot over the edge.
 
     Fails if the edge of the region is hard, or as wide as lambda/D, or if one error
-    stands for both directions.
+    stands for both directions or the error at the star dilutes the radial one.
     """
     seen, error = _visit(), 0.03 * 0.8 / 100
     for away in (-2.0, 0.0, 2.0):
         found = seen.trial([0.0, 0.5 + away * error], 100 * SEEN)
         np.testing.assert_allclose(jnp.exp(found.log_shown), _phi(-away), rtol=0.01)
+
+    # Halfway to the first east node, one east error outside the search.
+    matrix = np.broadcast_to(np.diag([1.0, 100.0]) / 256**2, (3, 3, 2, 2))
+    places = PlaceErrors(matrix, 0.125, 0.03)
+    zero = jnp.zeros((3, 3))
+    depth = Depth(zero + 1, zero, zero, None, 0.125, places)
+    seen = _visit(depth, searched=(0.0, 0.0625))
+    found = seen.trial([0.0625 + 1 / (256 * 64), 0.0], 64.0)
+    np.testing.assert_allclose(
+        jnp.exp(found.log_shown), _phi(-1.0), rtol=0, atol=ulps(16, 1.0)
+    )
 
 
 def test_places_alone_add_up_to_the_chance_at_the_edge_too():
