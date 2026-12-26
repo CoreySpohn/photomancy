@@ -327,12 +327,18 @@ def test_dots_that_break_their_own_rule_are_refused():
         _visit(offset_arcsec=[[0.1, 0], [0.2, 0]], contrast=[6e-11, 6e-11],
                covariance=np.concatenate((good, errors)))  # fmt: skip
     errors = np.diag([1e-6, 1e-6, SEEN**2])[None]
-    for place in (0.6, np.nan):
-        with pytest.raises(ValueError, match="outside the searched region"):
-            _visit(offset_arcsec=[[place, 0]], contrast=[9 * SEEN], covariance=errors)
-    with pytest.raises(ValueError, match="reports none below 5"):
-        _visit(offset_arcsec=[[0.1, 0]], contrast=[np.nan], covariance=errors)
     dot = {"offset_arcsec": [[0.1, 0]], "contrast": [9 * SEEN], "covariance": errors}
+    with pytest.raises(ValueError, match="outside the searched region"):
+        _visit(**{**dot, "offset_arcsec": [[0.6, 0]]})
+    # What was not measured is said to be that, also beside a stated significance.
+    for name, value in (
+        ("offset_arcsec", [[np.nan, 0]]),
+        ("contrast", [np.nan]),
+        ("covariance", errors * [np.nan, 1, 1]),
+        ("significance", [np.nan]),
+    ):
+        with pytest.raises(ValueError, match=f"{name} of v must be finite"):
+            _visit(**{"significance": [9.0], **dot, name: value})
     with pytest.raises(ValueError, match="outside the searched region"):
         _visit(searched=(0.2, 0.5), **dot)
     with pytest.raises(ValueError, match="1 contrasts for the bands"):

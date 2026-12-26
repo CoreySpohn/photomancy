@@ -528,8 +528,8 @@ class Visit(eqx.Module):
             bands: Names of the bands.
 
         Raises:
-            ValueError: If shapes disagree, or a dot is outside the region or below the
-                threshold of the rule.
+            ValueError: If shapes disagree, a number is not finite, or a dot is outside
+                the region or below the threshold of the rule.
         """
         self.identity, self.depth = identity, depth
         self.time_d, self.roll_deg = as_float_leaf(time_d), as_float_leaf(roll_deg)
@@ -544,6 +544,7 @@ class Visit(eqx.Module):
         require_range("false_alarms", self.false_alarms, 0.0)
         apart = depth.places.lod_arcsec if apart_arcsec is None else apart_arcsec
         self.apart_arcsec = as_float_leaf(apart)
+        require_range("apart_arcsec", self.apart_arcsec, 0.0)
         self.tail = None if tail is None else as_float_leaf(tail)
         if tail is not None:
             require_range("tail", self.tail, 1.0, open_low=True)
@@ -567,6 +568,15 @@ class Visit(eqx.Module):
             raise ValueError(
                 f"covariance must have shape {shape}, not {covariance.shape}"
             )
+        measured = {
+            "offset_arcsec": places,
+            "contrast": contrast,
+            "covariance": covariance,
+            "significance": significance,
+        }
+        for name, value in measured.items():
+            if value is not None:
+                require_range(f"{name} of {identity}", value)
         self.offset_arcsec, self.covariance = map(as_float_leaf, (places, covariance))
         self.contrast = None if contrast is None else as_float_leaf(contrast)
         self.bands = tuple(bands)
@@ -576,7 +586,7 @@ class Visit(eqx.Module):
         inner, outer = np.asarray(self.searched_arcsec)
         if not inner < outer:
             raise ValueError(f"{identity}: searched_arcsec must rise")
-        if not np.all((r >= inner) & (r <= outer)):  # nor is a NaN inside
+        if not np.all((r >= inner) & (r <= outer)):
             raise ValueError(f"{identity}: a dot is outside the searched region")
         # Variances of arcsec and of contrasts lie many decades apart, so each value is
         # taken in units of its own error first.
