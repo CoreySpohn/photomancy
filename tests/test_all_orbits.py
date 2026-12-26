@@ -1400,6 +1400,11 @@ def test_all_orbits_are_weighed_at_the_noise_of_one_light():
     fit = search._Asked.of(refilled(whole, frames))
 
     light = search._light(fit, x[:2, None], jnp.ones((2, 1)), None, False)
+    alone = [search._light(fit, one[None, None], jnp.ones((1, 1)), None, False)
+             for one in x[:2]]  # fmt: skip
+    # In each pixel that of the source which is there, and not the mean of both.
+    brighter = jnp.maximum(*map(jnp.stack, alone))
+    np.testing.assert_allclose(jnp.stack(light), brighter, rtol=1e-12)
     without, about = search._explained(fit, dark, None, False, light)
     told = search._camera(fit, x, None, False, light) - without.log_prob
     noise = np.asarray(dark_law(noise_charge=light).pixels.noise.variance)

@@ -1220,7 +1220,10 @@ def test_an_orbit_reads_each_visit_at_its_own_place(steady):
 
 @pytest.mark.medium(reason="draws of a found planet")
 def test_draws_of_a_found_planet(drifting, drifting_maps):
-    """Fails if the draws are not about the planet that the frames show."""
+    """Fails if the draws are not about the planet that the frames show.
+
+    Or if a region that the maps end in has draws beyond their end.
+    """
     offsets, fluxes = drifting_maps.measure(
         jax.random.key(0), drifting.place, 0.45 * LOD, draws=2000
     )
@@ -1234,6 +1237,10 @@ def test_draws_of_a_found_planet(drifting, drifting_maps):
         jax.random.key(0), drifting.place, radius, draws=128
     )
     assert np.max(np.linalg.norm(tiny - drifting.place, axis=1)) <= radius
+    end = jnp.array([0.0, REACH])
+    edge, _ = drifting_maps.measure(jax.random.key(0), end, 0.45 * LOD, draws=500)
+    # tol: physical, a cell where the middle is known, and each is a quarter step wide
+    assert np.max(np.linalg.norm(edge, axis=1)) <= REACH + step / 4
     best = float(fluxes.mean())
     assert abs(best - 1.0) < 4 * float(fluxes.std())
 
