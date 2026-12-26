@@ -1501,6 +1501,9 @@ def test_importance_evidence_is_the_importance_mean_of_its_weights():
     weights = jnp.log1p(delta * jnp.array([-1.0, 1.0, -1.0, 1.0]))
     _, error = importance_evidence(weights)
     np.testing.assert_allclose(error, delta / 2, rtol=0, atol=4 * np.finfo(float).eps)
+    # A column of four weights was read as one draw, and four times the evidence.
+    with pytest.raises(ValueError, match="must have shape"):
+        importance_evidence(weights[:, None])
     fit = _leaf_fit()
     proposal = PriorProposal()
     key = jax.random.key(4)

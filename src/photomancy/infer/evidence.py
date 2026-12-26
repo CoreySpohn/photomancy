@@ -77,15 +77,23 @@ def importance_evidence(log_weights):
     ``-log N``.
 
     Args:
-        log_weights: Unnormalized log weights, draw axis last, one slice.
+        log_weights: Unnormalized log weights, shape ``(N,)``. Map over more.
 
     Returns:
         ``log_evidence`` is the log of the mean unnormalized weight and
         ``standard_error`` is its delta-method standard error, both scalars.
+
+    Raises:
+        ValueError: If the weights are a column or a table.
     """
     require_float64("importance evidence")
     log_weights = jnp.asarray(log_weights, dtype=float_dtype())
-    n = log_weights.shape[-1]
+    if log_weights.ndim != 1:
+        raise ValueError(
+            f"log_weights must have shape (N,), got {log_weights.shape}: map over the "
+            "rows of a table"
+        )
+    n = log_weights.size
     log_z = logsumexp(log_weights) - jnp.log(n)
     norm = jax.nn.softmax(log_weights)
     # The two second moments cancel for nearly uniform weights.
