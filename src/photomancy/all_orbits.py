@@ -17,9 +17,14 @@ between the images or two. :func:`~photomancy.infer.maximize` climbs to one of t
    visit, without the planet, gives two maps: what these frames say about a planet at
    any place (:func:`~photomancy.points.point_evidence`). A visit without a detection
    gives maps like any other. They say how faint a planet there would have to be.
-2. Draws of the priors are carried to the data by turning the maps, the velocities and
-   the positions on slowly, in several populations that know nothing of each other. How
-   much these differ is the error of a share.
+2. At each visit a planet is one of the dots of the map, or none of them. The evidence
+   of a planet is a sum over all such sets of dots. For each set orbits are drawn
+   beside its brightest dot, and the rest of the data are turned on slowly
+   (:mod:`photomancy.infer._carry`). The draws are independent, so their weights tell
+   the evidence and its error. A search can lose a part of the orbits, so two have to
+   agree on the most that was found. Several planets are first looked for one by one,
+   each for every set that matters. Any orbit of one with any of another is then the
+   start of a search for all of them together.
 3. Now it is known which light the frames show. The maps are made again with the noise
    of that light, one for all orbits, and searched again, until no group is found that
    has more light.
@@ -27,8 +32,15 @@ between the images or two. :func:`~photomancy.infer.maximize` climbs to one of t
    together. It knows what the maps leave out: that the planet moves in a visit, what a
    drift does to its light, and unknowns that visits share.
 
-**What it cannot notice.** A group that no population ever had a draw in leaves no sign.
-A group that only some of the populations hold is reported: then take a larger ``size``.
+**When it does not know.** Where a few draws hold all the weight, or no two searches
+agree, the evidence is NaN, its error is infinite, and the remarks say so. Take a larger
+``size`` then.
+
+**What it cannot notice.** Velocities have no dots, and with them alone the draws of the
+priors have to find all groups. So four searches run. A group that all of them miss, as
+it fills a very small part of the priors, leaves no sign. And more than about a hundred
+sets of dots are not looked at one by one: the dots of the visits with the fewest, and
+then the faintest, are left for the draws to meet.
 
 **Two planets in one image.** What their light has in common depends on both places,
 and not on their distance alone. A table for all pairs of places holds it
@@ -38,10 +50,12 @@ visit with 13 by 13 pixels of half a lambda/D, 0.14 GB with 40 by 40 and 3.6 GB 
 by 100. Planets of different colors have one for each pair.
 """
 
+import itertools
 import math
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from functools import partial
+from itertools import pairwise
 from typing import NamedTuple
 
 import equinox as eqx
@@ -54,6 +68,7 @@ from coronagraphoto.observation import place_responses
 from coronagraphoto.visit import FrameScore, law
 from hwoutils.constants import d2s, mas2arcsec
 from hwoutils.leaves import as_array_leaf, as_float_leaf, require_index
+from hwoutils.linalg import eigh
 from hwoutils.model_paths import assign, resolve
 from hwoutils.precision import require_float64
 from hwoutils.status import (
@@ -64,6 +79,7 @@ from hwoutils.status import (
     status_names,
 )
 from jax import Array
+from jax.scipy.linalg import solve_triangular
 from jax.scipy.special import logsumexp, ndtr, ndtri
 from optixstuff.light import Lattice
 from orbix.system import FrameOrbit
@@ -71,9 +87,18 @@ from priorities import Gaussian
 from skyscapes.light import sources
 
 from photomancy.frames import Frames
-from photomancy.infer._anneal import Annealed, anneal
+from photomancy.infer._carry import _ROUGHEST, AbstractSources, Point, carry, thinned
 from photomancy.infer.fit import Fit
+from photomancy.infer.particles import systematic_indices
 from photomancy.infer.place import TURN, FitProblem, at_model
+from photomancy.kinds import (
+    draw_beside,
+    log_beside,
+    orbit_beside,
+    precision_beside,
+    shape_beside,
+    widest_AU,
+)
 from photomancy.orbit.blocks import OrbitBlock
 from photomancy.orbit.tilt import at_mean_date
 from photomancy.points import (
@@ -83,12 +108,19 @@ from photomancy.points import (
     Responses,
     SharedLight,
     _key,
+    _points,
     _rim,
     point_evidence,
     shared_light,
 )
-from photomancy.records import Images, Positions, RowsTerm, World, _one_images, _said
-from photomancy.records import _dates as _row_dates
+from photomancy.records import (
+    Images,
+    Positions,
+    RowsTerm,
+    World,
+    _one_images,
+    _said,
+)
 
 __all__ = ["OrbitDraws", "OrbitGroup", "Orbits", "all_orbits"]
 
@@ -114,6 +146,17 @@ _LEFT = 0.25  # tol: statistical, log likelihood of a planet beyond the maps
 _RINGS = 8  # tol: algorithm, most lambda/D that maps go on beyond the detector
 _AROUND = 24  # directions in which that is asked
 _ALIKE = 1e-3  # tol: statistical, change of a log likelihood that tells nothing
+_ASKED = 4  # tol: algorithm, most searches of one thing until two agree
+_APART = 3.0  # tol: statistical, errors by which two searches that agree may differ
+_WORTH = 3.0  # tol: statistical, log of what a set may lose to one with a dot less
+_SMALLEST = 64  # tol: algorithm, fewest draws of a round
+_TOP = 3.0  # tol: statistical, significance from which light is a dot of its own
+_LOBE = 1.2  # tol: physical, lambda/D around a dot in which its light speaks
+_HOLDS = 0.5 * 5.0**2  # tol: statistical, height of a dot that two planets can make
+_CLIMB = 20  # tol: algorithm, steps to the top of a dot
+_SETS = 128  # tol: algorithm, most sets of dots
+_FAR = 30.0  # tol: statistical, log of what draws that tell no evidence can miss
+_NOTHING = 5.0  # tol: statistical, log of the evidence over what all lost sets may add
 
 
 # -- the question ---------------------------------------------------------------------
@@ -206,6 +249,36 @@ class _Asked(eqx.Module):
                 out.append(_Planet(target, planet, row, path, slot, span))
         return tuple(out)
 
+    @property
+    def rest(self) -> tuple:
+        """The entries of the data that are no frames."""
+        return tuple(term for term in self.fit.terms if not isinstance(term, Images))
+
+    def rest_of(self, which: int | None) -> tuple:
+        """The entries of the data that are no frames and tell of one planet alone.
+
+        Args:
+            which: Its place among the free planets, or None for what is left: the
+                entries that tell of several planets together.
+        """
+        if len(self.orbits) == 1:
+            return self.rest
+        own = [(one.target, one.planet) for one in self.orbits]
+
+        def mine(row) -> bool:
+            alone = isinstance(row, Positions) and (row.target, row.planet) in own
+            if which is None or not alone:
+                return which is None and not alone
+            return (row.target, row.planet) == own[which]
+
+        out = []
+        for term in self.rest:
+            if not isinstance(term, RowsTerm):
+                out += [term] if which is None else []
+            elif rows := tuple(row for row in term.data if mine(row)):
+                out.append(replace(term, data=rows))
+        return tuple(out)
+
     def law_of(self, one: _Planet):
         """Return the law of an orbit. Its numbers may differ from planet to planet."""
         return self.fit.blocks[one.path].law
@@ -232,6 +305,103 @@ class _Asked(eqx.Module):
         """Return the unit coordinates of elements, which may lie outside of (0, 1)."""
         return self._each(one, self.law_of(one).unit_of, elements)
 
+    def eccentricity(self, one: _Planet, share) -> Array:
+        """Return that below which a share of its law lies."""
+        return self._each(one, self.law_of(one).eccentricity.icdf, share)
+
+    def log_eccentricity(self, one: _Planet, e) -> Array:
+        """Return the log density of an eccentricity."""
+        return self._each(one, self.law_of(one).eccentricity.log_prob, e)
+
+    def widest_AU(self, one: _Planet, mu_AU3_per_d2) -> Array:
+        """Return the largest distance from the star that a planet can have."""
+        far = partial(widest_AU, self.law_of(one))
+        return self._each(
+            one, lambda mu: jnp.broadcast_to(far(mu), mu.shape), mu_AU3_per_d2
+        )
+
+    def _of_orbit(self, one: _Planet, function, orbit) -> Array:
+        """Ask the law of several planets about the orbit of one of them."""
+        rows = len(self.fit.blocks[one.path].rows)
+        many = jax.tree.map(
+            lambda leaf: jnp.broadcast_to(leaf, (rows, *leaf.shape)), orbit
+        )
+        return function(many)[one.slot]
+
+    def log_orbit(self, one: _Planet, orbit: FrameOrbit) -> Array:
+        """Return the log density of an orbit over the reference measure of orbits."""
+        return self._of_orbit(one, self.law_of(one).log_prob, orbit)
+
+    def place_of(self, one: _Planet, orbit: FrameOrbit, epoch_d) -> Array:
+        """Return the entries of a draw for an orbit, stated at the epoch of the sky."""
+        law = self.law_of(one)
+        cube, names = self._of_orbit(one, law.to_unit, orbit), law.unit_names
+        later = orbit.n_rad_per_d * (epoch_d - orbit.epoch_d) / (2 * jnp.pi)
+        cube = cube.at[names.index("peri_rad")].add(-later)
+        cube = cube.at[names.index("longitude_rad")].add(later)
+        around = cube - self.middle(one)
+        around = (around - jnp.round(around)) / TURN
+        return jnp.where(np.array(law.unit_circles), around, ndtri(cube))
+
+    def values_of(self, one: _Planet) -> np.ndarray:
+        """Return which entries of a draw describe this planet and no other."""
+        if len(self.orbits) == 1:
+            return np.arange(len(self.names))
+        out, scene = list(range(one.span.start, one.span.stop)), self.sky[one.target]
+        for path in self.fit.leaf_laws:
+            value, start = resolve(self.fit.model, path), self.problem.spans[path].start
+            if value is scene.dynamics.planets.mass_Msun and value.size > one.chain:
+                out.append(start + one.chain)
+            first = 0
+            for group in scene.planets:
+                mine = any(value is leaf for leaf in jax.tree.leaves(group))
+                k, first = one.planet - first, first + group.n_planets
+                if mine and value.size == group.n_planets and 0 <= k < value.size:
+                    out.append(start + k)
+        return np.array(out)
+
+    def split(self, which: int) -> tuple[int | None, np.ndarray]:
+        """Return which entries of a planet are its light and neither that nor orbit.
+
+        Args:
+            which: Its place among the free planets.
+        """
+        one = self.orbits[which]
+        light, orbit = _own_light(self, one), range(one.span.start, one.span.stop)
+        rest = [i for i in self.values_of(one) if i not in orbit and i != light]
+        return light, np.array(rest, int)
+
+    def log_prior(self, x: Array) -> Array:
+        """Return the log density of a draw before the data."""
+        volume = self.problem.log_volume - 0.5 * x.size * math.log(2 * math.pi)
+        return self.problem.log_prior(x) + volume
+
+    def draw(self, key) -> Array:
+        """Draw from the priors, or about so where one has no quantiles."""
+        circle, keys = self.problem.circles, jax.random.split(key)
+        normal = jax.random.normal(keys[0], circle.shape)
+        even = (jax.random.uniform(keys[1], circle.shape) - 0.5) / TURN
+        return jnp.where(circle, even, normal)
+
+    def log_drawn(self, x, which) -> Array:
+        """Return the log density of some entries of a draw."""
+        x = jnp.where(self.problem.circles[which], 0.0, x[which])
+        return -0.5 * (x @ x + x.size * math.log(2 * math.pi))
+
+    def precision(self, bent, straight) -> Array:
+        """Return the inverse variance of each entry. Those of an orbit bend."""
+        circle = self.problem.circles
+        orbit = np.zeros(circle.shape, bool)
+        for one in self.orbits:
+            orbit[one.span] = True
+        whole = jnp.where(circle, 12 * TURN**2, 1.0)
+        return whole / jnp.where(orbit, bent, straight) ** 2
+
+    def turn(self, step, which) -> Array:
+        """Take the steps of angles among some entries into half a turn either way."""
+        whole = jnp.round(TURN * step) / TURN
+        return jnp.where(self.problem.circles[which], step - whole, step)
+
     def values(self, x: Array) -> Array:
         """Return the free values in their own units at a draw, or at many."""
         if x.ndim > 1:
@@ -249,11 +419,17 @@ class _Asked(eqx.Module):
         chain = np.array([one.chain for one in self.orbits])
         return scene, jax.tree.map(lambda leaf: leaf[chain], scene.dynamics.orbits)
 
-    def rest_log_prob(self, x: Array) -> Array:
-        """Return the log density of all data that are no frames."""
-        world = self.problem.model_at(x)
-        rest = (term for term in self.fit.terms if not isinstance(term, Images))
-        return sum((term(world) for term in rest), jnp.zeros(()))
+    def rest_log_prob(self, x: Array, terms=None) -> Array:
+        """Return the log density of all data that are no frames, or of some terms."""
+        world, terms = self.problem.model_at(x), self.rest if terms is None else terms
+        return sum((term(world) for term in terms), jnp.zeros(()))
+
+    def bends(self, x: Array, terms) -> Array:
+        """Return a root of how sharply the log density of some terms bends."""
+        one, none = jnp.ones(()), jnp.zeros((0, x.size))
+        about = (term.expand(self.problem, x, None, one) for term in terms)
+        roots = [_root(each.form(coarse=True)) for each in about]
+        return jnp.concatenate((none, *roots))
 
 
 # -- what the frames say about a planet at any place ----------------------------------
@@ -353,6 +529,11 @@ class _Visit(eqx.Module):
     nodes_nm: Array = eqx.field(converter=as_float_leaf)
     weights: Array = eqx.field(converter=as_float_leaf)
     shared: tuple[SharedLight, ...]
+
+    def alone(self, which: int) -> "_Visit":
+        """Return the visit as it is for one of the planets by itself."""
+        maps, exact = (self.maps[which],), (self.exact[which],)
+        return replace(self, maps=maps, exact=exact, shared=())
 
     def log_ratio(self, places, fluxes, exact=False) -> Array:
         """Return the log likelihood of the planets over that of none.
@@ -689,20 +870,6 @@ def _visits(fit: _Asked, reach, gap_d, tables, about, squares, light=None) -> tu
 # -- the search -----------------------------------------------------------------------
 
 
-def _as_x(circle, y) -> Array:
-    """Return the draw of a fit for the numbers that the search moves.
-
-    The two differ in the angles alone. The search counts them from 0 to 1 around the
-    circle, and a draw from the middle of it, in units of its own.
-    """
-    return jnp.where(circle, (jnp.mod(y, 1.0) - 0.5) / TURN, y)
-
-
-def _as_y(circle, x) -> Array:
-    """Return the numbers that the search moves for a draw of a fit."""
-    return jnp.where(circle, TURN * x + 0.5, x)
-
-
 def _dates(visits) -> Array:
     return jnp.stack([visit.time_d for visit in visits])
 
@@ -738,12 +905,18 @@ def _log_ratios(fit: _Asked, visits, x, exact=False) -> Array:
     """
     if not visits:
         return fit.rest_log_prob(x)[None]
-    places, light = _places_and_light(fit, visits, x)
-    out = [
-        visit.log_ratio(places[:, v], light[:, v], exact)
-        for v, visit in enumerate(visits)
-    ]
-    return jnp.stack((*out, fit.rest_log_prob(x)))
+    ratios = _ratios_at(visits, *_places_and_light(fit, visits, x), exact)
+    return jnp.append(ratios, fit.rest_log_prob(x))
+
+
+def _ratios_at(visits, places, light, exact=False) -> Array:
+    """Return the log likelihood of planets at some places at each visit, (V,)."""
+    return jnp.stack(
+        [
+            visit.log_ratio(places[:, v], light[:, v], exact)
+            for v, visit in enumerate(visits)
+        ]
+    )
 
 
 def _own_light(fit: _Asked, one: _Planet) -> int | None:
@@ -753,22 +926,28 @@ def _own_light(fit: _Asked, one: _Planet) -> int | None:
         path = f"sky[{one.target}].planets[{g}].flux_scale"
         k = one.planet - first
         if path in fit.fit.leaf_laws and 0 <= k < group.flux_scale.size:
+            if fit.problem.units[path].kind == "own":
+                return None  # its law has no quantiles to come back from a light
             return fit.problem.spans[path].start + k
         first += group.n_planets
     return None
 
 
-def _unit_of(fit: _Asked, which: int, value) -> Array:
-    """Return the entry of ``x`` at which a free value that is no orbit has a value."""
+def _leaf_at(fit: _Asked, which: int, value) -> tuple[Array, Array]:
+    """Return the entry of ``x`` at which a value that is no orbit has some size.
+
+    Beside it, the log density of the value under its prior.
+    """
     for path, prior in fit.fit.leaf_laws.items():
         span, unit = fit.problem.spans[path], fit.problem.units[path]
         if not span.start <= which < span.stop:
             continue
         k = which - span.start
+        all_of = jnp.broadcast_to(value, jnp.shape(resolve(fit.fit.model, path)))
+        log_prob = jnp.broadcast_to(prior.log_prob(all_of), all_of.shape).ravel()[k]
         if unit.kind == "normal":
-            return (value - unit.center[k]) / unit.width[k]
-        shape = jnp.shape(resolve(fit.fit.model, path))
-        return ndtri(jnp.broadcast_to(prior.cdf(value), shape).ravel()[k])
+            return (value - unit.center[k]) / unit.width[k], log_prob
+        return ndtri(prior.cdf(all_of).ravel()[k]), log_prob
     raise ValueError(f"no free value stands at {which}")
 
 
@@ -821,7 +1000,7 @@ def _exchanges(fit: _Asked) -> tuple[tuple[int, ...], ...]:
     return tuple(orders)
 
 
-def _exchanged(fit: _Asked, order, y) -> Array:
+def _exchanged(fit: _Asked, order, x) -> Array:
     """Return the values of a draw, or of many, after two planets change names.
 
     An angle is counted from that of the orbit in the sky, which is another one for each
@@ -831,7 +1010,8 @@ def _exchanged(fit: _Asked, order, y) -> Array:
     for one in fit.orbits:
         around = np.array(fit.law_of(one).unit_circles)
         middle = middle.at[one.span].set(jnp.where(around, fit.middle(one), 0.0))
-    return y[..., order] + middle[order] - middle
+    moved = x[..., order] + (middle[order] - middle) / TURN
+    return fit.turn(moved, slice(None))
 
 
 def _places_in(scene, value, one, other) -> tuple[int, int] | None:
@@ -846,181 +1026,1211 @@ def _places_in(scene, value, one, other) -> tuple[int, int] | None:
     return None
 
 
-def _steps(
-    fit: _Asked, visits, lights, exchanges
-) -> list[Callable[[Array, Array], tuple[Array, Array]]]:
-    """Return steps to orbits that some of the data cannot tell from the first.
+class _Dots(NamedTuple):
+    """The light in each visit that a planet could be, ``D`` places at most in each.
 
-    Each gives a new draw, and the log of the prior times the chance of the way back
-    there over the same here.
+    About each the log likelihood of a planet is a parabola in its place and light.
 
-    - An orbit is reflected through the plane of the sky, which leaves its track.
-    - It is reflected through the plane of the line of sight and the planet at one
-      visit. This leaves the planet where it is then, its light at all visits, and turns
-      the sense in which it goes around.
-    - Its shape, its tilt and its phase at one visit change, and size, node and light
-      are solved for so that the planet stays at its place there, as bright as it was.
-      That is a long way along the sheet of orbits that one image allows.
-    - Two planets with one prior change names.
+    Attributes:
+        place: Places (east, north) in arcsec, shape (V, D, 2).
+        light: Contrasts, shape (V, D).
+        root: Cholesky factor of the covariance of both, shape (V, D, 3, 3).
+        height: Log likelihood at the top, shape (V, D), and minus infinity for none.
+    """
 
-    Of the steps that are their own way back, half are not taken, at random. Where the
-    data cannot tell the two orbits apart each would be taken, and two groups would only
-    change places from sweep to sweep, and never share their draws anew.
+    place: Array
+    light: Array
+    root: Array
+    height: Array
+
+    def log_near(self, place, light) -> Array:
+        """Return the parabola of each dot for a planet at each visit, shape (V, D)."""
+        off = jnp.concatenate(
+            (place[:, None] - self.place, (light[:, None] - self.light)[..., None]), -1
+        )
+        off = jax.vmap(jax.vmap(partial(solve_triangular, lower=True)))(self.root, off)
+        return self.height - 0.5 * jnp.sum(off**2, axis=-1)
+
+
+def _tops(visit: _Visit) -> tuple[np.ndarray, ...]:
+    """Return the dots of a visit for a single planet, the brightest first.
+
+    A dot is a top of the significance on the map. Its place and light are then those
+    of the top of the log likelihood itself.
+
+    Returns:
+        Places (D, 2), contrasts (D,), roots (D, 3, 3) and heights (D,), as
+        :class:`_Dots` has them.
+    """
+    [maps], lattice = visit.exact, visit.exact[0].lattice
+    b, A = np.asarray(maps.b[0]), np.asarray(maps.A[0, 0])
+    points = np.asarray(_points(lattice)).reshape(*b.shape, 2)
+    known = (A > _FLOOR * A.max()) & (np.hypot(*points.T).T < float(maps.reach_arcsec))
+    light = np.where(known & (b > 0), b, 0.0) / np.where(known, A, 1.0)
+    high = light * np.sqrt(np.where(known, A, 1.0))
+    wide = np.pad(high, 1)
+    ny, nx = high.shape
+    around = [
+        wide[1 + i : 1 + i + ny, 1 + j : 1 + j + nx]
+        for i in (-1, 0, 1)
+        for j in (-1, 0, 1)
+        if i or j
+    ]
+    at = np.flatnonzero((high > _TOP) & np.all(high >= np.array(around), axis=0))
+    at = at[np.argsort(-high.ravel()[at], kind="stable")]
+    if not at.size:
+        return np.zeros((0, 2)), np.zeros(0), np.zeros((0, 3, 3)), np.zeros(0)
+    start = np.column_stack((points.reshape(-1, 2), light.ravel()))[at]
+    # A dot is 0.4 lambda/D wide, and its place is known to that over its significance.
+    high = high.ravel()[at]
+    apart = np.full(at.size, 0.8 / lattice.cutoff)
+    unit = np.column_stack((apart, apart, start[:, 2])) / high[:, None]
+    top, root, height = map(np.asarray, _climbed(visit, start, unit, high / 4))
+    good = np.isfinite(top).all(axis=1) & (height > 0.5 * _TOP**2) & (top[:, 2] > 0)
+    good &= np.isfinite(root).all(axis=(1, 2))
+    # Two climbs may end at one top.
+    for i in np.flatnonzero(good):
+        same = np.hypot(*(top[:i, :2] - top[i, :2]).T) < 0.5 / lattice.cutoff
+        good[i] = not np.any(same & good[:i])
+    return top[good, :2], top[good, 2], root[good], height[good]
+
+
+@eqx.filter_jit
+def _climbed(visit: _Visit, start, unit, most) -> tuple[Array, Array, Array]:
+    """Climb to the top of the log likelihood of one planet, and return its width.
+
+    Args:
+        visit: The visit, for a single planet.
+        start: Place (east, north) and contrast of each dot, shape (D, 3).
+        unit: About their errors, shape (D, 3).
+        most: Longest step in these units, shape (D,).
+
+    Returns:
+        The tops, shape (D, 3), the Cholesky factors of their covariances and heights.
+    """
+
+    def one(start, unit, most):
+        def score(off):
+            at = start + unit * off
+            return visit.log_ratio(at[None, :2], at[2:])
+
+        def bends(off):
+            size, along = eigh(-jax.hessian(score)(off))
+            # A top at the end of a map is no parabola, and is as wide as others.
+            return jnp.clip(size, 0.1, 10.0), along
+
+        def step(off, _):
+            size, along = bends(off)
+            move = along @ (along.T @ jax.grad(score)(off) / size)
+            return off + move * jnp.minimum(1.0, most / jnp.linalg.norm(move)), None
+
+        off, _ = jax.lax.scan(step, jnp.zeros(3), length=_CLIMB)
+        size, along = bends(off)
+        covariance = (along / size) @ along.T
+        root = jnp.linalg.cholesky(covariance * jnp.outer(unit, unit))
+        return start + unit * off, root, score(off)
+
+    return jax.vmap(one)(start, unit, most)
+
+
+def _put(fit: _Asked, visits, which, x, at, places, lights, shapes) -> tuple:
+    """Put planets on orbits through places at one visit, as bright as stated there.
+
+    Args:
+        fit: The fit.
+        visits: The visits, or none for data without images.
+        which: Places of the planets among the free ones.
+        x: A draw, of which all but these orbits and lights count.
+        at: The visit, or the date in days without visits.
+        places: The places (east, north) in arcsec, shape (k, 2).
+        lights: The contrast of each there, or None where that is not free.
+        shapes: The numbers of :func:`~photomancy.kinds.orbit_beside`, shape (k, 4).
+
+    Returns:
+        The draw with the planets on their orbits, the log density of all its values,
+        in the places, lights and shapes, and where all free planets of it are at each
+        visit, (K, V, 2), and their contrasts, (K, V).
+    """
+    scene, orbits = fit.chain_at(x)
+    dist_pc = scene.dynamics.frame.dist_pc
+    date = _dates(visits)[at] if visits else at
+    density, solved = jnp.zeros(()), []
+    for k, place, light, shape in zip(which, places, lights, shapes, strict=True):
+        one, mu = fit.orbits[k], orbits.mu_AU3_per_d2[k]
+        orbit, log_measure = orbit_beside(place * dist_pc, shape, mu, date)
+        x = x.at[one.span].set(fit.place_of(one, orbit, orbits.epoch_d[k]))
+        density = density + fit.log_orbit(one, orbit) + log_measure
+        density = density + 2 * jnp.log(dist_pc)
+        solved.append(np.arange(one.span.start, one.span.stop))
+        if light is not None:
+            x = x.at[_own_light(fit, one)].set(0.0)
+            solved.append(_own_light(fit, one))
+    count = len(fit.orbits)
+    seen, flux = jnp.zeros((count, 0, 2)), jnp.zeros((count, 0))
+    if visits:
+        seen, flux = _places_and_light(fit, visits, x)
+    for k, light in zip(which, lights, strict=True):
+        if light is None:
+            continue
+        # The light goes with its factor.
+        entry, ratio = _own_light(fit, fit.orbits[k]), light / flux[k, at]
+        value = fit.values(x)[entry] * ratio
+        unit, log_prob = _leaf_at(fit, entry, value)
+        x, flux = x.at[entry].set(unit), flux.at[k].multiply(ratio)
+        density = density + log_prob + jnp.log(value / light)
+    some = jnp.isfinite(density) & jnp.all(jnp.isfinite(x))
+    x, solved = jnp.where(some, x, 0.0), np.hstack(solved)
+    # The density above is instead of that of these entries.
+    ring = fit.problem.circles[solved]
+    known = jnp.where(ring, 0.0, x[solved] ** 2) + math.log(2 * math.pi)
+    density = density + fit.log_prior(x) + 0.5 * jnp.sum(known)
+    return x, jnp.where(some, density, -jnp.inf), seen, flux
+
+
+class _Alone(AbstractSources):
+    """One planet of a fit, looked for with one set of dots, or with none.
+
+    What a planet does at a visit is one of a few things: it is one of the dots, or
+    none of them. Each has a part of the likelihood ``L`` of the visit::
+
+        L = L m / (m + h_1 + h_2 + ...) + L h_1 / (m + h_1 + h_2 + ...) + ...
+
+    Here ``m`` is the smaller of ``L`` and one, and ``h`` is about ``L`` around a dot,
+    and small elsewhere (:func:`_parted`).
+
+    So the evidence of a planet is a sum over sets of one dot or none a visit, whatever
+    ``h`` is. The part of a set is one hill or a few, and no other set takes its draws
+    away. It is searched beside the brightest dot of the set, in numbers that make it
+    wide and smooth (:func:`~photomancy.kinds.orbit_beside`).
+
+    Attributes:
+        fit: The fit.
+        visits: The visits, for this planet alone.
+        dots: The dots of all visits.
+        chosen: What the planet is at each visit, as :func:`_sets_of` has it, (V,).
+        anchor: Visit of the brightest of these, or None.
+        which: Its place among the free planets. Static.
+        renewed: As :class:`~photomancy.infer._carry.AbstractSources` has it. With one
+            dot or none the start knows nearly all that the images say. Static.
+    """
+
+    fit: _Asked
+    visits: tuple[_Visit, ...]
+    dots: _Dots | None
+    chosen: Array | None
+    anchor: Array | None
+    which: int = eqx.field(static=True)
+    renewed: bool = eqx.field(static=True, default=False)
+
+    @property
+    def _layout(self) -> tuple[_Planet, int | None, np.ndarray]:
+        """The planet, where its light stands among the values, and all others."""
+        return self.fit.orbits[self.which], *self.fit.split(self.which)
+
+    @property
+    def _reported(self) -> int:
+        """Number of values that the anchor states: a place, and the light if free."""
+        return 2 if self._layout[1] is None else 3
+
+    @property
+    def anchored(self) -> bool:
+        """Whether all that the anchor says is in the values of the search."""
+        return self.anchor is not None and self._layout[1] is not None
+
+    def _model_values(self, u) -> tuple[Array, Array, Array, Array]:
+        """Return the values of the fit, what a planet there shows, and its density.
+
+        Returns:
+            The values ``x``, places (V, 2), contrasts (V,), and the log density of the
+            prior in the values ``u`` of the search.
+        """
+        fit, (one, light, rest) = self.fit, self._layout
+        x = jnp.zeros(len(fit.names))
+        # Other planets stand in the middle of their priors, and count for nothing.
+        others = 0.5 * (x.size - u.size) * math.log(2 * math.pi)
+        if self.anchor is None:
+            x = x.at[fit.values_of(one)].set(u)
+            density = fit.log_prior(x) + others
+            if not self.visits:
+                return x, jnp.zeros((0, 2)), jnp.zeros(0), density
+            places, flux = _places_and_light(fit, self.visits, x)
+            return x, places[self.which], flux[self.which], density
+        count, v = self._reported, self.anchor
+        at = self.chosen[v]
+        root = self.dots.root[v, at][:count, :count]
+        off = root @ u[:count]
+        x, density, places, flux = _put(
+            fit,
+            self.visits,
+            (self.which,),
+            x.at[rest].set(u[count + 4 :]),
+            v,
+            (self.dots.place[v, at] + off[:2])[None],
+            (None if light is None else self.dots.light[v, at] + off[2],),
+            u[None, count : count + 4],
+        )
+        density = density + others + jnp.sum(jnp.log(jnp.diagonal(root)))
+        return x, places[self.which], flux[self.which], density
+
+    def start(self, key):
+        """Draw a planet beside the brightest dot, or one from the priors.
+
+        The place and the light have the tails of a t law of two degrees: a planet that
+        is fainter than the dot can be farther from it.
+        """
+        fit, (one, light, rest) = self.fit, self._layout
+        if self.anchor is None:
+            u = fit.draw(key)[fit.values_of(one)]
+            return u, self.log_start(u, None)
+        keys, v = jax.random.split(key, 7), self.anchor
+        far, turned = jax.random.uniform(keys[0], (2,))
+        far, turned = jnp.sqrt(2 * far / (1 - far)), 2 * jnp.pi * turned
+        report = far * jnp.stack((jnp.cos(turned), jnp.sin(turned)))
+        others = jax.random.normal(keys[5], rest.shape)
+        x = jnp.zeros(len(fit.names)).at[rest].set(others)
+        place, reach = self._beside(x, report)
+        e = fit.eccentricity(one, jax.random.uniform(keys[4]))
+        own, _ = draw_beside(keys[1:4], *reach, e)
+        unit = None
+        if light is not None:
+            # One that the orbit there and the priors allow.
+            orbit = (self.which,), x, v, place[None], (None,), own[None]
+            x, _, _, flux = _put(fit, self.visits, *orbit)
+            unit = flux[self.which, v]
+            low, high = self._room(x, unit, report)
+            share = 2 * (low + (high - low) * jax.random.uniform(keys[6])) - 1
+            share = jnp.where(high > low, share, 0.0)  # or no planet can be there
+            report = jnp.append(report, share * jnp.sqrt(2 / (1 - share**2)))
+        u = jnp.concatenate((report, own, others))
+        log_q = self._density(u, x, unit)
+        return u, jnp.where(jnp.isfinite(log_q), log_q, jnp.inf)  # nobody can be there
+
+    def _beside(self, x, report) -> tuple[Array, tuple[Array, Array]]:
+        """Return a place near the anchor, its distance and the largest one, in AU."""
+        v, at = self.anchor, self.chosen[self.anchor]
+        place = self.dots.place[v, at] + self.dots.root[v, at][:2, :2] @ report[:2]
+        scene, orbits = self.fit.chain_at(x)
+        across = jnp.linalg.norm(place) * scene.dynamics.frame.dist_pc
+        mu = orbits.mu_AU3_per_d2[self.which]
+        return place, (across, self.fit.widest_AU(self._layout[0], mu))
+
+    def _room(self, x, flux, report) -> Array:
+        """Return the shares of a t law below the least and the most light there.
+
+        Args:
+            x: A planet on its orbit, with some light.
+            flux: Its contrast at the anchor.
+            report: Its place there, as numbers of the search.
+        """
+        fit, light = self.fit, self._layout[1]
+        v, at = self.anchor, self.chosen[self.anchor]
+        ends = [fit.values(x.at[light].set(far))[light] for far in (-40.0, 40.0)]
+        ends = flux * jnp.maximum(jnp.stack(ends), 0.0) / fit.values(x)[light]
+        root = self.dots.root[v, at][2]
+        ends = (ends - self.dots.light[v, at] - root[:2] @ report[:2]) / root[2]
+        return 0.5 + 0.5 * ends / jnp.sqrt(2 + ends**2)
+
+    def log_start(self, u, point):
+        """Return the log density of one that :meth:`start` draws."""
+        if self.anchor is None:
+            own = self.fit.values_of(self._layout[0])
+            x = jnp.zeros(len(self.fit.names)).at[own].set(u)
+            return self.fit.log_drawn(x, own)
+        x, _, flux, _ = self._model_values(u)
+        return self._density(u, x, flux[self.anchor])
+
+    def _density(self, u, x, flux) -> Array:
+        """Return that of one beside a dot, from a draw ``x`` with any light.
+
+        ``flux`` is the contrast at the anchor with that light.
+        """
+        fit, (one, light, rest) = self.fit, self._layout
+        count = self._reported
+        report, own = u[:count], u[count : count + 4]
+        _, reach = self._beside(x, report)
+        log_q = -2 * jnp.log1p(0.5 * report[:2] @ report[:2]) - math.log(2 * math.pi)
+        log_q = log_q + log_beside(own, *reach) + fit.log_drawn(x, rest)
+        log_q = log_q + fit.log_eccentricity(one, own[2] ** 2 + own[3] ** 2)
+        if light is not None:
+            low, high = self._room(x, flux, report)
+            room = jnp.where(high > low, high - low, jnp.inf)
+            log_q = log_q - 1.5 * jnp.log(2 + report[2] ** 2) - jnp.log(room)
+        return log_q
+
+    def look(self, u):
+        """Return the density of one planet, and what all data say of its share."""
+        x, places, flux, log_prior = self._model_values(u)
+        rows = self.fit.rest_log_prob(x, self.fit.rest_of(self.which))
+        if not self.visits:
+            return self._point(log_prior, rows, jnp.zeros(()))
+        rest, parts = _parted(self.visits, self.dots, places, flux)
+        has = self.chosen >= 0
+        own = parts[jnp.arange(len(has)), _column(self.chosen, parts)]
+        missed, own = jnp.where(has, 0.0, own), jnp.where(has, own, 0.0)
+        # What the anchor says is in its numbers.
+        if self.anchored:
+            log_prior = log_prior + own[self.anchor]
+            own = own.at[self.anchor].set(0.0)
+        # Where the anchor is the only dot, no other report leads to the few planets
+        # that are hidden or dark at all other visits.
+        others = jnp.sum(has) > 1
+        reports = rows + jnp.sum(own) + jnp.where(others, rest, 0.0)
+        misses = jnp.sum(missed) + jnp.where(others, 0.0, rest)
+        return self._point(log_prior, reports, misses)
+
+    def _point(self, log_prior, reports, misses) -> Point:
+        some = jnp.isfinite(log_prior + reports + misses)
+        log_prior = jnp.where(some, log_prior, -jnp.inf)
+        return Point(
+            log_prior, jnp.where(some, reports, 0.0), jnp.where(some, misses, 0.0)
+        )
+
+    def slopes(self, u):
+        """Return the slopes of the other dots and of the rows, and those of misses."""
+
+        def seen(u):
+            x, places, flux, _ = self._model_values(u)
+            return x, places, flux
+
+        (x, places, flux), moves = seen(u), jax.jacfwd(seen)(u)
+        rows = self.fit.bends(x, self.fit.rest_of(self.which)) @ moves[0]
+        beside = misses = jnp.zeros((0, u.size))
+        if self.visits:
+            beside, misses = _pulls(
+                self.visits, self.dots, self.chosen, places, flux, *moves[1:]
+            )
+            if self.anchored:
+                beside = beside.at[self.anchor].set(0.0)
+            beside = beside.reshape(-1, u.size)
+        out = jnp.zeros((0, u.size)), jnp.concatenate((beside, rows)), misses
+        return tuple(jnp.where(jnp.all(jnp.isfinite(x)), x, 0.0) for x in out)
+
+    def precision(self, bent, straight):
+        """Return the inverse variance of each value. Those of the orbit bend."""
+        fit, (one, _, rest) = self.fit, self._layout
+        if self.anchor is None:
+            return fit.precision(bent, straight)[fit.values_of(one)]
+        report = jnp.ones(self._reported) / straight**2
+        some = [fit.eccentricity(one, q) for q in np.linspace(0.05, 0.95, 10)]
+        orbit = precision_beside(jnp.stack(some), bent)
+        return jnp.concatenate((report, orbit, jnp.ones(rest.size) / straight**2))
+
+    def turn(self, step):
+        """Take the step of an angle into half a turn either way."""
+        if self.anchor is None:
+            return self.fit.turn(step, self.fit.values_of(self._layout[0]))
+        at = self._reported + 1
+        return step.at[at].add(-2 * jnp.pi * jnp.round(step[at] / (2 * jnp.pi)))
+
+    def blocks(self, n):
+        """Return one block: what one planet is hangs together."""
+        return ((np.arange(n),),)
+
+    def other(self, key, u, log_weight):
+        """Reflect the orbit through the plane of the sky, where the data allow it.
+
+        That leaves the track, and beside an anchor the light there too. Which side of
+        the star a planet is on is often known from faint light or not at all, and one
+        of two sides that no draw is left on would not come back.
+        """
+        if self.anchor is None:
+            one = self._layout[0]
+            names = self.fit.law_of(one).unit_names
+            half = [
+                one.span.start + names.index(n) for n in ("node_rad", "longitude_rad")
+            ]
+            at = np.isin(self.fit.values_of(one), half)
+            there = u + jnp.where(at, 0.5 / TURN, 0.0)
+        else:
+            there = u.at[self._reported + np.arange(2)].multiply(-1.0)
+        return _taken(key, u, there, log_weight)
+
+
+class _Pool(eqx.Module):
+    """Orbits of one planet by itself, as many for each set of dots.
+
+    Attributes:
+        visits: The visits, for this planet alone.
+        dots: The dots of all visits.
+        chosen: What the planet is at each visit, as :func:`_sets_of` has it, (S, V).
+        log_share: Log of the share that each set has of the pool, shape (S,).
+        log_evidence: Log evidence of each set, shape (S,).
+        error: Relative standard error of these, that of most of them.
+        values: Equal draws of each, the entries of this planet in a draw, (S, M, m).
+        own: Which entries these are. Static.
+        which: Place of the planet among the free ones. Static.
+    """
+
+    visits: tuple[_Visit, ...]
+    dots: _Dots | None
+    chosen: Array
+    log_share: Array
+    log_evidence: Array
+    error: Array
+    values: Array
+    own: tuple[int, ...] = eqx.field(static=True)
+    which: int = eqx.field(static=True)
+
+    def log_ratio(self, fit: _Asked, x, places, flux) -> Array:
+        """Return the log density of the pool over that of the prior, at ``x``.
+
+        A set has its share of the pool whatever its evidence is. That of a planet is
+        next to none beside the one of a brighter planet, and tells nothing of both.
+        """
+        rest = fit.rest_log_prob(x, fit.rest_of(self.which))
+        if not self.visits:
+            return rest - self.log_evidence[0]
+        seen = places[self.which], flux[self.which]
+        more, parts = _parted(self.visits, self.dots, *seen)
+        at = jnp.arange(len(self.visits))
+        each = jnp.sum(parts[at, _column(self.chosen, parts)], axis=1)
+        return rest + more + logsumexp(each - self.log_evidence + self.log_share)
+
+
+class _Several(AbstractSources):
+    """All planets of a fit together.
+
+    The start takes each planet from the pool of its own, and any with any. So it knows
+    each way to give the dots to the planets, and orbits where the light of two makes
+    one dot are not far from it. The data are turned on from there: at the power ``b``
+    the draws are those of ``start**(1 - b) * (prior * likelihood)**b``.
+
+    A planet is described by its place at one visit, the log of its light there, the
+    numbers of :func:`~photomancy.kinds.orbit_beside`, and what else is free of it. So
+    what that visit shows makes no bent sheet, and an exchange of names is one of
+    numbers.
+
+    Attributes:
+        fit: The fit.
+        visits: The maps, and what the lights of two planets share.
+        pools: One for each planet.
+        draws: Those of the pools as values of the search, (S, M, some) for each.
+        date_d: Date of that visit, or one among the rows.
+        at: That visit, or None without images. Static.
+        exchanges: As :func:`_exchanges` gives them. Static.
+    """
+
+    fit: _Asked
+    visits: tuple[_Visit, ...]
+    pools: tuple[_Pool, ...]
+    draws: tuple[Array, ...] | None
+    date_d: Array
+    at: int | None = eqx.field(static=True)
+    exchanges: tuple[tuple[int, ...], ...] = eqx.field(static=True)
+
+    @property
+    def renewed(self) -> bool:
+        """Whether the start is what its density says.
+
+        Planets are taken by themselves at one value of what they have in common.
+        """
+        return self._common.size == 0
+
+    @property
+    def _common(self) -> np.ndarray:
+        """The entries of a draw that no single planet has."""
+        own = [self.fit.values_of(one) for one in self.fit.orbits]
+        return np.setdiff1d(np.arange(len(self.fit.names)), np.concatenate(own))
+
+    @property
+    def _layout(self) -> list[tuple[int | None, np.ndarray]]:
+        """Where the light and the other values of each planet are in a draw."""
+        each = [self.fit.split(k) for k in range(len(self.fit.orbits))]
+        return [(light if self.visits else None, more) for light, more in each]
+
+    def blocks(self, n):
+        """Return the values of each planet as a block, and all of them as one.
+
+        Where the light of two planets makes one dot, or where velocities tell of both,
+        what one is depends on the other.
+        """
+        return self._each(n), (np.arange(n),)
+
+    def _each(self, n) -> tuple[np.ndarray, ...]:
+        """Return where the values of each planet are, and those they have in common."""
+        sizes = [6 + (light is not None) + len(more) for light, more in self._layout]
+        ends = np.cumsum([0, *sizes, self._common.size])
+        return tuple(np.arange(*at) for at in pairwise(ends) if at[1] > at[0])
+
+    @property
+    def _unit(self) -> Array:
+        """Unit of the places, a half of the largest distance of a planet."""
+        scene, orbits = self.fit.chain_at(jnp.zeros(len(self.fit.names)))
+        far = [
+            self.fit.widest_AU(one, orbits.mu_AU3_per_d2[k])
+            for k, one in enumerate(self.fit.orbits)
+        ]
+        far = jnp.max(jnp.stack(far)) / 2
+        far = jnp.where(jnp.isfinite(far), far, 100.0)
+        return far / scene.dynamics.frame.dist_pc
+
+    def values_of(self, x) -> Array:
+        """Return the values of the search for a draw of the fit."""
+        scene, orbits = self.fit.chain_at(x)
+        r, v = jax.vmap(lambda orbit: orbit.at_each(self.date_d))(orbits)
+        unit, out = scene.dynamics.frame.dist_pc * self._unit, []
+        flux = None
+        if self.visits:
+            flux = _places_and_light(self.fit, self.visits, x)[1][:, self.at]
+        for k, (light, more) in enumerate(self._layout):
+            out.append(r[k, :2] / unit)
+            if light is not None:
+                out.append(jnp.log(flux[k : k + 1]))
+            out += [shape_beside(r[k], v[k], orbits.mu_AU3_per_d2[k]), x[more]]
+        return jnp.concatenate((*out, x[self._common]))
+
+    def _seen(self, u) -> tuple[Array, Array, Array, Array]:
+        """Return the draw of the fit, the density of its priors, places and light."""
+        x, unit = jnp.zeros(len(self.fit.names)), self._unit
+        x = x.at[self._common].set(u[u.size - self._common.size :])
+        places, lights, shapes = [], [], []
+        for block, (light, more) in zip(self._each(u.size), self._layout, strict=False):
+            part, count = u[block], 2 if light is None else 3
+            places.append(unit * part[:2])
+            lights.append(None if light is None else jnp.exp(part[2]))
+            shapes.append(part[count : count + 4])
+            x = x.at[more].set(part[count + 4 :])
+        at = self.at if self.visits else self.date_d
+        which = range(len(places))
+        x, density, places, flux = _put(
+            self.fit, self.visits, which, x, at, places, lights, shapes
+        )
+        # From one of the place and of the light to one of the numbers here.
+        density = density + 2 * len(lights) * jnp.log(unit)
+        density = density + sum(jnp.log(f) for f in lights if f is not None)
+        return x, density, places, flux
+
+    def _of_pools(self, x, places, light) -> Array:
+        """Return the log density of the start over that of the priors."""
+        return sum(pool.log_ratio(self.fit, x, places, light) for pool in self.pools)
+
+    def drawn(self, pool: _Pool) -> Array:
+        """Return the draws of a pool as values of the search, shape (S, M, some)."""
+
+        def one(own):
+            x = jnp.zeros(len(self.fit.names)).at[np.array(pool.own)].set(own)
+            u = self.values_of(x)
+            return u[self._each(u.size)[pool.which]]
+
+        flat = pool.values.reshape(-1, pool.values.shape[-1])
+        draws = jax.lax.map(one, flat, batch_size=1024)
+        return draws.reshape(*pool.values.shape[:2], -1)
+
+    def start(self, key):
+        """Draw a planet from each pool, whatever set of dots it has."""
+        out = []
+        for k, draws in enumerate(self.draws):
+            first, second = jax.random.split(jax.random.fold_in(key, k))
+            at = jax.random.categorical(first, self.pools[k].log_share)
+            out.append(draws[at, jax.random.randint(second, (), 0, draws.shape[1])])
+        last = jax.random.fold_in(key, len(out))
+        u = jnp.concatenate((*out, self.fit.draw(last)[self._common]))
+        return u, None
+
+    def log_start(self, u, point):
+        """Return the density of the start, which is all that the search begins with."""
+        return point.log_prior
+
+    def look(self, u):
+        """Return the density of the start at ``u``, and that of the data over it."""
+        x, density, places, light = self._seen(u)
+        known = self._of_pools(x, places, light)
+        told = self.fit.rest_log_prob(x) - known
+        if self.visits:
+            told = told + jnp.sum(_ratios_at(self.visits, places, light))
+        some = jnp.isfinite(told + known + density)
+        log_start = jnp.where(some, density + known, -jnp.inf)
+        return Point(log_start, jnp.where(some, told, 0.0), jnp.zeros(()))
+
+    def slopes(self, u):
+        """Return roots of how sharply the maps and the rows bend, along the values."""
+        fit, count = self.fit, len(self.pools)
+
+        def seen(u):
+            x, _, places, light = self._seen(u)
+            return x, places, light
+
+        (x, places, light), moves = seen(u), jax.jacfwd(seen)(u)
+        alone = [fit.bends(x, fit.rest_of(k)) @ moves[0] for k in range(count)]
+        together = [fit.bends(x, fit.rest) @ moves[0]]
+        for k, pool in enumerate(self.pools if self.visits else ()):
+            here = pool.visits, pool.dots
+            _, parts = _parted(*here, places[k], light[k])
+            parts = parts[:, : 1 + pool.dots.light.shape[1]]
+            chosen, about = jnp.argmax(parts, axis=1) - 1, (moves[1][k], moves[2][k])
+            pulls = _pulls(*here, chosen, places[k], light[k], *about)
+            alone += [one.reshape(-1, u.size) for one in pulls]
+        for v, visit in enumerate(self.visits):
+            # In units of half a lambda/D and of the light of each planet.
+            apart = jnp.full(count, 1 / visit.exact[0].lattice.cutoff)
+            unit = jnp.stack((apart, apart, light[:, v]))
+
+            def near(off, v=v, visit=visit, unit=unit):
+                east, north, more = off.reshape(unit.shape) * unit
+                there = places[:, v] + jnp.stack((east, north), axis=-1)
+                return visit.log_ratio(there, light[:, v] + more)
+
+            bend = -jax.hessian(near)(jnp.zeros(unit.size))
+            move = jnp.stack((*jnp.moveaxis(moves[1][:, v], 1, 0), moves[2][:, v]))
+            move = (move / unit[..., None]).reshape(unit.size, -1)
+            together.append(_root(bend) @ move)
+        out = jnp.concatenate(alone), jnp.concatenate(together)
+        alone, together = (jnp.where(jnp.all(jnp.isfinite(s)), s, 0.0) for s in out)
+        return alone, together, jnp.zeros((0, u.size))
+
+    def precision(self, bent, straight):
+        """Return the inverse variance of each value. Those of an orbit bend."""
+        out, rest = [], jnp.ones(self._common.size)
+        for one, (light, more) in zip(self.fit.orbits, self._layout, strict=True):
+            some = np.linspace(0.05, 0.95, 10)
+            some = jnp.stack([self.fit.eccentricity(one, q) for q in some])
+            out.append(jnp.ones(2 if light is None else 3) / bent**2)
+            out.append(precision_beside(some, bent))
+            out.append(jnp.ones(len(more)) / straight**2)
+        return jnp.concatenate((*out, rest / straight**2))
+
+    def turn(self, step):
+        """Take the steps of the turns of orbits into half a turn either way."""
+        for (light, _), block in zip(self._layout, self._each(step.size), strict=False):
+            at = block[0] + (3 if light is None else 4)
+            step = step.at[at].add(-2 * jnp.pi * jnp.round(step[at] / (2 * jnp.pi)))
+        return step
+
+    def other(self, key, u, log_weight):
+        """Let two planets change names, or reflect an orbit through the sky.
+
+        Whichever comes at random, where the data hardly tell the two apart.
+        """
+        blocks, others = self._each(u.size), []
+        for order in self.exchanges:
+            moved = np.array(order) != np.arange(len(order))
+            a, b = (
+                blocks[k]
+                for k, one in enumerate(self.fit.orbits)
+                if moved[one.span].any()
+            )
+            others.append(u.at[a].set(u[b]).at[b].set(u[a]))
+        for block, (light, _) in zip(blocks, self._layout, strict=False):
+            depth = block[0] + (2 if light is None else 3)
+            others.append(u.at[depth + np.arange(2)].multiply(-1.0))
+        first, second = jax.random.split(key)
+        which = jax.random.randint(first, (), 0, len(others))
+        return _taken(second, u, jnp.stack(others)[which], log_weight)
+
+
+def _parted(visits, dots: _Dots, places, flux) -> tuple[Array, Array]:
+    """Return the parts of the likelihood of one planet, as :class:`_Alone` has them.
+
+    Args:
+        visits: The visits, for this planet alone.
+        dots: The dots of all visits.
+        places: Where the planet is at each visit, shape (V, 2).
+        flux: Its contrasts, shape (V,).
+
+    Returns:
+        What all sets of dots have in common, a log, and the logs of parts at each
+        visit, shape (V, 1 + 2 D), of which a set adds one a visit: that of none of the
+        dots, that of each dot, and that of none in the lobe of each dot. The last are
+        in the first already.
+    """
+    told = jnp.stack(
+        [
+            visit.log_ratio(places[v : v + 1], flux[v : v + 1])
+            for v, visit in enumerate(visits)
+        ]
+    )
+    # What speaks for a planet on the slope of a dot is the dot's, though its parabola
+    # does not go there. Beside two dots it is that of the nearer. The parabola leads to
+    # the dot from afar, where the maps say nothing.
+    lobe = _LOBE * jnp.array([2 / visit.exact[0].lattice.cutoff for visit in visits])
+    apart = jnp.linalg.norm(places[:, None] - dots.place, axis=-1) / lobe[:, None]
+    apart = jnp.where(jnp.isfinite(dots.height), apart, jnp.inf)
+    nearest = jnp.argmin(apart, axis=1)[:, None] == jnp.arange(apart.shape[1])
+    inside = nearest & (apart < 1)
+    slope = jnp.where(inside & (told > 0)[:, None], told[:, None], -jnp.inf)
+    near = jnp.logaddexp(dots.log_near(places, flux), slope)
+    none = jnp.minimum(told, 0.0)[:, None]
+    parts = jnp.concatenate((none, near), axis=1)
+    rest = jnp.sum(told - logsumexp(parts, axis=1))
+    return rest, jnp.concatenate((parts, jnp.where(inside, none, -jnp.inf)), axis=1)
+
+
+def _column(chosen, parts) -> Array:
+    """Return the column of the parts of :func:`_parted` for choices of sets."""
+    dots = parts.shape[1] // 2
+    return jnp.where(chosen >= -1, chosen + 1, dots - 1 - chosen)
+
+
+def _pulls(visits, dots, chosen, places, flux, moved, brighter) -> tuple[Array, Array]:
+    """Return how the distances of a planet from what the visits say change.
+
+    Args:
+        visits: The visits, for this planet alone.
+        dots: The dots of all visits.
+        chosen: The dot of each visit, or a number below zero for none, shape (V,).
+        places: Where the planet is at each visit, shape (V, 2).
+        flux: Its contrasts, shape (V,).
+        moved: Slopes of the places, shape (V, 2, n).
+        brighter: Slopes of the contrasts, shape (V, n).
+
+    Returns:
+        The slopes of the distances from the dots in their errors, shape (V, 3, n), and
+        of the visits without a dot, shape (V, n), each zero for the others.
+    """
+    at = jnp.maximum(chosen, 0)[:, None, None, None]
+    root = jnp.take_along_axis(dots.root, at, 1)[:, 0]
+    off = jnp.concatenate((moved, brighter[:, None]), axis=1)
+    off = jax.vmap(partial(solve_triangular, lower=True))(root, off)
+    misses = []
+    for v, visit in enumerate(visits):
+
+        def missed(place, flux, visit=visit):
+            # A miss is as far off as the root of twice its log.
+            told = visit.log_ratio(place[None], flux[None])
+            return jnp.sqrt(1 - 2 * jnp.minimum(told, 0.0))
+
+        a, b = jax.grad(missed, (0, 1))(places[v], flux[v])
+        misses.append(a @ moved[v] + b * brighter[v])
+    has = chosen >= 0
+    misses = jnp.where(has[:, None], 0.0, jnp.stack(misses))
+    return jnp.where(has[:, None, None], off, 0.0), misses
+
+
+def _taken(key, x, there, log_weight) -> Array:
+    """Return another place or the same, by the rule of Metropolis.
+
+    Of steps that are their own way back half are not taken. Where the data cannot tell
+    the two places apart all would be, and one side would only get the draws of the
+    other.
+    """
+    first, second = jax.random.split(key)
+    here, new = jax.lax.map(log_weight, jnp.stack((x, there)))
+    take = jnp.log(jax.random.uniform(first)) < new - here
+    return jnp.where(take & jax.random.bernoulli(second), there, x)
+
+
+def _root(bend) -> Array:
+    """Return a root of the part of a matrix that is above zero, (n, n)."""
+    bend = jnp.where(jnp.all(jnp.isfinite(bend)), bend, 0.0)
+    size, along = eigh((bend + bend.T) / 2)
+    return jnp.sqrt(jnp.maximum(size, 0.0))[:, None] * along.T
+
+
+@eqx.filter_jit
+def _search_set(sources: _Alone, key, log_floor, size: int) -> tuple:
+    """Look for one planet with one set of dots.
+
+    Returns:
+        What was found, the values of its draws and their log weights.
+    """
+    reports = misses = jnp.zeros(())
+    if sources.visits:
+        at = jnp.maximum(sources.chosen, 0)[:, None]
+        height = jnp.take_along_axis(sources.dots.height, at, 1)[:, 0]
+        has = sources.chosen >= 0
+        height = jnp.where(has, height, 0.0)
+        if sources.anchored:
+            height = height.at[sources.anchor].set(0.0)
+        # Less than this is no dot, and may still speak for a planet.
+        dim, others = 0.5 * len(has) * _TOP**2, jnp.sum(has) > 1
+        reports = jnp.sum(height) + jnp.where(others, dim, 0.0)
+        misses = jnp.where(others, 0.0, dim)
+    if sources.fit.rest_of(sources.which):
+        reports = reports + 1e300  # no bound on the density of rows is known
+    keys = jax.random.split(key)
+    found = carry(keys[0], sources, (reports, misses), log_floor, size=size)
+    u, share = thinned(keys[1], found.values, found.share, 2 * size)
+    x = jax.lax.map(lambda u: sources._model_values(u)[0], u, batch_size=1024)
+    return replace(found, values=None, share=None), x, share
+
+
+class _Found(NamedTuple):
+    """Weighted draws of the free values.
+
+    Attributes:
+        x: Shape (N, n).
+        log_weight: Log weights whose mean is the evidence, shape (N,).
+        error: Relative standard error of the evidence.
+        known: Whether the search can tell it.
+    """
+
+    x: Array
+    log_weight: Array
+    error: float
+    known: bool
+
+    @classmethod
+    def of(cls, key, parts, lost, size: int) -> "_Found":
+        """Join the parts of an evidence.
+
+        Args:
+            key: PRNG key.
+            parts: What was found of each: whether that is known, its log evidence or a
+                bound above it, the error, draws and their log weights.
+            lost: Logs of what each part that was given up may add at most.
+            size: Number of draws to keep.
+        """
+        if not parts:
+            raise ValueError("no orbit of the priors explains the data")
+        some = [part for part in parts if part[0]] or parts
+        logs, errors = (np.array([part[i] for part in some]) for i in (1, 2))
+        total = float(logsumexp(jnp.asarray(logs)))
+        # What is not known may add as much as its bound.
+        lost = [*lost, *(part[1] for part in parts if not part[0])]
+        left = float(
+            np.exp(min(logsumexp(jnp.array([-jnp.inf, *lost])) - total, 700.0))
+        )
+        error = math.hypot(*(np.exp(logs - total) * errors), left)
+        x = jnp.concatenate([part[3] for part in some])
+        log_w = jnp.concatenate([part[1] + part[4] for part in some])
+        x, share = thinned(key, x, log_w, size)
+        known = some[0][0] and error < _ROUGHEST
+        return cls(x, share + total + math.log(size), error, bool(known))
+
+
+def _told(sources: _Alone, key, floor, size: int) -> tuple[tuple, float]:
+    """Look for one planet with one set of dots, as a part of :meth:`_Found.of`.
+
+    Returns:
+        The part, and the log of what its evidence is surely not above.
+    """
+    found, x, share = _search_set(sources, key, jnp.asarray(floor), size)
+    log_z, error = float(found.log_evidence), float(found.error)
+    return (bool(found.known), log_z, error, x, share), float(found.log_most)
+
+
+def _agreed(search, least: int) -> list[tuple]:
+    """Look for one thing until two searches agree on the most that was found.
+
+    A search can lose a part of the orbits and not know of it. Several seldom lose the
+    same, and none finds much that is not there. So one that found surely less than
+    another does not count.
+
+    Args:
+        search: Takes the number of the search and returns a part, as those of
+            :meth:`_Found.of`.
+        least: Fewest searches.
+
+    Returns:
+        The searches that agree, as parts of one evidence. Nothing is known if the one
+        that found the most stands alone.
+    """
+    told = []
+    while True:
+        told.append(search(len(told)))
+        some = [one for one in told if one[2] < 1] or told
+        top = max(some, key=lambda one: one[1])
+        same = [
+            one
+            for one in some
+            if top[1] - one[1] <= _APART * math.hypot(top[2], one[2])
+        ]
+        enough = len(told) >= least and len(same) > 1
+        if enough or len(told) >= _ASKED:
+            break
+    # One that cannot vouch for itself, and says the same as another, counts too.
+    known, share = len(same) > 1 and any(one[0] for one in same), math.log(len(same))
+    return [(known, one[1] - share, *one[2:]) for one in same]
+
+
+def _again(sources: _Alone, first: tuple, key, size: int) -> list[tuple]:
+    """Look once more for a planet with one set of dots, and see that both agree.
+
+    That is beside another dot of the set if there is one: from other orbits, in other
+    numbers.
+    """
+    anchors = [sources.anchor]
+    if anchors[0] is not None:
+        dots = np.flatnonzero(np.asarray(sources.chosen) >= 0)
+        order = np.argsort(dots == int(sources.anchor), kind="stable")
+        anchors = [jnp.asarray(np.array(dots[i])) for i in order]
+
+    def search(k):
+        if k == 0:
+            return first
+        beside = replace(sources, anchor=anchors[(k - 1) % len(anchors)])
+        return _told(beside, jax.random.fold_in(key, k), -math.inf, size)[0]
+
+    return _agreed(search, 2)
+
+
+def _dots_of(visits, several: bool) -> _Dots:
+    """Return the dots of all visits, the brightest of too many.
+
+    Args:
+        visits: The visits, for one planet alone.
+        several: As for :func:`_sets_of`.
+    """
+    each = [_tops(visit) for visit in visits]
+    most = [len(one[3]) for one in each]
+
+    def count() -> int:
+        sets = math.prod(n + 1 for n in most)
+        held = [np.sum(one[3][:n] > _HOLDS) for one, n in zip(each, most, strict=True)]
+        more = sum(h * sets // (n + 1) for h, n in zip(held, most, strict=True))
+        return sets + several * more
+
+    while count() > _SETS:
+        # Of three visits an orbit through a dot in each is known. The dots of others
+        # are met on the way. Those of few visits lose their faintest.
+        some = [v for v, n in enumerate(most) if n]
+        faint = [each[v][3][most[v] - 1] for v in some]
+        if len(some) > 3:
+            few = min(some, key=lambda v: (most[v], each[v][3].sum()))
+            most[few] = 0
+        else:
+            most[some[int(np.argmin(faint))]] -= 1
+    size = 16 * max(1, math.ceil(max(most) / 16))  # one program for more dots
+    out = np.zeros((len(each), size, 2)), np.zeros((len(each), size))
+    out = *out, np.tile(np.eye(3), (len(each), size, 1, 1))
+    out = *out, np.full((len(each), size), -np.inf)
+    for v, (one, n) in enumerate(zip(each, most, strict=True)):
+        for array, values in zip(out, one, strict=True):
+            array[v, :n] = values[:n]
+    return _Dots(*map(jnp.asarray, out))
+
+
+def _sets_of(dots: _Dots, several: bool) -> tuple[np.ndarray, np.ndarray]:
+    """Return all sets of one dot or none a visit, and the heights of their dots.
+
+    One of several planets can also be a part of a dot, beside a brighter one. Among
+    orbits with none of the dots at a visit next to none are in its lobe. So there are
+    sets of these alone, for one visit at a time.
+
+    Args:
+        dots: The dots.
+        several: Whether these are sets for one of several planets.
+
+    Returns:
+        What the planet is at each visit, shape (S, V): the number of a dot, -1 for none
+        of them, or -2 - d for none and in the lobe of dot d. Beside it the heights of
+        the dots, shape (S, V).
+    """
+    height = np.asarray(dots.height)
+    ways = [range(-1, int(n)) for n in np.isfinite(height).sum(axis=1)]
+    sets = list(itertools.product(*ways))
+    if several:
+        lobes = [np.flatnonzero(one > _HOLDS) for one in height]
+        sets += [
+            (*one[:v], -2 - int(d), *one[v + 1 :])
+            for one in tuple(sets)
+            for v in range(len(height))
+            for d in lobes[v]
+            if one[v] == -1
+        ]
+    sets = np.array(sets)
+    high = height[np.arange(len(height)), np.maximum(sets, 0)]
+    return sets, np.where(sets >= 0, high, 0.0)
+
+
+def _beside_dots(fit, visits, dots, which, chosen, high) -> _Alone:
+    """Return the search of one planet for one set of dots."""
+    many = np.sum(chosen >= 0)
+    anchor = jnp.array(np.array(np.argmax(high))) if many else None
+    return _Alone(fit, visits, dots, jnp.asarray(chosen), anchor, which, bool(many < 2))
+
+
+def _one_planet(fit: _Asked, visits, key, size: int) -> _Found:
+    """Return all orbits of a single planet, as a sum over sets of dots."""
+    if not visits:
+        # No dot leads the way here.
+        sources = _Alone(fit, (), None, None, None, 0)
+        keys = jax.random.split(key, _ASKED + 1)
+        parts = _agreed(
+            lambda k: _told(sources, keys[1 + k], -math.inf, size)[0], _ASKED
+        )
+        return _Found.of(keys[0], parts, [], 4 * size)
+    dots = _dots_of(visits, several=False)
+    sets, heights = _sets_of(dots, several=False)
+    some, lost, best = [], [], -math.inf
+    # The sets with the brightest dots first: most others are then given up at once.
+    for i in np.argsort(-heights.sum(axis=1), kind="stable"):
+        floor = best - _NOTHING - math.log(len(sets))
+        most = heights[i].sum() + 0.5 * len(visits) * _TOP**2
+        if not fit.rest and most < floor:
+            lost.append(most)
+            continue
+        sources = _beside_dots(fit, visits, dots, 0, sets[i], heights[i])
+        own = jax.random.fold_in(key, i)
+        part, most = _told(sources, own, floor, size)
+        if not part[0]:
+            # Draws with all data turned on may miss much, but not everything.
+            most = min(most, part[1] + _FAR) if part[2] < 1 else most
+        if part[0] or most > floor:
+            some.append((sources, own, part, most))
+            best = max(best, part[1]) if part[0] else best
+        else:
+            lost.append(most)
+    parts = []
+    for sources, own, part, most in some:
+        # The start of the others is drawn from again and again, and loses nothing.
+        matters = part[1] > best + math.log(_NO_SAY) and not sources.renewed
+        found = _again(sources, part, own, size) if matters or not part[0] else [part]
+        if found[0][0]:
+            parts += found
+        else:
+            # Nobody else found as much as the best of them, which may lack some too.
+            most = max(most, 1 + max(one[1] for one in found))
+            parts.append((False, most, *part[2:]))
+    return _Found.of(jax.random.fold_in(key, len(sets)), parts, lost, 4 * size)
+
+
+def _pool_of(fit: _Asked, visits, which: int, key, size: int, alike: bool) -> _Pool:
+    """Return orbits of one of several planets by itself, for each set of dots.
+
+    A set is left out if fewer of its dots explain the frames as well: an orbit that
+    misses a dot by far is among those that never had it. Of two planets that nothing
+    tells apart one is left out too if with any set of the other, which has none of its
+    dots, it explains the frames far less well than the best two sets do.
 
     Args:
         fit: The fit.
         visits: The visits.
-        lights: Place of the light of each free planet among the values, or None.
-        exchanges: As :func:`_exchanges` gives them.
+        which: Place of the planet among the free ones.
+        key: PRNG key.
+        size: Draws of a round.
+        alike: Whether there are two planets that have this pool in common, and images
+            alone.
     """
-    steps, circle = [], fit.problem.circles
+    own = fit.values_of(fit.orbits[which])
+    alone = tuple(visit.alone(which) for visit in visits)
+    names, prior = tuple(own.tolist()), jax.vmap(fit.draw)
+    if not visits and not fit.rest_of(which):
+        draws = prior(jax.random.split(key, 2 * size))[None, :, own]
+        none = jnp.zeros((1, 0), int), jnp.zeros(1), jnp.zeros(1), jnp.zeros(())
+        return _Pool((), None, *none, draws, names, which)
+    dots, sets, heights = None, np.zeros((1, 0), int), np.zeros((1, 0))
     if visits:
-        time_d = _dates(visits)
-    else:
-        rows = [one for one in fit.rows if isinstance(one, Positions)]
-        measured = [_row_dates(one) for one in rows if one.planet is not None]
-        time_d = jnp.concatenate([jnp.zeros(0), *measured])
-
-    def half_of(step):
-        def one(key, y):
-            first, second = jax.random.split(key)
-            there, gain = step(second, y)
-            stay = jax.random.bernoulli(first)
-            return jnp.where(stay, y, there), jnp.where(stay, 0.0, gain)
-
-        return one
-
-    def through_the_sky(node, longitude, key, y):
-        return y.at[jnp.array([node, longitude])].add(0.5), jnp.zeros(())
-
-    def orbit_of(planet, x):
-        return jax.tree.map(lambda leaf: leaf[planet], fit.chain_at(x)[1])
-
-    def through_the_planet(one, planet, node, tilt, key, y):
-        x = _as_x(circle, y)
-        date = time_d[jax.random.randint(key, (), 0, time_d.size)]
-        east, north, _ = orbit_of(planet, x).at_each(date)[0]
-        angle = fit.elements(one, x)[node - one.span.start]
-        turn = 2 * (jnp.arctan2(east, north) - angle) / (2 * jnp.pi)
-        return y.at[node].add(turn).at[tilt].multiply(-1.0), jnp.zeros(())
-
-    def around_the_place(one, planet, light, key, y):
-        """Keep the planet at one visit, and change the orbit around it."""
-        keys, span = jax.random.split(key, 4), one.span
-        names = fit.law_of(one).unit_names
-        at = {name: span.start + names.index(name) for name in names}
-        size = at[next(name for name in names if name in ("a_AU", "period_d"))]
-        x = _as_x(circle, y)
-        v = jax.random.randint(keys[0], (), 0, time_d.size)
-        orbit = orbit_of(planet, x)
-        place = orbit.at_each(time_d[v])[0]
-        wait_d = time_d[v] - orbit.epoch_d
-
-        # Steps of any size in shape, tilt, the angle of periapsis and the phase then.
-        free = np.array([at["e"], at["cos_i"], at["longitude_rad"], at["peri_rad"]])
-        width = jnp.array([1.0, 1.0, 0.3, 0.3]) * 10 ** jax.random.uniform(
-            keys[1], minval=-3.0, maxval=0.0
-        )
-        some = jax.random.bernoulli(keys[2], 0.6, (4,))
-        moved = y.at[free].add(some * width * jax.random.normal(keys[3], (4,)))
-
-        def elements(y):
-            return dict(zip(names, fit.elements(one, _as_x(circle, y)), strict=True))
-
-        new = elements(moved)
-        # The phase at the visit takes the step, and not that at the epoch.
-        phase = -new["peri_rad"] + orbit.n_rad_per_d * wait_d
-        argument = new["longitude_rad"] + new["peri_rad"]
-        tilt = jnp.sqrt(jnp.maximum(1 - new["cos_i"] ** 2, 0.0))
-        unit = FrameOrbit.from_classical_trig(
-            a_AU=1.0,
-            e=new["e"],
-            cos_i=new["cos_i"],
-            sin_i=tilt,
-            cos_W=1.0,
-            sin_W=0.0,
-            cos_w=jnp.cos(argument),
-            sin_w=jnp.sin(argument),
-            cos_M0=jnp.cos(phase),
-            sin_M0=jnp.sin(phase),
-            mu_AU3_per_d2=1.0,
-            epoch_d=0.0,
-        ).at_each(0.0)[0]
-        a_AU = jnp.hypot(*place[:2]) / jnp.hypot(*unit[:2])
-        rate = jnp.sqrt(orbit.mu_AU3_per_d2 / a_AU**3)
-        peri = -(phase - rate * wait_d)
-        node = jnp.arctan2(place[0], place[1]) - jnp.arctan2(unit[0], unit[1])
-        length = a_AU if "a_AU" in names else 2 * jnp.pi / rate
-        solved = {**new, "peri_rad": peri, "node_rad": node}
-        solved["longitude_rad"] = argument - peri
-        solved[names[size - span.start]] = length
-        cube = fit.unit_of(one, jnp.stack([solved[name] for name in names]))
-        middle, ring = fit.middle(one) - 0.5, circle[span]
-        inside = (cube > 0) & (cube < 1)
-        own = jnp.where(ring, jnp.mod(cube - middle, 1.0), ndtri(cube))
-        own = jnp.where(jnp.all(inside | ring), own, jnp.nan)
-        # What does not change is taken over and not worked out again.
-        there = y.at[span].set(own)
-        there = there.at[free[:2]].set(moved[free[:2]])
-
-        def log_volume(y, which):
-            """Log of a value over its slope, for a value that is solved for."""
-            index = jnp.arange(y.size) == which
-
-            def value(c):
-                return fit.values(_as_x(circle, jnp.where(index, c, y)))[which]
-
-            size, slope = jax.value_and_grad(value)(y[which])
-            return jnp.log(jnp.abs(size / slope))
-
-        solved_for = [size]
-        if light is not None:
-            before, after = (
-                _places_and_light(fit, visits, _as_x(circle, z))[1][planet, v]
-                for z in (y, there)
-            )
-            value = fit.values(x)[light] * before / after
-            there = there.at[light].set(_unit_of(fit, light, value))
-            solved_for.append(light)
-        gain = -0.5 * jnp.sum(jnp.where(circle, 0.0, there**2 - y**2))
-        for which in solved_for:
-            gain += log_volume(there, which) - log_volume(y, which)
-        return there, gain
-
-    for planet, one in enumerate(fit.orbits):
-        names, span = fit.law_of(one).unit_names, one.span
-        if {"node_rad", "cos_i", "longitude_rad", "peri_rad", "e"} <= set(names):
-            node, tilt, longitude = (
-                span.start + names.index(n)
-                for n in ("node_rad", "cos_i", "longitude_rad")
-            )
-            steps.append(half_of(partial(through_the_sky, node, longitude)))
-            if not time_d.size:
+        dots = _dots_of(alone, several=True)
+        sets, heights = _sets_of(dots, several=True)
+    known, count = {}, len(sets)
+    lobe = np.any(sets < -1, axis=1)
+    clash = np.any((sets[:, None] == sets) & (sets >= 0), axis=-1)
+    # What the evidence of a set can be at most, or is, and that of the best two.
+    high = heights.sum(axis=1) + 0.5 * len(visits) * _TOP**2
+    found, best = np.full(count, -np.inf), -math.inf
+    places = {tuple(one): i for i, one in enumerate(sets)}
+    order = np.lexsort(((sets >= 0).sum(axis=1), lobe))
+    if alike:
+        order = np.lexsort((-high, lobe))
+    for i in order:
+        each = np.flatnonzero(sets[i] >= 0)
+        fewer = [
+            tuple(np.where(np.arange(len(visits)) == v, -1, sets[i])) for v in each
+        ]
+        floor = max((found[places[one]] for one in fewer), default=-math.inf) - _WORTH
+        if lobe[i]:
+            # Those in a lobe are among those with none of the dots there.
+            high[i] = min(high[i], high[places[tuple(np.maximum(sets[i], -1))]])
+        if alike:
+            other = np.max(high, where=~clash[i], initial=-np.inf)
+            floor = max(floor, best - other - _NOTHING - math.log(count))
+            if high[i] < floor:
                 continue
-            steps.append(half_of(partial(through_the_planet, one, planet, node, tilt)))
-            light = lights[planet] if visits else None
-            steps.append(partial(around_the_place, one, planet, light))
-    steps += [
-        half_of(lambda key, y, order=order: (_exchanged(fit, order, y), jnp.zeros(())))
-        for order in exchanges
-    ]
-    return steps
+        sources = _beside_dots(fit, alone, dots, which, sets[i], heights[i])
+        own_key = jax.random.fold_in(key, i)
+        part, most = _told(sources, own_key, floor, size)
+        high[i] = part[1] if part[0] else min(high[i], most)
+        # One that is only known about belongs to the start as well. Without it the few
+        # orbits that it has would be met too seldom, and weigh far too much.
+        if part[0] or (part[2] < 1 and most >= floor):
+            known[i], found[i] = (sources, own_key, part), part[1]
+            best = max(best, part[1] + np.max(found, where=~clash[i], initial=-np.inf))
+        if np.all(sets[i] == -1):
+            last = sources, own_key, (part[0], float(high[i]), *part[2:])
+    if not known:
+        # Without a set there would be no start. It need not be a good one.
+        known[0], found[0] = last, 0.0
+    chosen, lobe = sets[list(known)], lobe[list(known)]
+    # What the best two sets with one of these have over the best of all.
+    pair = np.where(clash, -np.inf, found[:, None] + found)[list(known)].max(axis=1)
+    pair = np.nan_to_num(pair - pair.max())
+    log_evidence, errors, values = [], [], []
+    for (sources, own_key, part), worth in zip(known.values(), pair, strict=True):
+        parts = [part]
+        if not part[0] or (worth > -_NOTHING and not (visits and sources.renewed)):
+            parts = _again(sources, part, own_key, size)
+        keys = jax.random.split(jax.random.fold_in(own_key, _ASKED))
+        joined = _Found.of(keys[0], parts, [], 2 * size)
+        log_w = joined.log_weight
+        log_evidence.append(float(logsumexp(log_w)) - math.log(2 * size))
+        errors.append(min(joined.error, 1e9))
+        at = systematic_indices(keys[1], jax.nn.log_softmax(log_w), 2 * size)
+        values.append(joined.x[at][:, own])
+    weight = np.exp(pair) / np.sum(np.exp(pair))
+    error = math.sqrt(weight @ np.square(errors))
+    # The sets within a lobe have a half of the pool, however many there are. A tenth of
+    # all goes by what the best two sets are worth, for there may be many others.
+    many = np.where(lobe, lobe.sum(), (~lobe).sum())
+    log_share = jnp.array(np.log(weight / 10 + 0.9 / (many * (1 + lobe.any()))))
+    told = jnp.array(log_evidence), jnp.array(np.array(error))
+    draws = jnp.stack(values), names, which
+    return _Pool(alone, dots, jnp.array(chosen), log_share, *told, *draws)
+
+
+def _pools_of(fit: _Asked, visits, exchanges, key, size: int) -> tuple[_Pool, ...]:
+    """Return a pool for each planet. Those that nothing tells apart have the same."""
+    alike = (
+        len(fit.orbits) == 2 and len(exchanges) > 0 and bool(visits) and not fit.rest
+    )
+    pools = [_pool_of(fit, visits, 0, jax.random.fold_in(key, 0), size, alike)]
+    first = pools[0]
+    full = jnp.zeros((*first.values.shape[:2], len(fit.names)))
+    full = full.at[..., np.array(first.own)].set(first.values)
+    for k in range(1, len(fit.orbits)):
+        own = fit.values_of(fit.orbits[k])
+        same = [
+            one for one in exchanges if np.array_equal(np.array(one)[own], first.own)
+        ]
+        if not same or fit.rest_of(0) or fit.rest_of(k):
+            own_key = jax.random.fold_in(key, k)
+            pools.append(_pool_of(fit, visits, k, own_key, size, False))
+            continue
+        values = _exchanged(fit, same[0], full)[..., own]
+        alone = tuple(visit.alone(k) for visit in visits)
+        new = {"visits": alone, "values": values, "own": tuple(own.tolist())}
+        pools.append(replace(first, which=k, **new))
+    return tuple(pools)
 
 
 @eqx.filter_jit
-def _search(
-    fit: _Asked, visits, key, populations: int, size: int, lights, exchanges
-) -> Annealed:
-    """Carry draws of the priors to the maps and the rows."""
-    circle = fit.problem.circles
+def _all_drawn(sources: _Several) -> tuple[Array, ...]:
+    """Return the draws of all pools as values of the search."""
+    return tuple(sources.drawn(pool) for pool in sources.pools)
 
-    def log_likelihood(y):
-        return jnp.sum(_log_ratios(fit, visits, _as_x(circle, y)))
 
-    steps = _steps(fit, visits, lights, exchanges)
-    return anneal(
-        key, log_likelihood, circle, steps, populations=populations, size=size
-    )
+@eqx.filter_jit
+def _search_all(sources: _Several, key, size: int) -> tuple:
+    """Look for all planets together, from what is known of each by itself."""
+    keys, endless = jax.random.split(key), (jnp.asarray(1e300), jnp.zeros(()))
+    found = carry(keys[0], sources, endless, jnp.asarray(-jnp.inf), size=size)
+    u, share = thinned(keys[1], found.values, found.share, 4 * size)
+    x = jax.lax.map(lambda u: sources._seen(u)[0], u, batch_size=1024)
+    return replace(found, values=None, share=None), x, share
+
+
+def _planets(fit: _Asked, visits, pools, exchanges, key, size: int) -> _Found:
+    """Return all orbits of several planets, from two searches that agree."""
+    at, date_d = None, jnp.mean(_span(fit, visits))
+    if visits:
+        # The visit that shows most of the faintest planet of so many.
+        high = -np.sort(-np.asarray(pools[0].dots.height), axis=1)
+        faint = min(len(pools), high.shape[1]) - 1
+        at = int(np.lexsort((high[:, 0], high[:, faint]))[-1])
+        date_d = visits[at].time_d
+    sources = _Several(fit, visits, pools, None, date_d, at, exchanges)
+    sources = replace(sources, draws=_all_drawn(sources))
+
+    def search(k):
+        found, x, share = _search_all(sources, jax.random.fold_in(key, k), size)
+        told = float(found.log_evidence), float(found.error)
+        return bool(found.known), *told, x, share
+
+    last = jax.random.fold_in(key, _ASKED)
+    found = _Found.of(last, _agreed(search, 2), [], 4 * size)
+    # The start has the evidences of the pools in it, and no more draws than they.
+    error = math.hypot(found.error, *(float(pool.error) for pool in pools))
+    return found._replace(error=error, known=found.known and error < _ROUGHEST)
 
 
 # -- groups ---------------------------------------------------------------------------
@@ -1164,12 +2374,14 @@ class OrbitDraws(eqx.Module):
             draws, ``(count,)``. Its mean as a density is the evidence.
         noise_charge: Charge at which the noise of the frames was formed, one for all
             draws. The evidences of two searches compare only at one.
+        known: Whether the search can tell the evidence. If not, the weights are rough.
     """
 
     names: tuple[str, ...] = eqx.field(static=True)
     values: Array = eqx.field(converter=as_float_leaf)
     log_weight: Array = eqx.field(converter=as_float_leaf)
     noise_charge: tuple[Array, ...]
+    known: Array = eqx.field(converter=as_array_leaf)
 
     @property
     def weights(self) -> Array:
@@ -1183,8 +2395,9 @@ class OrbitDraws(eqx.Module):
 
     @property
     def evidence(self) -> Array:
-        """Log probability of the data, integrated over the free values."""
-        return logsumexp(self.log_weight) - jnp.log(self.log_weight.size)
+        """Log probability of the data over all free values, or NaN if it is unknown."""
+        mean = logsumexp(self.log_weight) - jnp.log(self.log_weight.size)
+        return jnp.where(self.known, mean, jnp.nan)
 
 
 class CameraCheck(eqx.Module):
@@ -1239,9 +2452,9 @@ class OrbitGroup(eqx.Module):
         names: Names of the free values. Static.
         planets: Names of the free planets. Static.
         share: Probability of the group, given the data and that there is a planet.
-        share_error: Its standard error, from the scatter between populations and
-            between the draws that the camera weighed.
-        found_by: Number of populations that have a draw in it. Static.
+        share_error: Its standard error, from the weights of the draws and from the
+            scatter between those that the camera weighed. Infinite where the search
+            cannot tell the evidence.
         low: 16 percent point of each free value in the group, ``(n,)``.
         median: Its 50 percent point.
         high: Its 84 percent point.
@@ -1269,7 +2482,6 @@ class OrbitGroup(eqx.Module):
     planets: tuple[str, ...] = eqx.field(static=True)
     share: Array = eqx.field(converter=as_float_leaf)
     share_error: Array = eqx.field(converter=as_float_leaf)
-    found_by: int = eqx.field(static=True)
     low: Array = eqx.field(converter=as_float_leaf)
     median: Array = eqx.field(converter=as_float_leaf)
     high: Array = eqx.field(converter=as_float_leaf)
@@ -1334,8 +2546,6 @@ class Orbits(eqx.Module):
             probability of the frames with the planets, integrated over all orbits, over
             that without them, times the density of the velocities and positions. Both
             have the noise of one light, ``draws.noise_charge``.
-            ``draws.effective`` only knows the weights, and not that some draws come
-            from one ancestor. The error of a share is in its group.
         group: Group of each draw, a place in ``groups``.
         camera: What the camera made of some of the draws, or None if it was not asked.
         log_evidence: Log probability of all data, integrated over the orbits: that of
@@ -1348,10 +2558,10 @@ class Orbits(eqx.Module):
                 gain_over(two, one)  # photomancy.infer.gain_over
 
         evidence_error: Standard error of both evidences for noise formed at the light
-            ``draws.noise_charge``, from the populations. Another search finds that
-            light a little differently, which moves its evidence by 0.1 to 0.4 percent
-            more. This is why the light of one search is given to the other.
-        population: Population of each draw.
+            ``draws.noise_charge``, or infinite where the search cannot tell them. They
+            are then NaN, and so is the gain over another model. Another search finds
+            that light a little differently, which moves its evidence by 0.1 to 0.4
+            percent more. This is why the light of one search is given to the other.
         maps: The maps of each visit, one for each free planet.
         fit: The fit that was asked about, its orbits stated at the mean date of the
             velocities and positions if there are any. Its images state the light at
@@ -1365,7 +2575,6 @@ class Orbits(eqx.Module):
     camera: CameraCheck | None
     log_evidence: Array = eqx.field(converter=as_float_leaf)
     evidence_error: Array = eqx.field(converter=as_float_leaf)
-    population: Array = eqx.field(converter=as_array_leaf)
     maps: tuple[tuple[PointEvidence, ...], ...]
     fit: Fit
     tables: tuple[Responses, ...]
@@ -1443,7 +2652,10 @@ class Orbits(eqx.Module):
         lines = [f"{len(self.groups)} group(s) of orbits"]
         for i, one in enumerate(self.groups):
             share, error = float(one.share), float(one.share_error)
-            lines.append(f"{i + 1}. probability {share:.3f} +- {error:.3f}")
+            told = (
+                f"+- {error:.3f}" if math.isfinite(error) else "with an unknown error"
+            )
+            lines.append(f"{i + 1}. probability {share:.3f} {told}")
             lines += [f"   {line}" for line in str(one).splitlines()]
         return "\n".join((*lines, *(f"* {line}" for line in self.remarks())))
 
@@ -1502,32 +2714,32 @@ def _check(fit: Fit) -> None:
 
 
 @eqx.filter_jit
-def _reads(fit: _Asked, visits, x) -> Array:
-    """Return the log likelihood of each draw, from the maps themselves."""
-    return jax.lax.map(
-        lambda x: jnp.sum(_log_ratios(fit, visits, x, exact=True)), x, batch_size=256
-    )
+def _reads(fit: _Asked, visits, x) -> tuple[Array, Array]:
+    """Return the log likelihood of each draw, and as the search has read it.
+
+    The first is from the maps themselves, and the search reads them on closer points.
+    """
+
+    def one(x):
+        exact, quick = (_log_ratios(fit, visits, x, exact=e) for e in (True, False))
+        return jnp.sum(exact), jnp.sum(quick)
+
+    return jax.lax.map(one, x, batch_size=256)
 
 
-def _read_again(fit: _Asked, visits, found: Annealed) -> tuple:
+def _read_again(fit: _Asked, visits, found: _Found) -> tuple:
     """Return the draws of a search with their weights by the maps themselves.
 
-    The search read the maps on closer points.
-
     Returns:
-        The draws as ``x``, their log weights, log likelihoods and log densities.
+        The log weight of each draw, its log likelihood and its log density.
     """
-    if not bool(jnp.isfinite(found.log_evidence).any()):
+    log_ratio, quick = _reads(fit, visits, found.x)
+    log_w = np.asarray(found.log_weight + log_ratio - quick)
+    log_w = np.where(np.isnan(log_w), -np.inf, log_w)
+    if np.isneginf(log_w).all():
         raise ValueError("no orbit of the priors explains the data")
-    circle = fit.problem.circles
-    y = found.values.reshape(-1, circle.size)
-    x = jax.vmap(lambda y: _as_x(circle, y))(y)
-    log_ratio = _reads(fit, visits, x)
-    log_w = found.log_weight.ravel() + log_ratio - found.log_likelihood.ravel()
-    log_w = np.asarray(jnp.where(jnp.isnan(log_w), -jnp.inf, log_w))
-    height = log_ratio - 0.5 * jnp.sum(jnp.where(circle, 0.0, x) ** 2, axis=1)
-    height = np.where(np.isfinite(log_w), np.asarray(height), -np.inf)
-    return x, log_w, log_ratio, height
+    height = np.asarray(log_ratio + jax.vmap(fit.log_prior)(found.x))
+    return log_w, log_ratio, np.where(np.isfinite(log_w), height, -np.inf)
 
 
 def _span(fit: _Asked, visits) -> Array:
@@ -1548,15 +2760,15 @@ def _named(fit, visits, x, log_ratio, pivot, exchanges, dates_d) -> Array:
     where the data tell the two planets apart: the other way is then another draw, with
     another likelihood than ``log_ratio``.
     """
-    weight, circle = 0.9 ** jnp.arange(dates_d.size)[:, None], fit.problem.circles
+    weight = 0.9 ** jnp.arange(dates_d.size)[:, None]
     target = _paths(fit, pivot[None], dates_d)
     for order in exchanges:
-        other = _as_x(circle, _exchanged(fit, order, _as_y(circle, x)))
+        other = _exchanged(fit, order, x)
         far, near = (
             jnp.sum((_paths(fit, one, dates_d) - target) ** 2 * weight, axis=(1, 2, 3))
             for one in (x, other)
         )
-        alike = jnp.abs(_reads(fit, visits, other) - log_ratio) < _ALIKE
+        alike = jnp.abs(_reads(fit, visits, other)[0] - log_ratio) < _ALIKE
         x = jnp.where((alike & (near < far))[:, None], other, x)
     return x
 
@@ -1635,7 +2847,7 @@ def _nearest(points, known) -> np.ndarray:
     return np.concatenate([np.argmin(_squares(part, known), axis=1) for part in parts])
 
 
-def _groups(fit, x, log_w, own, dates_d, valley, key) -> np.ndarray:
+def _groups(fit, x, log_w, dates_d, valley, key) -> np.ndarray:
     """Return the group of each draw, the most probable group first.
 
     Two orbits are near if their planets are near in space at all dates of the data, in
@@ -1643,9 +2855,8 @@ def _groups(fit, x, log_w, own, dates_d, valley, key) -> np.ndarray:
     any other draw goes with the nearest of these.
 
     A thin bridge between two hills is seen by one sample and missed by another. So two
-    hills are two groups only if each half of the populations, by itself, has them
-    apart too. A half with next to none of the evidence found other orbits, and has no
-    say: :meth:`Orbits.remarks` then tells that the populations differ.
+    hills are two groups only if each half of the draws, by itself, has them apart too.
+    A half with next to none of the evidence has no say.
     """
     paths = np.asarray(_paths(fit, x, dates_d))
     size = np.linalg.norm(paths, axis=-1)
@@ -1654,14 +2865,14 @@ def _groups(fit, x, log_w, own, dates_d, valley, key) -> np.ndarray:
     rng = np.random.default_rng(np.asarray(jax.random.key_data(key)).ravel())
 
     def hills(mine):
-        """Return the hill of every draw, told from the draws of some populations."""
+        """Return the hill of every draw, told from some of the draws."""
         few = _equal(np.where(mine, weights, 0.0), _FEW, rng)
         tops = _hills(points[few], _NEIGHBORS, valley)
         names, label = np.unique(tops, return_inverse=True)
         return label[_nearest(points, points[few])], len(names)
 
     group, count = hills(np.ones(len(x), dtype=bool))
-    half = own < (own.max() + 1) // 2
+    half = np.arange(len(x)) % 2 == 0
     for mine in (half, ~half):
         if weights[mine].sum() < _NO_SAY * weights.sum():
             continue
@@ -1675,47 +2886,36 @@ def _groups(fit, x, log_w, own, dates_d, valley, key) -> np.ndarray:
     return np.argsort(order)[group]
 
 
-def _parts(log_w, group, own, populations) -> tuple[np.ndarray, np.ndarray]:
-    """Return the share of each group and its error, from what the populations say.
+def _shares(log_w, group, error: float) -> tuple[np.ndarray, np.ndarray]:
+    """Return the share of each group and its error, from the weights of the draws.
 
-    A share is a ratio of two sums over the populations, whose evidences differ too.
-    One error is told from the shares without one population after the other. Where most
-    of the evidence is in one of them, that can come out small by chance: the rest
-    together may say the same. So the shares that the populations tell one by one count
-    too, as the values of a mean with the evidences as weights. The larger error holds.
+    The draws are independent, so of a share ``p`` each adds the square of its weight
+    times ``1 - p`` or ``p``, whether it is in the group or not. The evidence is known
+    less well than the weights say, by what heavy draws that were never made hold, and
+    so are the shares.
+
+    Args:
+        log_w: Log weight of each draw.
+        group: Its group.
+        error: Relative standard error of the evidence.
     """
     weights = np.exp(log_w - log_w.max())
-    table = np.zeros((group.max() + 1, populations))
-    np.add.at(table, (group, own), weights)
-    whole = table.sum(axis=0)
-    shares = table.sum(axis=1) / whole.sum()
-    rest = np.maximum(whole.sum() - whole, np.finfo(float).tiny)
-    without = np.clip((table.sum(axis=1)[:, None] - table) / rest, 0.0, 1.0)
-    away = without - without.mean(axis=1, keepdims=True)
-    errors = np.sqrt(np.sum(away**2, axis=1) * (populations - 1) / populations)
-    some = whole > 0
-    alone = table[:, some] / whole[some]
-    alone -= alone.mean(axis=1, keepdims=True)
-    spread = np.sqrt(np.sum(alone**2, axis=1) / max(some.sum() - 1, 1))
-    few = np.sqrt(np.sum(whole**2)) / whole.sum()
-    return shares, np.maximum(errors, spread * few)
-
-
-def _evidences(log_w, own) -> np.ndarray:
-    """Return the log evidence of each population."""
-    log_w, own = np.asarray(log_w), np.asarray(own)
-    size = np.count_nonzero(own == 0)
-    logs = [float(logsumexp(log_w[own == p])) for p in range(own.max() + 1)]
-    return np.array(logs) - math.log(size)
+    weights /= weights.sum()
+    count = group.max() + 1
+    shares = np.bincount(group, weights, minlength=count)
+    squares = np.bincount(group, weights**2, minlength=count)
+    others = squares.sum() - squares
+    plain = math.sqrt(max(squares.sum() - 1 / len(weights), 1 / len(weights)))
+    errors = np.sqrt((1 - shares) ** 2 * squares + shares**2 * others)
+    return shares, errors * max(1.0, error / plain)
 
 
 def _weighed(
     fit,
-    x,
+    found: _Found,
     log_w,
     log_ratio,
     group,
-    own,
     count,
     scored,
     about,
@@ -1726,11 +2926,11 @@ def _weighed(
     """Weigh some draws of each group with the camera, and correct the shares.
 
     Returns:
-        The check, the shares and their errors after it, and the weights of all draws,
-        those of each group times what the camera says of it.
+        The check, the shares and their errors after it, the weights of all draws, those
+        of each group times what the camera says of it, and the error of the evidence.
     """
-    populations = own.max() + 1
-    shares, _ = _parts(log_w, group, own, populations)
+    x = found.x
+    shares, _ = _shares(log_w, group, found.error)
     log_z = float(logsumexp(jnp.asarray(log_w))) - math.log(len(log_w))
     picked = _picked(key, log_w, group, shares, count)
     at = np.concatenate(picked)
@@ -1759,9 +2959,8 @@ def _weighed(
     relative = np.array(spread) / np.where(ruled_out, 1.0, factor)
     with np.errstate(divide="ignore"):
         log_factor = common + np.log(factor)
-    # Shares that add to one move together from population to population.
     log_w = log_w + log_factor[group]
-    new, errors = _parts(log_w, group, own, populations)
+    new, errors = _shares(log_w, group, found.error)
     # The camera weighs each group by itself. Of a share p the group moves (1 - p), and
     # any other group its own share.
     others = np.sum((new * relative) ** 2) - (new * relative) ** 2
@@ -1774,7 +2973,7 @@ def _weighed(
     circle = fit.problem.circles
     values = np.asarray(fit.values(x[at]))
     values = np.where(circle, np.mod(values, 2 * np.pi), values)
-    draws = OrbitDraws(fit.names, values, weight, light)
+    draws = OrbitDraws(fit.names, values, weight, light, found.known)
     check = CameraCheck(
         draws,
         jnp.asarray(group[at]),
@@ -1783,7 +2982,7 @@ def _weighed(
         scored.misfit,
         "" if int(scored.status) == 0 else scored.reason,
     )
-    return check, new, after, log_w
+    return check, new, after, log_w, math.hypot(found.error, *(new * relative))
 
 
 def _quantiles(values, weights, circle) -> np.ndarray:
@@ -1867,7 +3066,7 @@ def _at_the_edge(visits, places, light, log_w) -> list[tuple[float, float, float
 
 
 def _described(
-    fit, sights, turned, values, height, log_w, group, own, k, shares, errors
+    fit, sights, turned, values, height, log_w, group, k, shares, errors
 ) -> OrbitGroup:
     """Return the numbers of one group.
 
@@ -1880,7 +3079,6 @@ def _described(
         height: Log density of every draw.
         log_w: Log weight of every draw.
         group: Group of every draw.
-        own: Population of every draw.
         k: The group.
         shares: Shares of all groups.
         errors: Their errors.
@@ -1888,7 +3086,6 @@ def _described(
     mine = np.flatnonzero(group == k)
     log_mine = log_w[mine]
     weights = np.exp(log_mine - log_mine.max())
-    found_by = len(set(own[mine][weights > 0].tolist()))
     weights /= weights.sum()
     circle, planets = fit.problem.circles, len(fit.orbits)
     low, median, high = _quantiles(values[mine], weights, circle)
@@ -1920,7 +3117,6 @@ def _described(
         tuple(f"planet {one.planet}" for one in fit.orbits),
         jnp.asarray(shares[k]),
         jnp.asarray(errors[k]),
-        found_by,
         *map(jnp.asarray, (low, median, high)),
         jnp.asarray(values[mine][top]),
         int(mine[top]),
@@ -1972,25 +3168,20 @@ def _marked(result: Orbits, visits) -> np.ndarray:
 
 
 def _remarked(
-    result: Orbits, visits, edges, size: int, settled: bool, given: bool
+    result: Orbits, visits, edges, settled: bool, given: bool
 ) -> tuple[str, ...]:
     """Say what a reader has to know before the numbers of a result are used."""
-    out, populations = [], int(result.population[-1]) + 1
-    for g, group in enumerate(result.groups):
-        if group.found_by < populations and float(group.share) * size > 10:
-            out.append(
-                f"group {g + 1} is in {group.found_by} of {populations} populations. "
-                "The search is too small to be sure of it, and may miss others: take a "
-                "larger size"
-            )
-    if float(result.evidence_error) > _ROUGH:
-        each = _evidences(result.draws.log_weight, result.population)
-        scatter = np.std(each[np.isfinite(each)], ddof=1)
-        # The mean of a few draws of a lognormal law misses its tail.
-        low = f"about {scatter**2 / 2:.1f}" if scatter < 4 else "an unknown amount"
+    out, error = [], float(result.evidence_error)
+    if not math.isfinite(error):
         out.append(
-            f"the log evidences of the populations scatter by {scatter:.1f}. So shares "
-            f"are rough, and draws.evidence is low by {low}: take a larger size"
+            "the search cannot tell the evidence: too few of its draws hold all the "
+            "weight, or no two searches agree. So shares are rough, and groups may be "
+            "missing: take a larger size"
+        )
+    elif error > _ROUGH:
+        out.append(
+            f"the evidence is known to {error:.0%} only, and shares are as rough: "
+            "take a larger size"
         )
     if not settled:
         turns = "in the end" if given else f"after {_TURNS} searches"
@@ -2111,7 +3302,6 @@ def all_orbits(
     key: Array,
     *,
     size: int = 4096,
-    populations: int = 8,
     camera: int = 64,
     reach_arcsec: float | None = None,
     gap_d: float = _GAP_D,
@@ -2133,9 +3323,8 @@ def all_orbits(
             Images that state a ``noise_charge`` have their noise formed there, and else
             at the light that the search finds.
         key: PRNG key.
-        size: Draws of each population, an even number. The error of a share falls with
-            its root.
-        populations: Number of populations.
+        size: Draws of a round of the search, a multiple of 16. A search takes as many
+            rounds as it needs. The error of a share falls with the root of the size.
         camera: Number of draws that the camera weighs, about one law of all frames
             each. Zero leaves the maps as they are.
         reach_arcsec: Distance from the star up to which a planet is looked for in the
@@ -2160,10 +3349,10 @@ def all_orbits(
             orbit is held.
     """
     require_float64("a search for all orbits")
-    if populations < 2 or size < 2 * _NEIGHBORS or size % 2:
+    if size < _SMALLEST or size % 16:
         raise ValueError(
-            f"a search takes two populations or more, and an even size of at least "
-            f"{2 * _NEIGHBORS}, not {populations} and {size}"
+            f"a search takes a size of at least {_SMALLEST} that is a multiple of 16, "
+            f"not {size}"
         )
     _check(fit)
     stated = at_mean_date(fit)
@@ -2178,29 +3367,28 @@ def all_orbits(
         if reach_arcsec is not None:
             reach = lambda *_: float(reach_arcsec)  # noqa: E731
         visits, tables = _visits(fit, reach, gap_d, tables, about, squares)
-    lights = tuple(_own_light(fit, one) for one in fit.orbits)
     exchanges = _exchanges(fit)
     circle, dates_d = fit.problem.circles, _span(fit, visits)
-    own = np.repeat(np.arange(populations), size)
     given = bool(visits) and fit.images.noise_charge is not None
     light = tuple(fit.images.noise_charge) if given else ()
     maps, checked, settled, sights = visits, None, True, None
     if given:
         maps, _ = _visits(fit, reach, gap_d, tables, about, squares, light)
+    pools = ()
+    if len(fit.orbits) > 1:
+        # Where they start from stays right enough when the noise changes.
+        pools = _pools_of(fit, maps, exchanges, keys[1], size)
     for turn in range(_TURNS):
-        found = _search(
-            fit,
-            maps,
-            jax.random.fold_in(keys[0], turn),
-            populations,
-            size,
-            lights,
-            exchanges,
-        )
-        x, log_w, log_ratio, height = _read_again(fit, maps, found)
-        pivot = x[np.argmax(height)]
-        x = _named(fit, maps, x, log_ratio, pivot, exchanges, dates_d)
-        group = _groups(fit, x, log_w, own, dates_d, valley, keys[1])
+        again = jax.random.fold_in(keys[0], turn)
+        if len(fit.orbits) > 1:
+            found = _planets(fit, maps, pools, exchanges, again, size)
+        else:
+            found = _one_planet(fit, maps, again, size)
+        log_w, log_ratio, height = _read_again(fit, maps, found)
+        pivot = found.x[np.argmax(height)]
+        x = _named(fit, maps, found.x, log_ratio, pivot, exchanges, dates_d)
+        found = found._replace(x=x)
+        group = _groups(fit, x, log_w, dates_d, valley, keys[1])
         if not visits:
             break
         best = np.argmax(height)
@@ -2215,15 +3403,15 @@ def all_orbits(
         if not given:
             light = tuple(map(jnp.maximum, seen, light)) if light else seen
         maps, _ = _visits(fit, reach, gap_d, tables, about, squares, light)
-    shares, errors = _parts(log_w, group, own, populations)
+    shares, errors = _shares(log_w, group, found.error)
+    evidence_error = found.error
     if camera and visits:
-        checked, shares, errors, log_w = _weighed(
+        checked, shares, errors, log_w, evidence_error = _weighed(
             fit,
-            x,
+            found,
             log_w,
             log_ratio,
             group,
-            own,
             camera,
             scored,
             about,
@@ -2231,6 +3419,8 @@ def all_orbits(
             light,
             keys[2],
         )
+    if not found.known:
+        errors, evidence_error = np.full(len(shares), np.inf), math.inf
     # This may have changed which group is the most probable.
     order = np.argsort(-shares)
     shares, errors = shares[order], errors[order]
@@ -2251,14 +3441,11 @@ def all_orbits(
         sights = places, *_fates(visits, places, fluxes), away
     turned = tuple(map(np.asarray, _motions(fit, x, dates_d)))
     groups = tuple(
-        _described(
-            fit, sights, turned, values, height, log_w, group, own, k, shares, errors
-        )
+        _described(fit, sights, turned, values, height, log_w, group, k, shares, errors)
         for k in range(len(shares))
     )
-    each = _evidences(log_w, own)
-    each = np.exp(each - each.max())
-    draws, without, lit = OrbitDraws(fit.names, values, log_w, light), 0.0, stated
+    draws, without = OrbitDraws(fit.names, values, log_w, light, found.known), 0.0
+    lit = stated
     if visits:
         dark, _ = _explained(fit, dark, about, squares, light)
         without, images = dark.log_prob, replace(fit.images, noise_charge=light)
@@ -2270,13 +3457,12 @@ def all_orbits(
         jnp.asarray(group),
         checked,
         draws.evidence + without,
-        jnp.asarray(each.std(ddof=1) / each.mean() / math.sqrt(populations)),
-        jnp.asarray(own),
+        jnp.asarray(evidence_error),
         tuple(visit.exact for visit in visits),
         stated,
         tuple(tables),
         x,
         (),
     )
-    remarks = _remarked(result, visits, edges, size, settled, given)
+    remarks = _remarked(result, visits, edges, settled, given)
     return replace(result, _remarks=remarks, fit=lit)
