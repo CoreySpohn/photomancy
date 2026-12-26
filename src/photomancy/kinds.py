@@ -25,7 +25,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.constants import GM_SUN_AU3_PER_D2, two_pi
-from hwoutils.leaves import as_array_leaf, as_float_leaf, require_range
+from hwoutils.leaves import as_float_leaf, require_range
 from hwoutils.linalg import eigvalsh
 from jax import Array
 from jax.scipy.special import ndtr
@@ -714,7 +714,7 @@ class Speckles(_Still):
 def sky_of(dots) -> Sky:
     """Return what the kinds have to know of the visits of a star."""
     visits = dots.visits
-    searched = np.array([np.asarray(visit.searched_arcsec) for visit in visits])
+    searched = jnp.stack([visit.searched_arcsec for visit in visits])
     # Rotation preserves the largest variance and interpolation cannot increase it.
     errors = [
         jnp.sqrt(jnp.max(eigvalsh(visit.depth.places.matrix))) / visit.threshold
@@ -724,6 +724,6 @@ def sky_of(dots) -> Sky:
         jnp.stack([visit.time_d for visit in visits]),
         jnp.stack([_to_detector(visit.roll_deg) for visit in visits]),
         dots.bands,
-        as_array_leaf(np.array([searched[:, 0].min(), searched[:, 1].max()])),
+        jnp.stack((searched[:, 0].min(), searched[:, 1].max())),
         _BEYOND * jnp.max(jnp.stack(errors)),
     )

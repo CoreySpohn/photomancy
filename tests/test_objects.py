@@ -243,7 +243,7 @@ def test_the_field_of_a_star_holds_that_of_each_visit():
     depth = replace(DEPTH, places=PlaceErrors(matrix, REACH, LOD))
     ring = star([[], [], []], depth=depth, searched=(0.05, 0.2)).visits[0]
     dots = Detections((ring, star([[], [], []]).visits[1]))
-    sky = sky_of(dots)
+    sky = eqx.filter_jit(sky_of)(dots)
     np.testing.assert_allclose(sky.field_arcsec, [0.0, REACH])
     np.testing.assert_allclose(sky.beyond_arcsec, 0.05, rtol=0, atol=ulps(8, 0.05))
 
