@@ -249,7 +249,7 @@ def orbits_through(time_d, place, error):
     """Search all orbits that pass through measured places."""
     measured = Positions("star", "camera", time_d, 0, place, error)
     fit = Fit(world, {orbit.owns: orbit}, (RowsTerm([measured]),))
-    return all_orbits(fit, jax.random.key(1), size=512)
+    return all_orbits(fit, jax.random.key(1))
 
 
 def size_of(orbits):
@@ -320,7 +320,7 @@ for name, t in (("largest gain", best), ("first good day", early)):
     )
 ```
 
-The gain rises until about day 850 and is nearly flat after that. **Of days that are worth about the
+The gain rises until about day 800 and is nearly flat after that. **Of days that are worth about the
 same, take the first.** You know sooner, and a forecast over four years is less sure than one over two.
 And look at the gray line: on none of the good days is the planet sure to show. The orbits that are
 allowed differ so much that some of them have it behind the mask.
@@ -350,7 +350,7 @@ for day in later[[early, best]]:
 print("size that we put in:", float(truth.dynamics.orbits.a_AU[which]))
 ```
 
-On the first good day the planet shows, and one visit makes the size of its orbit several times better
+On the first good day the planet shows, and one visit makes the size of its orbit three times better
 known. On the day of the largest gain it is behind the mask, and the visit is lost.
 
 **After a new visit, search all orbits again.** Do not go on with a climb (`maximize`) from the best orbit
