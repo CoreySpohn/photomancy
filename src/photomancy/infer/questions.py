@@ -18,14 +18,11 @@ the most probable draw. :func:`held_by_prior` reads what is known from the covar
 the draws.
 """
 
-import weakref
-from collections import Counter
 from dataclasses import replace
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.leaves import is_concrete
 from hwoutils.linalg import eigh
 from hwoutils.status import is_unknown
 from jax import Array
@@ -38,13 +35,17 @@ from photomancy.infer.climb import (
     Peak,
     _curvature,
     _entries_at,
+    _misfits,
     begin,
+    by_themselves,
     compiled,
     expand,
+    kept,
+    numbers_of,
+    told,
 )
 from photomancy.infer.diagnostics import weighted_cov
-from photomancy.infer.expansion import AGAINST, downward
-from photomancy.infer.fit import AbstractTerm
+from photomancy.infer.expansion import downward
 from photomancy.infer.place import at_model
 from photomancy.infer.posterior import Posterior
 
@@ -60,7 +61,6 @@ __all__ = [
 _LOW = -5.0  # tol: statistical, standard deviations by which data scatter too little
 _AGAIN = 3  # tol: algorithm, times that an entry is expanded about what it finds
 _PRIOR_DRAWS = 4096  # tol: statistical, widths of the prior to about a per cent
-_last = [lambda: None, None]  # the end that was asked last, and its answer
 _NEAREST = 1 / 64  # tol: algorithm, least share of the way at which a reach is asked
 
 
@@ -188,71 +188,24 @@ def _numbers(end) -> tuple[dict, object, object]:
     An end never changes, and with frames each number costs an image for every free
     value. So the answer for the last end is kept while that end lives.
     """
-    if _last[0]() is end:
-        return _last[1]
-    problem, state, curvature = _place_of(end)
-    if isinstance(end, Posterior):
-        # What one set of data adds is a difference of two curvatures. That of draws is
-        # known to a few per cent, which is more than a set that says little.
-        curvature = compiled(_bend, problem, state)
-    each = compiled(_misfits, problem, state, curvature)
-    if isinstance(end, Posterior):
-        each = _by_themselves(each)
-    out = told(each, problem.terms), problem, state.place
-    if is_concrete((end, out)):
-        _last[:] = weakref.ref(end, lambda _: _last.__setitem__(1, None)), out
-    return out
+    if isinstance(end, Peak):
+        return numbers_of(end), end.problem, end.state.place
+    return kept(end, _numbers_of_draws)
+
+
+def _numbers_of_draws(end) -> tuple[dict, object, object]:
+    problem, state, _ = _place_of(end)
+    # What one set of data adds is a difference of two curvatures. That of draws is
+    # known to a few per cent, which is more than a set that says little.
+    curvature = compiled(_bend, problem, state)
+    each = by_themselves(compiled(_misfits, problem, state, curvature))
+    return told(each, problem.terms), problem, state.place
 
 
 def _bend(problem, state) -> Array:
     """Return the curvature at a place that need not be the top."""
     forms = [downward(near.form(coarse=False)) for near in expand(problem, state)]
     return problem.precision(state.place) + sum(forms)
-
-
-def told(each: tuple, terms: tuple) -> dict[str, tuple[Array, float]]:
-    """Put the answers of all entries into one dictionary, without the empty ones.
-
-    Returns:
-        By name the number, and the limit above which it stands out.
-    """
-    counts, out = Counter(name for one in each for name in one), {}
-    for i, (one, term) in enumerate(zip(each, terms, strict=True)):
-        for name, (value, can) in one.items():
-            if is_concrete(can) and not bool(can):
-                continue
-            kind = AbstractTerm if name.endswith(AGAINST) else term
-            name = f"{name} (terms[{i}])" if counts[name] > 1 else name
-            out[name] = value, kind.misfit_limit
-    return out
-
-
-def answers(nears: tuple, slope: Array, curvature: Array) -> tuple:
-    """Ask each entry of the data what :func:`misfits` holds, at the top itself.
-
-    Args:
-        nears: The entries about the end of a climb.
-        slope: Slope of the whole log density there. It is small, but not zero.
-        curvature: Curvature of minus the log density there.
-    """
-    step = jnp.linalg.solve(curvature, slope)
-    out = tuple(near.misfits(curvature, step) for near in nears)
-    if sum(name.endswith(AGAINST) for one in out for name in one) > 1:
-        return out
-    # One set of data has nothing beside it but the prior.
-    return _by_themselves(out)
-
-
-def _by_themselves(each: tuple) -> tuple:
-    """Leave out what holds one set of data against the rest."""
-    return tuple({k: v for k, v in x.items() if not k.endswith(AGAINST)} for x in each)
-
-
-def _misfits(problem, state, curvature) -> tuple:
-    nears = expand(problem, state)
-    slope = jax.grad(problem.log_prior)(state.place)
-    slope += sum(near.line(jnp.zeros(())).slope for near in nears)
-    return answers(nears, slope, curvature)
 
 
 def residuals(end: Peak | Posterior) -> dict[str, Array]:
