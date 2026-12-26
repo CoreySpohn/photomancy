@@ -59,6 +59,7 @@ __all__ = [
 ]
 
 _KINDS = ("monte_carlo", "quadrature")
+_STARTS = 32  # tol: algorithm, starts of a clustering: one in 2 to 10 is a good one
 
 
 class Forecast(eqx.Module):
@@ -1033,16 +1034,18 @@ def cluster_to_mixture(posterior, n_modes, key, *, keys=None, init=None, n_steps
     Distances are taken in standardized coordinates (each coordinate divided by the
     weighted standard deviation of the cloud) and wrapped on the periodic coordinates
     of ``posterior.fit``, so a coordinate with a large range does not outweigh one
-    that separates the modes. From a random start the clustering can still put two
-    centers on one mode and none on a minor one when the modes are of very unequal
-    mass, so ``init`` is required for separated modes: pass the modes as ``init``
-    (``Laplace``'s ``info.modes``, rows selected by ``info.kept``, is one such set).
+    that separates the modes. From one start two centers can end on one mode, or one
+    between two modes of equal mass. So the rounds are made from many random starts, and
+    the one whose Gaussians give the draws the largest density counts. A mode that few
+    of the starts have a draw of, of less than a hundredth of the mass, can still be
+    missed: pass the modes as ``init`` if they are known (``Laplace``'s ``info.modes``,
+    rows selected by ``info.kept``, is one such set).
 
     Args:
         posterior: An unbatched :class:`Posterior` (one slice; map over worlds).
         n_modes: Number of modes.
-        key: PRNG key for the random start (``n_modes`` draws picked by weight); unused
-            when ``init`` is given.
+        key: PRNG key for the random starts (``n_modes`` draws each, picked by weight);
+            unused when ``init`` is given.
         keys: Entries to cluster, default all.
         init: Optional entry dict of the ``n_modes`` starting centers in stored
             coordinates (every leaf has a leading axis of length ``n_modes``, entries
@@ -1077,9 +1080,7 @@ def cluster_to_mixture(posterior, n_modes, key, *, keys=None, init=None, n_steps
     mean = jnp.where(period > 0, round_mean, w @ x)
     sd = jnp.sqrt(w @ offset(x, mean) ** 2)
     scale = jnp.where(sd > 0, sd, 1.0)
-    if init is None:
-        centers = x[jax.random.choice(key, n, (n_modes,), p=w)]
-    else:
+    if init is not None:
         wanted = sorted(posterior.samples if keys is None else keys)
         if sorted(init) != wanted:
             raise ValueError(f"init needs the entries {wanted}, got {sorted(init)}")
@@ -1115,7 +1116,7 @@ def cluster_to_mixture(posterior, n_modes, key, *, keys=None, init=None, n_steps
         covs = jax.vmap(cov)(means, mass_w.T) + jnp.diag(floor)
         return means, covs, mass
 
-    def assign(centers, covs, mass):
+    def scores(centers, covs, mass):
         chol = jnp.linalg.cholesky(covs)
         diff = offset(x[:, None, :], centers[None, :, :])
         z = jax.vmap(
@@ -1123,10 +1124,13 @@ def cluster_to_mixture(posterior, n_modes, key, *, keys=None, init=None, n_steps
             in_axes=(0, 1),
         )(chol, diff)
         log_det = 2.0 * jnp.sum(jnp.log(jnp.diagonal(chol, axis1=1, axis2=2)), axis=-1)
-        score = (jnp.log(jnp.maximum(mass, 1e-30)) - 0.5 * log_det)[
+        return (jnp.log(jnp.maximum(mass, 1e-30)) - 0.5 * log_det)[
             :, None
         ] - 0.5 * jnp.sum(z**2, axis=1)
-        return jax.nn.one_hot(jnp.argmax(score, axis=0), n_modes) * w[:, None]
+
+    def assign(*modes):
+        best = jnp.argmax(scores(*modes), axis=0)
+        return jax.nn.one_hot(best, n_modes) * w[:, None]
 
     covs0 = jnp.broadcast_to(jnp.diag(scale**2), (n_modes, d, d))
     mass0 = jnp.full(n_modes, 1.0 / n_modes)
@@ -1142,13 +1146,26 @@ def cluster_to_mixture(posterior, n_modes, key, *, keys=None, init=None, n_steps
         )
         return moments(centers, mass_w), None
 
-    state = (centers, covs0, mass0)
-    (centers, covs, mass), _ = jax.lax.scan(step, state, jnp.arange(n_steps))
-    each = assign(centers, covs, mass)
-    count = jnp.sum(each > 0, axis=0)
+    def rounds(centers):
+        state = (centers, covs0, mass0)
+        modes, _ = jax.lax.scan(step, state, jnp.arange(n_steps))
+        each = assign(*modes)
+        count = jnp.sum(each > 0, axis=0)
+        return modes, each, jnp.any((count > 0) & (count <= d))
+
+    def fits(picked):
+        modes, _, few = rounds(x[picked])
+        return jnp.where(few, -jnp.inf, w @ jnp.max(scores(*modes), axis=0))
+
+    if init is None:
+        picked = jax.vmap(lambda k: jax.random.choice(k, n, (n_modes,), p=w))(
+            jax.random.split(key, _STARTS)
+        )
+        centers = x[picked[jnp.argmax(jax.lax.map(fits, picked))]]
+    (centers, _, _), each, few = rounds(centers)
     each = eqx.error_if(
         each,
-        jnp.any((count > 0) & (count <= d)),
+        few,
         f"a mode has too few draws for its widths along {d} coordinates, and would be "
         "taken for known where nothing is: ask for fewer modes, or take more draws",
     )
