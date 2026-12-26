@@ -1874,9 +1874,14 @@ class RowsTerm(AbstractLinearGaussianTerm):
         rows = jnp.concatenate(rows)
         said = jnp.concatenate([_said(one) for one in self.data])
         shared = rows[:, 5:]
-        root = jnp.linalg.cholesky(jnp.eye(len(rows)) + shared @ shared.T)
+        # With L L^T = 1 + S^T S for the few shared columns S, the square of
+        # W = 1 - S (1 + L^T)^-1 L^-1 S^T is the inverse of 1 + S S^T, and no matrix
+        # of all rows is made for each orbit.
+        one = jnp.eye(shared.shape[1])
+        root = jnp.linalg.cholesky(one + shared.T @ shared)
         logdet = logdet + jnp.sum(jnp.log(jnp.diagonal(root)))
-        white = solve_triangular(root, rows[:, :5], lower=True)
+        inner = solve_triangular(root, shared.T @ rows[:, :5], lower=True)
+        white = rows[:, :5] - shared @ solve_triangular(one + root.T, inner)
         # One width for all records keeps the density that of the offsets.
         width = jnp.exp(logdet / jnp.maximum(2 * jnp.sum(said), 1))
         turned = width * white.reshape(-1, 2, 5)
