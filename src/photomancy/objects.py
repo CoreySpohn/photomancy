@@ -396,6 +396,7 @@ class Objects(eqx.Module):
         names = [kind.name for kind in self.kinds]
         visit_of = self.dots.visit_of
         lines = [f"{self.sets.shape[1]} dots in {len(self.dots.visits)} visits"]
+        lines += self._doubts()
         shares = np.asarray(self.probability)
         total = shares.sum(axis=1)
         for k in np.argsort(-total)[:8]:
@@ -460,11 +461,16 @@ class Objects(eqx.Module):
                     f"{visit.identity}: the quoted errors of a dot are not those of "
                     "the depth at its place, so a chance to be missed is not right"
                 )
+        return out
+
+    def _doubts(self) -> list[str]:
+        """Say whether the search was enough for the shares."""
+        out = []
         if float(self.left_out) > 0.01:
             out.append(
                 "sets of which only a bound is known could add "
-                f"{float(self.left_out):.2g} to the log evidence: ask again with a "
-                "larger size"
+                f"{float(self.left_out):.2g} to the log evidence and change all shares "
+                "below: ask again with a larger size"
             )
         poor = np.asarray(self.probability) * np.asarray(self.evidence_error)
         if poor.size and poor.max() > 0.1:

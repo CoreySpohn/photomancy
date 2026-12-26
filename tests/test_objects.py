@@ -666,7 +666,10 @@ def test_a_result_says_what_its_evidences_rest_on(monkeypatch):
     np.testing.assert_allclose(found.left_out, left_out, rtol=1e-9)
     np.testing.assert_allclose(found.error, math.hypot(0.4, left_out), rtol=1e-9)
     assert found.posterior.reach.from_images
-    assert "a set that matters is rough" in str(found)
+    # Before any share, which looks as sure as those of a search that was enough.
+    _, bound, rough, *shares = str(found).splitlines()
+    assert "change all shares below" in bound and "a set that matters is rough" in rough
+    assert not any("rough" in line or "bound" in line for line in shares)
     assert "visit 0: the quoted errors of a dot are not those" in str(found)
 
 
