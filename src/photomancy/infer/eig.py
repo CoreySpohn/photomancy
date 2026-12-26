@@ -10,8 +10,8 @@ information built from full per-mode predictive covariances, and the class infor
 ``I(C; Y)`` over caller-supplied per-mode class weights. The forward model
 is a caller-supplied ``forward(z, candidate) -> observables`` (differentiable in the
 flat position ``z``); the orbit / disk / imaging layers supply their own. This core
-knows no domain. All estimators require float64 for posterior weights,
-covariances and reported information.
+knows no domain. The discrete and class gains work in either precision.
+Covariance and posterior estimators require float64.
 
 One naming pattern: every estimator is ``eig_<method>`` (``eig_geometric``,
 ``eig_alias_breaking``, ``eig_detectability``, ``eig_class``, ``eig_linearized``,
@@ -27,7 +27,7 @@ from hwoutils.leaves import as_float_leaf, is_concrete, require_range
 from hwoutils.linalg import eigvalsh
 from hwoutils.precision import require_float64
 from jax.scipy.linalg import solve_triangular
-from jax.scipy.special import logsumexp, xlogy
+from jax.scipy.special import logsumexp
 from jax.scipy.stats import norm
 
 from photomancy.infer.diagnostics import kish_ess
@@ -97,13 +97,14 @@ def _information_inputs(what, *arrays):
 
 
 def _binary_entropy(p):
-    """Entropy of a Bernoulli(p) in nats; exact 0 at p in {0, 1} via xlogy."""
-    return -xlogy(p, p) - xlogy(1.0 - p, 1.0 - p)
+    """Entropy of a Bernoulli(p) in nats."""
+    return _categorical_entropy(jnp.stack((p, 1.0 - p)))
 
 
-def _categorical_entropy(p, axis=-1):
-    """Entropy of a categorical distribution along ``axis`` in nats."""
-    return -jnp.sum(xlogy(p, p), axis=axis)
+def _categorical_entropy(p, axis=0):
+    """Entropy in nats, with zero contribution and slope for absent outcomes."""
+    live = jnp.where(p == 0, 1.0, p)
+    return -jnp.sum(live * jnp.log(live), axis=axis)
 
 
 def _gain_factor(whitened):
@@ -324,9 +325,7 @@ def eig_detectability(weights, det_weights):
     Returns:
         Scalar detection-channel EIG.
     """
-    weights, det_weights = _information_inputs(
-        "eig_detectability", weights, det_weights
-    )
+    weights, det_weights = map(as_float_leaf, (weights, det_weights))
     _require_shares(weights=weights)
     _require_modes(weights, det_weights=det_weights)
     p_det = jnp.sum(weights * det_weights)
@@ -351,22 +350,18 @@ def eig_detection_class(weights, det_weights, class_probs):
     Returns:
         Scalar classification EIG.
     """
-    weights, det_weights, class_probs = _information_inputs(
-        "eig_detection_class", weights, det_weights, class_probs
+    weights, det_weights, class_probs = map(
+        as_float_leaf, (weights, det_weights, class_probs)
     )
     _require_shares(weights=weights, class_probs=class_probs)
     _require_modes(weights, det_weights=det_weights, class_probs=class_probs)
-    p_det = jnp.sum(weights * det_weights)
-    tiny = jnp.finfo(jnp.result_type(p_det)).tiny
-    q_prior = weights @ class_probs
-    q_det = ((weights * det_weights) @ class_probs) / jnp.maximum(p_det, tiny)
-    q_non = ((weights * (1.0 - det_weights)) @ class_probs) / jnp.maximum(
-        1.0 - p_det, tiny
+    # H(C) + H(D) - H(C,D) needs no conditioning on an impossible outcome.
+    joint = (jnp.stack((det_weights, 1.0 - det_weights)) * weights) @ class_probs
+    return (
+        _categorical_entropy(joint.sum(axis=0))
+        + _categorical_entropy(joint.sum(axis=1))
+        - _categorical_entropy(joint, axis=None)
     )
-    h_cond = p_det * _categorical_entropy(q_det) + (1.0 - p_det) * _categorical_entropy(
-        q_non
-    )
-    return _categorical_entropy(q_prior) - h_cond
 
 
 def eig_class(weights, class_probs, y_preds, obs_variance, *, key, n_samples=64):
@@ -397,8 +392,8 @@ def eig_class(weights, class_probs, y_preds, obs_variance, *, key, n_samples=64)
     Returns:
         Scalar classification EIG (clipped at 0, the estimand's exact floor).
     """
-    weights, class_probs, y_preds, obs_variance = _information_inputs(
-        "eig_class", weights, class_probs, y_preds, obs_variance
+    weights, class_probs, y_preds, obs_variance = map(
+        as_float_leaf, (weights, class_probs, y_preds, obs_variance)
     )
     _require_shares(weights=weights, class_probs=class_probs)
     _require_modes(weights, class_probs=class_probs, y_preds=y_preds)
@@ -408,16 +403,13 @@ def eig_class(weights, class_probs, y_preds, obs_variance, *, key, n_samples=64)
         weights > 0.0, jnp.log(jnp.where(weights > 0.0, weights, 1.0)), -jnp.inf
     )
 
-    eps = jax.random.normal(key, (n_samples, *y_preds.shape))
+    eps = jax.random.normal(key, (n_samples, *y_preds.shape), dtype=y_preds.dtype)
     ys = y_preds[None, :, :] + pred_sd[None, :, :] * eps
 
     def _posterior_class_entropy(y):
         log_lik = jnp.sum(norm.logpdf(y[None, :], y_preds, pred_sd), axis=-1)
         chance = jax.nn.softmax(log_w + log_lik) @ class_probs
-        # A class that a datum rules out has no chance and no slope. The slope of
-        # p log p at zero is infinite, and would make NaN of all the others.
-        ruled_out = chance == 0
-        return _categorical_entropy(jnp.where(ruled_out, 1.0, chance))
+        return _categorical_entropy(chance)
 
     h_post = jax.vmap(jax.vmap(_posterior_class_entropy))(ys)
     expected_h = jnp.sum(weights * jnp.mean(h_post, axis=0))

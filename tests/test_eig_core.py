@@ -131,12 +131,29 @@ LN2 = float(jnp.log(2.0))
 def test_detectability_eig_exact_at_deterministic_split():
     """A deterministic 50/50 detection split carries exactly ln 2 nats.
 
-    I(D; M) = H_b(sum w_k d_k) - sum w_k H_b(d_k); the old variance surrogate
-    0.5*log(1 + Var_w(d)/0.25) reported 0.5*log(2) here -- a 2x undercount.
+    Fails if an impossible class or outcome poisons the weight derivative.
+    A perfect split has the slope of binary entropy even with a third, absent
+    class. A constant outcome carries no information at any prior.
     """
     weights = jnp.array([0.5, 0.5])
     det = jnp.array([0.0, 1.0])
     assert jnp.allclose(eig_detectability(weights, det), LN2)
+
+    def gain(p, observed):
+        w = jnp.array([p, 1 - p, 0.0])
+        return jnp.stack(
+            (
+                eig_detectability(w, observed),
+                eig_detection_class(w, observed, jnp.eye(3)),
+            )
+        )
+
+    p = jnp.array([0.25, 0.5, 0.25, 0.25])
+    observed = jnp.array([[0.0, 1, 0], [0.0, 1, 0], [1.0, 1, 1], [0.0, 0, 0]])
+    expected = np.array([[np.log(3.0)] * 2, [0.0] * 2, [0.0] * 2, [0.0] * 2])
+    for derivative in (jax.jacfwd, jax.jacrev):
+        slope = jax.jit(jax.vmap(derivative(gain)))(p, observed)
+        np.testing.assert_allclose(slope, expected, rtol=0, atol=ulps(8, 1.0))
 
 
 def test_detectability_eig_bounded_by_mode_entropy():
