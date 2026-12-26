@@ -1034,13 +1034,15 @@ def cluster_to_mixture(posterior, n_modes, key, *, keys=None, init=None, n_steps
     Distances are taken in standardized coordinates (each coordinate divided by the
     weighted standard deviation of the cloud) and wrapped on the periodic coordinates
     of ``posterior.fit``, so a coordinate with a large range does not outweigh one
-    that separates the modes. From one start two centers can end on one mode, or one
-    between two modes of equal mass. So the rounds are made from many random starts, and
-    the returned mixture maximizes the weighted mean log density of the draws among
-    these fits. A mode that few
-    of the starts have a draw of, of less than a hundredth of the mass, can still be
-    missed: pass the modes as ``init`` if they are known (``Laplace``'s ``info.modes``,
-    rows selected by ``info.kept``, is one such set).
+    that separates the modes. For two modes, besides the random starts, one start
+    splits the coordinate whose draws lie most nearly at equal distances on either
+    side of its mean. The fit with the highest weighted mean log density under the
+    returned mixture wins.
+
+    A rare mode can escape the random starts. Even two equally common modes can
+    be missed if they overlap on every coordinate or another coordinate shows
+    a cleaner split. Pass the modes as ``init`` if they are known (``Laplace``'s
+    ``info.modes``, rows selected by ``info.kept``, is one such set).
 
     Args:
         posterior: An unbatched :class:`Posterior` (one slice; map over worlds).
@@ -1079,7 +1081,8 @@ def cluster_to_mixture(posterior, n_modes, key, *, keys=None, init=None, n_steps
     turn = two_pi * x / safe
     round_mean = safe / two_pi * jnp.arctan2(w @ jnp.sin(turn), w @ jnp.cos(turn))
     mean = jnp.where(period > 0, round_mean, w @ x)
-    variance = w @ offset(x, mean) ** 2
+    centered = offset(x, mean)
+    variance = w @ centered**2
     scale = jnp.sqrt(jnp.where(variance > 0, variance, 1.0))
     if init is not None:
         wanted = sorted(posterior.samples if keys is None else keys)
@@ -1166,6 +1169,12 @@ def cluster_to_mixture(posterior, n_modes, key, *, keys=None, init=None, n_steps
             jax.random.split(key, _STARTS)
         )
         starts = x[picked]
+        if n_modes == 2:
+            # Mean absolute deviation reaches the RMS for two equal point masses.
+            axis = jnp.argmax((w @ jnp.abs(centered)) / scale)
+            shift = jax.nn.one_hot(axis, d, dtype=x.dtype) * scale
+            pair = jnp.stack((mean - shift, mean + shift))
+            starts = jnp.concatenate((starts, pair[None]))
         centers = starts[jnp.argmax(jax.lax.map(fits, starts))]
     law, few = rounds(centers)
     return eqx.error_if(
