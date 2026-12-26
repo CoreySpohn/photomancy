@@ -976,10 +976,13 @@ def _pool_over(fit, visits, which, draws):
 
         return logsumexp(jax.lax.map(one, draws)) - jnp.log(len(draws))
 
-    alone = jnp.log(jnp.eye(len(sets)))
-    each = jnp.stack([mean(replace(pool, log_share=one)) for one in alone])
+    one = jnp.zeros(1)
+    each = [
+        mean(replace(pool, chosen=chosen[None], log_share=one, log_evidence=one))
+        for chosen in sets
+    ]
     share = jax.nn.log_softmax(jnp.arange(len(sets)) / 5)
-    pool = replace(pool, log_evidence=each, log_share=share)
+    pool = replace(pool, log_evidence=jnp.stack(each), log_share=share)
     np.testing.assert_allclose(mean(pool), 0.0, atol=1e-9)
     return pool
 
