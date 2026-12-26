@@ -152,7 +152,7 @@ fit = Fit(
     },
     [Images("telescope", exposures, frames)],
 )
-found = all_orbits(fit, jax.random.key(1), size=1024)
+found = all_orbits(fit, jax.random.key(1))
 print(found)
 ```
 
@@ -164,9 +164,9 @@ two groups have no such way between them. For each group you read:
 
 - **Its probability**, with an error. The probabilities add to one: they say which group
   holds the planet, *given* that the light in the images is a planet with these priors.
-  The error comes from repeating the search. It ran in eight populations of draws that
-  know nothing of each other, and the error is what they disagree by. It falls with the
-  root of `size`, which is small here to keep the page quick.
+  The error comes from the weights of the draws: the fewer of them hold a group, the
+  larger it is. It falls with the root of `size`. Where the search cannot tell its own
+  error, the printout says so instead of a number.
 - **The free values**: the middle one, and in brackets the range that holds 68 percent of
   the group. A range over all groups would mix orbits that have nothing in common. `e` is
   the eccentricity and `a_AU` the size, half of the long axis. `cos_i` is the cosine of
@@ -238,8 +238,8 @@ logarithm of how much better the frames are explained with a planet, averaged ov
 orbits of the prior, than without one.
 
 ```{code-cell} ipython3
-print(f"log evidence {float(found.draws.evidence):.1f} "
-      f"+- {float(found.evidence_error):.1f}")
+print(f"log evidence {float(found.draws.evidence):.2f} "
+      f"+- {float(found.evidence_error):.2f}")
 ```
 
 A value of 0 says that the images do not care. A value of 5 says that they are about 150
@@ -259,18 +259,19 @@ gain = photomancy.infer.gain_over(two, one)  # above 0: the frames ask for the s
 error = np.hypot(two.evidence_error, one.evidence_error)
 ```
 
+If one of the two searches does not know its evidence, the gain is `nan`.
+
 Images that state no light leave it to each search, and `gain_over` refuses to compare the
 two. The light then differs a little from one search to the next, which moves the evidence by
 0.1 to 0.4 percent: by 2 for two planets with an evidence of 1800, and by 20 for one planet
 with 11,100. The quoted error does not hold this, because at one light it is the same for both
 sides.
 
-We tried this on made-up frames with eight stars. Where the frames held one planet, the gain of
-two over one was -0.1 to -1.9, and another search moved it by 0.2, as quoted. With two lights
-it came out anywhere between -45 and 0.6. Where they held a second planet of S/N 6 or 7, the
-gain was 6.5 and 11.5. Two more such planets were less than a lambda/D from a brighter one in
-the only image that showed them. There the gain was -0.8 and 0.6: these frames do not ask for a
-second planet.
+We tried this on made-up frames of three visits. Where they held one planet that hardly shows, at 2 to
+4 sigma, the gain of two over one was -0.4 to -1.3: they do not ask for a second one. Where the dots
+reached 5 to 10 sigma, the search with two planets told no evidence, and so no gain. The orbits that
+matter there are those of two planets that share one dot, each with a part of its light. The search
+starts from planets that explain a dot alone, and meets too few of these.
 
 ## How far to trust it
 
@@ -298,14 +299,32 @@ always hold some light that no model has, and a brighter planet would then win b
 alone. So all orbits are compared at one noise, that of the light which the frames show.
 `found.draws.noise_charge` holds this light, and the images of `found.fit` state it.
 
-**What the search cannot notice.** A group is found if some draw of some population falls
-into it while the images are still turned on weakly. A group that only some populations
-found is reported in the remarks, and then a larger `size` helps. A group that none of
-them ever touched leaves no trace. That is a group that fills a very small part of the
-prior, such as a period that many velocities fix to a part in a thousand. In a test with
-seven free values and the usual `size`, we put a narrow group beside a wide one of the same
-probability. The search weighed it well where it filled a part of 6e-7 of the prior. At 4e-8
-it was found with an error of 0.2 on its probability, and at 3e-10 it was missed.
+**How it looks.** A visit shows a few dots, and most of the frame shows none. A planet is one
+of the dots at each visit, or none of them. For two visits with one dot each this makes four
+cases: both dots, the first alone, the second alone, and neither. The search takes one case
+after the other. In each it draws orbits that pass the brightest dot, turns the rest of the
+data on slowly, and adds up how probable the frames are. The sum over the cases is the
+evidence. An orbit through a faint dot is found this way even if another case is a million
+times more probable. A search can lose a group and not know of it. So each case with two dots or
+more that matters is searched again beside another of its dots, and two searches have to agree on the
+most that was found.
+
+For two planets each one is first looked for by itself, case by case. Then the search joins any
+orbit of one with any of the other, and turns on what the two do to each other: one dot cannot
+be both planets, unless their light adds up to it.
+
+**When it does not know.** If too few draws hold all the weight, or if no two searches agree, the
+evidence is `nan` and its error infinite, and so is the gain over another model. The remarks say it in words. Take a
+larger `size` then. This happens for two planets that only velocities tell of, and for a very
+bright dot in one visit that no other visit shows: the few orbits that hide the planet at all
+other visits are too rare to be met.
+
+**What it cannot notice.** Velocities have no dots, so with them alone the search starts from
+draws of the priors, and a group that fills a very small part of these can be missed. In a test
+with seven free values and the usual `size`, we put a narrow group beside a wide one of the same
+probability. Where it filled a part of 6e-7 of the prior, eight searches of eight weighed it well.
+At 5e-8 three of them lost it, and at 3e-9 seven did. So without images four searches run, and two
+of them have to agree on the most that was found. A group that all four lose leaves no trace.
 
 **Where groups end is a choice.** Two families that are joined by a narrow bridge of rare
 orbits count as one group or two, depending on `valley`. The probability of any statement
