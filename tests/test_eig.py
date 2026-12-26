@@ -1,5 +1,7 @@
 """Tests for the astrometric Fisher EIG (Bayesian experimental design)."""
 
+from types import SimpleNamespace
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -13,10 +15,12 @@ from priorities import LogUniform
 from skyscapes.physical_model import LambertianPhysicalModel
 from skyscapes.population import OrbitLaw, kipping_eccentricity
 from skyscapes.scene import FlatStar, Planet, Scene
+from test_frames_climb import telescope
 
 from photomancy.infer import Fit, Posterior
 from photomancy.infer.eig import eig_geometric
 from photomancy.orbit import OrbitBlock, eig_astrometry
+from photomancy.records import World
 
 DIST_PC = 10.0
 MASS_RATIO = 0.1
@@ -107,7 +111,7 @@ def one_mode():
 
 
 @eqx.filter_jit
-def _score(posterior, epochs, curve, iwa_arcsec=0.0, planet=0):
+def _score(posterior, epochs, curve, iwa_arcsec=None, planet=0):
     return eig_astrometry(
         posterior,
         epochs,
@@ -147,7 +151,9 @@ def test_predictions_are_the_orbit_at_the_total_mass(one_mode):
 def test_the_contrast_curve_decides_each_report(one_mode):
     """Fails if a planet outside the curve scores, or a repeat call keeps a stale curve.
 
-    Or if one behind the mask does, or planet -1.
+    Or if one behind the mask does, or planet -1, or if a camera whose mask nobody
+    stated counts as one without a mask, or if the middle of a mode answers for all of
+    its draws.
 
     Periapsis and apoapsis put the planet inside and outside a separation grid placed
     between them: neither epoch is reported and both score zero. On a grid covering
@@ -165,9 +171,20 @@ def test_the_contrast_curve_decides_each_report(one_mode):
     outside = _score(one_mode, epochs, (between, jnp.array([50.0, 50.0])))
     np.testing.assert_array_equal(outside.eig.detectability, jnp.zeros((2, 1)))
     np.testing.assert_array_equal(outside.eig.total, jnp.zeros(2))
-    # Without that grid, a mask that hides the nearer of the two places.
-    behind = _score(one_mode, epochs, wide, jnp.sqrt(sep[0] * sep[1]))
-    np.testing.assert_array_equal(behind.eig.detectability, [[0.0], [1.0]])
+    # Without that grid, a mask that hides the nearer of the two places. It needs no
+    # curve, and with neither a camera is refused.
+    for curve in (wide, None):
+        behind = _score(one_mode, epochs, curve, jnp.sqrt(sep[0] * sep[1]))
+        np.testing.assert_array_equal(behind.eig.detectability, [[0.0], [1.0]])
+        np.testing.assert_array_equal(behind.eig.total > 0, [False, True])
+        np.testing.assert_allclose(behind.separation_arcsec[:, 0], sep, rtol=1e-12)
+    # The draws of the mode lie on both sides of a mask that ends at their middle.
+    [[part], _] = _score(one_mode, epochs, None, sep[0]).eig.detectability
+    assert 0.2 < part < 0.8
+    camera = World({"s": one_mode.fit.model}, {"hwo": telescope()})
+    watched = SimpleNamespace(fit=SimpleNamespace(model=camera))
+    with pytest.raises(ValueError, match="'hwo' may have a mask"):
+        eig_astrometry(watched, epochs, 1e-6, key=KEY)
     with pytest.raises(ValueError, match="Planet index -1"):
         _score(one_mode, epochs, wide, planet=-1)
 
