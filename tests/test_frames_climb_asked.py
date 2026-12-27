@@ -12,7 +12,7 @@ from chargedup import IntegratingDetector as Hardware
 from chargedup import InterpixelCapacitance
 from chargedup.integration import IntegratingDetector
 from coronagraphoto.exposure import Frame, prepare_all
-from coronagraphoto.leftover import Leftover
+from coronagraphoto.leftover import EvenLight, Leftover
 from coronagraphoto.observatory import Observatory
 from coronagraphoto.visit import law
 from hwoutils.status import PIXEL_UNKNOWN
@@ -71,7 +71,7 @@ def found():
     The frames have no noise, so what a map reads less what is there is a bias.
     """
     observatory = telescope(order=60)
-    image = Leftover([e.identity for e in EXPOSURES], floor=1e-8, common=1)
+    image = Leftover([e.identity for e in EXPOSURES], EvenLight(1e-8), common=1)
 
     def expected(sky):
         out = law(sky, observatory, EXPOSURES, image=image)
@@ -163,7 +163,7 @@ def test_what_a_fit_leaves_is_in_standard_deviations(found):
 
 def one_planet():
     """Return a fit of one planet, and frames that the camera took of that sky."""
-    image = Leftover([e.identity for e in EXPOSURES], floor=1e-8, common=1)
+    image = Leftover([e.identity for e in EXPOSURES], EvenLight(1e-8), common=1)
     widths = {**PLANET, **STARS, **WAVEFRONT}
     fit = make_fit(widths, observatory=telescope(order=60), image=image)
     return fit, fit.terms[0].frames
@@ -239,7 +239,7 @@ def test_a_wide_star_image_does_not_make_a_residual_small(pixels):
     which leaves 1 / sqrt(2 * 1024) of a residual uncertain; 6 of these are allowed.
     """
     camera = telescope(modes=(), pixels=pixels, nodes=1)
-    image = Leftover(["r1"], floor=3e-7, common=1)
+    image = Leftover(["r1"], EvenLight(3e-7), common=1)
     parts = dict(exposures=EXPOSURES[:1], observatory=camera, image=image)
     fit = make_fit({STAR: 0.02}, **parts)
     *_, near = eqx.filter_jit(expanded)(fit, fit.model)
@@ -357,7 +357,7 @@ def test_the_law_of_an_end_integrates_out_every_normal_prior():
     error, or if its prior is put about the value that stands in the sky.
     """
     camera = telescope((), 5, order=24, nodes=1)
-    image = Leftover(["r1", "r2"], floor=1e-8, common=1)
+    image = Leftover(["r1", "r2"], EvenLight(1e-8), common=1)
     parts = dict(exposures=EXPOSURES[:2], observatory=camera, image=image)
     end = maximize(make_fit({FLUX: Normal(1.5, 0.7)}, **parts), max_steps=1)
     belief = law_at(end).belief
@@ -431,7 +431,7 @@ def test_a_window_of_coupled_pixels_with_a_star_image_is_asked_too():
     plain = make_fit(STARS, observatory=observatory)
     rms = jnp.sqrt(jnp.mean(plain.terms[0].lit_by(plain.model).noise_charge))
     exposures = [replace(e, noise=SharedOffsets(rms, 0 * rms)) for e in EXPOSURES]
-    image = Leftover([e.identity for e in EXPOSURES], floor=1e-8, common=1)
+    image = Leftover([e.identity for e in EXPOSURES], EvenLight(1e-8), common=1)
     end = maximize(
         make_fit(STARS, observatory=observatory, exposures=exposures, image=image)
     )

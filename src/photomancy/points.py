@@ -357,8 +357,8 @@ class PointEvidence(eqx.Module):
             best taken out, in standard deviations (``priorities.chi_square_sd``). None
             before there are frames.
         parted_arcsec: Distance from the star from which on the rolls of a visit move a
-            planet by half a lambda/D over leftover light, 0 without any or with
-            a reference star, and infinite for a single roll.
+            planet by half a lambda/D over leftover light that links no pixels, 0
+            without any or with a reference star, and infinite for a single roll.
         noise: Law of ``b / sqrt(A)`` without a planet at each point, a batch of shape
             (F, y, x). A few kinds of counts stand for those of all pixels. None takes
             all noise for normal.
@@ -425,8 +425,8 @@ class PointEvidence(eqx.Module):
           of 130 and 9 times at 2500. It was 1.5 times too small at 13 and 1.9 times at
           50, without a mark. Put such a planet into the sky of the law.
         - The rolls move a planet there by less than half a lambda/D, and the law has
-          leftover light without a grain, which takes speckles for smaller than they
-          are.
+          leftover light in which each pixel is alone (``alike=None`` in all parts),
+          which takes speckles for smaller than they are.
 
         **Leftover light that stands for an error of a few shapes** spoils the errors
         with any rolls, by a factor of 2 to 3, and no mark says so. State such an error

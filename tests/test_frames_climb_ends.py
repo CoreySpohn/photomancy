@@ -11,7 +11,7 @@ from chargedup import IntegratingDetector as Hardware
 from chargedup import InterpixelCapacitance
 from chargedup.integration import IntegratingDetector
 from coronagraphoto.exposure import Frame, prepare_all
-from coronagraphoto.leftover import Leftover
+from coronagraphoto.leftover import EvenLight, Leftover
 from coronagraphoto.observation import collect, read
 from coronagraphoto.observatory import Instrument, Observatory
 from optixstuff.light import BandRule, Pose
@@ -142,7 +142,7 @@ def test_a_pointing_and_a_shift_of_the_detector_need_a_prior():
     shift = "observers[hwo].instruments[band].pose.shift_arcsec"
     widths = {FLUX: 1.0, pointing: 2.0, shift: 0.002}
     # Some 60 electrons in a pixel, beside 150 that the optics predict.
-    image = Leftover(["r1", "r2"], floor=1e-8, common=1)
+    image = Leftover(["r1", "r2"], EvenLight(1e-8), common=1)
     parts = dict(exposures=TWO_ROLLS, image=image, observatory=telescope(modes=()))
     end = maximize(make_fit(widths, **parts))
     assert end.reason == "converged"
@@ -241,7 +241,7 @@ def two_cameras():
     images = [
         Leftover(
             [e.identity for e in exposures if e.instrument == camera],
-            floor=1e-8,
+            EvenLight(1e-8),
             common=1,
         )
         for camera in ("band", "red")
@@ -587,7 +587,9 @@ def test_frames_that_scatter_less_do_not_ask_for_smaller_errors():
     names = [exposure.identity for exposure in parts["exposures"]]
     told = [
         make_fit(
-            {FLUX: 1.0}, image=Leftover(names, floor=share * size, common=1), **parts
+            {FLUX: 1.0},
+            image=Leftover(names, EvenLight(share * size), common=1),
+            **parts,
         )
         for share in (1.0, 1 / 3)
     ]
@@ -618,7 +620,7 @@ def test_an_exposure_does_not_judge_its_own_noise():
     """
     observatory = telescope(modes=())
     image = Leftover(
-        [exposure.identity for exposure in EXPOSURES], floor=1e-8, common=1
+        [exposure.identity for exposure in EXPOSURES], EvenLight(1e-8), common=1
     )
     end = maximize(make_fit({STAR: 0.02}, observatory=observatory, image=image))
     assert bool(end.converged), end.reason

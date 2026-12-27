@@ -12,7 +12,7 @@ from chargedup import IntegratingDetector as Hardware
 from chargedup.integration import IntegratingDetector
 from coronagraphoto.exposure import Exposure, Frame
 from coronagraphoto.frames import simulate
-from coronagraphoto.leftover import Leftover
+from coronagraphoto.leftover import EvenLight, Leftover
 from coronagraphoto.observatory import Instrument, Observatory, Telescope
 from coronagraphoto.visit import Shared, settled
 from hwoutils.model_paths import resolve
@@ -306,7 +306,7 @@ STARS = {STAR: 0.02, REF: 0.02}
 def planet_fit():
     """A planet, the static error and both stars are free, with a star image."""
     image = Leftover(
-        [exposure.identity for exposure in EXPOSURES], floor=1e-8, common=1
+        [exposure.identity for exposure in EXPOSURES], EvenLight(1e-8), common=1
     )
     return make_fit({**PLANET, **STARS, **WAVEFRONT}, image=image)
 
@@ -364,7 +364,7 @@ def test_the_slope_and_its_transpose_are_those_of_the_camera():
         "sky[a].disk.flux_scale": 0.5,
         "observers[hwo].instruments[band].optics.period_arcsec": 0.01,
     }
-    image = Leftover(["r1", "r2"], floor=1e-8, common=1)
+    image = Leftover(["r1", "r2"], EvenLight(1e-8), common=1)
     small = telescope(pixels=5, order=24, nodes=1)
     fit = make_fit(widths, sky=sky, exposures=TWO_ROLLS, observatory=small, image=image)
     first, second = jax.random.split(jax.random.key(1))

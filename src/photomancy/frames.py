@@ -55,8 +55,8 @@ from jax.flatten_util import ravel_pytree
 from jax.scipy.linalg import block_diag, solve_triangular
 from optixstuff.light import Wavefront
 from priorities import (
+    AbstractLinks,
     Gaussian,
-    Grain,
     GridNoise,
     GroupedLaw,
     Patterns,
@@ -396,7 +396,7 @@ class Frames(eqx.Module):
                 )
                 image = replace(each_law.image, size=size, free=None)
                 own = [pull(back[k])[0] for k, pull in enumerate(pulls)]
-                shown = image.shine(image.collect(jnp.stack(own)[..., None]))
+                shown = image.covary(jnp.stack(own)[..., None])
                 for i, found in zip(places, shown[..., 0], strict=True):
                     seen[i] = found
                 continue
@@ -950,18 +950,18 @@ def radius_pix(observatory, exposure) -> Array:
 
 
 class _Ties(eqx.Module):
-    """How the whitened pixels of a group go together by the grain of leftover light.
+    """How the whitened pixels of a group go together by their leftover light.
 
     Within a pixel the root has taken that light out. Two pixels ``p`` and ``q`` have
     the covariance ``alike[p, q] * light[p] @ light[q].T``, with ``alike`` the
-    correlation that the grain gives them.
+    correlation of the light in them.
 
     Attributes:
-        grain: The grain.
+        links: The correlation of any two pixels.
         rim: Shape of the frame that holds the charge, with the rim around the pixels.
     """
 
-    grain: Grain
+    links: AbstractLinks
     rim: tuple[int, int] = eqx.field(static=True)
 
     def _alike(self, values):
@@ -970,9 +970,8 @@ class _Ties(eqx.Module):
             ((whole - own) // 2, whole - own - (whole - own) // 2)
             for whole, own in zip(self.rim, values.shape[-2:], strict=True)
         ]
-        spread = self.grain.on(self.rim)
         padded = jnp.pad(values, [(0, 0)] * (values.ndim - 2) + ends)
-        return _recorded(spread.spread(spread.collect(padded)), values)
+        return _recorded(self.links.spread(padded), values)
 
     def apply(self, light, columns):
         """Apply the covariance between pixels to columns ``(E, ny, nx, r)``."""
@@ -992,11 +991,13 @@ class _Ties(eqx.Module):
             powers: For each question ``light.T @ light`` of each pixel, of shape
                 ``(q, M, M, ny, nx)``.
         """
-        frame, flat = powers.shape[-2:], powers.reshape(*powers.shape[:3], -1)
+        flat = powers.reshape(*powers.shape[:3], -1)
+        places = jnp.arange(self.rim[0] * self.rim[1]).reshape(self.rim)
+        places = _recorded(places, powers).ravel()
 
         def row(at):
-            here = jnp.zeros(flat.shape[-1]).at[at].set(1.0).reshape(frame)
-            alike = self._alike(here).ravel().at[at].set(0.0)
+            alike = _recorded(self.links.row(places[at]), powers).ravel()
+            alike = alike.at[at].set(0.0)
             return jnp.einsum("qmnp,p,qmn->q", flat, alike**2, flat[..., at])
 
         rows = jnp.arange(flat.shape[-1])
@@ -1159,8 +1160,8 @@ def misfits_of(near: FrameExpansion, curvature: Array) -> dict:
     known = near.form(coarse=False)
 
     # A root of the noise and the leftover light of each pixel. What couples pixels, and
-    # what lines share, counts here as noise of each pixel by itself, and the ties that
-    # a grain makes are in the moments below. The sum is asked under the law itself.
+    # what lines share, counts here as noise of each pixel by itself, and the ties
+    # between pixels are in the moments below. The sum is asked under the law itself.
     # What a whole frame shares is a column, beside those of the drift.
     split = [_frame_offsets(each.noise) for each in laws_of(pixels)]
     ends = np.cumsum([0, *(images.shape[-1] for _, images in split)])
@@ -1177,14 +1178,15 @@ def misfits_of(near: FrameExpansion, curvature: Array) -> dict:
         noise = GridNoise(jnp.zeros_like(variance), variance)
         image, tie, light = each.image, None, []
         if image is not None:
-            if image.grain is not None:
-                tie = _Ties(image.grain, image.size.shape[1:])
+            if image.linked:
+                tie = _Ties(image.links(), image.size.shape[1:])
             one = _recorded(image.size, variance)
-            image = Patterns(one, image.loads, image.free, None, image.ungrained)
+            limits = _recorded(image.limits, variance)
+            image = Patterns(one, image.loads, image.free, limits=limits)
             light = image.columns()[1]
         ties.append(tie)
         root = pixel_root(noise, image, ok)
-        if image is not None and image.ungrained is not None:
+        if image is not None and image.limits is not None:
             # A limit on light is no light that is there. What the law leaves to it is
             # not expected in the sum, as with a pattern of unknown size.
             most = root.whiten(jnp.stack(image.columns()[2], axis=-1))
@@ -1217,7 +1219,7 @@ def misfits_of(near: FrameExpansion, curvature: Array) -> dict:
         jnp.concatenate((a, (w[..., 1 : size + 1] - a @ over) @ inverse), axis=-1)
         for a, w in zip(lower, whites, strict=True)
     ]
-    # With the ties ``K`` of a grain, ``K - L L' K - K L L' + L L' K L L'`` adds to it.
+    # The ties ``K`` between pixels add ``K - L L' K - K L L' + L L' K L L'`` to it.
     kept = rank + size
     middle = jnp.eye(kept)
     if rank and any(tie is not None for tie in ties):

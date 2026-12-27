@@ -122,7 +122,7 @@ def misfits(end: Peak | Posterior) -> dict[str, Array]:
     exposures, after the part that grows with their time alone, and ``<observer> planet
     <target>.<i>`` is that of the pixels within 1.5 wavelengths over the diameter of a
     planet that a free value moves. The skew of photon counts is allowed for, and so is
-    that the grain of leftover light makes near pixels alike. These two count what
+    that leftover light makes near pixels alike. These two count what
     neighbors couple and lines share as noise of each pixel by itself. Where lines share
     most of the noise they see little, and can be beyond 5 on either side where all is
     right. Beside a dither a law allows for more light that follows the pointing than a

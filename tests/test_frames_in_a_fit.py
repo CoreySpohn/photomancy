@@ -12,7 +12,7 @@ from chargedup import IntegratingDetector as Hardware
 from chargedup.counting import CountingDetector
 from coronagraphoto.exposure import Frame, prepare_all
 from coronagraphoto.frames import simulate
-from coronagraphoto.leftover import Follows, Leftover
+from coronagraphoto.leftover import EvenLight, Follows, Leftover, ModelErrors
 from coronagraphoto.observation import collect, read
 from coronagraphoto.visit import Shared, law, settled
 from hwoutils.status import REJECTED
@@ -455,7 +455,7 @@ def test_a_sampler_on_frames_finds_what_the_climb_found(lacking):
 
 @pytest.mark.medium(reason="two climbs with one value, and a law of a visit")
 def test_a_climb_is_told_of_starlight_that_no_model_explains():
-    """Fails if a climb loses the share, the grain or what follows the pointing.
+    """Fails if a climb loses the size, the links or what follows the pointing.
 
     Four exposures of one roll with a dither of 10 mas. A twentieth of the starlight is
     not that of the model, in patches, and half as much moves with the pointing. The
@@ -472,9 +472,9 @@ def test_a_climb_is_told_of_starlight_that_no_model_explains():
         pointing = replace(one.pointing, offset_mas=jnp.array(place))
         exposures.append(replace(one, pointing=pointing))
     names, sky = [one.identity for one in exposures], {"a": system(3e3, 1e-4)}
-    patches = Grain(np.exp(-0.5 * np.hypot(*np.mgrid[-4:5, -4:5]) ** 2))
+    patches = Grain.from_width(1.4)
     moves = Follows("pointing", width=50.0)
-    truth = Leftover(names, 0.05, grain=patches, follows=moves)
+    truth = Leftover(names, ModelErrors(0.05, patches), follows=moves)
     key = jax.random.key(4)
     frames = simulate(sky, observatory, exposures, key, image=truth, windows=4)
     told = replace(truth, follows="pointing")
@@ -527,7 +527,9 @@ def test_a_frame_without_data_changes_no_fit():
     def densities(count):
         names = [one.identity for one in exposures[:count]]
         some = (*frames, lost)[:count]
-        images = Images("hwo", exposures[:count], some, image=Leftover(names, 0.05))
+        images = Images(
+            "hwo", exposures[:count], some, image=Leftover(names, ModelErrors(0.05))
+        )
         images = images.lit_by(world)
         fit = Fit(world, {FLUX: Normal(1.0, 1.0)}, (images,))
         problem, place = at_model(fit, world)
@@ -560,7 +562,7 @@ def test_full_pixels_that_count_show_all_of_the_unexplained_light():
     model = law(sky, observatory, exposures).charge
     size_e = 0.3 * jnp.median(model)
     names = [one.identity for one in exposures]
-    image = Leftover(names, floor=size_e / collect(ready[0]).starlight_e)
+    image = Leftover(names, EvenLight(size_e / collect(ready[0]).starlight_e))
     joint = law(sky, observatory, exposures, image=image)
     adds = jnp.stack(
         [
@@ -584,7 +586,7 @@ def test_full_pixels_that_count_show_all_of_the_unexplained_light():
 
 @pytest.mark.medium(reason="a climb of four frames, and matrices of all their pixels")
 def test_patches_of_unexplained_light_are_in_the_scatter_of_a_misfit():
-    """Fails if pixels that a grain ties count as so many independent ones.
+    """Fails if pixels that go together count as so many independent ones.
 
     Two rolls of a star and two of a fainter reference share one pattern, about ten
     times the noise of a pixel, whose neighbors go together by 0.8. The chi square of
@@ -600,9 +602,8 @@ def test_patches_of_unexplained_light_are_in_the_scatter_of_a_misfit():
     exposures = [visit(f"e{i}", 1100.0 * i, *at) for i, at in enumerate(turns)]
     exposures[3] = replace(exposures[3], plan=FramePlan(500.0, 1))
     seconds = [1e3, 1e3, 1e3, 500.0]
-    kernel = np.exp(-0.5 * np.hypot(*np.mgrid[-6:7, -6:7]) ** 2)
     names = [one.identity for one in exposures]
-    image = Leftover(names, 0.2, grain=Grain(kernel), common=1)
+    image = Leftover(names, ModelErrors(0.2, Grain.from_width(1.5)), common=1)
     frames = simulate(sky, observatory, exposures, jax.random.key(2), image=image)
     world = World(sky, {"hwo": observatory})
     images = Images("hwo", exposures, frames, image=image)
@@ -618,9 +619,8 @@ def test_patches_of_unexplained_light_are_in_the_scatter_of_a_misfit():
     variance = np.ravel(joint.noise.variance)
     size, slope = np.ravel(joint.image.size), np.ravel(joint.mean - less.mean)
     y, x = np.divmod(np.arange(49), 7)
-    spread = kernel[6 + y[:, None] - y, 6 + x[:, None] - x]
-    spread /= np.linalg.norm(spread, axis=1)[:, None]
-    alike = np.tile(spread @ spread.T, (4, 4))
+    square = (y[:, None] - y) ** 2 + (x[:, None] - x) ** 2
+    alike = np.tile(np.exp(-0.5 * square / 1.5**2), (4, 4))
     whole = np.diag(variance) + size[:, None] * alike * size
     # The flux at the top, and what is left there with its covariance.
     weighed = np.linalg.solve(whole, slope)

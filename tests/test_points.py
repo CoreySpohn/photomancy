@@ -20,7 +20,7 @@ from chargedup.coupling import InterpixelCapacitance
 from chargedup.integration import IntegratingDetector
 from coronagraphoto.exposure import Exposure, Frame, prepare_all
 from coronagraphoto.frames import simulate
-from coronagraphoto.leftover import Leftover
+from coronagraphoto.leftover import EvenLight, Leftover
 from coronagraphoto.observation import detector_places, source_response
 from coronagraphoto.observatory import Instrument, Observatory, Telescope
 from coronagraphoto.visit import law
@@ -159,7 +159,7 @@ class Setting:
         self.image = None
         if image_sd:
             self.image = Leftover(
-                [e.identity for e in EXPOSURES], floor=image_sd, common=1
+                [e.identity for e in EXPOSURES], EvenLight(image_sd), common=1
             )
         self.ready = prepare_all(_skies(1.0), self.observatory, EXPOSURES)
         light = sources(
@@ -625,13 +625,13 @@ def test_a_star_image_that_one_roll_sees_is_no_error_of_a_planet(steady):
     place = steady.place
     more = _visit("four", 3500.0, 40, "reference")
     exposures = (EXPOSURES[0], EXPOSURES[2], more)
-    image = Leftover([e.identity for e in exposures], floor=4e-8, common=0)
+    image = Leftover([e.identity for e in exposures], EvenLight(4e-8), common=0)
     null = law(_skies(0.0), steady.observatory, exposures, image=image)
     held = {"one": steady.prepared["one"]}
     maps = point_evidence(null, steady.table, held, None, reach_arcsec=REACH)
     assert int(maps.at(place)[2]) == MISFIT_LEFT_OUT
     for exposures, marked in ((EXPOSURES[:1], True), (EXPOSURES[:2], False)):
-        image = Leftover([e.identity for e in exposures], floor=4e-8, common=1)
+        image = Leftover([e.identity for e in exposures], EvenLight(4e-8), common=1)
         null = law(_skies(0.0), steady.observatory, exposures, image=image)
         held = {e.identity: steady.prepared[e.identity] for e in exposures}
         for frames in (None, steady.frames[: len(exposures)]):
@@ -1076,7 +1076,7 @@ def test_a_found_planet_has_the_error_that_it_is_given(drifting):
 def _one_law(observatory, exposures, image_sd=None, flux=0.0, **rules):
     image = None
     if image_sd:
-        image = Leftover([e.identity for e in exposures], floor=image_sd, common=1)
+        image = Leftover([e.identity for e in exposures], EvenLight(image_sd), common=1)
     return law(_skies(flux), observatory, exposures, image=image, **rules)
 
 
