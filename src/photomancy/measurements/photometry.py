@@ -926,6 +926,9 @@ class PointEvidenceTerm(AbstractTerm):
     of the frames over that without a planet, so it lacks a term that only depends on
     the data.
 
+    For several planets of one star, whose images may overlap,
+    :class:`~photomancy.points.Looks` takes the maps.
+
     The time of a visit is the mean of the exposures that see the planet, and every
     number of its maps must be a contrast against the star.
 
