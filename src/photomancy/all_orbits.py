@@ -1036,12 +1036,14 @@ class _Dots(NamedTuple):
         light: Contrasts, shape (V, D).
         root: Cholesky factor of the covariance of both, shape (V, D, 3, 3).
         height: Log likelihood at the top, shape (V, D), and minus infinity for none.
+        dim: Log likelihood that light which is none of these has at most, shape (V,).
     """
 
     place: Array
     light: Array
     root: Array
     height: Array
+    dim: Array
 
     def log_near(self, place, light) -> Array:
         """Return the parabola of each dot for a planet at each visit, shape (V, D)."""
@@ -1832,8 +1834,8 @@ def _search_set(sources: _Alone, key, log_floor, size: int) -> tuple:
         height = jnp.where(has, height, 0.0)
         if sources.anchored:
             height = height.at[sources.anchor].set(0.0)
-        # Less than this is no dot, and may still speak for a planet.
-        dim, others = 0.5 * len(has) * _TOP**2, jnp.sum(has) > 1
+        # Light that is no dot may still speak for a planet.
+        dim, others = jnp.sum(sources.dots.dim), jnp.sum(has) > 1
         reports = jnp.sum(height) + jnp.where(others, dim, 0.0)
         misses = jnp.where(others, 0.0, dim)
     if sources.fit.rest_of(sources.which):
@@ -1985,10 +1987,12 @@ def _dots_of(visits, several: bool) -> _Dots:
     out = np.zeros((len(each), size, 2)), np.zeros((len(each), size))
     out = *out, np.tile(np.eye(3), (len(each), size, 1, 1))
     out = *out, np.full((len(each), size), -np.inf)
+    dim = [0.5 * _TOP**2] * len(each)
     for v, (one, n) in enumerate(zip(each, most, strict=True)):
+        dim[v] = max([dim[v], *one[3][n:]])
         for array, values in zip(out, one, strict=True):
             array[v, :n] = values[:n]
-    return _Dots(*map(jnp.asarray, out))
+    return _Dots(*map(jnp.asarray, (*out, np.array(dim))))
 
 
 def _sets_of(dots: _Dots, several: bool) -> tuple[np.ndarray, np.ndarray]:
@@ -2047,7 +2051,7 @@ def _one_planet(fit: _Asked, visits, key, size: int) -> _Found:
     # The sets with the brightest dots first: most others are then given up at once.
     for i in np.argsort(-heights.sum(axis=1), kind="stable"):
         floor = best - _NOTHING - math.log(len(sets))
-        top = math.inf if fit.rest else heights[i].sum() + 0.5 * len(visits) * _TOP**2
+        top = math.inf if fit.rest else heights[i].sum() + float(jnp.sum(dots.dim))
         if top < floor:
             lost.append(top)
             continue
@@ -2109,7 +2113,7 @@ def _pool_of(fit: _Asked, visits, which: int, key, size: int, alike: bool) -> _P
     lobe = np.any(sets < -1, axis=1)
     clash = np.any((sets[:, None] == sets) & (sets >= 0), axis=-1)
     # What the evidence of a set can be at most, or is, and that of the best two.
-    high = heights.sum(axis=1) + 0.5 * len(visits) * _TOP**2
+    high = heights.sum(axis=1) + (float(jnp.sum(dots.dim)) if visits else 0.0)
     found, best = np.full(count, -np.inf), -math.inf
     places = {tuple(one): i for i, one in enumerate(sets)}
     order = np.lexsort(((sets >= 0).sum(axis=1), lobe))

@@ -1109,7 +1109,39 @@ def test_the_faintest_of_too_many_dots_are_left_to_be_met(monkeypatch):
     sets = np.prod([len(one) + 1 for one in held])
     assert 64 < sets <= 128
     held = search._dots_of([*three[:, :3], np.array([99.0, 98.0])], several=False)
+    np.testing.assert_array_equal(held.dim, [4.5, 4.5, 4.5, 99.0])
     assert np.isfinite(held.height).sum(axis=1).tolist() == [3, 3, 3, 0]
+
+
+class _Bounds(Exception):
+    """Ends a search where its bounds are known."""
+
+
+def test_a_dot_that_was_left_out_counts_in_the_bounds(monkeypatch):
+    """Fails if a planet at it has more than a set without a dot there is said to have.
+
+    Two visits have a dot of 8 and one of 6 sigma each, and there is room for four sets.
+    So the second dots are left out, and light that is no dot may speak by 6^2 / 2.
+    """
+    monkeypatch.setattr(search, "_SETS", 4)
+    faint = -0.1, 0.05
+    visits = [_visit(1, day, (0.1, 0.1, 8.0), (*faint, 6.0)) for day in DATES_D]
+    dots = search._dots_of(visits, several=False)
+    np.testing.assert_allclose(dots.dim, 18.0, rtol=1e-3)
+    seen = jnp.array([faint, faint]), jnp.full(2, 0.6 * CONTRAST)
+    rest, parts = search._parted(visits, dots, *seen)
+    assert 35.9 < rest + parts[:, 0].sum() <= dots.dim.sum()
+
+    def carry(key, sources, log_peak, *_, **__):
+        raise _Bounds(*map(float, log_peak))
+
+    monkeypatch.setattr(search, "carry", carry)
+    one = search._beside_dots(
+        _asked(), tuple(visits), dots, 0, np.array([0, -1]), [32, 0]
+    )
+    with jax.disable_jit(), pytest.raises(_Bounds) as told:
+        search._told(one, jax.random.key(0), 0.0, 64)
+    np.testing.assert_allclose(told.value.args, [0.0, 36.0], rtol=1e-3)
 
 
 def test_a_set_that_may_still_matter_is_looked_for(monkeypatch):
@@ -1118,16 +1150,19 @@ def test_a_set_that_may_still_matter_is_looked_for(monkeypatch):
     Each visit without a dot may speak for a planet too, by light below 3 sigma, that
     is by 4.5. Two visits have a dot of 8 and one of 5 sigma, and nobody can be both. So
     a planet that is the fainter one, by 12.5 and up to 21.5, is not known to be less
-    than one in 600 of the brighter one, whose evidence is 20.
+    than one in 600 of the brighter one, whose evidence is 20. If the first visit has
+    another dot of 6 sigma that was left out, a planet that is neither may be this one.
     """
     visits = tuple(
         _visit(1, day, (0.1, 0.1, high))
         for day, high in zip(DATES_D, (8.0, 5.0), strict=True)
     )
     evidence = {(0, 0): -90.0, (0, -1): 20.0, (-1, 0): 14.0, (-1, -1): -9.0}
+    asked, dots = [], search._dots_of(visits, several=False)
 
     def told(sources, key, floor, size):
-        log_z = evidence[tuple(sources.chosen.tolist())]
+        asked.append(tuple(sources.chosen.tolist()))
+        log_z = evidence[asked[-1]]
         draws = jnp.zeros((size, 7)), jnp.full(size, -np.log(size))
         return (True, log_z, 0.01, *draws), log_z
 
@@ -1136,6 +1171,11 @@ def test_a_set_that_may_still_matter_is_looked_for(monkeypatch):
     found = search._one_planet(_asked(), visits, jax.random.key(0), 64)
     log_z = np.log(np.mean(np.exp(np.asarray(found.log_weight))))
     np.testing.assert_allclose(log_z, np.logaddexp(20.0, 14.0), rtol=1e-6)
+    assert (-1, -1) not in asked
+    dots = dots._replace(dim=jnp.array([18.0, 4.5]))
+    monkeypatch.setattr(search, "_dots_of", lambda *_, **__: dots)
+    search._one_planet(_asked(), visits, jax.random.key(0), 64)
+    assert (-1, -1) in asked
 
 
 def test_a_set_has_the_column_of_its_dot():
