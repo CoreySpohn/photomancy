@@ -273,7 +273,7 @@ def _told(log_weight, count) -> _Told:
     error = jnp.sqrt(jnp.sum(off**2) * _EACH / (_EACH - 1))
     log_evidence = total - jnp.log(count)
     khat = pareto_khat(log_weight.ravel())
-    good = (khat <= khat_threshold(log_weight.size)) & (error < _ROUGHEST)
+    good = (khat <= khat_threshold(count)) & (error < _ROUGHEST)
     # With a longer tail the mean still exists, and scatters by more than it looks.
     fair = (khat < 1) & (error < _ROUGHEST)
     sure = jnp.where(good, _SURE, 2 * _SURE)

@@ -170,6 +170,18 @@ def test_an_error_is_the_scatter_of_a_mean():
     assert np.mean(np.asarray(told.log_least)[good] > truth) < 0.005
 
 
+def test_the_limit_of_a_tail_is_that_of_the_draws_there_are():
+    """Fails if room for more draws makes a long tail of the weights look harmless.
+
+    That of 128 draws may be 0.53, and that of many 0.7.
+    """
+    weights = np.random.default_rng(0).exponential(0.77, 128)
+    more = np.pad(weights, (0, 5000 - 8), constant_values=-np.inf)
+    for one in (weights, more):
+        told = _told(jnp.asarray(one), 128)
+        assert 0.53 < told.tail < 0.6 and not told.good
+
+
 def test_fewer_draws_have_the_weight_of_many():
     """Fails if a heavy draw that comes several times has its whole weight each time.
 

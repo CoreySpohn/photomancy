@@ -131,12 +131,12 @@ def khat_threshold(n_draws):
     undefined below that).
 
     Args:
-        n_draws: Number of proposal draws ``S``.
+        n_draws: Number of proposal draws ``S``, which may be an array.
 
     Returns:
-        The largest usable k-hat for ``n_draws`` draws, as a float.
+        The largest usable k-hat for ``n_draws`` draws.
     """
-    return min(1.0 - 1.0 / math.log10(n_draws), 0.7)
+    return jnp.minimum(1.0 - 1.0 / jnp.log10(n_draws), 0.7)
 
 
 def _tail_size(n):
