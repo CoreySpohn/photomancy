@@ -309,18 +309,25 @@ WIDTH = 1e-9  # of a thread that no cloud meets
 
 
 class _Thread(_Unknown):
-    """Two values, half of them in a square and half on a thread that no cloud meets."""
+    """Two values, in a square or on a thread that no cloud meets.
+
+    Attributes:
+        share: How much of all is on the thread. The start knows it exactly.
+    """
+
+    share: jax.Array
 
     def start(self, key):
         x, y, side = jax.random.uniform(key, (3,))
-        values = jnp.where(side < 0.5, jnp.stack((x, y)), jnp.stack((x + 5, WIDTH * y)))
+        thread = jnp.stack((x + 5, WIDTH * y))
+        values = jnp.where(side < self.share, thread, jnp.stack((x, y)))
         return values, self.look(values).log_prior
 
     def look(self, values):
         x, y = values
         square = (0 < x) & (x < 1) & (0 < y) & (y < 1)
         thread = (5 < x) & (x < 6) & (0 < y) & (y < WIDTH)
-        density = 0.5 * jnp.ones(()) * (square + thread / WIDTH)
+        density = (1 - self.share) * square + self.share * thread / WIDTH
         return Point(jnp.log(density), jnp.zeros(()), jnp.zeros(()))
 
     def slopes(self, values):
@@ -333,11 +340,17 @@ class _Thread(_Unknown):
         return step
 
 
-def test_a_search_that_lost_what_its_start_knew_tells_nothing():
-    """Fails if half of the sources is lost, and what is left is told as all of them."""
-    found = carry(jax.random.key(0), _Thread(), jnp.zeros(2), -jnp.inf, size=1024)
-    np.testing.assert_allclose(found.log_evidence, np.log(0.5), atol=0.1)
+@pytest.mark.parametrize("share", [0.5, 0.12])
+def test_a_search_that_lost_what_its_start_knew_tells_nothing(share):
+    """Fails if a part of the sources is lost, and what is left is told as all of them.
+
+    Or if what is left bounds the evidence, which the start knows to be one.
+    """
+    sources = _Thread(jnp.asarray(np.array(share)))
+    found = carry(jax.random.key(0), sources, jnp.zeros(2), -jnp.inf, size=1024)
+    np.testing.assert_allclose(found.log_evidence, np.log1p(-share), atol=0.1)
     assert not found.known
+    np.testing.assert_allclose([found.log_most, found.log_most_reports], 0, atol=1e-9)
 
 
 class _Islands(AbstractSources):

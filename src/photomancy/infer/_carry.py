@@ -544,7 +544,8 @@ def carry(
             lambda: s.together,
         )
         most = now.log_most + (1 - powers.reports) * log_peak[0] + log_peak[1]
-        most = jnp.where((leg == 0) & ~lost, most, jnp.inf)
+        # One that allows less than the start has found has lost a part.
+        most = jnp.where((leg == 0) & ~lost & (most >= found), most, jnp.inf)
         return _State(
             key,
             leg,
@@ -560,6 +561,14 @@ def carry(
             s.lost + lost,
         )
 
+    def fell_short(now: _Told) -> Array:
+        """Return whether rounds surely found less than the start did.
+
+        A start that was made from searches is known no better than these.
+        """
+        least = told.log_least - _SURE * _ENOUGH * sources.renewed
+        return now.log_most < least
+
     def enough_missed(draws):
         plenty = kish_ess(draws.log_weight(everything)) > _PLENTY
         return plenty | jnp.all(draws.log_misses == 0)
@@ -567,15 +576,15 @@ def carry(
     def go_on(s: _State) -> Array:
         count = s.rounds - s.since + 1
         looked = (count >= 2) & (count & (count - 1) == 0)
-        finite = s.together.good & (s.together.tail < 0.5)
-        enough = looked & finite & (s.together.error < _ENOUGH)
+        good = s.together.good & ~fell_short(s.together)
+        enough = looked & good & (s.together.tail < 0.5) & (s.together.error < _ENOUGH)
         possible = jnp.any(jnp.isfinite(begun.log_base))
         some = jnp.any(jnp.isfinite(s.every.log_base[s.last]))
         some = jnp.where(s.last < 0, possible, some)
         some = some & (s.log_most_reports >= log_floor)
         some = some & (s.rounds < _ROUNDS)
         # One that began again is looked at as before, and not as soon as it looks good.
-        most = jnp.where((s.ended <= _LAST) & s.together.good, _LAST, 2 * _LAST)
+        most = jnp.where((s.ended <= _LAST) & good, _LAST, 2 * _LAST)
         return ~enough & (s.ended < most) & some
 
     if size % _EACH:
@@ -596,6 +605,9 @@ def carry(
     nothing_missed = jnp.all(begun.log_misses == 0)
     endless = jnp.zeros(()) + jnp.inf
     nothing = _Told(-endless, endless, jnp.asarray(False), endless, endless, -endless)
+    told = _told(at_once, count)
+    shown = _told(begun.log_weight(_Powers(everything.reports, powers.misses)), count)
+    found = jnp.maximum(told.log_least, shown.log_least)
     every = jax.tree.map(
         lambda x: jnp.zeros((_ROUNDS, size, *x.shape[1:]), x.dtype), begun
     )
@@ -627,14 +639,12 @@ def carry(
     hidden = jnp.where(lone, hidden, -jnp.inf)
     error = jnp.hypot(error, jnp.exp(hidden - s.together.log_evidence))
     hidden = jnp.where(log_peak[1] == 0, hidden, -jnp.inf)
-    most = jnp.logaddexp(s.together.log_most, hidden + jnp.log(2 * _SURE))
+    # Rounds that have lost a part bound nothing. The start does.
+    most = jnp.where(fell_short(s.together), told.log_most, s.together.log_most)
+    most = jnp.logaddexp(most, hidden + jnp.log(2 * _SURE))
     most = jnp.minimum(most, s.log_most_reports)
-    known = s.together.good & (error < _ROUGHEST)
+    known = s.together.good & (error < _ROUGHEST) & ~fell_short(s.together)
     known = known & (s.rounds > s.since) & (most >= log_floor)
-    # Rounds that surely found less than the start knows of have lost a part. No start
-    # is known better than what it was made from.
-    least = _told(at_once, count).log_least - _SURE * _ENOUGH
-    known = known & (s.together.log_most >= least)
     last = jax.tree.map(lambda x: x[s.last], s.every)
     weight = last.log_weight(s.powers)
     # A search that ended before a round, or in one that no draw survived, has its
