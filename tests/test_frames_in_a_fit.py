@@ -546,8 +546,9 @@ def test_a_frame_without_data_changes_no_fit(last):
     lost = Frame("e2", jnp.zeros((7, 7)), REJECTED)
 
     def densities(count):
-        turn = 1 if last else -1
-        seen, some = exposures[:count][::turn], (*frames, lost)[:count][::turn]
+        order = [0, 1, 2][:count] if last else [2, 0, 1][3 - count :]
+        seen = [exposures[i] for i in order]
+        some = [(*frames, lost)[i] for i in order]
         names = [one.identity for one in seen]
         images = Images("hwo", seen, some, image=Leftover(names, parts))
         images = images.lit_by(world)
@@ -732,7 +733,7 @@ def test_the_links_of_a_window_leave_out_its_rim():
     found = np.reshape(ties.apply(light, columns), (3, 30, 2))
     wanted = np.einsum("epfq,fqr->epr", covariance, columns.reshape(3, 30, 2))
     np.testing.assert_allclose(found, wanted, rtol=1e-9)
-    powers = np.sum(flat**2, axis=0).reshape(1, 1, 1, 5, 6)
+    powers = jnp.asarray(np.sum(flat**2, axis=0).reshape(1, 1, 1, 5, 6))
     np.testing.assert_allclose(ties.squares(powers), np.sum(covariance**2), rtol=1e-9)
 
 
