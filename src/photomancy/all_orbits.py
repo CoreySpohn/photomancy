@@ -2046,9 +2046,9 @@ def _one_planet(fit: _Asked, visits, key, size: int) -> _Found:
     # The sets with the brightest dots first: most others are then given up at once.
     for i in np.argsort(-heights.sum(axis=1), kind="stable"):
         floor = best - _NOTHING - math.log(len(sets))
-        most = heights[i].sum() + 0.5 * len(visits) * _TOP**2
-        if not fit.rest and most < floor:
-            lost.append(most)
+        top = math.inf if fit.rest else heights[i].sum() + 0.5 * len(visits) * _TOP**2
+        if top < floor:
+            lost.append(top)
             continue
         sources = _beside_dots(fit, visits, dots, 0, sets[i], heights[i])
         own = jax.random.fold_in(key, i)
@@ -2056,6 +2056,7 @@ def _one_planet(fit: _Asked, visits, key, size: int) -> _Found:
         if not part[0]:
             # Draws with all data turned on may miss much, but not everything.
             most = min(most, part[1] + _FAR) if part[2] < 1 else most
+        most = min(most, top)
         if part[0] or most > floor:
             some.append((sources, own, part, most))
             best = max(best, part[1]) if part[0] else best

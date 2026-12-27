@@ -108,10 +108,10 @@ def test_an_evidence_is_off_by_what_it_says():
         np.testing.assert_allclose(one.error, due, rtol=1e-6)
 
 
-def test_a_source_that_can_be_nowhere_has_no_evidence():
-    """Fails if a start without a source gives a number, or none at all."""
+def test_a_start_that_meets_no_source_tells_nothing():
+    """Fails if there is none for that, with a bound of zero: it may be a rare one."""
     found = carry(jax.random.key(0), _Nowhere(), jnp.zeros(2), -jnp.inf, size=256)
-    assert not found.known and found.log_most == found.log_most_reports == -jnp.inf
+    assert not found.known and found.log_most == found.log_most_reports == jnp.inf
     np.testing.assert_allclose(np.exp(found.share).sum(), 1.0)
     assert np.all(np.isfinite(found.values))
 

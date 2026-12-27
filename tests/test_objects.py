@@ -687,30 +687,57 @@ def test_a_result_says_what_its_evidences_rest_on(monkeypatch):
         _collect(engine, KEY)
 
 
-def test_dots_that_no_orbit_joins_are_joined_in_no_larger_set(monkeypatch):
-    """Search three dots of three visits, two of which no orbit goes through.
+def _searched(dots, kind):
+    """Return the engine that has searched all sets of some dots for planets."""
+    nothing, groups = (jnp.zeros(1), jnp.zeros(1)), _groups(dots.visit_of)
+    log_noise, tables = np.zeros(len(dots.visit_of)), [_Table.of(dots)]
+    engine = _Engine(dots, (kind,), sky_of(dots), nothing, tables, groups, log_noise)
+    engine.run(KEY, 64, 1e-3)
+    return engine
 
-    Fails if the three together are searched, or have a bound as if they could be one.
+
+def test_a_dot_that_no_planet_can_have_made_is_in_no_set(monkeypatch):
+    """Fails if a dot beyond the widest orbit is looked for, alone or with others.
+
+    Or if one that is brighter than the largest planet is. That planet has a contrast of
+    0.3 (4 Earth radii / 1 AU)^2 = 8.7e-9, and is behind the star. A dot that is fainter
+    than all speckles by 5 percent, or 2.4 errors, may be one.
     """
-    dots = star([[[0.1, 0.0]], [[0.1, 0.0]], [[0.1, 0.0]]])
-    nothing, asked = (jnp.zeros(1), jnp.zeros(1)), []
-    groups = [(0,), (1,), (2,), (0, 1), (0, 2), (1, 2), (0, 1, 2)]
-    kinds, table = (planets(1.5),), _Table.of(dots)
-    engine = _Engine(dots, kinds, sky_of(dots), nothing, [table], groups, np.zeros(3))
+    asked = []
 
-    def search(kind, sky, table, group, *_):
-        asked.append(group)
-        log_weight = jnp.zeros(2) - (jnp.inf if group == (0, 1) else 0.0)
+    def search(kind, sky, table, one, *_):
+        asked.append(tuple(np.flatnonzero(one.has).tolist()))
         found = {"known": True, "log_reports": 0.0, "log_most_reports": 50.0}
-        row = _Row(log_weight, None, jnp.zeros((2, 3)), jnp.zeros((2, 1)))
-        return SimpleNamespace(error=0.1, **found), row
+        row = _Row(jnp.zeros(2), None, jnp.zeros((2, 3)), jnp.zeros((2, 1)))
+        return SimpleNamespace(error=0.1, rounds=1, **found), row
 
-    monkeypatch.setattr(objects, "_laid_out", lambda group, *_: group)
     monkeypatch.setattr(objects, "_search", search)
-    engine.run(KEY, 4, 1e-3)
-    assert asked == groups[:-1]
-    assert np.isneginf(engine.log_evidence[[3, 6], 0]).all()
-    assert not engine.above.any()
+    engine = _searched(star([[[0.1, 0.0]], [[0.249, 0.0]], [[0.1, 0.0]]]), planets())
+    assert asked == [(0,), (2,), (0, 2)]
+    assert np.isneginf(engine.log_evidence[[1, 3, 5, 6], 0]).all()
+    assert not engine.above[[1, 3, 5, 6]].any()
+    faint = Speckles(1.0, LogUniform(1e-9, 2e-9))
+    due = (planets(), 8e-9, 0.0), (planets(), 2e-8, np.inf), (faint, 9.5e-10, 2.375)
+    for kind, contrast, off in due:
+        dots = star([[[0.1, 0.0]], [], []], error=1e-6, contrasts=[[contrast], [], []])
+        anchor = _laid_out((0,), 0, dots, kind, [0, 1, 1]).anchor
+        assert objects._off(kind, sky_of(dots), anchor) == pytest.approx(off)
+
+
+@pytest.mark.medium(reason="a search from its tracing on, 7 s")
+def test_planets_that_no_draw_meets_may_still_be_there():
+    """Fails if a set is called impossible as no draw is an orbit that the law allows.
+
+    All planets have an axis of 1 AU here, to one part in ten million. Then only a bound
+    is known of each set, and its orbits are those of the law.
+    """
+    law = OrbitLaw(Uniform(0.0, 0.1), a_AU=LogUniform(1.0, 1.0 + 1e-7))
+    dots = star([[[0.09, 0.0]], [[0.08, 0.0]], []])
+    engine = _searched(dots, planets(law=law))
+    assert engine.above.all() and np.isfinite(engine.log_evidence).all()
+    assert np.all(engine.log_evidence[:, 0] >= engine._peaks()[0].min())
+    for row in engine.rows.values():
+        assert np.all(np.abs(row.path.value["a_AU"] - 1) < 2e-7)
 
 
 def test_a_bound_holds_what_an_image_can_say_for_a_planet(monkeypatch):
@@ -729,7 +756,7 @@ def test_a_bound_holds_what_an_image_can_say_for_a_planet(monkeypatch):
 
     monkeypatch.setattr(objects, "carry", carry)
     with jax.disable_jit(), pytest.raises(_Asked) as told:
-        objects._search(kind, sky_of(dots), table, one, nothing, 0.0, KEY, 4)
+        objects._search(kind, sky_of(dots), table, one, nothing, 0.0, 0.0, KEY, 4)
     np.testing.assert_allclose(told.value.args[0], [0.0, 25.0], rtol=1e-12)
 
 

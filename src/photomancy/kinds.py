@@ -164,6 +164,19 @@ class AbstractKind(eqx.Module):
         """
 
     @abstractmethod
+    def edges(self, sky: Sky, away_arcsec: Array) -> tuple[Array, Array, Array]:
+        """Return how far from the star a source can be, and how faint and bright.
+
+        Args:
+            sky: The visits.
+            away_arcsec: Least distance from the star that the contrasts are for.
+
+        Returns:
+            The largest distance in arcsec, and the least and the largest contrast in
+            each band. A color is off by five times its scatter at most.
+        """
+
+    @abstractmethod
     def spread(self) -> Array:
         """Return the scatter of the log contrast that the law of the size gives."""
 
@@ -497,6 +510,14 @@ class Planets(AbstractKind):
         place, one = position[:, :2] / self.dist_pc, jnp.ones(())
         return Path(place, radius**2 * light, log_density, value, log_reference, one)
 
+    def edges(self, sky, away_arcsec):
+        """Return the farthest place, and the light of the largest planet, full."""
+        behind = away_arcsec * self.dist_pc * jnp.array([[0.0, 0.0, 1.0]])
+        colors = jnp.full(self._count(sky), _BEYOND)
+        [most] = self._light(behind, colors, sky.bands)
+        most = most * self.radius_Rearth.support()[1] ** 2
+        return self._widest_AU() / self.dist_pc, jnp.zeros_like(most), most
+
     def spread(self):
         """Return the scatter of the log contrast that the radius gives."""
         return 2 * _scatter(self.radius_Rearth)
@@ -616,6 +637,12 @@ class _Still(AbstractKind):
         value, one = {"contrast": first}, jnp.ones(())
         contrast = jnp.tile(first * light, (len(places), 1))
         return Path(places, contrast, log_density, value, log_reference, one)
+
+    def edges(self, sky, away_arcsec):
+        """Return no farthest place, and the ends of the law of the brightness."""
+        most = jnp.full(len(sky.bands), _BEYOND)
+        low, high = self.brightness.support()
+        return jnp.inf, low * self._light(-most, sky), high * self._light(most, sky)
 
     def spread(self):
         """Return the scatter of the log contrast."""

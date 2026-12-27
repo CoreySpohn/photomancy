@@ -578,7 +578,6 @@ def carry(
         looked = (count >= 2) & (count & (count - 1) == 0)
         good = s.together.good & ~fell_short(s.together)
         enough = looked & good & (s.together.tail < 0.5) & (s.together.error < _ENOUGH)
-        possible = jnp.any(jnp.isfinite(begun.log_base))
         some = jnp.any(jnp.isfinite(s.every.log_base[s.last]))
         some = jnp.where(s.last < 0, possible, some)
         some = some & (s.log_most_reports >= log_floor)
@@ -595,8 +594,9 @@ def carry(
     point = jax.lax.map(sources.look, values, batch_size=512)
     if log_q is None:
         log_q = jax.vmap(sources.log_start)(values, point)
-    possible = jnp.isfinite(point.log_prior) & jnp.isfinite(log_q)
-    log_base = jnp.where(possible, point.log_prior - log_q, -jnp.inf)
+    there = jnp.isfinite(point.log_prior) & jnp.isfinite(log_q)
+    log_base = jnp.where(there, point.log_prior - log_q, -jnp.inf)
+    possible = jnp.any(there)
     begun = _Round(values, log_base, point.log_reports, point.log_misses)
     powers, everything = (_Powers(jnp.asarray(x), jnp.asarray(x)) for x in (0.0, 1.0))
     first = _told(begun.log_weight(powers), count)
@@ -636,7 +636,7 @@ def carry(
     # likely as one that is surely missed. That is no bound where the visits may speak
     # for a source that they did not report.
     hidden = first.log_evidence - jnp.log(kish_ess(begun.log_base))
-    hidden = jnp.where(lone, hidden, -jnp.inf)
+    hidden = jnp.where(lone & possible, hidden, -jnp.inf)
     error = jnp.hypot(error, jnp.exp(hidden - s.together.log_evidence))
     hidden = jnp.where(log_peak[1] == 0, hidden, -jnp.inf)
     # Rounds that have lost a part bound nothing. The start does.
@@ -648,11 +648,10 @@ def carry(
     last = jax.tree.map(lambda x: x[s.last], s.every)
     weight = last.log_weight(s.powers)
     # A search that ended before a round, or in one that no draw survived, has its
-    # start. One whose start holds no source at all has found that there can be none.
+    # start. One whose start holds no source at all tells nothing: there may be some.
     empty = (s.last < 0) | ~jnp.any(jnp.isfinite(weight))
     start = begun.log_base[:size], begun.values[:size]
     weight, rest = pick(empty, start, (weight, last.values))
-    possible = jnp.any(jnp.isfinite(begun.log_base))
     weight = jnp.where(possible, weight, 0.0)
     alone = jnp.full((_ROUNDS, size), -jnp.inf).at[s.last].set(weight)
     share = jnp.where(known, counted(s.every, s.since), alone)
@@ -662,8 +661,8 @@ def carry(
         s.together.log_evidence,
         error,
         known,
-        jnp.where(possible, jnp.maximum(most, log_floor), -jnp.inf),
+        jnp.maximum(most, log_floor),
         s.log_reports,
-        jnp.where(possible, s.log_most_reports, -jnp.inf),
+        s.log_most_reports,
         s.rounds,
     )
