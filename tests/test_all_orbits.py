@@ -612,6 +612,18 @@ def test_the_dots_of_a_visit_are_where_the_map_has_them():
     np.testing.assert_allclose(rest + parts[0, 1], told, atol=1e-6)
 
 
+def test_the_brightest_dot_is_first_also_between_points_of_the_map():
+    """Fails if dots are in the order of the map, which reads this one lower.
+
+    One of 6 sigma is at a point of the map and one of 6.05 between four of them.
+    """
+    step = _MAP_STEP * LOD / 2
+    visit = _visit(1, 0.0, (-12 * step, 0.0, 6.0), (12.5 * step, 0.5 * step, 6.05))
+    place, _, _, height = search._tops(visit)
+    np.testing.assert_allclose(place[:, 0] / step, [12.5, -12.0], atol=0.1)
+    np.testing.assert_allclose(height, [6.05**2 / 2, 18.0], rtol=1e-3)
+
+
 @pytest.mark.medium(reason="searches for 32 sets of dots, 30 s cold")
 def test_a_faint_planet_is_weighed_beside_a_stray_dot():
     """Fails if orbits through three faint dots are lost, and nothing says so.

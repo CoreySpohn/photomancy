@@ -1077,7 +1077,6 @@ def _tops(visit: _Visit) -> tuple[np.ndarray, ...]:
         if i or j
     ]
     at = np.flatnonzero((high > _TOP) & np.all(high >= np.array(around), axis=0))
-    at = at[np.argsort(-high.ravel()[at], kind="stable")]
     if not at.size:
         return np.zeros((0, 2)), np.zeros(0), np.zeros((0, 3, 3)), np.zeros(0)
     start = np.column_stack((points.reshape(-1, 2), light.ravel()))[at]
@@ -1087,12 +1086,14 @@ def _tops(visit: _Visit) -> tuple[np.ndarray, ...]:
     unit = np.column_stack((apart, apart, start[:, 2])) / high[:, None]
     top, root, height = map(np.asarray, _climbed(visit, start, unit, high / 4))
     good = np.isfinite(top).all(axis=1) & (height > 0.5 * _TOP**2) & (top[:, 2] > 0)
-    good &= np.isfinite(root).all(axis=(1, 2))
-    # Two climbs may end at one top.
-    for i in np.flatnonzero(good):
-        same = np.hypot(*(top[:i, :2] - top[i, :2]).T) < 0.5 / lattice.cutoff
-        good[i] = not np.any(same & good[:i])
-    return top[good, :2], top[good, 2], root[good], height[good]
+    good = np.flatnonzero(good & np.isfinite(root).all(axis=(1, 2)))
+    kept = []
+    for i in good[np.argsort(-height[good], kind="stable")]:
+        # Two climbs may end at one top.
+        away = np.linalg.norm(top[kept, :2] - top[i, :2], axis=1)
+        if np.all(away > 0.5 / lattice.cutoff):
+            kept.append(i)
+    return top[kept, :2], top[kept, 2], root[kept], height[kept]
 
 
 @eqx.filter_jit
