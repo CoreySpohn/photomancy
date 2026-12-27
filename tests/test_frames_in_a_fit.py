@@ -12,7 +12,13 @@ from chargedup import IntegratingDetector as Hardware
 from chargedup.counting import CountingDetector
 from coronagraphoto.exposure import Frame, prepare_all
 from coronagraphoto.frames import simulate
-from coronagraphoto.leftover import EvenLight, Follows, Leftover, ModelErrors
+from coronagraphoto.leftover import (
+    EvenLight,
+    Follows,
+    Leftover,
+    ModelErrors,
+    PixelErrors,
+)
 from coronagraphoto.observation import collect, read
 from coronagraphoto.visit import Shared, law, settled
 from hwoutils.status import REJECTED
@@ -20,7 +26,16 @@ from optixstuff import FramePlan
 from optixstuff.history import WavefrontHistory
 from optixstuff.light import Wavefront
 from orbix.system.charts import EccentricityVectorChart
-from priorities import Gaussian, Grain, Normal, Process, Uniform, chi_square_sd
+from priorities import (
+    Gaussian,
+    Grain,
+    Normal,
+    PatternPart,
+    Patterns,
+    Process,
+    Uniform,
+    chi_square_sd,
+)
 from scipy.stats import norm
 from skyscapes.light import sources
 from skyscapes.population import OrbitLaw
@@ -42,7 +57,7 @@ from test_rows_in_a_climb import sky as tilted_system
 from photomancy import Responses, point_evidence
 from photomancy import frames as climbed_frames
 from photomancy.drift import DriftBlock, _in_time, history_during
-from photomancy.frames import Frames, _Question, _skew, radius_pix
+from photomancy.frames import Frames, _Question, _skew, _Ties, radius_pix
 from photomancy.infer import (
     NUTS,
     AbstractTerm,
@@ -507,12 +522,15 @@ def test_a_climb_is_told_of_starlight_that_no_model_explains():
 
 
 @pytest.mark.medium(reason="laws of two and of three frames, compiled twice each")
-def test_a_frame_without_data_changes_no_fit():
-    """Fails if the place of the star in a rejected frame counts in its mean place.
+@pytest.mark.parametrize("last", [True, False])
+def test_a_frame_without_data_changes_no_fit(last):
+    """Fails if a rejected frame counts in the place of the star or in the sizes.
 
-    Two exposures stand 0.08 lambda/D apart, and one of which every pixel is rejected 3
-    lambda/D away. The density of the frames, and the law of a climb, are those of the
-    two alone: the density was off by 170. Tolerance basis: floating point.
+    Two exposures stand 0.08 lambda/D apart. A third one, of which every pixel is
+    rejected, stands 3 lambda/D away and is nine times as long, before them or after.
+    The density of the frames, and the law of a climb, are those of the two alone: the
+    density was off by 170. The light has two parts, one with a grain, whose shares in
+    the pattern are those of the frames together. Tolerance basis: floating point.
     """
     observatory = telescope(modes=(), pixels=7, order=24, nodes=1)
     exposures = []
@@ -520,16 +538,18 @@ def test_a_frame_without_data_changes_no_fit():
         one = visit(f"e{i}", 1100.0 * i, 70)
         pointing = replace(one.pointing, offset_mas=jnp.array([east_mas, 0.0]))
         exposures.append(replace(one, pointing=pointing))
+    start_s = 2200.0 if last else -1e4
+    exposures[2] = replace(exposures[2], start_s=start_s, plan=FramePlan(9e3, 1))
+    parts = ModelErrors(0.05, Grain.from_width(1.5)), PixelErrors(0.05)
     world = World({"a": system(3e3, 1e-4)}, {"hwo": observatory})
     frames = simulate(world.sky, observatory, exposures[:2], jax.random.key(0))
     lost = Frame("e2", jnp.zeros((7, 7)), REJECTED)
 
     def densities(count):
-        names = [one.identity for one in exposures[:count]]
-        some = (*frames, lost)[:count]
-        images = Images(
-            "hwo", exposures[:count], some, image=Leftover(names, ModelErrors(0.05))
-        )
+        turn = 1 if last else -1
+        seen, some = exposures[:count][::turn], (*frames, lost)[:count][::turn]
+        names = [one.identity for one in seen]
+        images = Images("hwo", seen, some, image=Leftover(names, parts))
         images = images.lit_by(world)
         fit = Fit(world, {FLUX: Normal(1.0, 1.0)}, (images,))
         problem, place = at_model(fit, world)
@@ -589,7 +609,9 @@ def test_patches_of_unexplained_light_are_in_the_scatter_of_a_misfit():
     """Fails if pixels that go together count as so many independent ones.
 
     Two rolls of a star and two of a fainter reference share one pattern, about ten
-    times the noise of a pixel, whose neighbors go together by 0.8. The chi square of
+    times the noise of a pixel. It has three parts: light whose neighbors go together by
+    0.8, light with side lights of the other sign, and errors of single pixels. Some
+    pixels are rejected, one of them in all exposures. The chi square of
     the pixels at the planet, and that of what differs between the exposures, are
     compared with their mean and variance from the covariance of all pixels. Counted as
     independent, the second one of good frames would scatter by 1.5 instead of one.
@@ -603,8 +625,25 @@ def test_patches_of_unexplained_light_are_in_the_scatter_of_a_misfit():
     exposures[3] = replace(exposures[3], plan=FramePlan(500.0, 1))
     seconds = [1e3, 1e3, 1e3, 500.0]
     names = [one.identity for one in exposures]
-    image = Leftover(names, ModelErrors(0.2, Grain.from_width(1.5)), common=1)
+    y, x = np.divmod(np.arange(49), 7)
+    down, right = y[:, None] - y, x[:, None] - x
+    # A wave of three pixels under a normal curve, which has both signs.
+    rows, columns = np.mgrid[-9:10, -9:10]
+    waves = [
+        np.exp(-0.5 * (a**2 + b**2) / 1.5**2) * np.cos(2 * np.pi * (a + b) / 3)
+        for a, b in ((rows, columns), (down, right))
+    ]
+    signed = Grain(correlation=waves[0])
+    parts = ModelErrors(0.2, Grain.from_width(1.5)), ModelErrors(0.1, signed)
+    image = Leftover(names, (*parts, PixelErrors(0.1)), common=1)
     frames = simulate(sky, observatory, exposures, jax.random.key(2), image=image)
+    ok = np.ones((4, 7, 7), bool)
+    ok[:, 0, 1] = ok[1:, 6, 6] = ok[0, 3, 0] = ok[2, 2, 5] = False
+    frames = [
+        replace(frame, status=jnp.where(good, frame.status, REJECTED))
+        for frame, good in zip(frames, ok, strict=True)
+    ]
+    ok = np.ravel(ok)
     world = World(sky, {"hwo": observatory})
     images = Images("hwo", exposures, frames, image=image)
     peak = maximize(Fit(world, {FLUX: Normal(1.0, 1.0)}, (images,)))
@@ -618,15 +657,19 @@ def test_patches_of_unexplained_light_are_in_the_scatter_of_a_misfit():
     )
     variance = np.ravel(joint.noise.variance)
     size, slope = np.ravel(joint.image.size), np.ravel(joint.mean - less.mean)
-    y, x = np.divmod(np.arange(49), 7)
-    square = (y[:, None] - y) ** 2 + (x[:, None] - x) ** 2
-    alike = np.tile(np.exp(-0.5 * square / 1.5**2), (4, 4))
-    whole = np.diag(variance) + size[:, None] * alike * size
+    shares = np.stack([np.ravel(part.size) for part in joint.image.parts])
+    shares = shares / np.linalg.norm(shares, axis=0)
+    each = np.exp(-0.5 * (down**2 + right**2) / 1.5**2), waves[1], np.eye(49)
+    links = sum(s[:, None] * s * one for s, one in zip(shares, each, strict=True))
+    whole = np.diag(variance) + size[:, None] * np.tile(links, (4, 4)) * size
     # The flux at the top, and what is left there with its covariance.
-    weighed = np.linalg.solve(whole, slope)
+    slope = np.where(ok, slope, 0.0)
+    whole = np.where(ok[:, None] & ok, whole, 0.0)
+    inverse = np.linalg.pinv(whole, hermitian=True)
+    weighed = inverse @ slope
     known = 1 / (1 + slope @ weighed)
     data = np.ravel([frame.data for frame in frames])
-    left = data - np.ravel(less.mean)
+    left = np.where(ok, data - np.ravel(less.mean), 0.0)
     flux = float(peak.mean[FLUX][0])
     np.testing.assert_allclose(flux, known * (1 + weighed @ left), rtol=1e-4)
     left, covariance = left - flux * slope, whole - known * np.outer(slope, slope)
@@ -635,15 +678,16 @@ def test_patches_of_unexplained_light_are_in_the_scatter_of_a_misfit():
     root = np.zeros((196, 196))
     for pixel in range(49):
         at = pixel + 49 * np.arange(4)
+        at = at[ok[at]]
         own = size[at] / np.sqrt(variance[at])
-        values, vectors = np.linalg.eigh(np.eye(4) + np.outer(own, own))
+        values, vectors = np.linalg.eigh(np.eye(len(at)) + np.outer(own, own))
         root[np.ix_(at, at)] = (vectors / np.sqrt(values)) @ vectors.T
     root = root / np.sqrt(variance)
     even = np.zeros((196, 49))
     for pixel in range(49):
         at = pixel + 49 * np.arange(4)
         even[at, pixel] = root[np.ix_(at, at)] @ seconds
-    even /= np.linalg.norm(even, axis=0)
+    even /= np.maximum(np.linalg.norm(even, axis=0), 1e-300)
     # The pixels within 1.5 wavelengths over the diameter of the planet in each roll.
     near = np.zeros((4, 49), dtype=bool)
     for roll in range(2):
@@ -653,8 +697,8 @@ def test_patches_of_unexplained_light_are_in_the_scatter_of_a_misfit():
     fitted = root @ slope * known**0.5
     fourth = np.ravel(joint.noise.before) / variance**2
     asked = {
-        "hwo differences": np.eye(196) - even @ even.T,
-        "hwo planet a.0": np.diag(1.0 * near.ravel()),
+        "hwo differences": np.diag(1.0 * ok) - even @ even.T,
+        "hwo planet a.0": np.diag(1.0 * (near.ravel() & ok)),
     }
     numbers = misfits(peak)
     for name, form in asked.items():
@@ -665,6 +709,31 @@ def test_patches_of_unexplained_light_are_in_the_scatter_of_a_misfit():
         wide = 2 * np.sum(scatter**2) + skew
         expected = chi_square_sd(chi, np.trace(scatter), wide)
         np.testing.assert_allclose(numbers[name], expected, atol=1e-3)
+
+
+def test_the_links_of_a_window_leave_out_its_rim():
+    """Light has a rim around the pixels that are read, from which charge leaks in.
+
+    Fails if a pixel gets the links of the one that has its number in the wider frame.
+    """
+    rng = np.random.default_rng(0)
+    sizes = jnp.asarray(rng.uniform(0.5, 2.0, (2, 7, 8)))
+    grains = Grain.from_width(1.5), None
+    parts = [PatternPart(*each) for each in zip(sizes, grains, strict=True)]
+    links = Patterns(jnp.ones((3, 7, 8)), parts=parts).links()
+    table = np.asarray(jax.vmap(links.row)(jnp.arange(56))).reshape(56, 56)
+    y, x = np.divmod(np.arange(56), 8)
+    read = np.flatnonzero((y > 0) & (y < 6) & (x > 0) & (x < 7))
+    table = table[np.ix_(read, read)] - np.eye(30)
+    light = rng.normal(size=(3, 5, 6, 1))
+    flat = light.reshape(3, 30)
+    covariance = np.einsum("ep,pq,fq->epfq", flat, table, flat)
+    ties, columns = _Ties(links, (7, 8)), rng.normal(size=(3, 5, 6, 2))
+    found = np.reshape(ties.apply(light, columns), (3, 30, 2))
+    wanted = np.einsum("epfq,fqr->epr", covariance, columns.reshape(3, 30, 2))
+    np.testing.assert_allclose(found, wanted, rtol=1e-9)
+    powers = np.sum(flat**2, axis=0).reshape(1, 1, 1, 5, 6)
+    np.testing.assert_allclose(ties.squares(powers), np.sum(covariance**2), rtol=1e-9)
 
 
 ELEMENTS = OrbitLaw(Uniform(0.0, 0.4), a_AU=Normal(2.2, 0.1))

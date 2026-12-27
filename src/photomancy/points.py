@@ -425,8 +425,8 @@ class PointEvidence(eqx.Module):
           of 130 and 9 times at 2500. It was 1.5 times too small at 13 and 1.9 times at
           50, without a mark. Put such a planet into the sky of the law.
         - The rolls move a planet there by less than half a lambda/D, and the law has
-          leftover light in which each pixel is alone (``alike=None`` in all parts),
-          which takes speckles for smaller than they are.
+          leftover light in which each pixel is alone (``correlation=None`` in all
+          parts), which takes speckles for smaller than they are.
 
         **Leftover light that stands for an error of a few shapes** spoils the errors
         with any rolls, by a factor of 2 to 3, and no mark says so. State such an error
