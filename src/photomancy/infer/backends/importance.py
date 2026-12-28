@@ -30,10 +30,12 @@ import jax.numpy as jnp
 
 from photomancy.infer.backends.base import AbstractBackend, BackendDraws
 from photomancy.infer.diagnostics import (
+    HOW_TO_AVERAGE,
     khat_threshold,
     kish_ess,
     kish_temperature,
     pareto_khat,
+    worth_in_words,
 )
 from photomancy.infer.evidence import importance_evidence
 from photomancy.infer.proposals import (
@@ -108,7 +110,7 @@ class ImportanceInfo(eqx.Module):
                 "(n_adapt_draws). Or climb from the best draw: maximize(fit, "
                 "found.model_at(jnp.nanargmax(found.log_target)))"
             )
-        worth = f"the draws are worth {float(self.n_eff_per_round[-1]):.0f}"
+        worth = worth_in_words(self.n_eff_per_round[-1])
         limit = khat_threshold(log_weights.shape[-1])
         if not float(self.khat) <= limit:
             more = (
@@ -118,16 +120,16 @@ class ImportanceInfo(eqx.Module):
                 else "Take larger rounds (n_adapt_draws)"
             )
             return (
-                f"no evidence: {worth}, and a few of them hold much of the weight "
+                f"no evidence: {worth}, but a few of them hold much of the weight "
                 f"(k-hat {float(self.khat):.2f}, limit {limit:.2f}). They miss a part "
                 f"of the tail, so their quantiles are off too. {more}"
             )
         if not bool(self.proposal_valid):
             return (
-                f"no evidence: {worth}, and the condition of the proposal for one does "
+                f"no evidence: {worth}, but the condition of the proposal for one does "
                 "not hold (info.proposal_valid)"
             )
-        return f"{worth}, and they carry an evidence"
+        return f"{worth}. They carry an evidence. {HOW_TO_AVERAGE}"
 
 
 class Importance(AbstractBackend):

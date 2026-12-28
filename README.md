@@ -52,7 +52,8 @@ and run `pip install -e ".[test,docs]"`.
 Fit the orbit of one planet from four epochs of relative astrometry. The model is an
 [orbix](https://github.com/CoreySpohn/orbix) `System`, the orbit is freed by a
 `ThieleInnesBlock` with its prior, and the data are four `Positions` drawn at the true
-orbit, in a `RowsTerm`.
+orbit, in a `RowsTerm`. The separation and the angle in the layout are placeholders, which `draw`
+replaces. With measured values leave out `draw`.
 
 ```python
 import jax
@@ -115,8 +116,9 @@ reweighting fails its gate.
 - Bayesian evidence with a standard error for model comparison and detection. A backend
   that cannot vouch for its estimate returns NaN rather than a wrong number. It cannot
   detect a mode, or a long tail, that no draw has reached.
-- Multimodal posteriors carried as weighted draws, so period aliases and mirror
-  ambiguities stay in the cloud rather than being collapsed onto one answer.
+- Multimodal posteriors carried as weighted draws, so period aliases stay in the cloud rather
+  than being collapsed onto one answer. Two orbits with one track on the sky are both returned
+  (`photomancy.orbit.classical_elements`).
 - All orbits that a few images allow, with or without a detection in each of them, in
   groups with their probabilities (`photomancy.all_orbits`).
 - Sequential updating: `Posterior.append_term` and `Posterior.replace_term` reweight a
@@ -148,8 +150,8 @@ When an evidence is finite and when it is NaN is one contract, stated on
 `Posterior.log_evidence` and explained in the Fits and posteriors page of the
 documentation.
 
-The orbit package adds two configured backends named for the data in hand: `few_epoch()`
-for one or two astrometric epochs, and `any_epoch()` for everything else.
+The orbit package adds two configured backends for measured places: `few_epoch()` for one or two
+epochs, and `any_epoch()` for any number, also with velocities at a held planet mass.
 
 ## Documentation
 
@@ -165,6 +167,8 @@ It explains
 [fits and posteriors](https://github.com/CoreySpohn/photomancy/blob/main/docs/explanation/fit-and-posterior.md)
 step by step on a problem with a known answer, describes the
 [orbit coordinates and engines](https://github.com/CoreySpohn/photomancy/blob/main/docs/explanation/orbital-parameterizations.md),
+goes
+[from ten measured offsets to a list of dates](https://github.com/CoreySpohn/photomancy/blob/main/docs/examples/offsets_to_dates.md),
 and works through
 [an orbit fit as the epochs arrive](https://github.com/CoreySpohn/photomancy/blob/main/docs/examples/orbit_fitting.md).
 

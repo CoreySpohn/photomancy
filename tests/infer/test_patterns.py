@@ -1,0 +1,235 @@
+"""Independent checks of pattern sizes, light and random comparisons."""
+
+from functools import partial
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from hwoutils.quadratic import Quadratic
+from hwoutils.status import PIXEL_UNKNOWN
+from priorities import Gaussian, GridNoise, Normal, SetLaw
+
+from photomancy.infer import fit_patterns, plant_patterns, random_phases
+
+pytestmark = pytest.mark.float64_only(reason="Pattern measurements require float64")
+SOURCE = dict(source="target", learned_from=("reference",))
+TOL = 1e-9  # tol: algorithm, dense comparisons in well-conditioned tiny systems
+
+
+def close(actual, expected):
+    """Compare analytical and computed values."""
+    np.testing.assert_allclose(actual, expected, rtol=TOL, atol=TOL)
+
+
+def test_signed_roots_not_sizes_and_controls():
+    """Four directions with unequal energies, a negative target and exact ties."""
+    y = np.array([-4.0, 2.0, 6.0, 0.0])
+    x = np.eye(4)[0]
+    bank = np.tile(np.diag([1.0, 2.0, 8.0, 5.0]), (50, 1))
+    controls = {"turned": -x, "mirrored": np.eye(4)[2]}
+    result = eqx.filter_jit(fit_patterns)(
+        y,
+        x,
+        **SOURCE,
+        law=Normal(0.0, 2.0),
+        draws=bank,
+        controls=controls,
+        batch_size=37,
+    )
+    roots = np.tile([-2.0, 1.0, 3.0, 0.0], 50)
+    close(result.random_roots[:, 0], roots)
+    close(result.error, [2 * roots.std()])
+    close(result.formal, [2])
+    close(result.size, [-4])
+    close(result.controls["turned"], [[4], [2]])
+    assert int(result.as_good[0]) == 50
+    assert int(result.either_sign[0]) == 100
+    assert all(s in str(result) for s in ("mirrored", "turned", "50 of 200", "cause"))
+
+
+def test_open_light_once_and_correlated_share_error():
+    """The two disjoint sums of squares have independent fluctuations."""
+    y = np.array([4.0, 3.0, 0.0, 0.0])
+    x = np.eye(4)[0]
+    q = Quadratic.from_information(jnp.eye(4), jnp.asarray(y), c0=12.5)
+    fit = fit_patterns(q, x, count=4, **SOURCE, draws=np.tile(np.eye(4), (50, 1)))
+    f = 8 / 10.5
+    close(fit.open_light, 10.5)
+    close(fit.light, 8)
+    close(fit.share, f)
+    close(fit.light_error**2, 15.5)
+    close(fit.open_error**2, 23)
+    close(fit.share_error, np.hypot((1 - f) * np.sqrt(15.5), f * np.sqrt(7.5)) / 10.5)
+    assert fit.log_evidence is None
+    missing_cost = Quadratic.from_information(q.H, q.g)
+    with pytest.raises(ValueError, match="c0"):
+        fit_patterns(
+            missing_cost, x, count=4, **SOURCE, draws=np.tile(np.eye(4), (50, 1))
+        )
+
+
+def test_overlap_prior_and_evidence():
+    """Integrate a dense joint Gaussian directly and refit every replacement."""
+    rng = np.random.default_rng(39)
+    x = rng.normal(size=(7, 2))
+    x[:, 1] += 2 * x[:, 0]
+    a = rng.normal(size=(7, 3))
+    sigma = np.linspace(0.5, 2, 7)
+    y = rng.normal(size=7) + x @ [2.0, -3.0]
+    w = np.array([0.4, 2.0])
+    bank = rng.normal(size=(213, 7, 2))
+    fit = eqx.filter_jit(fit_patterns)(
+        y + 1, x, **SOURCE, law=Normal(1.0, sigma), columns=a, draws=bank, prior_scale=w
+    )
+    v = np.diag(sigma**2) + a @ a.T
+    inv = np.linalg.inv(v)
+    cov = np.linalg.inv(x.T @ inv @ x)
+    s = cov @ x.T @ inv @ y
+    close(fit.size, s)
+    close(fit.covariance, cov)
+    close(fit.formal, np.sqrt(np.diag(cov)))
+    close(fit.light, 0.5 * (y @ inv @ y - (y - x @ s) @ inv @ (y - x @ s)))
+    close(fit.open_light, (y @ inv @ y - 7) / 2)
+
+    def density(c):
+        return -(np.linalg.slogdet(2 * np.pi * c)[1] + y @ np.linalg.solve(c, y)) / 2
+
+    expected = density(v + (x * w) @ (x * w).T)
+    close(fit.log_evidence, expected)
+    close(fit.log_bayes_factor, expected - density(v))
+    for i in range(2):
+        other = x[:, 1 - i]
+        alone = (other @ inv @ y) ** 2 / (2 * other @ inv @ other)
+        close(fit.conditional_light[i], fit.light - alone)
+        designs = np.broadcast_to(x, bank.shape).copy()
+        designs[:, :, i] = bank[:, :, i]
+        left = designs.transpose(0, 2, 1) @ inv
+        ci = np.linalg.inv(left @ designs)
+        roots = (ci @ left @ y)[:, i] / np.sqrt(ci[:, i, i])
+        close(fit.random_roots[:, i], roots)
+        close(fit.error[i], np.sqrt(cov[i, i]) * roots.std())
+
+
+def test_grid_law_records_and_marginalizes():
+    """Read two pixels with a common offset and an unrecorded third."""
+    mean = jnp.ones((1, 1, 3))
+    law = SetLaw(
+        mean,
+        jnp.zeros(mean.shape, dtype=jnp.int32),
+        GridNoise(mean, 0 * mean),
+        None,
+        mean[..., None],
+        Gaussian(("offset",), jnp.zeros(1), jnp.ones((1, 1))),
+        ((0,),),
+    )
+    fit = eqx.filter_jit(fit_patterns)(
+        mean + jnp.array([3.0, 0.0, 20.0]),
+        jnp.array([1.0, 0.0, 1.0]),
+        **SOURCE,
+        law=law,
+        status=jnp.array([[[0, 0, PIXEL_UNKNOWN]]]),
+        draws=np.tile(np.eye(3)[:2], (100, 1)),
+    )
+    close(fit.size, [3])
+    close(fit.formal**2, [1.5])
+    close(fit.open_light, 2)
+
+
+def test_phases_keep_each_band_and_change_direction():
+    """Fixed pair amplitudes, uniform phase moments over independent keys."""
+    x = jnp.array([3.0, 4.0, 0.0, 2.0, 0.0, 0.0])
+    draws = jax.vmap(random_phases, (0, None))(
+        jax.random.split(jax.random.key(2), 4096), x
+    )
+    pairs = np.asarray(draws).reshape(-1, 3, 2)
+    close((pairs**2).sum(2), np.tile([25.0, 4.0, 0.0], (4096, 1)))
+    unit = np.asarray(draws[:, :4]) / [5, 5, 2, 2]
+    assert np.max(np.abs(unit.mean(0))) < 5 / np.sqrt(2 * len(unit))
+    assert np.max(np.abs(unit.T @ unit / len(unit) - np.eye(4) / 2)) < 5 / np.sqrt(
+        len(unit)
+    )
+
+
+def test_random_map_preserves_spectrum():
+    """Check the mean, Nyquist signs and conjugate symmetry on a rectangular map."""
+    image = np.random.default_rng(5).normal(size=(6, 9))
+    draw = partial(random_phases, shape=image.shape)
+    copy = np.asarray(jax.jit(draw)(jax.random.key(14), image.ravel())).reshape(
+        image.shape
+    )
+    close(copy.mean(), image.mean())
+    close(abs(np.fft.fft2(copy)), abs(np.fft.fft2(image)))
+    assert np.linalg.norm(image - copy) > 1
+
+
+def test_many_independent_worlds():
+    """The fixed direction and isotropic random directions see the same noise."""
+    key, draw = jax.random.split(jax.random.key(72))
+    rows = 1024
+    m = 32
+    data = jax.vmap(lambda k: 3 * jax.random.normal(k, (m,)))(
+        jax.random.split(key, rows)
+    )
+    x = jnp.ones(m)
+
+    def measure(y):
+        ans = fit_patterns(y, x, **SOURCE, law=Normal(0.0, 1.0), key=draw, n_random=256)
+        return ans.size[0], ans.error[0], ans.light, ans.open_light
+
+    size, error, light, opened = jax.jit(jax.vmap(measure))(data)
+    true = 3 / np.sqrt(m)
+    assert abs(float(size.mean())) < 5 * true / np.sqrt(rows)
+    assert abs(float(size.std()) / true - 1) < 5 / np.sqrt(2 * rows)
+    assert abs(float(jnp.mean(error**2)) / true**2 - 255 / 256) < 5 * np.sqrt(
+        2 / (rows * m)
+    )
+    assert abs(float(light.mean()) - 4.5) < 5 * 9 / np.sqrt(2 * rows)
+    assert abs(float(opened.mean()) - 4 * m) < 5 * 9 * np.sqrt(m / (2 * rows))
+
+
+def test_plant_repeats_question():
+    """A fixed decision distinguishes even half strength from a substitute."""
+
+    def line(answer):
+        return (answer.size[0] > 0.25) & (answer.either_sign[0] < 5)
+
+    x = jnp.tile(jnp.array([4.0, 0.0]), 32)
+    result = eqx.filter_jit(plant_patterns)(
+        x,
+        jnp.tile(jnp.array([0.0, 4.0]), 32),
+        key=jax.random.key(82),
+        law=Normal(0.0, 1.0),
+        line=line,
+        worlds=64,
+        n_random=200,
+        columns=jnp.ones((64, 1)) * 0.02,
+        **SOURCE,
+    )
+    assert {k: int(v) for k, v in result.items()} == dict.fromkeys(
+        ("one", "half", "zero", "other"), 64
+    )
+
+
+def test_refusals_and_no_open_light():
+    """A missing denominator is not a zero share. Ambiguous fits are refused."""
+    x = np.array([1.0, 0.0])
+    args = dict(law=Normal(0.0, 1.0), draws=np.tile(x, (200, 1)))
+    for source in ("ref", None):
+        with pytest.raises(ValueError, match="learned_from"):
+            fit_patterns(x, x, source=source, learned_from=("ref",), **args)
+    with pytest.raises(ValueError, match="200"):
+        fit_patterns(x, x, **SOURCE, law=args["law"], draws=args["draws"][:-1])
+    with pytest.raises(ValueError, match="independent"):
+        fit_patterns(
+            x,
+            np.stack([x, x], axis=1),
+            **SOURCE,
+            law=args["law"],
+            draws=np.ones((200, 2, 2)),
+        )
+    with pytest.raises(ValueError, match="Unmeasured"):
+        fit_patterns(x, x, **SOURCE, law=args["law"], draws=np.zeros((200, 2)))
+    fit = fit_patterns(x, x, **SOURCE, **args)
+    assert np.isnan(fit.share) and np.isnan(fit.share_error)

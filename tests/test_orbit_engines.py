@@ -36,13 +36,19 @@ from photomancy.infer import (
     AdaptiveImportance,
     Fit,
     Importance,
+    Posterior,
     run,
     update,
     weighted_cov,
     weighted_mean,
     weighted_quantile,
 )
-from photomancy.orbit import ThieleInnesBlock, eig_astrometry
+from photomancy.orbit import (
+    SheetSum,
+    ThieleInnesBlock,
+    classical_elements,
+    eig_astrometry,
+)
 from photomancy.orbit.backends import any_epoch, few_epoch
 from photomancy.orbit.completion import (
     CompletedProposal,
@@ -56,7 +62,7 @@ from photomancy.orbit.proposals import (
     log_density_e,
     log_rate_bounds,
 )
-from photomancy.records import Astrometer, Positions, RowsTerm
+from photomancy.records import Astrometer, Positions, RowsTerm, Velocimeter, Velocities
 
 TIMES = np.array([31.0, 120.0, 290.0, 470.0])
 # Places of one planet on a short arc, in arcsec east and north.
@@ -449,6 +455,59 @@ def test_scale_rotate_density_is_normalized_and_matches_the_draws(scale_rotate_r
     se_prior = w.std() / np.sqrt(n)
     band = 4 * np.hypot(se_draws, se_prior)
     assert abs(w.mean() - p_draws) < band
+
+
+@pytest.mark.medium(reason="4000 draws of one orbit read in three fits")
+def test_the_elements_are_those_of_both_orbits_with_one_track():
+    """Fails if one side of the sky plane is quoted where the data allow both.
+
+    A cloud of one orbit, read 4000 times. The other orbit with the same track has its
+    node and its periapsis half a turn away. With places alone half of the draws are of
+    either. A velocity in the sense of the first orbit or against it, as wide as it is
+    large, has odds of exp(2) by hand. Shares hold to four standard errors.
+    """
+    model = eqx.tree_at(lambda s: s.planets.mass_Msun, _system(), jnp.array([1e-3]))
+    [size] = np.asarray(model.solve(jnp.zeros(1)).radial_velocity_m_per_s(0))
+    n, told = 4000, model.orbits.to_classical()
+
+    def read(*terms):
+        fit = Fit(model, {"orbits": _block()}, (_term(), *terms))
+        x = jax.tree.map(lambda a: a[None], fit.free["orbits"].inverse(model))
+        one, nothing = jnp.zeros(1), jnp.zeros(())
+        cloud = Posterior(
+            {"orbits": x}, one, one, nothing, nothing, fit, None, "monte_carlo"
+        )
+        return classical_elements(cloud, KEY, n, orbit_path="orbits")
+
+    def velocity(value):
+        rows = Velocities(
+            "s",
+            "a",
+            [0.0],
+            [value],
+            abs(size),
+            perspective_removed=True,
+            zero_sd_m_per_s=0.0,
+        )
+        return SheetSum((RowsTerm((rows,), {"a": Velocimeter()}),), "orbits")
+
+    for terms, chance in (
+        ((), 0.5),
+        ((velocity(size),), 1 / (1 + np.exp(-2))),
+        ((velocity(-size),), 1 / (1 + np.exp(2))),
+    ):
+        found = read(*terms)
+        turns = [
+            np.asarray(found[name] - told[name][0]) / np.pi % 2
+            for name in ("W_rad", "w_rad")
+        ]
+        near = np.minimum(turns[0], 2 - turns[0]) < 1e-6
+        far = np.abs(turns[0] - 1) < 1e-6
+        assert np.all(near | far)
+        np.testing.assert_allclose(np.exp(1j * np.pi * (turns[0] - turns[1])), 1.0)
+        assert abs(near.mean() - chance) < 4 * np.sqrt(chance * (1 - chance) / n)
+        np.testing.assert_allclose(found["cos_i"], np.cos(told["i_rad"][0]))
+        np.testing.assert_allclose(found["M0_rad"], told["M0_rad"][0])
 
 
 @pytest.mark.medium(reason="one proposal on a scene of two planets")
