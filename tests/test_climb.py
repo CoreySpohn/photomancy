@@ -849,10 +849,17 @@ class SquareExpansion(JumpExpansion):
         return jnp.diag(jnp.array([16 * self.place[0] ** 2, 0.0]))
 
 
+class LaggingSquare(SquareExpansion):
+    """The same square after a lagging state has settled."""
+
+    lags = True
+
+
 class Square(Steep):
     """A square that supplies its information by products or as a matrix."""
 
     matrix: bool = eqx.field(static=True)
+    lags: bool = eqx.field(static=True, default=False)
 
     def __call__(self, model):
         """Return the log density of the measurement."""
@@ -861,30 +868,40 @@ class Square(Steep):
     def expand(self, problem, place, state, share):
         """Return the line and score at this place."""
         value = self(problem.model_at(place))
-        near = SquareExpansion(place, jnp.array(0.25, place.dtype), value, None)
+        kind = LaggingSquare if self.lags else SquareExpansion
+        near = kind(place, jnp.array(0.25, place.dtype), value, None)
         return replace(near, matrix=near.form(False)) if self.matrix else near
 
 
-@pytest.mark.parametrize("matrix", [False, True])
-def test_a_quiet_step_beside_a_saddle_finds_the_higher_place(matrix, tmp_path):
+@pytest.mark.parametrize("matrix,lags", [(False, False), (True, False), (True, True)])
+def test_a_quiet_step_beside_a_saddle_checks_the_curvature(matrix, lags, tmp_path):
     """A slope near zero hides a gain of 49/32 at x^2 = 7/8.
 
     The second value is at its maximum, the first near a minimum. Both the
     gradient and the Gauss-Newton decrement vanish as the start approaches
     zero. Resume just before and just after the step that leaves the saddle.
+    With a lag the check must flag upward curvature in the free values.
     """
     model = Pair(jnp.array(1e-6), jnp.array(3.0))
     free = {"first": Normal(0.0, 1.0), "second": Normal(3.0, 1.0)}
-    fit = Fit(model, free, (Square(matrix),))
+    fit = Fit(model, free, (Square(matrix, lags),))
     whole = maximize(fit)
+    if lags:
+        assert not whole.converged and "start beside it" in whole.reason
+        assert whole.trace["products"][1] > 0
+        return
     assert whole.converged, whole.reason
     assert abs(whole.model.first**2 - 7 / 8) < 0.025
     file = tmp_path / "square.fit"
     first = maximize(fit, file=file, max_steps=1)
     assert first.state.quiet and not first.converged
+    limited = maximize(fit, first, max_products=1)
+    assert not limited.converged and "max_products" in limited.reason
+    assert limited.trace["products"][1] == 1
+    assert maximize(fit, limited).converged
     second = maximize(fit, file=file, max_steps=2)
-    assert second.state.trace["gain"][1] > 1e-3
-    assert second.state.trace["radius"][1] > 0
+    assert second.trace["gain"][1] > 1e-3
+    assert second.trace["radius"][1] > 0
     assert difference(second, maximize(fit, max_steps=2)) is None
     assert difference(whole, maximize(fit, file=file)) is None
 

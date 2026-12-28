@@ -153,6 +153,7 @@ class _Trial(NamedTuple):
     products: Array
     radius: Array
     error: Array
+    retry: Array
 
 
 def _sum(parts, start):
@@ -297,18 +298,19 @@ def _advance(
     no = jnp.zeros((), bool)
     here = tuple(near.state for near in nears)
     first = _Trial(
-        count,
-        state.damping,
-        place,
-        here,
-        no,
-        no,
-        zero,
-        zero,
-        jnp.full_like(zero, jnp.inf),
-        count,
-        zero,
-        count,
+        tries=count,
+        damping=state.damping,
+        place=place,
+        entries=here,
+        small=no,
+        taken=no,
+        gain=zero,
+        promised=zero,
+        left=jnp.full_like(zero, jnp.inf),
+        products=count,
+        radius=zero,
+        error=count,
+        retry=no,
     )
 
     def score(there, states):
@@ -362,19 +364,17 @@ def _advance(
         there = jnp.where(small, place, place + step)
         states = _pick(small, here, tuple(own for own, _ in moved))
         gain, after = score(there, states)
-        return _Trial(
-            last.tries + 1,
-            damping,
-            there,
-            after,
-            small,
-            small | (gain > _WORTH * promised),
-            gain,
-            promised,
-            left,
-            last.products + products,
-            zero,
-            count,
+        return last._replace(
+            tries=last.tries + 1,
+            damping=damping,
+            place=there,
+            entries=after,
+            small=small,
+            taken=small | (gain > _WORTH * promised),
+            gain=gain,
+            promised=promised,
+            left=left,
+            products=last.products + products,
         )
 
     def trying(last):
@@ -440,7 +440,7 @@ def _advance(
             place=jnp.where(empty, place, end.place),
             entries=_pick(empty, entries, end.entries),
             left=jnp.where(empty, state.left, end.left),
-            radius=jnp.where(retry, -1.0, end.radius),
+            retry=retry,
         )
 
     scores = jnp.isfinite(value)
@@ -457,8 +457,7 @@ def _advance(
     less = jnp.where(less < _LEAST, 0.0, less)
     change = jnp.where(ratio < 0.25, more, end.damping)
     change = jnp.where(ratio > 0.75, less, change)
-    retry = end.radius < 0
-    stop = jnp.where(end.small & state.quiet & ~retry, 1, 0)
+    stop = jnp.where(end.small & state.quiet & ~end.retry, 1, 0)
     refused = jnp.where(end.products >= max_products, 9, 2)
     stop = jnp.where(end.taken, stop, refused)
     stop = jnp.where(scores & jnp.isfinite(promised), stop, 3)
@@ -506,7 +505,7 @@ def _advance(
         end.damping,
         end.tries,
         products,
-        jnp.maximum(end.radius, 0.0),
+        end.radius,
     )
     trace = {name: state.trace[name].at[at].set(row[i]) for i, name in enumerate(_ROW)}
     stepped = replace(
@@ -515,9 +514,9 @@ def _advance(
         entries=after,
         phase=jnp.full_like(state.phase, 2),
         damping=jnp.where(true, 0.0, jnp.where(end.small, end.damping, change)),
-        bad=jnp.where(true, 2, streak),
+        bad=jnp.where(true, 2, jnp.where(lags, 0, streak)),
         radius=jnp.where(true & ~end.small, radius, state.radius),
-        quiet=end.small & ~leave,
+        quiet=jnp.where(stop == 9, state.quiet, end.small & ~leave),
         steps=state.steps + 1,
         stop=stop,
         left=left,
@@ -525,7 +524,7 @@ def _advance(
         share=share,
         off=state.off | leave,
         information=information,
-        age=jnp.where(retry, jnp.inf, products.astype(place.dtype)),
+        age=jnp.where(end.retry, jnp.inf, products.astype(place.dtype)),
         trace=trace,
     )
     moved = replace(
@@ -741,6 +740,11 @@ class Peak(eqx.Module):
     def stop(self) -> Array:
         """Why the climb ended, a place in ``REASONS``."""
         return unsettled(self.state)
+
+    @property
+    def trace(self) -> dict[str, Array]:
+        """The last steps, as in :class:`ClimbState`, indexed from zero modulo 128."""
+        return self.state.trace
 
     @property
     def converged(self) -> Array:
@@ -1169,7 +1173,10 @@ def maximize(
     problem, state = replace(before.problem, quick=quick), before.state
     if before.curvature is not None and is_concrete(state):
         ended, left = int(state.stop), float(state.left)
-        if (ended == 1 and left > tol) or (ended == 8 and left < tol):
+        if ended == 9 and int(state.steps) < max_steps:
+            # A larger budget can finish a previously truncated check.
+            state = replace(state, stop=jnp.zeros_like(state.stop))
+        elif (ended == 1 and left > tol) or (ended == 8 and left < tol):
             # It has ended for another ``tol`` than this one.
             on = jnp.zeros_like(state.stop), jnp.zeros_like(state.quiet)
             state = replace(state, stop=on[0], quiet=on[1])
