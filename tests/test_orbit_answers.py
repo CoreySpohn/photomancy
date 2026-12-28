@@ -164,7 +164,9 @@ def test_what_is_not_known_has_no_numbers_and_what_is_missed_is_said():
             assert found.log_evidence == 0
             np.testing.assert_allclose(found.evidence_error, 1 / (8 * 256))
             assert any("same evidence to the last digit" in r for r in found.remarks)
-            assert "misses a part of 1e-03 of the priors" in str(found)
+            # Whoever reads the number reads this in the same line.
+            [line] = [one for one in str(found).splitlines() if "evidence 0" in one]
+            assert "misses a part of 1e-03 of the priors" in line
             continue
         assert "populations" in found.reason and found.reason in str(found)
         assert found.groups == ()

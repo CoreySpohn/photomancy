@@ -209,6 +209,8 @@ class Orbits(eqx.Module):
     def log_evidence(self) -> Array:
         """Log probability of all data, integrated over the free values, or NaN.
 
+        It is that of what the draws met (:attr:`unseen`).
+
         **To compare two models of the same frames,** such as one planet and two, search
         for the one with more in its sky first, and give its camera to the other::
 
@@ -306,12 +308,22 @@ class Orbits(eqx.Module):
     def __str__(self) -> str:
         """Return a table of the groups, how much was searched, and the remarks."""
         lines = [f"{len(self.groups)} group(s) of orbits"]
+        value, error = float(self.log_evidence), float(self.evidence_error)
         if self.fit.free:
             lines[0] += (
                 f", from {self.effort.repeats} populations of {self.effort.first:,} "
-                f"draws of the priors. One of {_ODDS} such answers misses a part of "
-                f"{self.unseen:.0e} of the priors, and nothing here says what is there"
+                "draws of the priors"
             )
+        if self.known and self.fit.free:
+            digits = max(1 - math.floor(math.log10(error)), 0)
+            lines.append(
+                f"log evidence {value:.{digits}f} +- {error:.{digits}f}, for what the "
+                f"draws met. One of {_ODDS} such answers misses a part of "
+                f"{self.unseen:.0e} of the priors. What the data say there is in none "
+                "of the errors below, nor in this one"
+            )
+        elif self.known:
+            lines.append(f"log evidence {value:.6g}")
         small = [float(one.share) for one in self.groups if float(one.share) < _FEW]
         for i, one in enumerate(self.groups[: len(self.groups) - len(small)]):
             share, error = float(one.share), float(one.share_error)
