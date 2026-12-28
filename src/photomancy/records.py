@@ -605,11 +605,13 @@ def learn_hyperparameters(
         )
 
     # Whose light is in the numbers is written down at the end. Before that it would
-    # refuse a new planet, and compile each climb anew.
+    # refuse a new planet, and compile each climb anew. A mirror that this fit holds
+    # still keeps its numbers, and the word of those that gave them.
     nobody = dict(learned_from=(), left_out=())
     leftover = images.image
     leftover = leftover if isinstance(leftover, Leftover) else None
-    fit, _ = held(fit, errors_of(fit.model), leftover, **nobody)
+    moves = any(name.startswith(path) for name in fit.free)
+    fit, _ = held(fit, errors_of(fit.model) if moves else None, leftover, **nobody)
     peak = climbed(fit, start)
     for _ in range(turns):
         learned = learn_from_law(law_at(peak), images.frames, without)
@@ -634,7 +636,8 @@ def learn_hyperparameters(
         )
     one = learned.wavefront_error or learned.leftover
     whose = dict(learned_from=one.learned_from, left_out=one.left_out)
-    told, _ = held(fit, errors_of(fit.model), learned.leftover, **whose)
+    moved = errors_of(fit.model) if learned.wavefront_error is not None else None
+    told, _ = held(fit, moved, learned.leftover, **whose)
     peak = replace(peak, problem=replace(peak.problem, fit=told))
     asked = numbers_of(peak).items()
     over = {name: float(value) for name, (value, most) in asked if value > most}

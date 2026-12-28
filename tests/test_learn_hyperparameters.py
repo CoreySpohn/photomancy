@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 from chargedup import IntegratingDetector as Hardware
 from chargedup.integration import IntegratingDetector
+from coronagraphoto import Leftover, PixelErrors
 from coronagraphoto.exposure import Frame
 from coronagraphoto.observatory import Instrument, Observatory, Telescope
 from optixstuff.grids import PixelGrid
@@ -139,6 +140,23 @@ def test_the_kind_of_a_mirror_and_its_planet_come_from_the_same_frames():
     _, more = learn_hyperparameters(peak.climbed, peak.model, turns=1)
     for name, step in more.moved.items():
         assert abs(step) < 0.1 * more.errors[name]
+
+
+@pytest.mark.slow(reason="two climbs and a law of a leftover")
+def test_a_mirror_that_is_held_still_keeps_the_word_of_who_gave_its_numbers():
+    """Fails if a leftover that is learned on other frames puts its own name there."""
+    first = dict(learned_from=("first night",), left_out=((0.1, 0.0, 0.05),))
+    mirror = replace(WavefrontErrorMap.zeros(KIND, D, 4, path_only=True), **first)
+    fit = fit_of(mirror, world(mirror))
+    names = tuple(exposure.identity for exposure in TWO_ROLLS)
+    images = replace(fit.terms[0], image=Leftover(names, PixelErrors(0.01)))
+    fit = replace(fit, free={FLUX: Normal(1.0, 1e3)}, terms=(images,))
+    peak, learned = learn_hyperparameters(fit)
+    assert learned.wavefront_error is None
+    assert learned.leftover.learned_from == names
+    assert peak.problem.fit.terms[0].image.learned_from == names
+    told = peak.climbed.model.observers["hwo"].telescope.wavefront_error
+    assert bool(eqx.tree_equal(told, mirror))
 
 
 @pytest.mark.slow(reason="two climbs and a law of 256 ripples")
