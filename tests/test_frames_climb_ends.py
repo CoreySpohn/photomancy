@@ -65,6 +65,14 @@ from photomancy.records import Images, World
 pytestmark = pytest.mark.float64_only(reason="log densities of millions of electrons")
 
 
+@pytest.fixture(autouse=True)
+def drop_programs():
+    """Let go of what a test has compiled: one process maps only so many programs."""
+    yield
+    eqx.clear_caches()
+    jax.clear_caches()
+
+
 def near_the_end(peak):
     """Return the frames about the end of a climb."""
     return eqx.filter_jit(expand)(peak.problem, peak.state)[0]
