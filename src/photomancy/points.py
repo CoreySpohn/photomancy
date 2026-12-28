@@ -564,9 +564,11 @@ class PointEvidence(eqx.Module):
 
         **It takes the numbers of the law for exact.** Numbers that were learned from
         frames have an error (``Learned.errors`` of ``records.learn_hyperparameters``),
-        and it is in no chance here. In trials with one size, learned from 16 values or
-        more and so to 0.18 of itself or better, one percent stayed one percent. From 4
-        values, to 0.35 of itself, it was 4 to 5 percent.
+        and it is in no chance here. For the errors of a mirror that did no harm: two
+        sizes and a slope came from the same frame of 121 pixels, to some 20 percent,
+        and at 12,000 empty places noise passed 5, 1 and 0.1 percent in 4.9, 1.0 and
+        0.12 percent. A size that was learned from four values alone, to 35 percent, was
+        too little: noise passed 1 percent in 4 to 5.
 
         **How exact it is.** At 5 standard deviations and with 64 electrons under the
         image it was within 1 percent of draws at one place, and up to 6 percent off

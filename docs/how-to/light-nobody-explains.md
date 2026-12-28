@@ -311,7 +311,7 @@ for name, error in learned.errors.items():
 ```
 
 The strengths are logarithms, so 0.1 is 10 percent. A learned strength is the most probable one, and that
-is not the average: over 200 mirrors with one frame each it lay some 6 percent low. Its quoted error of 20
+is not the average: over 1500 mirrors with one frame each it lay 8 to 9 percent low. Its quoted error of 20
 percent covers that.
 
 Do the frames fit now? {func}`~photomancy.infer.misfits` counts in standard deviations of what noise
