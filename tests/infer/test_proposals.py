@@ -71,6 +71,8 @@ def test_periods_follow_the_flat_vector_by_coordinate_name():
 
     Truth source: the block's own ``periods`` and ``coordinate_names``, sorted by name
     as the flat vector is; a fit with only a leaf law has no periodic coordinate.
+    ``Fit.bounded`` follows the same order: the size, the shape and the tilt of an orbit
+    have a bound at infinity, its angles have none, and a uniform law has.
     """
     fit = _orbit_fit()
     block = fit.free["dynamics.orbits"]
@@ -80,6 +82,8 @@ def test_periods_follow_the_flat_vector_by_coordinate_name():
     assert any(p is not None for p in expected) and any(p is None for p in expected)
     leaf = Fit(_scene(), {"planets[0].Rp_Rearth": Uniform(0.5, 4.0)}, ())
     assert leaf.periods() == (None,)
+    assert fit.bounded() == tuple(period is None for period in expected)
+    assert leaf.bounded() == (True,)
 
 
 def test_to_flat_inverts_from_flat_on_a_leaf_law_and_an_orbit_block():
@@ -237,6 +241,9 @@ def test_mixture_balances_blocks_and_trims_padding(monkeypatch, shared, limit):
     class OnePeriod:
         def periods(self):
             return (None, TWO_PI, None)
+
+        def bounded(self):
+            return (True, False, False)
 
     fit = OnePeriod()
     means = jnp.eye(3)

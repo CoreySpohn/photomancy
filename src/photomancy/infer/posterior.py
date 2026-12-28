@@ -380,8 +380,10 @@ class Posterior(eqx.Module):
             held:
 
             1. Tail: the Pareto k-hat of the weights is at or below
-               ``khat_threshold(n_draws)``, so their variance is finite (importance
-               backends only).
+               ``khat_threshold(n_draws)``, so no few draws hold most of the weight
+               (importance backends only). It does not prove a finite variance: draws
+               that missed a tail have smooth weights. The proposal has to reach the
+               tail (:class:`~photomancy.infer.MixtureProposal`).
             2. Proposal validity: the proposal reports its weights valid,
                ``info.proposal_valid``. A proposal defines its own condition; one with
                none always reports valid.

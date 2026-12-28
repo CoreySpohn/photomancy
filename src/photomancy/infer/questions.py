@@ -96,6 +96,9 @@ def _precision_of(problem, about, samples, log_weights) -> Array:
     """
     fit = problem.fit
     away = jax.vmap(fit.to_flat)(samples) - fit.to_flat(about)
+    # A draw that rounds to a bound is infinitely far there, and weighs next to nothing.
+    near = jnp.isfinite(away).all(axis=1)
+    log_weights = jnp.where(near, log_weights, -jnp.inf)
     turn = np.array([p or np.inf for p in fit.periods()])
     away = away - jnp.where(np.isfinite(turn), turn * jnp.round(away / turn), 0.0)
     width = jnp.concatenate([problem.units[key].width for key in sorted(problem.units)])

@@ -426,6 +426,55 @@ def test_an_angle_without_data_has_the_evidence_of_its_law():
     assert abs(log_z) < 5 * error
 
 
+class _Arrow(_Gauss):
+    """An arrow seen at ``center`` along one axis, both of its ends to 0.1."""
+
+    def __call__(self, model):
+        planet = model.planets[0]
+        size, turn = planet.physical_model.Ag[0], planet.Rp_Rearth[0]
+        return self.seen(size, turn)
+
+    def seen(self, size, turn):
+        miss = (size * jnp.cos(turn) - self.center) ** 2 + (size * jnp.sin(turn)) ** 2
+        return -0.5 * miss / 0.1**2
+
+
+@pytest.mark.medium(reason="64 seeds of a Laplace fit, 5 s with its compilation")
+@pytest.mark.parametrize("arrow", [False, True])
+def test_the_error_of_an_evidence_holds_beside_a_bound(arrow):
+    """Of 64 runs two thirds lie within their quoted error, and none is refused much.
+
+    The best radius is a width below its least one. In its logit the density falls off
+    there like an exponential, slower than any normal law. An arrow three errors long
+    can be anywhere on the circle where it is short. The values are integrals over the
+    line and the disk. Four standard deviations are allowed.
+    Fails if a proposal has the tails of a normal law: 0.29 and 0.13 of the runs that
+    are not refused were then within their error, on the average 0.03 and 0.04 low.
+    """
+    fit, exact, start = _leaf_fit(-WIDTH), _exact_log_z(-WIDTH), {KEY: jnp.ones(1)}
+    if arrow:
+        size = "planets[0].physical_model.Ag"
+        term, middle = _Arrow(0.3), (np.arange(1000) + 0.5) / 1000
+        fit = Fit(_radius_model(), {KEY: _Turn(), size: Uniform(0.0, 1.0)}, (term,))
+        exact = np.log(np.mean(np.exp(term.seen(middle[:, None], two_pi * middle))))
+        start = {KEY: {"t": jnp.array(0.1)}, size: jnp.array([0.3])}
+
+    @jax.jit
+    def off(keys):
+        def one(key):
+            post = run(fit, Laplace(n_draws=4096, init=start), key)
+            return post.log_evidence - exact, post.log_evidence_se
+
+        return jax.lax.map(one, keys, batch_size=16)
+
+    miss, error = np.asarray(off(jax.random.split(jax.random.key(0), 64)))
+    told = np.isfinite(error)
+    miss, error, n = miss[told], error[told], told.sum()
+    assert n > 56
+    assert np.mean(np.abs(miss) < error) > 0.683 - 4 * np.sqrt(0.683 * 0.317 / n)
+    assert abs(miss.mean()) < 4 * miss.std() / np.sqrt(n)
+
+
 @pytest.mark.parametrize("place", [0.0, 1e8])
 def test_a_mixture_has_the_same_density_far_from_zero(place):
     """Two kernels of width one, one apart. Fails if their distance is lost at 1e8."""

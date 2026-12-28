@@ -79,6 +79,16 @@ from skyscapes.population import AbstractOrbitLaw, size_term
 
 from photomancy.infer.blocks import AbstractBlock
 
+# Coordinates of the charts that have a bound of their element at infinity.
+_BOUNDED = (
+    "ln_a_AU",
+    "ln_n_rad_per_d",
+    "logit_e",
+    "ux",
+    "uy",
+    "atanh_cos_i",
+)
+
 
 def _take(orbit: FrameOrbit, rows) -> FrameOrbit:
     """The listed rows of a stacked orbit, on the last batch axis."""
@@ -274,6 +284,11 @@ class OrbitBlock(_SystemRowsBlock):
     def periods(self) -> tuple[float | None, ...]:
         """The chart's periods: ``2 pi`` on each plain angle, ``None`` elsewhere."""
         return self.chart.periods
+
+    @property
+    def bounded(self) -> tuple[bool, ...]:
+        """True for a size, an eccentricity and an inclination."""
+        return tuple(name in _BOUNDED for name in self.chart.coordinate_names)
 
     @property
     def walls(self) -> tuple[str, ...]:
@@ -614,6 +629,11 @@ class ThieleInnesBlock(_SystemRowsBlock):
     def periods(self) -> tuple[float | None, ...]:
         """The chart's periods: ``2 pi`` on each plain angle, ``None`` elsewhere."""
         return self.chart.periods
+
+    @property
+    def bounded(self) -> tuple[bool, ...]:
+        """True for a size, an eccentricity and an inclination."""
+        return tuple(name in _BOUNDED for name in self.chart.coordinate_names)
 
     @property
     def walls(self) -> tuple[str, ...]:
@@ -983,6 +1003,11 @@ class SkyPositionBlock(_SystemRowsBlock):
             name if law.bounds == "real" else f"mapped_{name}"
             for name, law in self._named_laws
         )
+
+    @property
+    def bounded(self) -> tuple[bool, ...]:
+        """True for an offset whose law has a bound."""
+        return tuple(law.bounds != "real" for _, law in self._named_laws)
 
     @property
     def walls(self) -> tuple[str, ...]:
