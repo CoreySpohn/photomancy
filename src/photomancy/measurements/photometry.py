@@ -720,6 +720,14 @@ class PhotometryTerm(AbstractTerm):
             "band",
         )
 
+    @property
+    def data_used(self) -> tuple:
+        """The date, band, planet and contrast of each row, and if it is a limit."""
+        rows = self.data
+        said = rows.time_d, rows.band_id, rows.planet, rows.contrast
+        said = *said, rows.is_upper_limit
+        return tuple(jnp.where(rows.valid, x, jnp.nan) for x in said)
+
     def _prediction_and_data(self, model):
         valid = self.data.valid
         data = PhotometryData(
@@ -843,6 +851,14 @@ class DMagTerm(AbstractTerm):
     forward_fields = ()
     reads: ClassVar[tuple[str, ...]] = ()
 
+    @property
+    def data_used(self) -> tuple:
+        """The date, whether it was a detection, and its dMag, by row."""
+        rows = self.data
+        dmag = jnp.where(rows.is_detected, rows.dmag_obs, 0.0)
+        said = rows.time_d, rows.is_detected, dmag
+        return tuple(jnp.where(rows.valid, x, jnp.nan) for x in said)
+
     def _prediction(self, model):
         valid = self.data.valid
         prediction = system_separation_dmag(
@@ -965,6 +981,11 @@ class PointEvidenceTerm(AbstractTerm):
     def parents(self) -> tuple[str, ...]:
         """Identities of the exposures behind the maps."""
         return tuple(name for visit in self.visits for name in visit.parents)
+
+    @property
+    def data_used(self) -> tuple:
+        """The maps of each visit, under the law without the planet."""
+        return tuple((visit.b, visit.A) for visit in self.visits)
 
     def predict(self, model):
         """Return the place and contrast of the planet at each visit.

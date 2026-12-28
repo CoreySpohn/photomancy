@@ -1,16 +1,28 @@
 """Tests for log-evidence calibration to Gaussian detection significance."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from coronagraphoto.exposure import Exposure, Frame
+from hwoutils.status import REJECTED
 from jax.test_util import check_grads
+from optixstuff import FramePlan, Pointing
 from scipy.optimize import brentq
 from scipy.special import erfc, erfcinv, log_ndtr, ndtri_exp
 
-from photomancy.infer import gain_over, sigma_from_log_bayes_factor
+from photomancy.infer import (
+    AbstractTerm,
+    ForwardTerm,
+    gain_over,
+    sigma_from_log_bayes_factor,
+)
+from photomancy.infer.likelihoods import gaussian_loglike
+from photomancy.records import Images, RowsTerm, Velocities
 
 
 def test_benneke_seager_table(precision):
@@ -114,7 +126,7 @@ def test_only_evidences_of_the_same_data_at_one_light_compare():
     """
 
     def end(light, parents=("r1", "r2"), log_evidence=0.0):
-        term = SimpleNamespace(parents=parents, noise_at=light)
+        term = SimpleNamespace(parents=parents, noise_at=light, data_used=())
         fit = SimpleNamespace(terms=(term,))
         return SimpleNamespace(fit=fit, log_evidence=jnp.asarray(log_evidence))
 
@@ -129,3 +141,81 @@ def test_only_evidences_of_the_same_data_at_one_light_compare():
     with pytest.raises(ValueError, match="different points"):
         gain_over(end((light, None)), end((light, light)))
     assert jnp.isnan(jax.jit(lambda other: gain_over(end(light), end(other)))(other))
+
+
+class _Nothing(AbstractTerm):
+    """A term that does not say which data it used."""
+
+    reads = ()
+
+    def __call__(self, model):
+        return jnp.zeros(())
+
+    def draw(self, key, model):
+        return self
+
+
+@pytest.mark.float64_only(reason="log densities")
+def test_the_same_names_do_not_make_the_same_data():
+    """Fails if a number, or one that is left out, may differ under one name.
+
+    A pixel that one fit masks and another counts moves an evidence by more than most
+    planets. An error may differ: it is what a fit says of the noise.
+    """
+
+    def end(*terms):
+        return SimpleNamespace(
+            fit=SimpleNamespace(terms=terms), log_evidence=jnp.zeros(())
+        )
+
+    exposure = Exposure(
+        "e",
+        target="star",
+        instrument="camera",
+        start_s=0.0,
+        pointing=Pointing(0.0),
+        plan=FramePlan(1.0, 1),
+    )
+    frame = Frame("e", [[8.0, jnp.nan]], 0)
+    images = Images("scope", (exposure,), (frame,), noise_charge=jnp.ones((1, 1, 2)))
+    rows = Velocities(
+        "star", "rv", [0.0, 1.0], [3.0, 4.0], 1.0, perspective_removed=True
+    )
+    pixels = ForwardTerm(_Nothing(), gaussian_loglike(jnp.arange(2.0), 1.0))
+    masked = gaussian_loglike(jnp.arange(2.0), 1.0, jnp.array([True, False]))
+    ends = end(images, RowsTerm([rows]), pixels)
+    louder = replace(rows, sd_m_per_s=jnp.array(2.0))
+    assert gain_over(ends, end(images, RowsTerm([louder]), pixels)) == 0
+    for terms in (
+        (
+            replace(images, frames=(Frame("e", [[9.0, jnp.nan]], 0),)),
+            *ends.fit.terms[1:],
+        ),
+        (
+            replace(images, frames=(Frame("e", frame.data, REJECTED),)),
+            *ends.fit.terms[1:],
+        ),
+        (images, RowsTerm([replace(rows, velocity_m_per_s=jnp.ones(2))]), pixels),
+        (images, RowsTerm([rows]), replace(pixels, likelihood=masked)),
+    ):
+        with pytest.raises(ValueError, match="other data"):
+            gain_over(ends, end(*terms))
+    with pytest.raises(NotImplementedError, match="has no data_used"):
+        gain_over(end(_Nothing()), end(_Nothing()))
+
+    def compiled(value):
+        other = eqx.tree_at(lambda term: term.likelihood.data, pixels, value)
+        return gain_over(end(pixels), end(other))
+
+    assert jax.jit(compiled)(jnp.arange(2.0)) == 0
+    assert jnp.isnan(jax.jit(compiled)(jnp.ones(2)))
+
+
+def test_every_term_says_which_data_it_used():
+    """Fails if a term of the library leaves a comparison of evidences to its names."""
+    kinds = AbstractTerm.__subclasses__()
+    for kind in kinds:
+        kinds += kind.__subclasses__()
+        public = kind.__module__.startswith("photomancy") and kind.__name__[0] != "_"
+        if public and not kind.__name__.startswith("Abstract"):
+            assert kind.data_used is not AbstractTerm.data_used, kind

@@ -1646,6 +1646,11 @@ class Looks(AbstractTerm):
         return tuple(name for one in self.visits for name in one.maps[0].parents)
 
     @property
+    def data_used(self) -> tuple:
+        """The maps of each visit for the first planet, under the law without any."""
+        return tuple((one.maps[0].b, one.maps[0].A) for one in self.visits)
+
+    @property
     def time_d(self) -> Array:
         """Mean time of each visit, in days from the epoch of the star."""
         return jnp.stack([visit.time_d for visit in self.visits])

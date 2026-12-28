@@ -49,6 +49,7 @@ from hwoutils.constants import arcsec2rad, d2s, mas2arcsec, pc2m, yr2d, yr2s
 from hwoutils.leaves import as_float_leaf, is_concrete, require_range
 from hwoutils.model_paths import assign, resolve
 from hwoutils.precision import require_float64
+from hwoutils.status import is_unknown
 from jax import Array
 from jax.scipy.linalg import solve_triangular
 from jax.scipy.special import ndtr, ndtri
@@ -333,6 +334,14 @@ class Images(AbstractTerm):
     def stated(self, state) -> "Images":
         """Return the images with the light of their noise and of their image stated."""
         return replace(self, noise_charge=state.charge, image_light=state.image)
+
+    @property
+    def data_used(self) -> dict[str, Array]:
+        """The recorded pixels of each exposure, NaN where one is unknown."""
+        return {
+            frame.exposure: jnp.where(is_unknown(frame.status), jnp.nan, frame.data)
+            for frame in self.frames
+        }
 
     @property
     def noise_at(self) -> tuple:
@@ -1015,6 +1024,11 @@ def _camera_columns(entry: Positions, observers: Mapping) -> Array:
 
 _NOTHING = 1e-6  # tol: algorithm, share of a row that counts as none
 _MEASURED_BY = {Velocities: Velocimeter, Positions: Astrometer, Brightness: Photometer}
+_VALUE = {
+    Velocities: "velocity_m_per_s",
+    Positions: "offset_arcsec",
+    Brightness: "value",
+}
 
 
 def _row_places(entries: tuple) -> list[np.ndarray]:
@@ -1688,6 +1702,17 @@ class RowsTerm(AbstractLinearGaussianTerm):
         rows = [name for one in self.data for name in _row_names(one)]
         return (*dict.fromkeys(read), *rows)
 
+    @property
+    def data_used(self) -> tuple:
+        """The dates and values of each entry, by who measured what."""
+        out = []
+        for one in self.data:
+            value, said = getattr(one, _VALUE[type(one)]), _said(one)
+            said = said[:, None] if value.ndim > 1 else said
+            who = f"{one.observer}: {_what(one)} of {one.target}"
+            out.append({who: (one.time_d, jnp.where(said, value, jnp.nan))})
+        return tuple(out)
+
     def _rows(self, model) -> tuple:
         """Return the rows at a model, as :func:`_integrated` takes them."""
         return _row_parts(self.data, *self._seen(model)[:2])[0]
@@ -1940,16 +1965,15 @@ class RowsTerm(AbstractLinearGaussianTerm):
             shared = shared.at[jnp.asarray(one.rows)[order]].set(light)
         data = []
         for one, key, at in zip(self.data, keys, _row_places(self.data), strict=True):
-            said = _said(one)
+            said, name = _said(one), _VALUE[type(one)]
             if isinstance(one, Positions):
                 places = _places(one, sky[one.target], observers)
                 noise = jax.random.normal(key, places.shape)
                 noise = jnp.einsum("nij,nj->ni", one._root, noise)
-                said, name, values = said[:, None], "offset_arcsec", places + noise
+                said, values = said[:, None], places + noise
             else:
                 sd = jnp.sqrt(jnp.where(said, variance[at], 0.0))
                 noise = jax.random.normal(key, at.shape) * sd
-                name = "value" if isinstance(one, Brightness) else "velocity_m_per_s"
                 values = getattr(one, name) - miss[at] + shared[at] + noise
             values = jnp.where(said, values, getattr(one, name))
             data.append(replace(one, **{name: values}))
