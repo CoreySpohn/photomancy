@@ -30,10 +30,12 @@ import jax.numpy as jnp
 
 from photomancy.infer.backends.base import AbstractBackend, BackendDraws
 from photomancy.infer.diagnostics import (
+    HOW_TO_AVERAGE,
     khat_threshold,
     kish_ess,
     kish_temperature,
     pareto_khat,
+    worth_in_words,
 )
 from photomancy.infer.evidence import importance_evidence
 from photomancy.infer.proposals import (
@@ -108,8 +110,7 @@ class ImportanceInfo(eqx.Module):
                 "(n_adapt_draws). Or climb from the best draw: maximize(fit, "
                 "found.model_at(jnp.nanargmax(found.log_target)))"
             )
-        worth = float(self.n_eff_per_round[-1])
-        worth = f"the draws have weights, and are worth {worth:.0f} equal ones"
+        worth = worth_in_words(self.n_eff_per_round[-1])
         limit = khat_threshold(log_weights.shape[-1])
         if not float(self.khat) <= limit:
             more = (
@@ -128,10 +129,7 @@ class ImportanceInfo(eqx.Module):
                 f"no evidence: {worth}, but the condition of the proposal for one does "
                 "not hold (info.proposal_valid)"
             )
-        return (
-            f"{worth}. They carry an evidence. For a mean or a percentile use the "
-            "weights (forecast) or equal draws (sample)"
-        )
+        return f"{worth}. They carry an evidence. {HOW_TO_AVERAGE}"
 
 
 class Importance(AbstractBackend):
