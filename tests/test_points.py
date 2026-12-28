@@ -381,8 +381,11 @@ def test_a_place_with_two_fluxes_needs_both():
     report = maps.report(places, jnp.array([1.0, 0.0]))
     chance = np.repeat([norm.sf(3), 1.0], 3)
     np.testing.assert_allclose(report.chance, chance, rtol=1e-4)
-    anywhere = 1 - (1 - norm.sf(3)) ** 3
-    np.testing.assert_allclose(report.anywhere[:3], anywhere, rtol=1e-4)
+    np.testing.assert_allclose(report.anywhere[:3], 3 * norm.sf(3), rtol=1e-4)
+    # Two places with a correlation of -1/2 pass zero, one or both, in 5 of 6 cases.
+    two = _two_fluxes(brighter=0.0).report(places[:2])
+    np.testing.assert_allclose(two.chance, 0.5, rtol=1e-4)
+    assert np.all(two.anywhere >= 5 / 6)
 
 
 def test_a_bright_place_that_the_learned_numbers_did_not_leave_out_is_marked():

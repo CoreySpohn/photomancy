@@ -308,7 +308,8 @@ class Report(NamedTuple):
         chance: Chance that noise alone gives as much or more at this place, one value
             for each place. It is 1 where nothing is known.
         anywhere: Chance that noise alone gives something as rare at one or more of all
-            the places that were asked, for each place.
+            the places that were asked, for each place. It is that or less, whatever
+            noise the places share.
         sd: ``chance`` as standard deviations: a normal number passes so many of its own
             as often. It keeps its digits where the chance is too small for a number.
     """
@@ -523,16 +524,23 @@ class PointEvidence(eqx.Module):
         ``b / sqrt(A)`` of 5 is far more common than a normal law says.
 
         **For all places** ask all the places among which a planet was looked for.
-        ``anywhere`` is the chance as if no two of them shared noise. Near places do, so
-        it is an upper bound: at 5 standard deviations 1.2 times too high for places
-        half a lambda/D apart, 3 times for a quarter and 7 times for a seventh. Places a
-        lambda/D apart miss the noise that lies between them.
+        ``anywhere`` is the sum of their chances, which no noise passes more often,
+        whatever the places share. Near places share most of it: at 5 standard
+        deviations the sum is 1.2 times too high for places half a lambda/D apart, 3
+        times for a quarter and 7 times for a seventh. Places a lambda/D apart miss the
+        noise that lies between them.
 
         **It holds for the noise that the law knows,** as the errors do: photons, dark
         and read noise, and a drift and leftover light as normal as the law takes them.
         Speckles that nobody predicts follow no law, and then this chance is too small.
         It does not replace trials at empty places, which :meth:`scatter` makes, nor the
         marks of :meth:`at`.
+
+        **It takes the numbers of the law for exact.** Numbers that were learned from
+        frames have an error (``Learned.errors`` of ``records.learn_hyperparameters``),
+        and it is in no chance here. In trials with one size, learned from 16 values or
+        more and so to 0.18 of itself or better, one percent stayed one percent. From 4
+        values, to 0.35 of itself, it was 4 to 5 percent.
 
         **How exact it is.** At 5 standard deviations and with 64 electrons under the
         image it was within 1 percent of draws at one place, and up to 6 percent off
@@ -565,7 +573,7 @@ class PointEvidence(eqx.Module):
         )
         found = jnp.where(known, found, 0.0)
         chance, count = jnp.exp(found), jnp.maximum(jnp.sum(known), 1)
-        anywhere = -jnp.expm1(count * jnp.log1p(-chance))
+        anywhere = jnp.minimum(count * chance, 1.0)
         return Report(chance, anywhere, -ndtri_exp(found))
 
     def detection_chance(self, offset_arcsec, flux, threshold) -> Array:
