@@ -319,7 +319,7 @@ class AbstractTerm(eqx.Module):
 
     @property
     def noise_at(self) -> object:
-        """Where the noise of the data is stated to be formed, as arrays, or None.
+        """What the density of the data was made at, such as the light of their noise.
 
         The evidences of two fits compare only if this is the same in both.
         """
@@ -1483,31 +1483,36 @@ class Fit(eqx.Module):
             tuple(values),
         )
 
-    def _walk(self, x, scored=None):
-        """Walk the block chain once: return the model of ``x`` and its log prior.
+    def _walk_each(self, x, scored=None):
+        """Walk the block chain once: return the model of ``x`` and each log prior.
 
         Leaf laws are assigned first and scored, then each block in order scores its
-        ``log_prob`` on the running model before its writes are applied. With
-        ``scored`` (a collection of free keys) only those entries' factors of the
-        prior are summed, none for ``()``; the model is the same.
+        ``log_prob_rows`` on the running model before its writes are applied. With
+        ``scored`` (a collection of free keys) only those entries are scored, none for
+        ``()``; the model is the same. The prior of an entry is one log density for each
+        of its parts, in the order of :meth:`flat_parts`.
         """
         x = _wide_coordinates(x)
         model = self._assign_leaf_laws(x, self.model)
-        total = jnp.zeros(())
+        priors = {}
         for path, dist in self.leaf_laws.items():
             if scored is not None and path not in scored:
                 continue
-            ndim = jnp.ndim(resolve(self.model, path))
-            total = total + _sum_leaf(dist.log_prob(x[path]), ndim, dist)
+            priors[path] = jnp.ravel(dist.log_prob(x[path]))
         blocks = self.blocks
         for key in self.block_order:
             block = blocks[key]
             if scored is None or key in scored:
-                total = total + block.log_prob(x[key], model)
+                priors[key] = block.log_prob_rows(x[key], model)
             model = _write_block(
                 model, block.forward(x[key], model), declared_paths=block.writes
             )
-        return model, total
+        return model, priors
+
+    def _walk(self, x, scored=None):
+        """Return the model of ``x`` and the sum of what :meth:`_walk_each` scores."""
+        model, priors = self._walk_each(x, scored)
+        return model, sum(map(jnp.sum, priors.values()), jnp.zeros(()))
 
     def model_at(self, x: dict) -> eqx.Module:
         """Return the model of one draw ``x``: leaf laws first, then blocks in order.
@@ -1889,16 +1894,27 @@ class Fit(eqx.Module):
             ``x`` is the entry dict in the stored coordinates and ``volume`` is the log
             volume of the map, with the batch shape of ``u``.
         """
+        x, volumes = self._from_real_each(u)
+        batch = self._batch_shape(u)
+        volume = sum(
+            (jnp.sum(one.reshape(*batch, -1), axis=-1) for one in volumes.values()),
+            jnp.zeros(()),
+        )
+        return x, jnp.broadcast_to(volume, batch)
+
+    def _from_real_each(self, u):
+        """Return the entries at ``u``, and what each number of a leaf law adds.
+
+        That is the log volume of its map, one for each vector of a law over vectors.
+        """
         u = _wide_coordinates(u)
-        x, volume = {}, jnp.zeros(())
+        x, volumes = {}, {}
         for key, entry in self.free.items():
             if isinstance(entry, AbstractDistribution):
-                x[key], vol = from_real(entry, u[key])
-                ndim = jnp.ndim(resolve(self.model, key))
-                volume = volume + _sum_leaf(vol, ndim, entry)
+                x[key], volumes[key] = from_real(entry, u[key])
             else:
                 x[key] = _to_cell(entry, u[key])
-        return x, jnp.broadcast_to(volume, self._batch_shape(u))
+        return x, volumes
 
     def flat_layout(self) -> tuple[tuple[tuple[str, str | None], ...], tuple[int, ...]]:
         """Names and sizes of the segments of the flat unconstrained vector, in order.
@@ -1983,7 +1999,9 @@ class Fit(eqx.Module):
         template = jax.tree.map(lambda s: jnp.zeros(s.shape, s.dtype), shapes)
         unravel = ravel_pytree(template)[1]
         z = jnp.asarray(z)
-        u = jax.vmap(unravel)(z.reshape(-1, z.shape[-1]))
+        # Counted, and not left to -1, which nothing free leaves without an answer.
+        count = int(np.prod(z.shape[:-1], dtype=int))
+        u = jax.vmap(unravel)(z.reshape(count, z.shape[-1]))
         return jax.tree.map(lambda a: a.reshape(*z.shape[:-1], *a.shape[1:]), u)
 
     def to_flat(self, x: dict) -> jax.Array:
@@ -2004,6 +2022,8 @@ class Fit(eqx.Module):
             Flat unconstrained vectors, shape ``(*batch, d)``.
         """
         batch = self._batch_shape(x)
+        if not self.free:
+            return jnp.zeros((0,))
         n = int(np.prod(batch, dtype=int))
         one_axis = jax.tree.map(lambda a: a.reshape(n, *a.shape[len(batch) :]), x)
 
@@ -2030,7 +2050,53 @@ class Fit(eqx.Module):
             ``x`` is the entry dict in the stored coordinates and ``volume`` is the log
             volume of the map, with the batch shape of ``z``.
         """
-        return self.from_real(self.unravel(z))
+        x, volume = self.from_real(self.unravel(z))
+        return x, jnp.broadcast_to(volume, jnp.shape(z)[:-1])
+
+    def flat_parts(self) -> np.ndarray:
+        """Return which numbers of the flat vector the prior draws together.
+
+        The numbers of one part are drawn together, and apart from all others of their
+        entry: each number of a law over single numbers, each vector of a law over
+        vectors, each row of a block of orbits.
+
+        Returns:
+            The part of each number, a place in what :meth:`flat_priors` returns,
+            ``(d,)``. A static value.
+        """
+        shapes = eqx.filter_eval_shape(
+            lambda k: self._walk_each(self.sample_prior(k))[1], jax.random.key(0)
+        )
+        parts, start = {}, 0
+        for key in sorted(self.free):
+            parts[key] = np.arange(start, start + shapes[key].size)
+            start += shapes[key].size
+        each = [
+            np.repeat(parts[key], size // len(parts[key]))
+            for (key, _), size in zip(*self.flat_layout(), strict=True)
+        ]
+        return np.concatenate((np.zeros(0, int), *each))
+
+    def flat_priors(self, z) -> tuple[eqx.Module, jax.Array]:
+        """Return the model of one flat vector, and the log prior of each part of it.
+
+        Each is the density of the numbers of its part (:meth:`flat_parts`) in the flat
+        vector, given what the entries before it wrote. So their sum is the log prior of
+        the vector, and a step that draws some parts anew (:meth:`redraw`) knows the
+        density of the way there, and of the way back.
+
+        Args:
+            z: One flat unconstrained vector, shape ``(d,)``.
+
+        Returns:
+            The model, and one log density for each part.
+        """
+        x, volumes = self._from_real_each(self.unravel(z))
+        model, priors = self._walk_each(x)
+        each = [
+            priors[key] + jnp.ravel(volumes.get(key, 0.0)) for key in sorted(self.free)
+        ]
+        return model, jnp.concatenate((jnp.zeros(0), *each))
 
     def real_log_prob(self, u: dict) -> jax.Array:
         """Return the density in ``u``: the density of ``from_real(u)`` plus volume.
@@ -2047,25 +2113,55 @@ class Fit(eqx.Module):
 
     # ----- prior draws -----------------------------------------------------------
 
-    def _sample_prior_one(self, key):
+    def _sample_prior_one(self, key, keep=lambda path, new: new):
+        """Draw every entry given those before it; ``keep`` may put back old numbers."""
         keys = jax.random.split(key, len(self.free))
         subkeys = dict(zip(sorted(self.free), keys, strict=True))
         x = {}
         for path, dist in self.leaf_laws.items():
             shape = jnp.shape(resolve(self.model, path))
             own = dist.support()[0].shape
-            x[path] = _wide_coordinates(
-                dist.sample(subkeys[path], shape if own == () else ())
-            )
+            new = dist.sample(subkeys[path], shape if own == () else ())
+            x[path] = keep(path, _wide_coordinates(new))
         model = self._assign_leaf_laws(x, self.model)
         blocks = self.blocks
         for bkey in self.block_order:
             block = blocks[bkey]
-            x[bkey] = _wide_coordinates(block.sample(subkeys[bkey], model))
+            new = block.sample(subkeys[bkey], model)
+            x[bkey] = keep(bkey, _wide_coordinates(new))
             model = _write_block(
                 model, block.forward(x[bkey], model), declared_paths=block.writes
             )
         return x
+
+    def redraw(self, key, z, which) -> jax.Array:
+        """Return a flat vector with some of its numbers drawn anew from the prior.
+
+        Each entry is drawn given what the entries before it write, as in
+        :meth:`sample_prior`, and the numbers that are not asked for are put back before
+        the next one is drawn. The numbers of one part (:meth:`flat_parts`) have to be
+        asked for together: some of them would be drawn as if the others were not known.
+
+        Args:
+            key: PRNG key.
+            z: One flat unconstrained vector, shape ``(d,)``.
+            which: Whether each of its numbers is drawn, shape ``(d,)``.
+
+        Returns:
+            The new vector, shape ``(d,)``.
+        """
+        old = self.from_flat(z)[0]
+        drawn = self.unravel(jnp.where(which, 1.0, 0.0))
+
+        def keep(path, new):
+            return jax.tree.map(
+                lambda a, b, some: jnp.where(some > 0, a, b),
+                new,
+                old[path],
+                drawn[path],
+            )
+
+        return jnp.where(which, self.to_flat(self._sample_prior_one(key, keep)), z)
 
     def sample_prior(self, key, sample_shape: tuple[int, ...] = ()) -> dict:
         """Draw ``x`` from the prior, leaf laws then blocks on the running model.

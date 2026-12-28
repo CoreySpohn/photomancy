@@ -392,15 +392,24 @@ class OrbitBlock(_SystemRowsBlock):
             Log density of the coordinates against Lebesgue measure, summed over the
             freed rows, with the leading batch shape of the coordinates.
         """
+        return jnp.sum(self.log_prob_rows(x, model), axis=-1)
+
+    def log_prob_rows(self, x, model) -> Array:
+        """Return what each freed row adds to :meth:`log_prob`, ``(..., len(rows))``.
+
+        The law draws each orbit apart from the others, given the masses.
+
+        Args:
+            x: Coordinates keyed by coordinate_names, each of shape (..., len(rows)).
+            model: Model holding the System at the block's system path.
+        """
         _, mu, coords, epoch, log_jac = self._freed(x, model)
         coords, excluded = self.chart.exclude(coords)
         orbit = self.chart.to_orbit(
             coords, mu_AU3_per_d2=mu[..., jnp.asarray(self.rows)], epoch_d=epoch
         )
-        total = jnp.sum(
-            self.law.log_prob(orbit) + self.chart.log_volume(coords) + log_jac, -1
-        )
-        return jnp.where(jnp.any(excluded, -1), -jnp.inf, total)
+        each = self.law.log_prob(orbit) + self.chart.log_volume(coords) + log_jac
+        return jnp.where(excluded, -jnp.inf, each)
 
     def sample(self, key, model) -> dict[str, Array]:
         """Draw the freed orbits from the law at the model's mu, as coordinates.

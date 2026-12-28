@@ -35,7 +35,6 @@ import itertools
 import math
 from collections.abc import Sequence
 from functools import partial
-from typing import ClassVar
 
 import equinox as eqx
 import jax
@@ -111,7 +110,6 @@ class _Sources(AbstractSources):
     one: _Set
     nodes: Array
     log_node: Array
-    renewed: ClassVar[bool] = False
 
     def told(self, path) -> tuple[Array, Array, Array]:
         """Return log densities of what the visits show, by common error.
@@ -190,10 +188,6 @@ class _Sources(AbstractSources):
         slopes = jnp.zeros((0, values.size)), *jax.jacfwd(far)(values)
         return tuple(jnp.where(jnp.all(jnp.isfinite(x)), x, 0.0) for x in slopes)
 
-    def log_start(self, values, point):
-        """Return nothing: a source beside a report is drawn once."""
-        return jnp.nan
-
     def precision(self, bent, straight):
         """Return the inverse variance of each value."""
         return self.kind.precision(self.sky, bent, straight)
@@ -201,14 +195,6 @@ class _Sources(AbstractSources):
     def turn(self, step):
         """Take the step of an angle into half a turn either way."""
         return self.kind.turn(step)
-
-    def blocks(self, n):
-        """Return one block: what one source is hangs together."""
-        return ((np.arange(n),),)
-
-    def other(self, key, values, log_weight):
-        """Return the same source."""
-        return values
 
 
 class _Row(eqx.Module):

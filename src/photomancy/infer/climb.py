@@ -40,7 +40,7 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.files import difference, load, save
 from hwoutils.leaves import is_concrete
-from hwoutils.linalg import eigh, eigvalsh, svd
+from hwoutils.linalg import eigvalsh, svd
 from hwoutils.model_paths import assign, resolve
 from hwoutils.numerics import roundoff
 from hwoutils.precision import require_float64
@@ -216,8 +216,9 @@ def _advance(
             lambda: information,
         )
         known = known + information
-    curves, turn = eigh(known)
-    curves = jnp.maximum(curves, _FLAT)
+    # The curvature that counts as none, or that rounding leaves where there is none.
+    none = roundoff(jnp.max(jnp.diagonal(known)), n_ops=size)
+    none = jnp.maximum(none, _FLAT)
 
     def attempt(last: _Trial) -> _Trial:
         damping = jnp.where(
@@ -250,9 +251,12 @@ def _advance(
 
         # The most that can still be gained: what the solve left, and what the damping
         # hides, which is little along a direction that the data know.
-        along = (turn.T @ slope) ** 2
-        held = jnp.sum(along / (curves + damping))
-        hidden = jnp.where(held > 0, jnp.sum(along / curves) / held, 1.0)
+        def undamped():
+            free = jnp.linalg.cholesky(known + none * jnp.eye(size))
+            free = solve_triangular(free, slope, lower=True)
+            return jnp.where(rhs @ rhs > 0, free @ free / (rhs @ rhs), 1.0)
+
+        hidden = jax.lax.cond(damping > 0, undamped, lambda: jnp.ones_like(damping))
         left = hidden * (promised + 0.5 * miss**2 * rhs @ rhs)
         left = jnp.where(capped, jnp.inf, left)
         # A state that is taken a part of the way hides the rest of its step.
@@ -461,10 +465,12 @@ def _top(problem, state, root) -> tuple[Array, Array]:
 def _lowest(problem, state, curvature) -> Array:
     """Say whether the log density curves upward somewhere at the end, or is flat."""
     lower = jnp.linalg.cholesky(curvature)
-    for near in expand(problem, state):
-        more = near.upward()
-        curvature = curvature if more is None else curvature - more
-    half = solve_triangular(lower, curvature, lower=True)
+    more = [near.upward() for near in expand(problem, state)]
+    more = [one for one in more if one is not None]
+    if not more:
+        # In units of its own root this curvature is one along every direction.
+        return ~jnp.all(jnp.isfinite(lower))
+    half = solve_triangular(lower, curvature - _sum(more, 0.0), lower=True)
     sizes = eigvalsh(solve_triangular(lower, half.T, lower=True))
     return ~(sizes[0] > -_UPWARD)
 

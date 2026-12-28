@@ -108,7 +108,10 @@ def test_extreme_tail_reference(precision):
 
 
 def test_only_evidences_of_the_same_data_at_one_light_compare():
-    """Fails if one datum in common, or one pixel at the same light, is enough."""
+    """Fails if one datum in common, or one pixel at the same light, is enough.
+
+    Or if a rule that holds for all pixels, such as a line in the drift, may differ.
+    """
 
     def end(light, parents=("r1", "r2"), log_evidence=0.0):
         term = SimpleNamespace(parents=parents, noise_at=light)
@@ -121,4 +124,8 @@ def test_only_evidences_of_the_same_data_at_one_light_compare():
         gain_over(end(light), end(light, parents=("r1", "r3")))
     with pytest.raises(ValueError, match="different light"):
         gain_over(end(light), end(other))
+    with pytest.raises(ValueError, match="different points"):
+        gain_over(end((light, None, True)), end((light, None, False)))
+    with pytest.raises(ValueError, match="different points"):
+        gain_over(end((light, None)), end((light, light)))
     assert jnp.isnan(jax.jit(lambda other: gain_over(end(light), end(other)))(other))

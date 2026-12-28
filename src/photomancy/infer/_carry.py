@@ -23,7 +23,6 @@ and its error is small. The tail of the weights tells before that happens
 nothing here, neither an evidence nor a bound.
 """
 
-import math
 from abc import abstractmethod
 from dataclasses import replace
 from typing import NamedTuple
@@ -80,29 +79,11 @@ class Point(NamedTuple):
 
 
 class AbstractSources(eqx.Module):
-    """The sources that a search looks among, each described by ``n`` values.
-
-    Attributes:
-        renewed: Whether half of each round comes from the start again. That is for a
-            start that knows much.
-    """
-
-    renewed: eqx.AbstractVar[bool]
+    """The sources that a search looks among, each described by ``n`` values."""
 
     @abstractmethod
     def start(self, key: Array) -> tuple[Array, Array]:
-        """Draw one at the anchor, and return the log density that it came from.
-
-        That is None if :meth:`log_start` has to be asked.
-        """
-
-    @abstractmethod
-    def log_start(self, values: Array, point: Point) -> Array:
-        """Return the log density with which the start draws some values.
-
-        That is asked where the start is renewed, or does not say it itself. ``point``
-        is what :meth:`look` says of these values.
-        """
+        """Draw one at the anchor, and return the log density that it came from."""
 
     @abstractmethod
     def look(self, values: Array) -> Point:
@@ -128,24 +109,6 @@ class AbstractSources(eqx.Module):
     @abstractmethod
     def turn(self, step: Array) -> Array:
         """Take the step of an angle into half a turn either way, and leave the rest."""
-
-    @abstractmethod
-    def blocks(self, n: int) -> tuple[tuple[np.ndarray, ...], ...]:
-        """Return one way or more to divide the ``n`` values into blocks.
-
-        Where values of two blocks hardly depend on each other, a block gets clouds of
-        its own, and the draws of a round know all pairs of what the centers know. Of
-        several ways each makes as many draws. So a round is good if one of them is.
-        """
-
-    @abstractmethod
-    def other(self, key: Array, values: Array, log_weight) -> Array:
-        """Return values that the reports hardly tell from these, or the same.
-
-        Clouds are made there too, so a part of the sources that was lost comes back.
-        The choice costs no bias, but clouds should stand where many sources are.
-        ``log_weight`` returns the log density of some values at the present powers.
-        """
 
 
 class _Powers(NamedTuple):
@@ -308,66 +271,34 @@ def _clouds(key, sources, centers, powers, size) -> _Round:
     for power, each in zip((1 - powers.reports, *powers), slopes, strict=True):
         curve = curve + power * jnp.einsum("mki,mkj->mij", each, each)
 
-    ways = sources.blocks(n)
-    each = size // len(ways) // (1 + sources.renewed)
-    steps, middles, clouds = [], [], []
-    for i, blocks in enumerate(ways):
-        whole, middle, made = jnp.zeros((each, n)), jnp.zeros((each, n)), []
-        for b, block in enumerate(blocks):
-            mine = jax.random.fold_in(key, 16 * i + b) if i or b else key
-            keys, m = jax.random.split(mine), len(block)
-            # Whole powers take less time than a log and an exponential for each cloud.
-            tail = _TAIL + (_TAIL + m) % 2
-            lower = jnp.linalg.cholesky(curve[:, block][:, :, block]) / _WIDTH
-            log_root = jnp.sum(jnp.log(jnp.diagonal(lower, axis1=1, axis2=2)), axis=1)
-            which = jnp.arange(each) % count
-            if b:  # another order for each block, so that the draws know of all pairs
-                which = jax.random.permutation(jax.random.fold_in(mine, 0), which)
-            noise = jax.random.normal(keys[0], (each, m))
-            chi2 = 2 * jax.random.gamma(keys[1], tail / 2, (each, 1))
-            step = jax.vmap(lambda a, z: solve_triangular(a, z, lower=True, trans=1))
-            step = step(lower[which], noise * jnp.sqrt(tail / chi2))
-            whole = whole.at[:, block].set(step)
-            middle = middle.at[:, block].set(centers[which][:, block])
-            norm = gammaln((tail + m) / 2) - gammaln(tail / 2)
-            norm = norm - m / 2 * jnp.log(tail * jnp.pi) - jnp.log(count)
-            largest = jnp.max(log_root)
-            height, roots = jnp.exp(log_root - largest), jnp.swapaxes(lower, 1, 2)
-            made.append((block, tail, height, norm + largest, roots))
-        steps.append(whole)
-        middles.append(middle)
-        clouds.append(made)
-    if sources.renewed:
-        fresh = jax.random.split(jax.random.fold_in(key, 1), size // 2)
-        middles.append(jax.vmap(sources.start)(fresh)[0])
-        steps.append(jnp.zeros((size // 2, n)))
-    steps = jnp.concatenate(steps)
-    values = jnp.concatenate(middles) + steps
+    # Whole powers take less time than a log and an exponential for each cloud.
+    keys, tail = jax.random.split(key), _TAIL + (_TAIL + n) % 2
+    lower = jnp.linalg.cholesky(curve) / _WIDTH
+    log_root = jnp.sum(jnp.log(jnp.diagonal(lower, axis1=1, axis2=2)), axis=1)
+    which = jnp.arange(size) % count
+    noise = jax.random.normal(keys[0], (size, n))
+    chi2 = 2 * jax.random.gamma(keys[1], tail / 2, (size, 1))
+    step = jax.vmap(lambda a, z: solve_triangular(a, z, lower=True, trans=1))
+    steps = step(lower[which], noise * jnp.sqrt(tail / chi2))
+    norm = gammaln((tail + n) / 2) - gammaln(tail / 2)
+    norm = norm - n / 2 * jnp.log(tail * jnp.pi) - jnp.log(count)
+    largest = jnp.max(log_root)
+    height, roots = jnp.exp(log_root - largest), jnp.swapaxes(lower, 1, 2)
 
     def weigh(value, step):
         point = sources.look(value)
         # An angle has many names. Of a draw the one within half a turn of the center
         # counts, so that clouds go through the place where its numbers begin again.
-        off, log_q = jax.vmap(sources.turn)(value - centers), []
-        for made in clouds:
-            total = 0.0
-            for block, tail, height, norm, roots in made:
-                far = jnp.einsum("mij,mj->mi", roots, off[:, block])
-                far = jnp.sum(far**2, axis=1)
-                near = height / (1 + far / tail) ** ((tail + len(block)) // 2)
-                # A draw of the start can be a center too, and stands under the top of
-                # its own cloud. A new one of the same law would not.
-                near = jnp.where(far > 0, near, 0.0)
-                total = total + norm + jnp.log(jnp.sum(near))
-            log_q.append(total)
-        log_q = logsumexp(jnp.stack(log_q)) - math.log(len(ways))
-        if sources.renewed:
-            log_q = jnp.logaddexp(log_q, sources.log_start(value, point)) - math.log(2)
+        off = jax.vmap(sources.turn)(value - centers)
+        far = jnp.sum(jnp.einsum("mij,mj->mi", roots, off) ** 2, axis=1)
+        near = height / (1 + far / tail) ** ((tail + n) // 2)
+        log_q = norm + largest + jnp.log(jnp.sum(near))
         some = jnp.isfinite(point.log_prior)
         some = some & jnp.all(jnp.abs(sources.turn(step) - step) < 1)
         log_base = jnp.where(some, point.log_prior - log_q, -jnp.inf)
         return value, log_base, point.log_reports, point.log_misses
 
+    values = centers[which] + steps
     return _Round(*jax.lax.map(lambda x: weigh(*x), (values, steps), batch_size=512))
 
 
@@ -457,12 +388,9 @@ def carry(
         rest = pick(misses, _Powers(powers.reports, 0.0), _Powers(0.0, powers.misses))
         log_l = jnp.where(misses, last.log_misses, last.log_reports)
         # The start has many draws, and as many as of a round may be left of them. Not
-        # so for a start that knows much: it can hold most of the evidence at once and
-        # lack a part of it, which is only met on the way. Nor if some visits have no
-        # report: the evidence without these is told by the last round of the first leg,
-        # and its clouds have to fit.
-        long = _KEPT * size / log_l.size
-        kept = _KEPT if sources.renewed else jnp.where(nothing_missed, long, _KEPT)
+        # so if some visits have no report: the evidence without these is told by the
+        # last round of the first leg, and its clouds have to fit.
+        kept = jnp.where(nothing_missed, _KEPT * size / log_l.size, _KEPT)
         power = kish_temperature(last.log_weight(rest), log_l, now, kept, _LEAST)
         power = jnp.where(power > now, power, jnp.minimum(1.0, 1.2 * now + 1e-9))
         return pick(
@@ -516,14 +444,6 @@ def carry(
         weight = jnp.minimum(weight, logsumexp(weight) + jnp.log(_OFTEN * _EACH / size))
         best = jax.nn.log_softmax(weight)
         centers = draws.values[systematic_indices(pick_key, best, size // _EACH)]
-
-        def log_weight(values):
-            point = sources.look(values)
-            rest = powers.reports * point.log_reports + powers.misses * point.log_misses
-            return point.log_prior + rest
-
-        keys = jax.random.split(jax.random.fold_in(own, 1), len(centers))
-        centers = jax.vmap(lambda k, x: sources.other(k, x, log_weight))(keys, centers)
         new = _clouds(own, sources, centers, powers, size)
 
         now = _told(new.log_weight(powers), size)
@@ -562,12 +482,8 @@ def carry(
         )
 
     def fell_short(now: _Told) -> Array:
-        """Return whether rounds surely found less than the start did.
-
-        A start that was made from searches is known no better than these.
-        """
-        least = told.log_least - _SURE * _ENOUGH * sources.renewed
-        return now.log_most < least
+        """Return whether rounds surely found less than the start did."""
+        return now.log_most < told.log_least
 
     def enough_missed(draws):
         plenty = kish_ess(draws.log_weight(everything)) > _PLENTY
@@ -592,8 +508,6 @@ def carry(
     count = _FIRST * size
     values, log_q = jax.vmap(sources.start)(jax.random.split(first, count))
     point = jax.lax.map(sources.look, values, batch_size=512)
-    if log_q is None:
-        log_q = jax.vmap(sources.log_start)(values, point)
     there = jnp.isfinite(point.log_prior) & jnp.isfinite(log_q)
     log_base = jnp.where(there, point.log_prior - log_q, -jnp.inf)
     possible = jnp.any(there)

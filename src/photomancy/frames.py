@@ -695,10 +695,16 @@ class FrameExpansion(AbstractExpansion):
         return True
 
     def bends(self, direction):
-        """Return how the records answer to a direction in first and second order."""
+        """Return how the records answer to a direction in first and second order.
+
+        At the few wavelengths of the coarse matrix: a start asks this of each value
+        that is flat, and learns from it how far to step. To which side is asked of a
+        trial, at all of them.
+        """
+        record = self._record(self.frames.images.nodes_of(self.frames.observatory))
 
         def push(place):
-            return jax.jvp(self._record(), (place,), (direction,))[1]
+            return jax.jvp(record, (place,), (direction,))[1]
 
         first, second = jax.jvp(push, (self.place,), (direction,))
         miss = self.frames.misfit(self.groups, self.restate())
