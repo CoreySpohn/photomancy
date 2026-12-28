@@ -106,7 +106,13 @@ constants can be drawn from their exact conditional at each proposed shape.
 | Call | When | What it runs |
 |---|---|---|
 | `few_epoch()` | one or two astrometric epochs, with the orbit block the only free entry | `Importance(ScaleRotateProposal())` |
-| `any_epoch()` | anything else: any number of epochs, radial velocity, a detection report, another free leaf | `AdaptiveImportance(CompletedProposal(ShapePriorProposal()))` |
+| `any_epoch()` | any number of astrometric epochs, also with radial velocities or a detection report beside them. The mass of the planet is held | `AdaptiveImportance(CompletedProposal(ShapePriorProposal()))` |
+
+**For a free planet mass take neither.** Both engines draw orbits, and `any_epoch` draws one more
+value only where a term proposes it (`ReportTerm` with a `leaf_path`, for the light of a planet).
+Velocities score a mass and do not propose one. Search the places with `any_epoch`, then free the
+orbit and the masses with an `OrbitBlock` and climb from what was found, as in
+[From ten measured offsets to a list of dates](../examples/offsets_to_dates).
 
 `few_epoch` uses the scale-and-rotate move of Blunt et al. (2017). Each draw takes the
 eccentricity, the inclination, the argument of periapsis and the phase from the prior,
@@ -149,7 +155,8 @@ than the positions fix it. The draws hold, and were worth about 730 independent 
 It takes positions as a `RowsTerm` with `Positions` of one planet, and the orbit has to be freed by a `ThieleInnesBlock`. The law may be one of the
 period or of the semi-major axis. With one of the axis, the mass of the star needs finite
 bounds above zero, because the two together bound the period. Velocities go in as
-`SheetSum((RowsTerm((velocities,), observers),), "orbits")`, for the reason below.
+`SheetSum((RowsTerm((velocities,), observers),), "orbits")` from `photomancy.orbit`, for the reason
+below, and are scored at the mass that the model holds.
 
 ## One orbit, two sheets
 
@@ -172,6 +179,15 @@ from a posterior, builds the model of each draw through the fit, and returns the
 elements of one planet under the keys `period_d`, `a_AU`, `e`, `cos_i`, `W_rad`,
 `w_rad` and `M0_rad`. The [orbit fitting example](../examples/orbit_fitting) runs both engines on
 synthetic data and reads the result this way.
+
+**It returns both sheets.** An orbit and its reflection differ by half a turn in both `W_rad` and
+`w_rad`, and agree in all other elements. Each draw of `classical_elements` is one of the two, by
+its probability: one half each for positions alone, and by the likelihood of the terms in a
+`SheetSum` if there is one. So the two angles have two peaks, and their mean lies between them.
+
+`posterior.fit.model_at(draw)` returns the orbit on one sheet, always the same one. Its places on the
+sky, period, size and tilt are right. A velocity or a phase that is read from it is that of one of
+the two orbits. `orbix.system.reflect_line_of_sight` gives the other one.
 
 ## Other charts
 

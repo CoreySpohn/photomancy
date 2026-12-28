@@ -35,7 +35,8 @@ flowchart LR
 - You have frames of one star, and want to know what is there:
   [count the planets, find their orbits, and choose the next date](how-to/count-planets-and-look-again).
 - You know the planet, and want its brightness and errors: [fit a scene](how-to/fit-a-scene).
-- You have velocities or measured places: [fit an orbit](examples/orbit_fitting).
+- You have measured places, or velocities, and want the orbit, the mass, or the dates on which the
+  planet can be seen: [from ten measured offsets to a list of dates](examples/offsets_to_dates).
 
 ## Quick start
 
@@ -148,6 +149,7 @@ how-to/all-orbits
 :hidden:
 
 examples/walkthrough
+examples/offsets_to_dates
 examples/orbit_fitting
 examples/eig_scheduling
 examples/postproc_quickstart
