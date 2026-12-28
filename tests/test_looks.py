@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 from hwoutils.epoch import Epoch
 from priorities import LogUniform
+from skyscapes.physical_model import GridPhysicalModel
 from skyscapes.scene import Scene
 from written_maps import CONTRAST, LOD, look, looks, scene
 
@@ -40,6 +41,25 @@ def test_a_visit_sees_the_light_of_its_own_date():
     due *= np.sin(angle) + (np.pi - angle) * np.cos(angle)
     np.testing.assert_allclose(light, due.T, rtol=1e-12)
     np.testing.assert_allclose(places, away[..., :2].swapaxes(0, 1) / 10.0, rtol=1e-12)
+
+
+def test_a_visit_weighs_each_color_by_its_own_share():
+    """Fails if the shares of two colors are exchanged, or those of two planets.
+
+    By hand, a quarter of the light has 500 nm, where the planets have contrasts of 1
+    and 4 e-10, and the rest 600 nm, where they have 3 and 1.
+    """
+    table = 1e-10 * np.array([[1.0, 3.0], [4.0, 1.0]])
+    color = GridPhysicalModel(
+        [500.0, 600.0],
+        jnp.array([0.0, 180.0]),
+        np.stack((table,) * 2, -1),
+        held="linear",
+    )
+    sky = eqx.tree_at(lambda s: s.planets[0].physical_model, scene(2), color)
+    both = replace(look(2, 0.0), nodes_nm=[500.0, 600.0], weights=[0.25, 0.75])
+    _, light = Looks((both,), "star", (0, 1)).predict(World({"star": sky}, {}))
+    np.testing.assert_allclose(light, [[2.5e-10, 1.75e-10]], rtol=1e-12)
 
 
 def test_planets_of_one_visit_lose_what_they_share():
@@ -85,6 +105,11 @@ def test_a_bright_planet_behind_the_mask_is_not_unknown():
     beside = jnp.array([[0.1, 0.1], [0.0, 0.0]])
     alone = look(1, 0.0, (0.1, 0.1, 9.0), mask_lod=1.2).log_ratio(beside[:1], flux)
     np.testing.assert_allclose(both.log_ratio(beside, jnp.tile(flux, 2)), alone)
+    # Nor does one beside it that is just beyond the maps, which end at 0.45 arcsec.
+    edge = jnp.array([[0.449, 0.0], [0.451, 0.0]])
+    alone = look(1, 0.0).log_ratio(edge[:1], flux)
+    told = look(2, 0.0).log_ratio(edge, jnp.tile(flux, 2))
+    np.testing.assert_allclose(told, alone)
 
 
 def test_one_planet_has_what_the_term_for_one_says():
@@ -134,3 +159,38 @@ def test_looks_that_cannot_be_added_are_refused():
         Fit(world, free, (Looks((late,), "star"),))
     with pytest.raises(NotImplementedError, match="maps cannot be drawn"):
         Looks((one,), "star").draw(jax.random.key(0), world)
+
+
+def test_maps_that_are_not_one_visit_are_refused():
+    """Fails if a map of other exposures is read at the date of the first map.
+
+    Its exposures could then count once more in another entry. What was put in without
+    the constructor has to be refused by the fit.
+    """
+    free = {"sky[star].planets[0].flux_scale": LogUniform(0.2 * np.ones(2), 5.0)}
+    world = World({"star": scene(2)}, {})
+    two, other = look(2, 0.0), look(2, 150.0)
+    mixed = two.maps[0], other.maps[1]
+    with pytest.raises(ValueError, match="of the same exposures"):
+        replace(two, maps=mixed)
+    good = Looks((two,), "star", (0, 1))
+    Fit(world, free, (good,))
+    bad = eqx.tree_at(lambda term: term.visits[0].maps, good, mixed)
+    with pytest.raises(ValueError, match="of the same exposures"):
+        Fit(world, free, (bad,))
+    for planets, words in (((0, 0), "named twice"), ((0, 2), "only 2")):
+        with pytest.raises(ValueError, match=words):
+            Fit(world, free, (Looks((two,), "star", planets),))
+
+
+@pytest.mark.parametrize("weights", [(0.5, 0.6), (-0.5, 1.5), (np.nan, 1.0), (1.0,)])
+def test_shares_of_the_light_are_shares(weights):
+    """Fails if a planet counts with more light than it has, or with less than none."""
+    two = replace(look(1, 0.0), nodes_nm=[500.0, 600.0], weights=[0.5, 0.5])
+    with pytest.raises(ValueError, match="one share of the light"):
+        replace(two, weights=weights)
+    bad = eqx.tree_at(lambda one: one.weights, two, jnp.array(weights))
+    free = {"sky[star].planets[0].flux_scale": LogUniform(np.array([0.2]), 5.0)}
+    term = eqx.tree_at(lambda t: t.visits, Looks((two,), "star"), (bad,))
+    with pytest.raises(ValueError, match="one share of the light"):
+        Fit(World({"star": scene()}, {}), free, (term,))

@@ -959,7 +959,7 @@ class PointEvidenceTerm(AbstractTerm):
                     "this term knows contrasts, named 'contrast...', not "
                     f"{visit.fluxes}"
                 )
-        _check_visits(self.visits, self.independent)
+        _check_visits(self.visits, [self.independent] * len(self.visits))
 
     @property
     def parents(self) -> tuple[str, ...]:

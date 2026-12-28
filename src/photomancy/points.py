@@ -53,7 +53,8 @@ from coronagraphoto.observation import detector_places, place_responses
 from coronagraphoto.visit import MISFIT_LIMIT, SHIFT_LIMIT, FrameLaw
 from hwoutils.constants import d2s
 from hwoutils.epoch import Epoch
-from hwoutils.leaves import as_float_leaf, canonical
+from hwoutils.leaves import as_float_leaf, canonical, is_concrete
+from hwoutils.numerics import same
 from hwoutils.status import (
     MISFIT_LEFT_OUT,
     SOURCE_LEFT_OUT,
@@ -1430,15 +1431,21 @@ def shared_light(
 
 
 def _check_visits(visits, independent) -> None:
-    """Refuse visits whose sum is not the density of all their frames."""
-    for i, one in enumerate(visits):
-        for other in visits[:i]:
+    """Refuse visits whose sum is not the density of all their frames.
+
+    Args:
+        visits: The maps of each visit.
+        independent: What is said of each visit to forget from one visit to the next.
+            Of two visits that name one unknown, both have to say so.
+    """
+    said = list(zip(visits, map(set, independent), strict=True))
+    for i, (one, mine) in enumerate(said):
+        for other, theirs in said[:i]:
             twice = sorted(set(one.parents) & set(other.parents))
             if twice:
                 raise ValueError(f"the exposures {twice} are in two visits")
-            shared = sorted(
-                (set(one.unknowns) & set(other.unknowns)) - set(independent)
-            )
+            named = set(one.unknowns) & set(other.unknowns)
+            shared = sorted(named - (mine & theirs))
             if shared:
                 raise ValueError(
                     f"two visits name the unknowns {shared}, and a sum holds only for "
@@ -1475,8 +1482,8 @@ def log_ratio_of_visits(
     Raises:
         ValueError: If two visits share an exposure or name the same unknown.
     """
-    visits = tuple(visits)
-    _check_visits(visits, tuple(independent))
+    visits, independent = tuple(visits), tuple(independent)
+    _check_visits(visits, [independent] * len(visits))
     return sum(
         visit.log_ratio(offset, flux)
         for visit, offset, flux in zip(visits, offsets_arcsec, fluxes, strict=True)
@@ -1496,12 +1503,13 @@ class Look(eqx.Module):
 
     Attributes:
         maps: The maps of the light of each planet, made without any of them, with their
-            frames and for one flux, a contrast. Planets of one color have the same.
+            frames and for one flux, a contrast. Planets of one color have the same. All
+            are of the same exposures.
         shared: What the lights of two planets share: the second with the first, the
             third with the first and the second, and so on. Empty for one planet.
         nodes_nm: Wavelengths at which the contrast of a planet is read.
-        weights: Share of the light of the star that is counted at each. They add to
-            one.
+        weights: Share of the light of the star that is counted at each. None is
+            negative, and they add to one.
     """
 
     maps: tuple[PointEvidence, ...] = eqx.field(converter=tuple)
@@ -1510,8 +1518,33 @@ class Look(eqx.Module):
     weights: Array = eqx.field(converter=as_float_leaf)
 
     def __check_init__(self):
-        """Refuse maps of other numbers, and pairs of planets without a table."""
+        """Refuse what :meth:`check` does."""
+        self.check()
+
+    def check(self) -> None:
+        """Refuse maps that are not one visit, and light that is counted wrongly.
+
+        Raises:
+            ValueError: If maps have no frames, another number than one contrast, or
+                other exposures than the first. If a pair of planets has no table. If
+                the weights are not shares.
+        """
+        if not self.maps:
+            raise ValueError("a visit needs the maps of at least one planet")
+        first = self.maps[0]
         for one in self.maps:
+            of, of_first = (
+                (m.parents, m.epoch, sorted(m.unknowns)) for m in (one, first)
+            )
+            times = one.windows_s, first.windows_s
+            alike = of == of_first and one.windows_s.shape == first.windows_s.shape
+            if alike and all(map(is_concrete, times)):
+                alike = np.array_equal(*times)
+            if not alike:
+                raise ValueError(
+                    "the maps of one visit have to be of the same exposures, and these "
+                    f"are of {first.parents} and {one.parents}, or of other times"
+                )
             if one.b is None:
                 raise ValueError("a visit has no frames yet")
             if len(one.fluxes) != 1 or not one.fluxes[0].startswith("contrast"):
@@ -1523,6 +1556,17 @@ class Look(eqx.Module):
             raise ValueError(
                 f"{count} planets need {count * (count - 1) // 2} tables of what two "
                 f"of them share (shared_light), not {len(self.shared)}"
+            )
+        nodes, weights = self.nodes_nm, self.weights
+        good = nodes.ndim == 1 and nodes.size > 0 and nodes.shape == weights.shape
+        if good and is_concrete(nodes) and is_concrete(weights):
+            nodes, weights = np.asarray(nodes), np.asarray(weights)
+            good = np.all(np.isfinite(nodes) & (nodes > 0) & (weights >= 0))
+            good = good and same(float(weights.sum()), 1.0, ulps=8)
+        if not good:
+            raise ValueError(
+                "a visit needs one share of the light for each wavelength, none "
+                f"negative and one together, not {weights} at {nodes} nm"
             )
 
     @property
@@ -1584,13 +1628,17 @@ class Looks(AbstractTerm):
 
     def __check_init__(self):
         """Refuse visits whose sum is not the density of all their frames."""
+        if len(set(self.planets)) < len(self.planets):
+            raise ValueError(f"a planet is named twice in {self.planets}")
         for visit in self.visits:
+            visit.check()
             if len(visit.maps) != len(self.planets):
                 raise ValueError(
                     f"a visit has maps for {len(visit.maps)} planets, and these looks "
                     f"are of the planets {self.planets}"
                 )
-        _check_visits([visit.maps[0] for visit in self.visits], self.independent)
+        firsts = [visit.maps[0] for visit in self.visits]
+        _check_visits(firsts, [self.independent] * len(firsts))
 
     @property
     def parents(self) -> tuple[str, ...]:
@@ -1603,14 +1651,21 @@ class Looks(AbstractTerm):
         return jnp.stack([visit.time_d for visit in self.visits])
 
     def check(self, model) -> None:
-        """Refuse a model without the star, or that counts time from another day.
+        """Refuse a model without the star or a planet, or with another day zero.
 
         Args:
             model: The model, with the fields of :class:`~photomancy.records.World`.
         """
+        self.__check_init__()  # what was replaced since then has not been looked at
         if self.target not in getattr(model, "sky", {}):
             raise ValueError(
                 f"no star is called {self.target!r} in the sky of this fit"
+            )
+        there = range(model.sky[self.target].n_planets)
+        if missing := sorted(set(self.planets) - set(there)):
+            raise ValueError(
+                f"the maps are for the planets {missing}, and {self.target!r} has only "
+                f"{len(there)}"
             )
         epoch = model.sky[self.target].epoch
         if any(visit.maps[0].epoch != epoch for visit in self.visits):
