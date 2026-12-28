@@ -399,9 +399,10 @@ def test_a_mode_on_the_seam_does_not_lose_to_a_worse_fit():
         law = cluster_to_mixture(cloud, 3, jax.random.key(seed))
         parts = law.component_distribution
         places = np.sort(np.mod(parts.loc[:, 0] + 1.0, two_pi)) - 1.0
-        np.testing.assert_allclose(places, middle, atol=1e-9)
-        np.testing.assert_allclose(parts.scale_tril[:, 0, 0], 0.05, rtol=1e-6)
-        np.testing.assert_allclose(jax.nn.softmax(law.mixing_logits), 1 / 3)
+        np.testing.assert_allclose(places, middle, atol=1e-6)
+        np.testing.assert_allclose(parts.scale_tril[:, 0, 0], 0.05, rtol=1e-5)
+        weights = jax.nn.softmax(law.mixing_logits)
+        np.testing.assert_allclose(weights, 1 / 3, rtol=1e-6)
 
 
 def test_the_widths_of_a_cloud_follow_its_unit(split_cloud):

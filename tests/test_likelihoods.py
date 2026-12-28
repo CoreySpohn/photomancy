@@ -190,7 +190,10 @@ def test_noise_and_mask_do_not_repeat_the_data(name):
             build(data, sigma)
 
 
-@pytest.mark.parametrize("height", [1.0, 1e4, 1e8])
+_IN_DOUBLE = pytest.mark.float64_only(reason="the rest is 1e-16 of the image")
+
+
+@pytest.mark.parametrize("height", [1.0, 1e4, pytest.param(1e8, marks=_IN_DOUBLE)])
 def test_the_inverse_covariance_holds_for_a_mode_far_above_the_noise(height):
     """One mode of 20 pixels, and an image along it.
 
