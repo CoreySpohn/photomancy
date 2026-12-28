@@ -358,7 +358,9 @@ class PointEvidence(eqx.Module):
         moved: What the starlight that the line of the law leaves out adds to ``b``,
             in the shape of ``b``, or None before there are frames.
         misfit: How rare the chi square of the frames is with the one planet that fits
-            best taken out, in standard deviations (``priorities.chi_square_sd``). None
+            best taken out, in standard deviations (``priorities.chi_square_sd``).
+            Where these same frames gave the numbers of their errors, only one at a
+            place that was left out then: the light of any other is in the numbers. None
             before there are frames.
         parted_arcsec: Distance from the star from which on the rolls of a visit move a
             planet by half a lambda/D over leftover light that links no pixels, 0
@@ -453,7 +455,8 @@ class PointEvidence(eqx.Module):
           law about the values that were found, which a fit ends with
           (``records.law_at``). For a drift ``squares=True`` in the law does it too.
         - ``misfit`` is above 5: the frames hold more than one planet and starlight on a
-          line. Then no place is safe. One very bright planet does it too. Its own
+          line, or a planet that nobody named when they gave the numbers of their
+          errors. Then no place is safe. One very bright planet does it too. Its own
           photons are in no error here, which was 2.5 times too small at a significance
           of 130 and 9 times at 2500. It was 1.5 times too small at 13 and 1.9 times at
           50, without a mark. Put such a planet into the sky of the law.
@@ -504,10 +507,7 @@ class PointEvidence(eqx.Module):
             spoiled = spoiled | ~(stays & (self.misfit <= MISFIT_LIMIT))
             if self.learned_without is not None:
                 bright = jnp.abs(b.reshape(-1, count)) > _UNNAMED * width
-                named = jnp.zeros(len(places), bool)
-                for east, north, radius in self.learned_without:
-                    apart = jnp.hypot(places[:, 0] - east, places[:, 1] - north)
-                    named = named | (apart <= radius)
+                named = _near_any(places, self.learned_without)
                 spoiled = spoiled | (jnp.any(bright, axis=1) & ~named)
         word = jnp.where(spoiled, MISFIT_LEFT_OUT, 0)
         status = jnp.where(known.all(axis=1), word, SOURCE_UNKNOWN).reshape(shape)
@@ -1067,6 +1067,15 @@ def _b_and_A(law: FrameLaw, frames, batches, gains, counted) -> tuple:
     return scored, sums, jax.tree.map(lambda *x: jnp.concatenate(x, axis=1), *noise)
 
 
+def _near_any(places, circles) -> Array:
+    """Return which places, ``(N, 2)``, lie in one of some ``(east, north, radius)``."""
+    inside = jnp.zeros(len(places), bool)
+    for east, north, radius in circles:
+        apart = jnp.hypot(places[:, 0] - east, places[:, 1] - north)
+        inside = inside | (apart <= radius)
+    return inside
+
+
 def _best_gain(b, A) -> Array:
     """Return by how much the best planet anywhere lowers the chi square."""
     b, A = jnp.moveaxis(b, -1, 0), jnp.moveaxis(A, -1, 0)
@@ -1215,7 +1224,10 @@ def point_evidence(
     if seen:
         # The margin supports interpolation but cannot contain the fitted planet.
         inside = np.hypot(*places.T) <= reach_arcsec
-        gain = _best_gain(b[:, inside], A[:, :, inside])
+        if law.learned_without is not None:
+            # Any other spot is in the numbers, and can make a wrong mirror look right.
+            inside = inside & np.asarray(_near_any(places, law.learned_without))
+        gain = _best_gain(b[:, inside], A[:, :, inside]) if inside.any() else 0.0
         misfit = chi_square_sd(
             scored.chi_square - gain,
             scored.chi_square_mean,

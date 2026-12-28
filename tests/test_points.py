@@ -1012,7 +1012,10 @@ def test_a_chance_comes_up_as_often_as_it_says(faint):
 
 @pytest.mark.medium(reason="one visit and its maps")
 def test_a_planet_beyond_the_search_cannot_clear_a_misfit(steady):
-    """Fails if a planet in the interpolation margin is fitted to the data."""
+    """Fails if a planet in the interpolation margin is fitted to the data.
+
+    Or if a planet is taken out of frames that gave the numbers of their own errors.
+    """
     maps = steady.maps(reach=1.1 * LOD)
     x, y = maps.lattice.grid.coordinates()
     power = maps.A[0, 0]
@@ -1025,6 +1028,17 @@ def test_a_planet_beyond_the_search_cannot_clear_a_misfit(steady):
         score.chi_square - gain, score.chi_square_mean, score.chi_square_variance
     )
     np.testing.assert_allclose(maps.misfit, expected, rtol=1e-10)
+    # A law whose numbers came from these frames has the light of such a spot in them.
+    (light,) = steady.null.leftover
+    everywhere = ((0.0, 0.0, 2 * LOD),)
+    for left_out, misfit in (((), score.misfit), (everywhere, expected)):
+        whose = dict(learned_from=steady.null.exposures, left_out=left_out)
+        whose = dataclasses.replace(light.leftover, **whose)
+        told = (dataclasses.replace(light, leftover=whose),)
+        told = dataclasses.replace(steady.null, leftover=told)
+        ask = steady.table, steady.prepared, steady.frames
+        maps = point_evidence(told, *ask, reach_arcsec=1.1 * LOD)
+        np.testing.assert_allclose(maps.misfit, misfit, rtol=1e-10)
 
 
 def test_the_best_gain_does_not_know_the_unit_of_a_flux():
