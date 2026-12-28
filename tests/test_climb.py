@@ -670,6 +670,14 @@ def test_a_step_that_is_held_back_does_not_end_a_climb():
     end = climb(problem, start, until=1, tol=1e-3, formed=True, max_products=20)
     assert abs(end.place[0]) < start.place[0]
 
+    # Loosening the damping after each success causes two overshoots in
+    # succession. Only the third solve should use the Hessian and a radius.
+    start = replace(start, damping=jnp.full_like(start.damping, 350000.0))
+    end = climb(problem, start, until=3, tol=1e-3, formed=True, max_products=20)
+    assert jnp.all(end.trace["tries"][:2] > 1)
+    np.testing.assert_array_equal(end.trace["radius"][:2], 0)
+    assert end.trace["radius"][2] > 0 and end.trace["products"][2] == 1
+
 
 class Pull(Steep):
     """Data that know the first number to a tenth, one width from its prior."""

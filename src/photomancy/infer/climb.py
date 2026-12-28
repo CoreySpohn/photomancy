@@ -113,7 +113,8 @@ class ClimbState(eqx.Module):
         share: Part of the way that a lagging state is taken.
         off: Whether something integrated was put off a saddle.
         information: The coarse form of the information of the entries that are dear.
-        age: Products of the last solve with it, or infinity before there is one.
+        age: Products in the longest solve of the last step, or infinity
+            when the coarse form needs rebuilding.
         trace: The last steps in a circular buffer. Each row gives actual and
             predicted gain, estimated remaining gain, damping, trials, total
             products and trust radius (zero for a damped step).
@@ -151,6 +152,7 @@ class _Trial(NamedTuple):
     promised: Array
     left: Array
     products: Array
+    longest: Array
     radius: Array
     error: Array
     retry: Array
@@ -273,6 +275,7 @@ def _advance(
     before, prior_slope = jax.value_and_grad(problem.log_prior)(place)
     prior = downward(problem.precision(place))
     value = before + _sum((near.value for near in nears), 0.0)
+    scores = jnp.isfinite(value)
     lags = any(near.lags for near in nears)
     true = (state.quiet | (state.bad >= 2)) & (not lags)
     moves = _off(problem, nears, state, prior, prior_slope, tol)
@@ -308,6 +311,7 @@ def _advance(
         promised=zero,
         left=jnp.full_like(zero, jnp.inf),
         products=count,
+        longest=count,
         radius=zero,
         error=count,
         retry=no,
@@ -375,15 +379,17 @@ def _advance(
             promised=promised,
             left=left,
             products=last.products + products,
+            longest=jnp.maximum(last.longest, products),
         )
 
     def trying(last):
         return ~last.taken & (last.tries < _TRIES)
 
     def damped():
-        return jax.lax.while_loop(
-            lambda last: trying(last) & (last.products < max_products), attempt, first
-        )
+        def allowed(last):
+            return trying(last) & (last.products < max_products) & scores & ~leaves
+
+        return jax.lax.while_loop(allowed, attempt, first), state.radius
 
     def bounded():
         solve, step, linear, promised, radius, symmetric = _newton(
@@ -405,6 +411,7 @@ def _advance(
             promised=promised,
             left=left,
             products=solve.products,
+            longest=solve.products,
             radius=radius,
         )
 
@@ -433,7 +440,7 @@ def _advance(
         retry = empty & ~refresh & bool(dear and formed)
         error = jnp.where(symmetric | (~end.taken & solve.upward), 7, 0)
         error = jnp.where(solve.failed, 3, error).astype(count.dtype)
-        return end._replace(
+        trial = end._replace(
             small=small | empty,
             taken=end.taken | empty,
             error=error,
@@ -442,15 +449,18 @@ def _advance(
             left=jnp.where(empty, state.left, end.left),
             retry=retry,
         )
+        # A backtracked step reached the edge of its smaller ball.
+        edge = solve.edge | (end.tries > 1)
+        used = jnp.minimum(length, end.radius)
+        grow = edge & (end.gain > 0.75 * end.promised)
+        radius = jnp.where(grow, 2 * used, end.radius)
+        radius = jnp.where(end.gain < 0.25 * end.promised, used / 4, radius)
+        return trial, jnp.where(end.taken & ~small, radius, state.radius)
 
-    scores = jnp.isfinite(value)
-
-    def propose():
-        if lags:
-            return damped()
-        return jax.lax.cond(true, bounded, damped)
-
-    end = jax.lax.cond(scores & ~leaves, propose, lambda: first)
+    if lags:
+        end, radius = damped()
+    else:
+        end, radius = jax.lax.cond(true & scores & ~leaves, bounded, damped)
     gain, promised, left = end.gain, end.promised, end.left
     ratio = gain / jnp.where(promised > 0, promised, 1.0)
     less, more = end.damping / _GROW, jnp.maximum(end.damping * _GROW, 1.0)
@@ -493,10 +503,6 @@ def _advance(
     after = _pick(leave, beside, _pick(stop == 0, end.entries, entries))
     bad = (end.tries > 1) | (ratio < 1 / 3) | (ratio > 3)
     streak = jnp.where(bad & ~end.small, state.bad + 1, 0)
-    length = jnp.sqrt(jnp.maximum(step @ metric @ step, 0.0))
-    radius = jnp.where(ratio < 0.25, length / 4, end.radius)
-    edge = length >= (1 - _FLAT) * end.radius
-    radius = jnp.where((ratio > 0.75) & edge, 2 * length, radius)
     at = state.steps % _KEPT
     row = (
         gain,
@@ -515,16 +521,16 @@ def _advance(
         phase=jnp.full_like(state.phase, 2),
         damping=jnp.where(true, 0.0, jnp.where(end.small, end.damping, change)),
         bad=jnp.where(true, 2, jnp.where(lags, 0, streak)),
-        radius=jnp.where(true & ~end.small, radius, state.radius),
+        radius=radius,
         quiet=jnp.where(stop == 9, state.quiet, end.small & ~leave),
         steps=state.steps + 1,
         stop=stop,
         left=left,
-        last=jnp.where(end.small, state.last, step),
+        last=jnp.where(end.small | ~end.taken, state.last, step),
         share=share,
         off=state.off | leave,
         information=information,
-        age=jnp.where(end.retry, jnp.inf, products.astype(place.dtype)),
+        age=jnp.where(end.retry, jnp.inf, end.longest.astype(place.dtype)),
         trace=trace,
     )
     moved = replace(
