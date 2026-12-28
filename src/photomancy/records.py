@@ -836,7 +836,8 @@ class Positions(eqx.Module):
         target: The star's scene, by name.
         observer: Name of the :class:`Astrometer` among the observers.
         time_d: Dates in days from the scene's epoch, ``(n,)``.
-        planet: Index of the planet in the scene, or None.
+        planet: Index of the planet in the scene, or None. The first is 0. An orbix
+            solution counts the star too, and has it as body 1.
         offset_arcsec: East and north of each, ``(n, 2)``.
         covariance_arcsec2: Covariance of east and north, ``(2, 2)`` for all or
             ``(n, 2, 2)``. A position with an infinite entry in it says nothing.
