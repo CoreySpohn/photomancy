@@ -34,6 +34,7 @@ detector and one star image. Data, status, records and images of them are an arr
 one group and a tuple for several. So they are read and written as trees.
 """
 
+from collections.abc import Callable
 from dataclasses import replace
 from functools import partial
 from typing import NamedTuple
@@ -191,22 +192,23 @@ def _least(charge) -> Array | tuple[Array, ...]:
     return jax.tree.map(lambda image: jnp.minimum(image, _FAINT_E), charge)
 
 
-def gain_of(one, charge: Array) -> tuple:
-    """Return what an electron adds to the record, and the transpose of the readout."""
-    record, pull = jax.vjp(partial(one.detector.read_out, plan=one.plan), charge)
-    # The response is one of the record, and an electron may add less than one.
-    return jnp.max(pull(jnp.ones_like(record))[0]), pull
+def _pull(one, charge: Array) -> Callable:
+    """Return the transpose of the readout about some charge."""
+    return jax.vjp(partial(one.detector.read_out, plan=one.plan), charge)[1]
 
 
-def _electrons_of(size: Array, one, gain: Array, pull) -> tuple[Array, Array]:
+def _adds(one, charge: Array) -> Array:
+    """Return what an electron adds to the record, by the pixel it falls on."""
+    return one.detector.response_per_electron(charge, one.plan)
+
+
+def _electrons_of(size: Array, one, charge: Array) -> tuple[Array, Array]:
     """Return light of the record in electrons, and what one adds to each pixel.
 
     A pixel that counts photons adds less the fuller it is, and leftover light is stated
     with that.
     """
-    adds = gain
-    if not one.detector.gaussian_reads:
-        adds = pull(jnp.ones_like(size))[0]
+    adds = _adds(one, charge)
     some = adds > 0
     return jnp.where(some, size / jnp.where(some, adds, 1.0), 0.0), adds
 
@@ -387,15 +389,12 @@ class Frames(eqx.Module):
             if not each_law.image.is_one:
                 # Many pixels say what the light in one is, and its own noise is few
                 # of them, so no exposure is left out here.
-                gains, pulls = zip(
-                    *(gain_of(prepared[i], charge[i]) for i in places), strict=True
-                )
-                each = zip(each_law.image.size, places, gains, pulls, strict=True)
-                size = jnp.stack(
-                    [_electrons_of(x, prepared[i], *more)[0] for x, i, *more in each]
-                )
-                image = replace(each_law.image, size=size, free=None)
-                own = [pull(back[k])[0] for k, pull in enumerate(pulls)]
+                size, own = [], []
+                for k, i in enumerate(places):
+                    light = each_law.image.size[k]
+                    size.append(_electrons_of(light, prepared[i], charge[i])[0])
+                    own += _pull(prepared[i], charge[i])(back[k])
+                image = replace(each_law.image, size=jnp.stack(size), free=None)
                 shown = image.shine(image.collect(jnp.stack(own)[..., None]))
                 for i, found in zip(places, shown[..., 0], strict=True):
                     seen[i] = found
@@ -404,9 +403,9 @@ class Frames(eqx.Module):
             weight = jnp.where(used, 1.0 / each_law.noise.variance, 0.0)
             light, shown, known = [], [], []
             for k, i in enumerate(places):
-                gain, pull = gain_of(prepared[i], charge[i])
+                pull = _pull(prepared[i], charge[i])
                 size = each_law.image.size[k]
-                size, adds = _electrons_of(size, prepared[i], gain, pull)
+                size, adds = _electrons_of(size, prepared[i], charge[i])
                 light.append(size)
                 shown.append(size * pull(back[k])[0])
                 known.append(size**2 * adds * pull(weight[k])[0])
@@ -1235,9 +1234,10 @@ def misfits_of(near: FrameExpansion, curvature: Array) -> dict:
         laws_of(pixels), split, groups, used, roots, strict=True
     ):
         own = jnp.where(ok, noise.variance, 1.0)
-        gains = jnp.stack([gain_of(prepared[i], charge[i])[0] for i in places])
+        adds = [_adds(prepared[i], charge[i]) for i in places]
+        adds = _recorded(jnp.stack(adds), own)
         before = jnp.where(ok, _recorded(each.noise.before, own), 0.0)
-        counts.append(gains[:, None, None] ** 2 * before / own**2)
+        counts.append(adds**2 * before / own**2)
         unit = jnp.eye(len(places), dtype=own.dtype)[:, None, None]
         maps.append(root.whiten(unit * jnp.sqrt(own)[..., None]))
     whole = _Question(u, fitted, maps, lights, used)

@@ -16,6 +16,7 @@ from coronagraphoto.leftover import Leftover
 from coronagraphoto.observatory import Observatory
 from coronagraphoto.visit import law
 from hwoutils.status import PIXEL_UNKNOWN
+from optixstuff import FramePlan
 from orbix.system import FrameOrbit
 from priorities import GridNoise, Normal, ReadOffsets
 from skyscapes.light import sources
@@ -40,6 +41,7 @@ from photomancy.frames import (
     FrameExpansion,
     Frames,
     _asked,
+    _electrons_of,
     _frame_offsets,
     _precision_diagonal,
     solve,
@@ -280,6 +282,21 @@ def test_a_trial_hands_on_the_light_that_the_drift_scatters():
     )
     _, fresh = FrameExpansion.trial(near, None, Fields())
     np.testing.assert_array_equal(fresh.charge, [8.0, 11.0])
+
+
+def test_light_in_electrons_does_not_depend_on_the_neighbors_of_a_pixel():
+    """Fails if what coupling moves off an array is taken off the electrons.
+
+    The one pixel of the array gives 0.4 of its charge to each side. The law of the
+    frames couples leftover light itself, so 7 of the record are 7 electrons.
+    """
+    ipc = InterpixelCapacitance([[0, 0, 0], [0.4, 0, 0.4], [0, 0, 0]])
+    chip = Hardware(pixel_scale_arcsec=0.05, shape=(1, 1), ipc=ipc)
+    one = SimpleNamespace(detector=IntegratingDetector(chip), plan=FramePlan(1.0, 1))
+    light = jnp.full((1, 1), 7.0)
+    size, adds = _electrons_of(light, one, light)
+    np.testing.assert_array_equal(size, light)
+    np.testing.assert_array_equal(adds, 1.0)
 
 
 def test_a_share_read_from_random_signs_is_good_to_their_number(monkeypatch):
