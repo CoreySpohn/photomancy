@@ -219,6 +219,17 @@ class SheetSum(AbstractProposingTerm):
             self._total(model), self._total(self.reflected(model))
         ) - jnp.log(2.0)
 
+    def log_odds(self, model) -> jax.Array:
+        """The log likelihood of the reflected orbit less that of the orbit.
+
+        Args:
+            model: The model PyTree to score.
+
+        Returns:
+            The scalar log odds of the two sheets, by the held terms alone.
+        """
+        return self._total(self.reflected(model)) - self._total(model)
+
     def leaf_proposal(self, model) -> LeafProposal:
         """The proposing term's record on both sheets, components concatenated.
 
