@@ -304,27 +304,6 @@ def orbit_beside(place_AU, values, mu_AU3_per_d2, epoch_d) -> tuple[FrameOrbit, 
     return orbit, jnp.where(bound, log_measure, -jnp.inf)
 
 
-def shape_beside(position_AU, velocity_AU_per_d, mu_AU3_per_d2) -> Array:
-    """Return the four numbers of :func:`orbit_beside` for an orbit at that date.
-
-    Args:
-        position_AU: Position (east, north, away), shape (3,).
-        velocity_AU_per_d: Velocity, shape (3,).
-        mu_AU3_per_d2: Gravitational parameter.
-    """
-    x, y, z = position_AU
-    across, r = jnp.hypot(x, y), jnp.linalg.norm(position_AU)
-    out, level = position_AU / r, jnp.stack((-y, x, 0.0 * x)) / across
-    a = 1 / (2 / r - velocity_AU_per_d @ velocity_AU_per_d / mu_AU3_per_d2)
-    near = 1 - r / a
-    moving = (position_AU @ velocity_AU_per_d) / jnp.sqrt(mu_AU3_per_d2 * a)
-    root = (near**2 + moving**2) ** 0.25
-    turned = jnp.arctan2(
-        velocity_AU_per_d @ jnp.cross(out, level), velocity_AU_per_d @ level
-    )
-    return jnp.stack((jnp.arcsinh(z / across), turned, near / root, moving / root))
-
-
 def precision_beside(e, bent) -> Array:
     """Return the inverse variance of these four numbers for clouds of some length.
 

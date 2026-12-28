@@ -1,10 +1,37 @@
 """The groups of orbits that some images allow, on the sky."""
 
+import jax
+import jax.numpy as jnp
 import numpy as np
+from hwoutils.constants import d2s
+from hwoutils.model_paths import resolve
 
 from photomancy.viz._require import eyepiece
 
 _MARKERS = ("o", "x", "^", "s", "+", "D")  # of the visits, in their order
+_POINTS = 181  # of one turn
+
+
+def _tracks(found, group, count, dates_d):
+    """Return one turn of the planets of some orbits, and their places at some dates.
+
+    Returns:
+        East and north in arcsec, ``(count, K, _POINTS, 2)`` and ``(count, K, V, 2)``.
+    """
+    at = np.array(found.planets)
+
+    def of(world):
+        scene = resolve(world, found.star)
+        orbits, rows = scene.dynamics.orbits, np.array(scene.body_index)[at]
+
+        def turn(planet, period_d):
+            days = dates_d[0] + jnp.linspace(0, period_d, _POINTS)
+            return scene.positions(days)[:, planet].T
+
+        places = scene.positions(dates_d)[:, at].transpose(1, 2, 0)
+        return jax.vmap(turn)(at, orbits.period_d[rows]), places
+
+    return map(np.asarray, found.of_each(of, count, group))
 
 
 def plot_orbit_groups(found, *, most=4, tracks=40, extent_arcsec=None, ncols=4):
@@ -34,8 +61,11 @@ def plot_orbit_groups(found, *, most=4, tracks=40, extent_arcsec=None, ncols=4):
     if not found.maps:
         raise ValueError("a search without images has no visits to draw")
     groups = found.groups[:most]
+    # A visit may have no maps of one of the planets.
+    maps = [next(filter(None, visit)) for visit in found.maps]
+    dates_d = jnp.array([one.time_s for one in maps]) / d2s
     if extent_arcsec is None:
-        extent_arcsec = 1.1 * max(maps[0].reach_arcsec for maps in found.maps)
+        extent_arcsec = 1.1 * max(one.reach_arcsec for one in maps)
     columns = min(ncols, len(groups))
     rows = -(-len(groups) // columns)
     fig, axes = plt.subplots(
@@ -47,10 +77,10 @@ def plot_orbit_groups(found, *, most=4, tracks=40, extent_arcsec=None, ncols=4):
         squeeze=False,
         layout="constrained",
     )
-    planets, visits = groups[0].planets, range(len(found.maps))
+    planets, visits = groups[0].planets, range(len(maps))
     styles = ep.style.SourceStyles(list(planets))
     for g, (ax, group) in enumerate(zip(axes.flat, groups, strict=False)):
-        turns, places = map(np.asarray, found.tracks(g, tracks))
+        turns, places = _tracks(found, g, tracks, dates_d)
         for k, planet in enumerate(planets):
             color = styles[planet]["color"]
             lines = [(turn[:, 0], turn[:, 1]) for turn in turns[:, k]]
