@@ -32,13 +32,19 @@ noise, 5 of its standard deviations are passed far more often than a normal law 
 **Two planets in one visit.** The sum of their log ratios counts twice what the images
 of both share. :func:`shared_light` makes a table of that for any two places, and
 :class:`SharedLight` says how it enters.
+
+**As data of a fit** the maps of several visits are one term, :class:`Looks`, for all
+planets of a star together. :class:`~photomancy.measurements.PointEvidenceTerm` is that
+for one planet, of a bare system too. Under the edge of a mask the two differ. A map by
+itself says nothing where ``A`` is below 1e-5 of its largest value, and a visit of
+:class:`Looks` still counts a bright planet there, as the frames do.
 """
 
 import math
 from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from functools import partial
-from typing import NamedTuple, Self
+from typing import ClassVar, NamedTuple, Self
 
 import equinox as eqx
 import jax
@@ -47,8 +53,10 @@ import numpy as np
 from coronagraphoto.exposure import Frame, PreparedExposure
 from coronagraphoto.observation import detector_places, place_responses
 from coronagraphoto.visit import MISFIT_LIMIT, FrameLaw
+from hwoutils.constants import d2s
 from hwoutils.epoch import Epoch
-from hwoutils.leaves import as_float_leaf, canonical
+from hwoutils.leaves import as_float_leaf, canonical, is_concrete
+from hwoutils.numerics import same
 from hwoutils.status import (
     MISFIT_LEFT_OUT,
     SOURCE_LEFT_OUT,
@@ -62,7 +70,11 @@ from optixstuff import PixelGrid
 from optixstuff.light import Lattice
 from priorities import GroupedLaw, WeightedCounts, chi_square_sd
 
+from photomancy.infer.fit import AbstractTerm
+
 __all__ = [
+    "Look",
+    "Looks",
     "PointEvidence",
     "Report",
     "Responses",
@@ -515,6 +527,27 @@ class PointEvidence(eqx.Module):
         word = jnp.where(spoiled, MISFIT_LEFT_OUT, 0)
         status = jnp.where(known.all(axis=1), word, SOURCE_UNKNOWN).reshape(shape)
         return b, A.reshape(*shape, count, count), status
+
+    def _told(self, place) -> tuple[Array, Array, Array]:
+        """Return ``b`` and ``A`` of one flux at one place, as deep as reads can tell.
+
+        :meth:`at` calls a place unknown where ``A`` is below 1e-5 of its largest value.
+        A planet that would have a significance of 3000 beside the mask still loses 45
+        in log likelihood there. A read is right to 4e-9 of the largest ``A``, and below
+        that ``b`` says nothing, or the error of the read would pass for light.
+
+        Args:
+            place: One place (east, north), shape (2,).
+
+        Returns:
+            ``b`` and ``A``, zero where nothing can be told, and whether it can.
+        """
+        near = jnp.hypot(*place) <= self.reach_arcsec
+        both = self._filtered[np.array([2, 0])]  # behind A of one flux stands own
+        values, _ = self.lattice.at(both, jnp.where(near, place, 0.0)[None])
+        b, A = values[:, 0]
+        known = near & (A > _BLIND * jnp.max(self.A))
+        return jnp.where(known, b, 0.0), jnp.where(known, A, 0.0), known
 
     def _numbers(self, flux) -> Array:
         """Return fluxes with a last axis of F."""
@@ -1473,15 +1506,21 @@ def shared_light(
 
 
 def _check_visits(visits, independent) -> None:
-    """Refuse visits whose sum is not the density of all their frames."""
-    for i, one in enumerate(visits):
-        for other in visits[:i]:
+    """Refuse visits whose sum is not the density of all their frames.
+
+    Args:
+        visits: The maps of each visit.
+        independent: What is said of each visit to forget from one visit to the next.
+            Of two visits that name one unknown, both have to say so.
+    """
+    said = list(zip(visits, map(set, independent), strict=True))
+    for i, (one, mine) in enumerate(said):
+        for other, theirs in said[:i]:
             twice = sorted(set(one.parents) & set(other.parents))
             if twice:
                 raise ValueError(f"the exposures {twice} are in two visits")
-            shared = sorted(
-                (set(one.unknowns) & set(other.unknowns)) - set(independent)
-            )
+            named = set(one.unknowns) & set(other.unknowns)
+            shared = sorted(named - (mine & theirs))
             if shared:
                 raise ValueError(
                     f"two visits name the unknowns {shared}, and a sum holds only for "
@@ -1518,9 +1557,256 @@ def log_ratio_of_visits(
     Raises:
         ValueError: If two visits share an exposure or name the same unknown.
     """
-    visits = tuple(visits)
-    _check_visits(visits, tuple(independent))
+    visits, independent = tuple(visits), tuple(independent)
+    _check_visits(visits, [independent] * len(visits))
     return sum(
         visit.log_ratio(offset, flux)
         for visit, offset, flux in zip(visits, offsets_arcsec, fluxes, strict=True)
     )
+
+
+class Look(eqx.Module):
+    """What the frames of one visit say about several planets of a star together.
+
+    With contrasts ``f_j`` at places ``p_j`` the log likelihood over that without any of
+    these planets is::
+
+        sum_j (f_j b(p_j) - f_j^2 A(p_j) / 2) - sum_(i < j) f_i f_j C(p_i, p_j)
+
+    It is that of the law of the maps, so everything that :mod:`photomancy.points` says
+    of the maps holds for it.
+
+    Attributes:
+        maps: The maps of the light of each planet, made without any of them, with their
+            frames and for one flux, a contrast. Planets of one color have the same. All
+            are of the same exposures.
+        shared: What the lights of two planets share: the second with the first, the
+            third with the first and the second, and so on. Empty for one planet.
+        nodes_nm: Wavelengths at which the contrast of a planet is read.
+        weights: Share of the light of the star that is counted at each. None is
+            negative, and they add to one.
+    """
+
+    maps: tuple[PointEvidence, ...] = eqx.field(converter=tuple)
+    shared: tuple[SharedLight, ...] = eqx.field(converter=tuple)
+    nodes_nm: Array = eqx.field(converter=as_float_leaf)
+    weights: Array = eqx.field(converter=as_float_leaf)
+
+    def __check_init__(self):
+        """Refuse what :meth:`check` does."""
+        self.check()
+
+    def check(self) -> None:
+        """Refuse maps that are not one visit, and light that is counted wrongly.
+
+        Raises:
+            ValueError: If maps have no frames, another number than one contrast, or
+                other exposures than the first. If a pair of planets has no table. If
+                the weights are not shares.
+        """
+        if not self.maps:
+            raise ValueError("a visit needs the maps of at least one planet")
+        first = self.maps[0]
+        for one in self.maps:
+            of, of_first = (
+                (m.parents, m.epoch, sorted(m.unknowns)) for m in (one, first)
+            )
+            times = one.windows_s, first.windows_s
+            alike = of == of_first and one.windows_s.shape == first.windows_s.shape
+            if alike and all(map(is_concrete, times)):
+                alike = np.array_equal(*times)
+            if not alike:
+                raise ValueError(
+                    "the maps of one visit have to be of the same exposures, and these "
+                    f"are of {first.parents} and {one.parents}, or of other times"
+                )
+            if one.b is None:
+                raise ValueError("a visit has no frames yet")
+            if len(one.fluxes) != 1 or not one.fluxes[0].startswith("contrast"):
+                raise ValueError(
+                    f"a look takes maps of one contrast, and these are of {one.fluxes}"
+                )
+        count = len(self.maps)
+        if len(self.shared) != count * (count - 1) // 2:
+            raise ValueError(
+                f"{count} planets need {count * (count - 1) // 2} tables of what two "
+                f"of them share (shared_light), not {len(self.shared)}"
+            )
+        nodes, weights = self.nodes_nm, self.weights
+        good = nodes.ndim == 1 and nodes.size > 0 and nodes.shape == weights.shape
+        if good and is_concrete(nodes) and is_concrete(weights):
+            nodes, weights = np.asarray(nodes), np.asarray(weights)
+            good = np.all(np.isfinite(nodes) & (nodes > 0) & (weights >= 0))
+            good = good and same(float(weights.sum()), 1.0, ulps=8)
+        if not good:
+            raise ValueError(
+                "a visit needs one share of the light for each wavelength, none "
+                f"negative and one together, not {weights} at {nodes} nm"
+            )
+
+    @property
+    def time_d(self) -> Array:
+        """Mean time of the visit, in days from the epoch of the star."""
+        return self.maps[0].time_s / d2s
+
+    def log_ratio(self, places, contrasts) -> Array:
+        """Return the log likelihood with the planets over that without them.
+
+        A planet counts down to places under a mask where ``PointEvidence.at`` calls it
+        unknown, and for nothing where no read can tell. There it shares no light with
+        another one either, since the ``b`` of that one holds this light too.
+
+        Args:
+            places: Places (east, north) of the planets in arcsec, shape (K, 2).
+            contrasts: Their contrasts, shape (K,).
+        """
+        told = [one._told(at) for one, at in zip(self.maps, places, strict=True)]
+        b, A, known = (jnp.stack(each) for each in zip(*told, strict=True))
+        total = contrasts @ b - 0.5 * contrasts**2 @ A
+        pairs = ((i, j) for i in range(len(told)) for j in range(i))
+        for (i, j), shared in zip(pairs, self.shared, strict=True):
+            both = shared.read(places[i], places[j])
+            both = jnp.where(known[i] & known[j], both, 0.0)
+            total = total - contrasts[i] * contrasts[j] * both
+        return total
+
+
+class Looks(AbstractTerm):
+    """What the frames of some visits say about the planets of one star.
+
+    An entry of a fit on a :class:`~photomancy.records.World`: each visit counts what
+    its frames say about the planets where their orbits put them then, at the light that
+    they have on that day (:meth:`Look.log_ratio`). A visit without a detection counts
+    for what its frames say. The value is the log likelihood of the frames over that
+    without these planets, so it lacks a term that only depends on the data.
+
+    It stands for the frames in a fraction of a millisecond, and leaves out what the
+    maps leave out: that a planet moves during a visit, what a drift does to its light,
+    and that visits may share an unknown.
+
+    Attributes:
+        visits: What each visit says.
+        target: Name of the star in the sky of the model.
+        planets: The planets that the maps of a visit are for, by their places in the
+            scene of the star. The law of the maps holds the light of all others.
+        independent: As for :func:`log_ratio_of_visits`.
+        reads: Empty: the term reads the model directly.
+        forward_fields: Empty tuple because no stored field is differentiated.
+    """
+
+    visits: tuple[Look, ...] = eqx.field(converter=tuple)
+    target: str = eqx.field(static=True)
+    planets: tuple[int, ...] = eqx.field(static=True, converter=tuple, default=(0,))
+    independent: tuple[str, ...] = eqx.field(static=True, converter=tuple, default=())
+    reads: ClassVar[tuple[str, ...]] = ()
+    forward_fields: ClassVar[tuple[str, ...]] = ()
+
+    def __check_init__(self):
+        """Refuse visits whose sum is not the density of all their frames."""
+        if len(set(self.planets)) < len(self.planets):
+            raise ValueError(f"a planet is named twice in {self.planets}")
+        for visit in self.visits:
+            visit.check()
+            if len(visit.maps) != len(self.planets):
+                raise ValueError(
+                    f"a visit has maps for {len(visit.maps)} planets, and these looks "
+                    f"are of the planets {self.planets}"
+                )
+        firsts = [visit.maps[0] for visit in self.visits]
+        _check_visits(firsts, [self.independent] * len(firsts))
+
+    @property
+    def parents(self) -> tuple[str, ...]:
+        """Identities of the exposures behind the maps."""
+        return tuple(name for one in self.visits for name in one.maps[0].parents)
+
+    @property
+    def time_d(self) -> Array:
+        """Mean time of each visit, in days from the epoch of the star."""
+        return jnp.stack([visit.time_d for visit in self.visits])
+
+    def check(self, model) -> None:
+        """Refuse a model without the star or a planet, or with another day zero.
+
+        Args:
+            model: The model, with the fields of :class:`~photomancy.records.World`.
+        """
+        self.__check_init__()  # what was replaced since then has not been looked at
+        if self.target not in getattr(model, "sky", {}):
+            raise ValueError(
+                f"no star is called {self.target!r} in the sky of this fit"
+            )
+        there = range(model.sky[self.target].n_planets)
+        if missing := sorted(set(self.planets) - set(there)):
+            raise ValueError(
+                f"the maps are for the planets {missing}, and {self.target!r} has only "
+                f"{len(there)}"
+            )
+        epoch = model.sky[self.target].epoch
+        if any(visit.maps[0].epoch != epoch for visit in self.visits):
+            raise ValueError(f"the maps count time from another day than {epoch}")
+
+    def predict(self, model) -> tuple[Array, Array]:
+        """Return the places and the contrasts of the planets at each visit.
+
+        Args:
+            model: The model, with the fields of :class:`~photomancy.records.World`.
+
+        Returns:
+            Places (east, north) from the star in arcsec, shape (V, K, 2), and contrasts
+            in the band of the visit, shape (V, K).
+        """
+        scene, time_d = model.sky[self.target], self.time_d
+        solved, which = scene.ephemeris(time_d), np.array(self.planets, int)
+        light = []
+        for v, visit in enumerate(self.visits):
+            # Only its own date: all dates for every visit would grow as their square.
+            now = eqx.tree_at(
+                lambda e: (e.position_AU, e.velocity_AU_per_d),
+                solved,
+                replace_fn=lambda states, v=v: states[:, v : v + 1],
+            )
+            cube = scene.contrast_cube(visit.nodes_nm, time_d[v : v + 1], ephemeris=now)
+            light.append(visit.weights @ cube[:, which, 0])
+        places = scene.positions(time_d, ephemeris=solved)[:, which]
+        return places.transpose(2, 1, 0), jnp.stack(light)
+
+    def __call__(self, model) -> Array:
+        """Return the log likelihood of all visits over that without the planets.
+
+        Args:
+            model: As for :meth:`predict`.
+        """
+        seen = zip(self.visits, *self.predict(model), strict=True)
+        return sum((visit.log_ratio(*one) for visit, *one in seen), jnp.zeros(()))
+
+    def status(self, model) -> Array:
+        """Return the status word of each planet at each visit, as the maps have it.
+
+        A likelihood has no room for a mark. So ask this at the orbits that a fit ends
+        with: see :meth:`PointEvidence.at`.
+
+        Args:
+            model: As for :meth:`predict`.
+
+        Returns:
+            Words of shape (V, K).
+        """
+        places, _ = self.predict(model)
+        words = [
+            one.at(at)[2]
+            for visit, each in zip(self.visits, places, strict=True)
+            for one, at in zip(visit.maps, each, strict=True)
+        ]
+        return jnp.stack(words).reshape(places.shape[:2])
+
+    def draw(self, key, model) -> Self:
+        """Refuse: maps hold what frames said, and no frames can be drawn from them.
+
+        Raises:
+            NotImplementedError: Always. Draw frames from the law, and make maps.
+        """
+        raise NotImplementedError(
+            "maps cannot be drawn: draw frames from the law of each visit, and make "
+            "its maps with point_evidence"
+        )

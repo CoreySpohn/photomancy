@@ -690,6 +690,97 @@ def test_the_block_chain_is_traced_once_per_density():
     assert len(calls) == 1
 
 
+def test_a_fit_with_nothing_free_has_flat_vectors_of_no_numbers():
+    """Fails if a stack of empty vectors loses its count, or one of them its model."""
+    fit = Fit(_scene(), {}, (_ReadsNothing(),))
+    entries, volume = fit.from_flat(jnp.zeros((3, 0)))
+    assert entries == {}
+    np.testing.assert_array_equal(volume, np.zeros(3))
+    assert fit.to_flat({}).shape == (0,) and fit.periods() == ()
+    model, priors = fit.flat_priors(jnp.zeros(0))
+    assert eqx.tree_equal(model, fit.model) and priors.shape == (0,)
+    assert fit.redraw(jax.random.key(0), jnp.zeros(0), jnp.zeros(0, bool)).shape == (0,)
+
+
+@pytest.fixture(scope="module")
+def chained():
+    """A free star of up to 9 solar masses, and an orbit by its period around it.
+
+    So the size of the orbit, which is what the flat vector has, depends on the mass.
+    """
+    free = {
+        "dynamics.star.mass_Msun": LogUniform(1.0, 9.0),
+        "dynamics.orbits": _block(),
+        "planets[0].physical_model.Ag": Uniform(jnp.array([0.1]), 0.9),
+    }
+    fit = Fit(_scene(), free)
+    names, sizes = fit.flat_layout()
+    keys = [
+        key for (key, _), size in zip(names, sizes, strict=True) for _ in range(size)
+    ]
+    x = fit.sample_prior(jax.random.key(1))
+    x["dynamics.star.mass_Msun"] = jnp.asarray(8.0)
+    return fit, np.array(keys), fit.to_flat(x)
+
+
+def test_each_entry_has_its_prior_given_those_before_it(chained):
+    """Fails if an entry has the density of another, or that at the base model.
+
+    The parts expected are those of the laws, at the model that holds the mass. A leaf
+    law is asked in the flat vector, so it has the slope of its map there too.
+    """
+    fit, keys, z = chained
+    x, volume = fit.from_flat(z)
+    model, priors = eqx.filter_jit(fit.flat_priors)(z)
+    assert float(model.dynamics.star.mass_Msun) == pytest.approx(8.0)
+    told = dict(zip(sorted(fit.free), priors, strict=True))
+    np.testing.assert_allclose(
+        told["dynamics.orbits"],
+        _block().log_prob(x["dynamics.orbits"], model),
+        rtol=1e-12,
+    )
+    # An even law over 0.8 through a logit: the log slope is that of p (1 - p) 0.8.
+    share = (float(x["planets[0].physical_model.Ag"][0]) - 0.1) / 0.8
+    due = np.log(share * (1 - share))
+    np.testing.assert_allclose(told["planets[0].physical_model.Ag"], due, rtol=1e-9)
+    np.testing.assert_allclose(jnp.sum(priors), fit.log_prior(x) + volume, rtol=1e-12)
+    parts = fit.flat_parts()
+    assert [sorted(set(keys[parts == p])) for p in range(3)] == [
+        [key] for key in sorted(fit.free)
+    ]
+
+
+def test_some_numbers_are_drawn_anew_given_the_others(chained):
+    """Fails if a number changes that was not asked for, or an orbit has another mass.
+
+    The periods are log-uniform from 600 to 1600 days, so their mean log is known to
+    0.018 from 256 draws. Drawn for the mass of the base model, which is an eighth of
+    the one that is held, it would be off by 1.04.
+    """
+    fit, keys, z = chained
+    many, orbit = jax.random.split(jax.random.key(0), 256), keys == "dynamics.orbits"
+
+    @eqx.filter_jit
+    def drawn(which):
+        new = jax.vmap(lambda key: fit.redraw(key, z, which))(many)
+        orbits = jax.vmap(lambda z: fit.model_at(fit.from_flat(z)[0]))(new)
+        return new, orbits.dynamics.orbits.period_d
+
+    old = np.tile(z, (256, 1))
+    new, period_d = map(np.asarray, drawn(orbit))
+    np.testing.assert_array_equal(new[:, ~orbit], old[:, ~orbit])
+    log_p, ends = np.log(period_d), np.log(PERIOD_RANGE)
+    assert ends[0] <= log_p.min() and log_p.max() <= ends[1]
+    error = (ends[1] - ends[0]) / np.sqrt(12 * log_p.size)
+    assert abs(log_p.mean() - np.mean(ends)) < 4 * error
+    new, _ = map(np.asarray, drawn(~orbit))
+    np.testing.assert_array_equal(new[:, orbit], old[:, orbit])
+    assert np.all(np.std(new[:, ~orbit], axis=0) > 0)
+    # Nor does one so far out that the map to the value and back would round it.
+    far = jnp.where(keys == "planets[0].physical_model.Ag", 40.0, z)
+    np.testing.assert_array_equal(fit.redraw(many[0], far, 0 * z > 0), far)
+
+
 # ----- an orbit fit through a block on a real Scene ------------------------------
 
 
