@@ -310,6 +310,21 @@ def test_weighted_quantile_of_whole_numbers_and_a_level_in_percent():
         weighted_quantile(log_w, counts, 95)
 
 
+def test_dead_draw_does_not_change_weight_gradients():
+    """Removing a zero-weight draw leaves the same two-point distribution."""
+
+    def moments(a):
+        weights = jnp.array([0.0, a, -jnp.inf])
+        values = jnp.array([1.0, 3.0, jnp.nan])
+        return jnp.stack(
+            [fn(weights, values) for fn in (weighted_mean, weighted_cov, mc_se)]
+        )
+
+    # The mean is 1 + 2 sigmoid(a). Both measures of spread are even in a.
+    slopes = jax.jit(jax.jacrev(moments))(0.0)
+    np.testing.assert_allclose(slopes, [0.5, 0.0, 0.0], atol=1e-12)
+
+
 def test_weighted_moments_match_numpy_and_offsets():
     """Weighted mean and covariance match NumPy at a large weight offset.
 

@@ -291,6 +291,9 @@ def _prepare(log_weights, values):
     _require_one_weight_each(log_weights, values)
     normalized, _, no_support = _normalize(log_weights)
     weights = jnp.exp(normalized)
+    # Mask before multiplying. In reverse mode a zero cotangent times a
+    # missing value would poison even the weights of the live draws.
+    values = jnp.where(_event_shape_mask(weights, values) > 0, values, 0)
     return weights, no_support, values
 
 
