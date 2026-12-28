@@ -46,7 +46,7 @@ import jax.numpy as jnp
 import numpy as np
 from coronagraphoto.exposure import Frame, PreparedExposure
 from coronagraphoto.observation import detector_places, place_responses
-from coronagraphoto.visit import MISFIT_LIMIT, SHIFT_LIMIT, FrameLaw
+from coronagraphoto.visit import MISFIT_LIMIT, FrameLaw
 from hwoutils.epoch import Epoch
 from hwoutils.leaves import as_float_leaf, canonical
 from hwoutils.status import (
@@ -78,6 +78,8 @@ _FLOOR = 1e-5  # tol: physical, of the largest A, below which nothing is known
 _TILE = 8  # points along each side of a square whose images are read together
 _BATCH = _TILE**2  # places whose images are solved for together
 _PARTED = 0.5  # tol: statistical, lambda/D that a roll has to move a planet by
+_CHANCE_FACTOR = 2.0  # tol: statistical, on the chance of a false alarm at 5 errors
+_LEFT_OUT = math.log(_CHANCE_FACTOR) / 5  # a shift d changes that of z by exp(z d)
 _UNNAMED = 10.0  # tol: statistical, significance up to which a planet may be in numbers
 _BLIND = 4e-9  # tol: physical, of the largest A, below which b is error of reads
 _SHARED = dict(points=6, margin=5)  # reads of the light that two planets share
@@ -405,6 +407,23 @@ class PointEvidence(eqx.Module):
         length_s = self.windows_s[:, 1] - self.windows_s[:, 0]
         return length_s @ self.windows_s.mean(axis=1) / jnp.sum(length_s)
 
+    @property
+    def shift(self) -> Array | None:
+        """How far the light that the law leaves out moves a place, in quoted errors.
+
+        It is the rms over the map, and of several fluxes the largest. No flux and no
+        chance is better known than that: :meth:`at` has the limit. None before there
+        are frames.
+        """
+        if self.moved is None:
+            return None
+        near = jnp.hypot(*self.lattice.grid.coordinates()) <= self.reach_arcsec
+        power = jnp.diagonal(self.A, axis1=0, axis2=1)
+        some = near[..., None] & (power > _FLOOR * jnp.max(power, axis=(0, 1)))
+        moved = jnp.moveaxis(self.moved, 0, -1) ** 2 / jnp.where(some, power, 1.0)
+        total = jnp.sum(jnp.where(some, moved, 0.0), axis=(0, 1))
+        return _safe_sqrt(jnp.max(total / jnp.maximum(jnp.sum(some, axis=(0, 1)), 1)))
+
     def _read(self, places) -> tuple[Array | None, ...]:
         """Return ``A``, ``own``, ``b`` and ``moved`` with the places as first axis."""
         count = len(self.fluxes)
@@ -424,9 +443,15 @@ class PointEvidence(eqx.Module):
         **Where the errors do not hold** a place carries ``MISFIT_LEFT_OUT``, and keeps
         its numbers. Any of four things does it:
 
-        - The law takes starlight as a line in the drift, and what that leaves out moves
-          ``b / sqrt(A)`` there by more than one. Make the law with ``squares=True``, or
-          take the one that a fit ends with (``records.law_at``).
+        - **The light that the law leaves out could change a chance by more than a
+          factor of 2.** The law takes starlight as a line in what is unknown, about the
+          values that stand in its model, and the camera says something else at those
+          that these frames give. A shift of ``d`` quoted errors changes the chance of a
+          false alarm at ``z`` of them by about ``exp(z d)``. So for a planet at 5 the
+          limit is 0.14, for the shift of the place itself and for the rms of the map,
+          which is ``shift``: judge that by another limit if you need one. The cure is a
+          law about the values that were found, which a fit ends with
+          (``records.law_at``). For a drift ``squares=True`` in the law does it too.
         - ``misfit`` is above 5: the frames hold more than one planet and starlight on a
           line. Then no place is safe. One very bright planet does it too. Its own
           photons are in no error here, which was 2.5 times too small at a significance
@@ -447,10 +472,10 @@ class PointEvidence(eqx.Module):
         with any rolls, by a factor of 2 to 3, and no mark says so. State such an error
         as modes of the drift (:class:`~coronagraphoto.leftover.Leftover`).
 
-        Before there are frames only the third one can be seen. Behind a live vortex
-        real errors were 1.01 times the quoted ones for a drift of 0.01 nm, without a
-        mark in 100 visits. At 0.05 nm they were 2.05 times, and 1.11 times at the 65
-        percent of the places without a mark.
+        Before there are frames only the third one can be seen. One planet is no misfit,
+        and neither is anything else that looks like one. Behind a live vortex real
+        errors were 1.01 times the quoted ones for a drift of 0.01 nm, and 2.05 times
+        for one of 0.05 nm.
 
         Args:
             offset_arcsec: Places (east, north), shape (..., 2).
@@ -474,7 +499,8 @@ class PointEvidence(eqx.Module):
         if moved is not None:
             width = _safe_sqrt(jnp.diagonal(A, axis1=1, axis2=2))
             moved = jnp.where(known, moved, 0.0)
-            stays = jnp.all(jnp.abs(moved) <= SHIFT_LIMIT * width, axis=1)
+            stays = jnp.all(jnp.abs(moved) <= _LEFT_OUT * width, axis=1)
+            stays = stays & (self.shift <= _LEFT_OUT)
             spoiled = spoiled | ~(stays & (self.misfit <= MISFIT_LIMIT))
             if self.learned_without is not None:
                 bright = jnp.abs(b.reshape(-1, count)) > _UNNAMED * width

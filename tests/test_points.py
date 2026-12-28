@@ -375,8 +375,13 @@ def test_a_place_with_two_fluxes_needs_both():
     for r, word in ((0.1, 0), (0.2, 0), (0.27, SOURCE_UNKNOWN)):
         np.testing.assert_array_equal(maps.at(r * ring)[2], word)
     np.testing.assert_allclose(maps.scatter(0.1 * ring), np.sqrt(12.5), rtol=1e-5)
-    marked = _two_fluxes(moved=2.0).at(0.1 * ring)[2]
-    np.testing.assert_array_equal(marked, MISFIT_LEFT_OUT)
+    # A shift of 0.139 makes a chance twice as large for a planet at 5 of its errors.
+    np.testing.assert_allclose(norm.sf(5 - 0.139) / norm.sf(5), 2.0, rtol=0.05)
+    for moved, word in ((0.13, 0), (0.15, MISFIT_LEFT_OUT), (2.0, MISFIT_LEFT_OUT)):
+        maps = _two_fluxes(moved=moved)
+        np.testing.assert_allclose(maps.shift, moved, rtol=1e-3)
+        np.testing.assert_array_equal(maps.at(0.1 * ring)[2], word)
+    maps = _two_fluxes()
     places = np.concatenate((0.1 * ring, 0.9 * ring))
     report = maps.report(places, jnp.array([1.0, 0.0]))
     chance = np.repeat([norm.sf(3), 1.0], 3)
@@ -599,7 +604,7 @@ def test_a_place_says_when_its_error_does_not_hold(drifting):
     because the maps are for one planet: the misfit is the chance, from SciPy, of the
     chi square less what the best planet gains. At 25 nm the drift moves the
     significance by 9 to 15 at some places, while the chi square of the frames shows
-    nothing.
+    nothing, and all places are marked.
     """
     # Away from east and west, where the mask is dark.
     turn = np.radians([40, 65, 90, 115, 140, 220, 245, 270, 295, 320])
@@ -631,9 +636,8 @@ def test_a_place_says_when_its_error_does_not_hold(drifting):
     width = np.sqrt(np.asarray(A)[:, 0, 0])
     seen = maps._read(places)[3][:, 0]
     np.testing.assert_allclose(seen, moved, rtol=0, atol=1e-6 * width.max())
-    marked = (np.abs(moved) > width) | bool(maps.misfit > 5)
-    np.testing.assert_array_equal(status, np.where(marked, MISFIT_LEFT_OUT, 0))
-    assert marked.any()
+    assert np.max(np.abs(moved) / width) > 5 and maps.misfit < 5 and maps.shift > 1
+    np.testing.assert_array_equal(status, MISFIT_LEFT_OUT)
 
 
 @pytest.mark.medium(reason="maps of one roll and of three exposures")
