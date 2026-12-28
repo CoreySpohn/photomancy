@@ -32,6 +32,7 @@ from jax.scipy.linalg import solve_triangular
 from photomancy.infer.backends.importance import ImportanceInfo
 from photomancy.infer.backends.laplace import LaplaceInfo
 from photomancy.infer.climb import (
+    REASONS,
     Peak,
     _curvature,
     _entries_at,
@@ -375,9 +376,10 @@ def remarks(end: Peak | Posterior) -> tuple[str, ...]:
     image of its true size.
 
     Returns:
-        One sentence for each number that stands out, for data that scatter too little,
-        for frames of which no pixel counts, for a noise that grew, and without a
-        sampler for numbers of the spots of a star that are free. Or none.
+        One sentence for a climb that has not come to rest, for each number that stands
+        out, for data that scatter too little, for frames of which no pixel counts, for
+        a noise that grew, and without a sampler for numbers of the spots of a star that
+        are free. Or none.
     """
     numbers, problem, place = _numbers(end)
     found = problem.model_at(place)
@@ -385,7 +387,17 @@ def remarks(end: Peak | Posterior) -> tuple[str, ...]:
     weighted = LaplaceInfo, ImportanceInfo
     sampled = isinstance(end, Posterior) and not isinstance(end.info, weighted)
     more = [term.remarks(problem, found, numbers, sampled) for term in problem.terms]
-    return in_words(numbers) + sum(more, ())
+    return _unended(end) + in_words(numbers) + sum(more, ())
+
+
+def _unended(end) -> tuple[str, ...]:
+    """Say that a climb stands beside the top, which no misfit tells."""
+    if not isinstance(end, Peak) or bool(end.converged):
+        return ()
+    return (
+        f"the climb has not come to rest: {REASONS[int(end.stop)]}. The values and "
+        "their errors are not those of the top, even if all numbers are small",
+    )
 
 
 def in_words(numbers: dict[str, tuple[Array, float]]) -> tuple[str, ...]:
