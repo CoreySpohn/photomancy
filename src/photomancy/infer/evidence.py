@@ -28,30 +28,38 @@ def gain_over(one, other) -> jax.Array:
         gain_over(run(two.fit, Laplace(init=two), key),
                   run(without, Laplace(init=one), key))
 
+    Both have to hold the same numbers too (``AbstractTerm.data_used``), with the same
+    of them left out, in terms of the same order. The errors may differ: they are what a
+    fit says of the noise.
+
     Args:
         one: The draws of a sampler with an evidence, or the end of a climb.
         other: The same of another fit to the same data.
 
     Returns:
         The gain. It is NaN where one of the two has no evidence, and inside a compiled
-        function where the light or the drift differs.
+        function where the data, the light or the drift differ.
 
     Raises:
         ValueError: If the two hold other data, or form their noise at another light,
             or take light as a line about another drift.
+        NotImplementedError: If a term does not say which data it used.
     """
     names = [{n for t in end.fit.terms for n in t.parents} for end in (one, other)]
     if names[0] != names[1]:
         apart = sorted(names[0] ^ names[1])[:4]
         raise ValueError(f"these are fits to other data: only one of them has {apart}")
-    (mine, made), (theirs, other_made) = (
-        jax.tree.flatten([term.noise_at for term in end.fit.terms])
-        for end in (one, other)
+    data, same = (
+        _alike(
+            *([getattr(term, what) for term in end.fit.terms] for end in (one, other))
+        )
+        for what in ("data_used", "noise_at")
     )
-    alike = made == other_made and [*map(jnp.shape, mine)] == [*map(jnp.shape, theirs)]
-    same = jnp.asarray(alike)
-    for a, b in zip(mine, theirs, strict=True) if alike else ():
-        same = same & jnp.all(a == b)
+    if is_concrete(data) and not bool(data):
+        raise ValueError(
+            "these are fits to other data: a number differs, or which of them count, "
+            "or the order of the terms"
+        )
     if is_concrete(same) and not bool(same):
         raise ValueError(
             "the noise of these two was formed at different light, or their light is a "
@@ -59,7 +67,17 @@ def gain_over(one, other) -> jax.Array:
             "compare. Give the images of one of them to both. A climb draws a line of "
             "its own, so the images of two climbs may leave out about and squares"
         )
-    return jnp.where(same, one.log_evidence - other.log_evidence, jnp.nan)
+    return jnp.where(data & same, one.log_evidence - other.log_evidence, jnp.nan)
+
+
+def _alike(one, other) -> jax.Array:
+    """Say whether two trees hold the same numbers, and NaN in the same places."""
+    (mine, made), (theirs, other_made) = map(jax.tree.flatten, (one, other))
+    if made != other_made:
+        return jnp.asarray(False)
+    pairs = zip(mine, theirs, strict=True)
+    same = [jnp.array_equal(a, b, equal_nan=True) for a, b in pairs]
+    return jnp.all(jnp.array(same, dtype=bool))
 
 
 def importance_evidence(log_weights):

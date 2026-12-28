@@ -233,7 +233,9 @@ class Laplace(AbstractBackend):
     1. From each of ``n_modes`` starts the density is maximized with L-BFGS. The
        proposal is one Gaussian at the mode with the inverse Hessian as covariance, in
        the unconstrained coordinates, wrapped on every coordinate the fit declares
-       periodic (several modes make a mixture weighted by the Laplace evidences).
+       periodic (several modes make a mixture weighted by the Laplace evidences). It has
+       long tails toward the bounds of a value and around the circle of a badly known
+       angle (:class:`~photomancy.infer.proposals.MixtureProposal`).
     2. The draws are weighted ``density / proposal`` with the wrapped proposal density.
        The weights correct the Gaussian to the posterior; the evidence is the importance
        mean and is consistent whenever the weights have a finite mean.
@@ -243,9 +245,8 @@ class Laplace(AbstractBackend):
        gives weights of infinite variance and an optimistic error. The draws and
        weights are still returned and are not gated; the operations of a ``Posterior``
        gate them.
-    4. Expected to be poor: a posterior that is flat or nearly flat in an angle (a
-       Gaussian cannot match a flat density on a circle), a posterior with more than one
-       mode, and a mode near a zero-density region of a block. A fit with walls
+    4. Expected to be poor: a posterior with a mode that no start reaches, a curved
+       ridge, and a mode near a zero-density region of a block. A fit with walls
        (:attr:`Fit.walls`) is not refused: a mode at a wall is a boundary optimum the
        Hessian does not certify, and a wall within the bulk makes the Gaussian wrong.
     5. In those cases the cloud is a seed for

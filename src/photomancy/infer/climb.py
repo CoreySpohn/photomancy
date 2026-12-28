@@ -649,9 +649,10 @@ class Peak(eqx.Module):
         The values are integrated out with their priors, and so is what the entries
         integrate. The noise has the light of the end: two of them compare at one light
         only, as :func:`~photomancy.infer.gain_over` says of draws, which are right
-        where this law is not.
+        where this law is not. NaN if the climb has not converged.
         """
-        return compiled(_top, self.problem, self.state, self.root)[0]
+        found = compiled(_top, self.problem, self.state, self.root)[0]
+        return jnp.where(self.converged, found, jnp.nan)
 
     @property
     def root(self) -> Array:

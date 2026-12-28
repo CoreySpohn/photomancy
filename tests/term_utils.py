@@ -91,23 +91,7 @@ def with_priors(post, priors, gate):
     return post.with_priors(priors, **gate)
 
 
-class _OnHost:
-    """Holds a value as a static argument of a compiled call, hashed by identity."""
-
-    def __init__(self, value):
-        self.value = value
-
-
 @eqx.filter_jit
-def _run_on_host_grid(fit, grid, key):
-    return run(fit, grid.value, key)
-
-
-def grid_run(fit, grid, key=None):
-    """``run(fit, grid, key)`` compiled; the grid stays a host value.
-
-    ``Grid`` checks its weights on the host, so the grid is a static argument and
-    each grid compiles its own program.
-    """
-    key = jax.random.key(0) if key is None else key
-    return _run_on_host_grid(fit, _OnHost(grid), key)
+def grid_run(fit, grid):
+    """``run(fit, grid, key)`` as one compiled program, the nodes and weights traced."""
+    return run(fit, grid, None)

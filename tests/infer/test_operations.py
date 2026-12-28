@@ -13,6 +13,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.status import OBJECT_UNRESOLVED
 from priorities import Mixture, Normal, Uniform
 from term_utils import grid_run, jit_khat, log_density, named_model, with_priors
 from test_fit import _scene
@@ -36,6 +37,8 @@ from photomancy.infer import (
     PriorProposal,
     eig_contrastive,
     eig_nested,
+    fits,
+    held_by_prior,
     kish_ess,
     run,
 )
@@ -275,12 +278,18 @@ def test_an_identity_swap_leaves_the_evidence_and_its_error_unchanged(cloud):
 
 
 def test_a_swap_to_a_narrow_prior_is_refused_by_the_size_gate(cloud):
-    """A prior that keeps a sliver of the posterior comes back as NaN weights."""
+    """A prior that keeps a sliver of the posterior comes back as NaN weights.
+
+    Fails too if such draws pass for a fit, or if one of them is taken for the best.
+    """
     narrow = {KEY: Uniform(1.49, 1.51)}
     out = with_priors(cloud, narrow, {"min_n_eff": 2000, "max_khat": jnp.inf})
     assert np.all(np.isnan(out.log_weights)) and np.isnan(out.log_evidence)
     assert np.isnan(out.log_evidence_se)
     _check_target(out)
+    assert out.status == OBJECT_UNRESOLVED != cloud.status and not fits(out)
+    with pytest.raises(ValueError, match=r"no draw is the most probable .* refused"):
+        held_by_prior(out)
     raw = with_priors(cloud, narrow, {"min_n_eff": 0, "max_khat": jnp.inf})
     assert not np.any(np.isnan(raw.log_weights))
     assert abs(float(raw.log_evidence) - _log_z_window(1.49, 1.51)) < 4 * float(

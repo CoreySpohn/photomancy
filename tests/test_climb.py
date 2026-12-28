@@ -444,6 +444,7 @@ def test_a_climb_that_rests_in_a_dip_does_not_call_it_a_top():
     fit = Fit(World(sky(), OBSERVERS), {FLUX: Normal(0.0, 1.0)}, (entry,))
     dip = maximize(fit, {FLUX: 0.0})
     assert not dip.converged and "start beside it" in dip.reason
+    assert jnp.isnan(dip.log_evidence)
     beside = maximize(fit, {FLUX: 1e-3})
     assert beside.converged and abs(abs(beside.mean[FLUX][0]) - 1) < 0.01
 

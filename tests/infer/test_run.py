@@ -452,6 +452,55 @@ def test_an_angle_without_data_has_the_evidence_of_its_law():
     assert abs(log_z) < 5 * error
 
 
+class _Arrow(_Gauss):
+    """An arrow seen at ``center`` along one axis, both of its ends to 0.1."""
+
+    def __call__(self, model):
+        planet = model.planets[0]
+        size, turn = planet.physical_model.Ag[0], planet.Rp_Rearth[0]
+        return self.seen(size, turn)
+
+    def seen(self, size, turn):
+        miss = (size * jnp.cos(turn) - self.center) ** 2 + (size * jnp.sin(turn)) ** 2
+        return -0.5 * miss / 0.1**2
+
+
+@pytest.mark.medium(reason="64 seeds of a Laplace fit, 5 s with its compilation")
+@pytest.mark.parametrize("arrow", [False, True])
+def test_the_error_of_an_evidence_holds_beside_a_bound(arrow):
+    """Of 64 runs two thirds lie within their quoted error, and none is refused much.
+
+    The best radius is a width below its least one. In its logit the density falls off
+    there like an exponential, slower than any normal law. An arrow three errors long
+    can be anywhere on the circle where it is short. The values are integrals over the
+    line and the disk. Four standard deviations are allowed.
+    Fails if a proposal has the tails of a normal law: 0.29 and 0.13 of the runs that
+    are not refused were then within their error, on the average 0.03 and 0.04 low.
+    """
+    fit, exact, start = _leaf_fit(-WIDTH), _exact_log_z(-WIDTH), {KEY: jnp.ones(1)}
+    if arrow:
+        size = "planets[0].physical_model.Ag"
+        term, middle = _Arrow(0.3), (np.arange(1000) + 0.5) / 1000
+        fit = Fit(_radius_model(), {KEY: _Turn(), size: Uniform(0.0, 1.0)}, (term,))
+        exact = np.log(np.mean(np.exp(term.seen(middle[:, None], two_pi * middle))))
+        start = {KEY: {"t": jnp.array(0.1)}, size: jnp.array([0.3])}
+
+    @jax.jit
+    def off(keys):
+        def one(key):
+            post = run(fit, Laplace(n_draws=4096, init=start), key)
+            return post.log_evidence - exact, post.log_evidence_se
+
+        return jax.lax.map(one, keys, batch_size=16)
+
+    miss, error = np.asarray(off(jax.random.split(jax.random.key(0), 64)))
+    told = np.isfinite(error)
+    miss, error, n = miss[told], error[told], told.sum()
+    assert n > 56
+    assert np.mean(np.abs(miss) < error) > 0.683 - 4 * np.sqrt(0.683 * 0.317 / n)
+    assert abs(miss.mean()) < 4 * miss.std() / np.sqrt(n)
+
+
 @pytest.mark.parametrize("place", [0.0, 1e8])
 def test_a_mixture_has_the_same_density_far_from_zero(place):
     """Two kernels of width one, one apart. Fails if their distance is lost at 1e8."""
@@ -568,10 +617,13 @@ def test_grid_is_quadrature_with_the_exact_evidence():
     assert abs(mean - 1.5) < 1e-6 and abs(sd - WIDTH) < 1e-3
     gl = grid_run(fit, Grid({KEY: gauss_legendre_rule(0.0, HIGH, 32)}))
     assert abs(float(gl.log_evidence) - _exact_log_z()) < 1e-6
-    with pytest.raises(ValueError, match="non-positive weight"):
-        run(fit, Grid({KEY: (jnp.arange(3.0), jnp.array([1.0, -1.0, 1.0]))}), None)
+    with pytest.raises(ValueError, match="must be finite and in"):
+        Grid({KEY: (jnp.arange(3.0), jnp.array([1.0, -1.0, 1.0]))})
     with pytest.raises(ValueError, match="exactly the degrees of freedom"):
         run(fit, Grid({"x": midpoint_rule(0.0, 1.0, 3)}), None)
+    # With nothing free the evidence is the likelihood.
+    held = grid_run(fit.hold(KEY), Grid({}))
+    assert held.log_weights == 0 and held.log_evidence == fit.terms[0](fit.model)
 
 
 def test_laplace_corrects_the_gaussian_with_importance_weights():
@@ -1233,8 +1285,9 @@ def test_nested_sampling_recovers_the_evidence():
     assert int(cut.info.termination_reason) == 1
     assert np.isnan(float(cut.log_evidence)) and np.isnan(float(cut.log_evidence_se))
     assert cut.log_weights.shape == (120,) and np.all(np.isfinite(cut.log_weights))
+    assert int(cut.status) == OBJECT_UNRESOLVED
     post = run(fit, NestedSampling(max_samples=1024), jax.random.key(0))
-    assert int(post.info.termination_reason) == 0
+    assert int(post.info.termination_reason) == int(post.status) == 0
     _check_contract(post, fit)
     se = float(post.log_evidence_se)
     assert abs(float(post.log_evidence) - _exact_log_z()) < 5 * max(se, 0.02)
@@ -1713,13 +1766,15 @@ def test_adaptive_importance_on_the_golden_orbit_converges_or_refuses():
     and -19.039, standard error 0.015). With the default three rounds the ladder cannot
     reach temperature one on this concentrated posterior, so the slice is NaN with
     ``reached_target`` false; the old rule returned -175, -82 and -106 with a standard
-    error of 1.0 and a k-hat of 0.02. With 40 rounds of 2**13 most keys reach the
+    error of 1.0 and a k-hat of 0.02. With 40 rounds of 2**13 some keys reach the
     evidence within 3 standard errors of -19.04 with a k-hat below 0.7, and the rest are
-    refused: in a sweep of six keys two were (one ladder short of temperature one, one
-    k-hat of 1.08), and which keys sit near the k-hat limit varies with the CPU. Each of
-    two keys must converge or be refused for a stated reason, and at least one must
-    converge. Fails if a short ladder returns a finite number, a long one returns a
-    finite number away from -19.04 or a NaN without a reason, or neither key converges.
+    refused: in a sweep of 24 keys 10 did, 5 ladders fell short of temperature one and 9
+    had a larger k-hat. The two keys here had one below 0.5, since which keys sit near
+    the limit varies with the CPU. Each must converge or be refused for a stated reason,
+    and at least one must converge. Fails if a short ladder returns a finite number, a
+    long one returns a finite number away from -19.04 or a NaN without a reason, or
+    neither key converges. With long tails in the kernels of every round, none of 12
+    keys gave an evidence.
     """
     fit = _golden_fit()
     short = run(fit, AdaptiveImportance(PriorProposal()), jax.random.key(0))
@@ -1735,7 +1790,7 @@ def test_adaptive_importance_on_the_golden_orbit_converges_or_refuses():
         n_centers=64,
     )
     converged = 0
-    for key in (0, 2):
+    for key in (3, 7):
         full = run(fit, long_ladder, jax.random.key(key))
         khat = float(full.info.khat)
         log_z = float(full.log_evidence)

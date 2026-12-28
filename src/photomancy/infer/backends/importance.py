@@ -241,6 +241,18 @@ def modes_importance(fit, key, means, covs, log_pi, kept, n_draws, batch_size):
     )
 
 
+def _with_tails(proposal, tails: str):
+    """Return a proposal with other long tails of the mixtures in it."""
+
+    def mixture(part):
+        return isinstance(part, MixtureProposal)
+
+    def turn(part):
+        return part.with_tails(tails) if mixture(part) else part
+
+    return jax.tree.map(turn, proposal, is_leaf=mixture)
+
+
 def _temper(log_likelihood, beta):
     """``beta * log_likelihood`` with ``0 * -inf`` taken as zero."""
     return jnp.where(beta == 0.0, 0.0, beta * log_likelihood)
@@ -273,7 +285,8 @@ class AdaptiveImportance(AbstractBackend):
     The last round draws ``n_draws`` points from the final proposal and weights them to
     the fit's own density, so the returned weights and evidence come from that round
     alone and are importance estimates from independent draws: the last round is an
-    :class:`Importance` run, and the same contract applies.
+    :class:`Importance` run, and the same contract applies. Its kernels alone have long
+    tails to the bounds of a value (``MixtureProposal.tails``).
 
     From the prior the ladder needs one rung per factor of the likelihood that the cloud
     can absorb, and a concentrated posterior needs about a dozen. If the last proposal
@@ -337,7 +350,8 @@ class AdaptiveImportance(AbstractBackend):
         settings = dict(
             n_centers=self.n_centers, defensive_fraction=self.defensive_fraction
         )
-        return proposal.adapt(key, z, log_w, fit, **settings)
+        # A round has to find the next kernels. Of draws in long tails few do that.
+        return _with_tails(proposal.adapt(key, z, log_w, fit, **settings), "none")
 
     def _seeded_rounds(self, fit, key, batch_size):
         """Refit a seed until its draws have found the data; return the same."""
@@ -387,6 +401,7 @@ class AdaptiveImportance(AbstractBackend):
             from_prior = isinstance(proposal, PriorProposal)
             rounds = self._tempered_rounds if from_prior else self._seeded_rounds
             proposal, key, record, more = rounds(fit, key, batch_size)
+            proposal = _with_tails(proposal, "bounds")
         last = Importance(proposal, self.n_draws)._run(fit, key, batch_size=batch_size)
         end = jnp.stack((jnp.ones(()), last.info.n_eff_per_round[0]))
         record = jnp.concatenate((record, end[None]))

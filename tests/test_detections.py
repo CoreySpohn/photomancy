@@ -174,7 +174,8 @@ def test_an_object_at_the_edge_of_the_region_is_reported_half_of_the_time():
     carries no dot over the edge.
 
     Fails if the edge of the region is hard, or as wide as lambda/D, or if one error
-    stands for both directions or the error at the star dilutes the radial one.
+    stands for both directions or the error at the star dilutes the radial one. Or if
+    the chance to fall outside is lost where it is no number of its own, but its log is.
     """
     seen, error = _visit(), 0.03 * 0.8 / 100
     for away in (-2.0, 0.0, 2.0):
@@ -199,6 +200,18 @@ def test_an_object_at_the_edge_of_the_region_is_reported_half_of_the_time():
     np.testing.assert_allclose(
         slopes, -np.exp(norm.logpdf(away) - expected), rtol=0, atol=ulps(128, 11.0)
     )
+
+    # A light 59 errors above the threshold and 40 inside of either edge.
+    for searched, inside in ((0.0, 0.0625), -1), ((0.0625, 0.125), 1):
+        seen = _visit(depth, searched=searched)
+
+        def log_missed(away, seen=seen):
+            return seen.trial([0.0625 + away / (256 * 64), 0.0], 64.0).log_missed
+
+        log, slope = jax.value_and_grad(log_missed)(40.0 * inside)
+        np.testing.assert_allclose(log, norm.logcdf(-40), rtol=1e-12)
+        due = -inside * np.exp(norm.logpdf(40) - norm.logcdf(-40))
+        np.testing.assert_allclose(slope, due, rtol=1e-12)
 
 
 def test_places_alone_add_up_to_the_chance_at_the_edge_too():

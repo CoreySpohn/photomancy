@@ -117,6 +117,11 @@ class SheetSum(AbstractProposingTerm):
         return out
 
     @property
+    def data_used(self) -> tuple:
+        """What each held term observed."""
+        return tuple(t.data_used for t in self.terms)
+
+    @property
     def parents(self) -> tuple[str, ...]:
         """The data of every held term."""
         return tuple(name for t in self.terms for name in t.parents)

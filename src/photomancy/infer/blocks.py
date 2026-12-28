@@ -103,6 +103,16 @@ class AbstractBlock(eqx.Module):
         return (None,) * len(self.coordinate_names)
 
     @property
+    def bounded(self) -> tuple[bool, ...]:
+        """Whether each coordinate moves a bound of its value to infinity.
+
+        So does the logarithm of a size and the logit of an eccentricity. A density that
+        is finite at the bound falls off there like an exponential of the coordinate,
+        slower than any normal law. A proposal has to know. All false by default.
+        """
+        return (False,) * len(self.coordinate_names)
+
+    @property
     def walls(self) -> tuple[str, ...]:
         """Names of the bounded quantities whose bounds the coordinates do not map.
 

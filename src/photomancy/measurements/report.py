@@ -605,6 +605,13 @@ class ReportTerm(AbstractProposingTerm):
             for mode, date in zip(modes.tolist(), dates.tolist(), strict=True)
         )
 
+    @property
+    def data_used(self) -> tuple:
+        """The date, the mode, whether it was a detection, and its counts, by row."""
+        rows = self.data
+        said = rows.time_d, rows.mode, rows.is_detected, rows.counts
+        return tuple(jnp.where(rows.valid, x, jnp.nan) for x in said)
+
     def check(self, model) -> None:
         """Require a precomputed predictor's planet to index a planet of the model.
 

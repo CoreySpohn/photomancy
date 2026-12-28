@@ -161,7 +161,9 @@ A finite `log_evidence` means that three things held. The same statement is on
    weights have a finite variance. The library tests this from the run itself with the
    Pareto k-hat of the weights (Vehtari et al. 2024): a k-hat above
    `khat_threshold(n_draws)` means a few draws carry almost all of the weight and the
-   stated error is not an error bar.
+   stated error is not an error bar. A low k-hat is no proof: draws that missed a tail
+   have smooth weights. So the proposals of `Laplace` and `Pathfinder` reach the tails that
+   a bound of a value or a short lever arm gives (`MixtureProposal`).
 2. **Proposal validity.** The proposal reports its weights valid, `info.proposal_valid`.
    A proposal that has no condition of its own always reports valid. The completed orbit
    proposal of `any_epoch` has one. It draws a pool of constants for every orbit shape,
@@ -395,6 +397,7 @@ ranks, so a long tail does not spoil them. Where a value misses a limit, the
 result is marked: `posterior.status` is not zero, `posterior.reason` names the values, and
 `run` warns. The mark stays with the draws when they are resampled or reweighted. Give it
 on to `photomancy.posterior.Draws` as `status`, and a survey refuses such a star.
+Weighted draws without an evidence, and those that a gate refused, are marked in the same way.
 
 | Orbit fit, 20 runs of 4 chains each | Runs marked |
 |---|---|

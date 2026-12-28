@@ -17,6 +17,18 @@ distribution on the cell: the sum of the density over a static window of images
 wider than a cell integrates the same mass several times and inflates the evidence while
 the weight diagnostics still pass.
 
+Bounded values. The map to the real line moves a bound of a value to infinity
+(``fit.bounded()``), and a density that is finite there falls off like an exponential of
+the coordinate. Weights over a normal proposal then have no finite variance, and the
+error of an evidence reads too small while the weight diagnostics can pass: a run whose
+draws missed the tail has smooth weights. A mixture therefore takes a share of the steps
+along such a coordinate from a Student law. In a logarithm or a logit, the width of a
+proposal is the width of the value over its distance from the bound. That width is the
+share, so a value far from its bounds costs next to nothing. An angle is known as badly
+as the size that carries it is known relative to itself, and can be anywhere where that
+size vanishes. So a share of its steps goes anywhere on the circle, about the square of
+its width in radians, given the angles before it.
+
 Zero-density regions. A block may leave regions of zero density inside its coordinates:
 a disk chart whose eccentricity law has a lower bound above zero leaves a hole around
 the origin of the eccentricity vector, and a Thiele-Innes chart with a bounded size law
@@ -36,6 +48,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from hwoutils.constants import two_pi
 from hwoutils.leaves import is_concrete, require_range
 from jax.flatten_util import ravel_pytree
 from jax.scipy.linalg import solve_triangular
@@ -56,6 +69,7 @@ __all__ = [
 
 # Target 32 MiB for the main row-dependent density arrays in float64.
 _BLOCK_ELEMENTS = 2**22
+_WIDER = 1.05  # tol: algorithm, scale of the Student steps over that of the normal ones
 _FAR = 8.5  # tol: algorithm, widths beyond which a normal law is below rounding
 _ADDS_UP = 1e-6  # tol: algorithm, the log of a sum of normalized weights
 
@@ -82,6 +96,16 @@ def _image_shifts(periods, n_images):
         grid[:, i] = offsets
         shifts = (shifts[:, None, :] + grid[None]).reshape(-1, len(periods))
     return jnp.asarray(shifts)
+
+
+def _log_step(step, share):
+    """Log density of a step in widths, normal but for a share of Student steps.
+
+    It is over that of the normal law in the middle, ``1 / sqrt(2 pi)``.
+    """
+    middle = math.sqrt(9 * math.pi / 32) / _WIDER
+    tail = jnp.log(middle * share) - 2.5 * jnp.log1p((step / _WIDER) ** 2 / 4)
+    return jnp.logaddexp(jnp.log1p(-share) - 0.5 * step**2, tail)
 
 
 def _blockwise(fn, z, per_row):
@@ -306,7 +330,18 @@ def _roberts(key, n, dim):
 
 
 class MixtureProposal(AbstractDensityProposal):
-    """A Gaussian mixture; a single Gaussian is one component.
+    """A Gaussian mixture with long tails to bounds; one Gaussian is one component.
+
+    A coordinate that has a bound of its value at infinity (``fit.bounded()``) is drawn
+    last, about its mean given the others. A share of these steps, the width of the
+    component along the coordinate and at most one, comes from a Student law of four
+    degrees of freedom. So the weights have a finite variance beside a bound, in any
+    number of coordinates, and no other coordinate gets a tail. A share of the steps of
+    an angle, about the square of its width in radians given the angles before it, goes
+    anywhere on the circle. At a width of 0.03 (a value 30 of its widths from the bound)
+    either costs 0.1 per cent of the draws for each coordinate, and at 0.1 less than 1.
+    The kernels of a cloud (:meth:`from_cloud`) lie wherever an angle can be, and their
+    own widths say nothing of that. They have the tails to bounds alone.
 
     Draws are reduced to the cell of every periodic coordinate and ``log_q`` is the
     wrapped density (module docstring). For each draw and component the sum over images
@@ -327,14 +362,17 @@ class MixtureProposal(AbstractDensityProposal):
         log_pi: Normalized component log weights ``(K,)``; a component with ``-inf`` is
             never drawn.
         n_images: Number of images on each side of every periodic coordinate.
+        tails: The long tails that the components have: ``"all"``, those to ``"bounds"``
+            alone, or ``"none"``.
     """
 
     means: jax.Array
     chols: jax.Array
     log_pi: jax.Array
     n_images: int = eqx.field(static=True, default=2)
+    tails: str = eqx.field(static=True, default="all")
 
-    def __init__(self, means, covs, log_pi=None, *, n_images: int = 2):
+    def __init__(self, means, covs, log_pi=None, *, n_images=2, tails="all"):
         """Build the mixture.
 
         Args:
@@ -344,6 +382,7 @@ class MixtureProposal(AbstractDensityProposal):
             log_pi: Unnormalized component log weights ``(K,)`` (equal when ``None``);
                 NaN counts as zero weight.
             n_images: Images on each side of every periodic coordinate.
+            tails: ``"all"``, ``"bounds"`` or ``"none"``.
         """
         means = _as_wide(means)
         covs = _as_wide(covs)
@@ -355,9 +394,12 @@ class MixtureProposal(AbstractDensityProposal):
         self.chols = jnp.linalg.cholesky(covs)
         self.log_pi = jax.nn.log_softmax(_as_wide(log_pi))
         self.n_images = n_images
+        self.tails = tails
 
     def __check_init__(self):
-        """Refuse components, matrices and weights that do not pair."""
+        """Refuse components, matrices and weights that do not pair, and odd tails."""
+        if self.tails not in ("all", "bounds", "none"):
+            raise ValueError(f"tails is all, bounds or none, got {self.tails!r}")
         count, d = self.means.shape if self.means.ndim == 2 else (0, 0)
         # One weight would count for every component, and the density would be K fold.
         if self.log_pi.shape != (count,) or self.chols.shape not in (
@@ -374,6 +416,12 @@ class MixtureProposal(AbstractDensityProposal):
     def dim(self) -> int:
         """Length of the flat vector."""
         return self.means.shape[-1]
+
+    def with_tails(self, tails: str) -> "MixtureProposal":
+        """Return the same mixture with other long tails."""
+        parts = dict(n_images=self.n_images, tails=tails)
+        other = type(self)(self.means, jnp.eye(self.dim), self.log_pi, **parts)
+        return eqx.tree_at(lambda q: q.chols, other, self.chols)
 
     @classmethod
     def from_cloud(
@@ -442,7 +490,33 @@ class MixtureProposal(AbstractDensityProposal):
         size = jnp.diag(cov)
         cov = cov + jnp.diag(jnp.where(size > 0, 1e-6 * size, 1e-14))
         idx = systematic_indices(key, log_w, n_centers)
-        return cls(x[idx], cov, None, n_images=n_images)
+        return cls(x[idx], cov, None, n_images=n_images, tails="bounds")
+
+    def _in_order(self, fit):
+        """Return the coordinates in the order of drawing, with the factors in it.
+
+        First come those that are neither angles nor bounded, then the angles, then the
+        bounded ones. So no other coordinate moves with an image or with a long tail.
+
+        Returns:
+            The order, the number of coordinates in the first part and in the first two,
+            the Cholesky factors, the periods of the angles, and for all but the first
+            part the share of steps that are not normal.
+        """
+        periods = np.array(fit.periods(), float)
+        bounded = np.array(fit.bounded()) & (self.tails != "none")
+        part = np.where(np.isfinite(periods), 1, np.where(bounded, 2, 0))
+        order = np.argsort(part, kind="stable")
+        plain, last = (int(i) for i in np.searchsorted(part[order], (1, 2)))
+        chols, turns = self.chols, periods[order[plain:last]]
+        if np.any(part):
+            turned = jnp.swapaxes(chols[:, order], 1, 2)
+            chols = jnp.swapaxes(jnp.linalg.qr(turned, mode="r"), 1, 2)
+        own = jnp.diagonal(chols, axis1=1, axis2=2)[:, plain:last]
+        even = 1 - 1 / (1 + (two_pi / turns * own) ** 2)
+        even = jnp.where(self.tails == "all", even, 0.0)
+        far = jnp.minimum(1.0, jnp.linalg.norm(chols[:, last:], axis=-1))
+        return order, plain, last, chols, turns, jnp.hstack((even, far))
 
     def log_prob(self, z, fit):
         """Wrapped mixture log density of ``z (n, d)``, in blocks of draws.
@@ -454,25 +528,18 @@ class MixtureProposal(AbstractDensityProposal):
         Returns:
             Wrapped mixture log density of ``z``, shape ``(n,)``.
         """
-        periods, (k, d) = fit.periods(), self.means.shape
-        ring = [i for i, period in enumerate(periods) if period is not None]
-        order = np.array([i for i in range(d) if i not in ring] + ring, dtype=int)
-        plain, turns = d - len(ring), jnp.asarray([1.0 * periods[i] for i in ring])
-        # Whitened with the angles last, no plain coordinate moves with an image, and
-        # an angle moves with its own image and with those of the angles before it.
-        chols = self.chols
-        if ring:
-            turned = jnp.swapaxes(chols[:, order], 1, 2)
-            chols = jnp.swapaxes(jnp.linalg.qr(turned, mode="r"), 1, 2)
+        k, d = self.means.shape
+        order, plain, last, chols, turns, share = self._in_order(fit)
         inv = jax.vmap(lambda c: solve_triangular(c, jnp.eye(d), lower=True))(chols)
         log_det = jnp.sum(jnp.log(jnp.abs(jnp.diagonal(chols, axis1=1, axis2=2))), -1)
         log_pi = self.log_pi - logsumexp(self.log_pi)
-        const = log_pi - log_det - 0.5 * d * math.log(2.0 * math.pi)
+        root_two_pi = math.sqrt(two_pi)
+        const = log_pi - log_det - d * math.log(root_two_pi)
         middle = self.means[0]
         centers = jnp.einsum("kij,kj->ki", inv, (self.means - middle)[:, order])
-        steps = inv[:, plain:, plain:] * turns
+        steps = inv[:, plain:, plain:last] * turns
         # An image so many widths away adds nothing to a kernel of any other draw.
-        widths = jnp.diagonal(steps, axis1=1, axis2=2)
+        widths = jnp.diagonal(steps[:, : last - plain], axis1=1, axis2=2)
         most = jnp.max(jnp.floor(_FAR / jnp.abs(widths) + 0.5), axis=0, initial=0.0)
         most = jnp.minimum(most, self.n_images).astype(jnp.int32)
         counts = 2 * most + 1
@@ -483,23 +550,37 @@ class MixtureProposal(AbstractDensityProposal):
 
             # One coordinate at a time, to bound the temporary.
             def add(i, total):
-                return total + (rows[..., i] - centers[:, i]) ** 2
+                return total - 0.5 * (rows[..., i] - centers[:, i]) ** 2
 
-            still = jax.lax.fori_loop(0, plain, add, jnp.zeros((len(rows), k)))
-            away = [rows[..., i] - centers[:, i] for i in range(plain, d)]
+            still = jnp.broadcast_to(const, (len(rows), k))
+            still = jax.lax.fori_loop(0, plain, add, still)
+            away = [rows[..., i] - centers[:, i] for i in range(plain, last)]
 
             def image(at, carry):
                 """Add the image that lies so many turns from the nearest one."""
                 highest, total = carry
-                squares, moved = still, []
+                each, moved = still, []
                 for a, part in enumerate(away):
                     for c, turn in enumerate(moved):
                         part = part + steps[:, a, c] * turn
-                    turn = at // strides[a] % counts[a] - most[a]
-                    turn = turn - jnp.round(part / widths[:, a])
-                    moved.append(turn)
-                    squares = squares + (part + widths[:, a] * turn) ** 2
-                each = const - 0.5 * squares
+                    beyond = at // strides[a] % counts[a] - most[a]
+                    moved.append(beyond - jnp.round(part / widths[:, a]))
+                    own = -0.5 * (part + widths[:, a] * moved[-1]) ** 2
+                    if self.tails == "all":
+                        # What may be anywhere counts once, in the nearest image.
+                        even = jnp.where(beyond == 0, share[:, a], 0.0) * root_two_pi
+                        even = jnp.log(even / jnp.abs(widths[:, a]))
+                        own = jnp.logaddexp(jnp.log1p(-share[:, a]) + own, even)
+                    each += own
+
+                def tail(i, total):
+                    step = rows[..., plain + i] - centers[:, plain + i]
+                    for c, turn in enumerate(moved):
+                        step = step + steps[:, i, c] * turn
+                    return total + _log_step(step, share[:, i])
+
+                if last < d:
+                    each = jax.lax.fori_loop(len(away), d - plain, tail, each)
                 top = jnp.maximum(highest, jnp.max(each, axis=1))
                 safe = jnp.where(jnp.isneginf(top), 0.0, top)
                 kept = total * jnp.exp(highest - safe)
@@ -509,7 +590,7 @@ class MixtureProposal(AbstractDensityProposal):
             highest, total = jax.lax.fori_loop(0, jnp.prod(counts), image, none)
             return highest + jnp.log(total)
 
-        return _blockwise(block, z, (4 + len(ring)) * k + d * len(inv))
+        return _blockwise(block, z, (4 + last - plain) * k + d * len(inv))
 
     def sample(self, key, fit, n):
         """Draw ``n`` points, reduce them to the cell and return the wrapped density.
@@ -528,18 +609,27 @@ class MixtureProposal(AbstractDensityProposal):
             ``z`` is the draws in the flat vector, shape ``(n, d)``, and ``log_q`` is
             their wrapped log density, shape ``(n,)``.
         """
-        periods = fit.periods()
-        k_comp, k_eps = jax.random.split(key)
+        order, plain, last, chols, turns, share = self._in_order(fit)
+        k_comp, k_eps, k_pick, k_turn, k_tail = jax.random.split(key, 5)
         cdf = jnp.cumsum(jnp.exp(self.log_pi))
         u = jax.random.uniform(k_comp, (n,), dtype=cdf.dtype)
         comp = jnp.minimum(jnp.searchsorted(cdf, u, side="right"), cdf.shape[0] - 1)
         eps = jax.random.normal(k_eps, (n, self.dim), jnp.float64)
-        if self.chols.shape[0] == 1:
+        of = comp if len(chols) > 1 else 0
+        own = jnp.diagonal(chols, axis1=1, axis2=2)[:, plain:last]
+        around = jax.random.uniform(k_turn, (n, len(turns)), minval=-0.5, maxval=0.5)
+        spread = jax.random.chisquare(k_tail, 4, (n, self.dim - last))
+        long = _WIDER * eps[:, last:] * jnp.sqrt(4 / spread)
+        far = jnp.hstack((around * turns / own[of], long))
+        picked = jax.random.uniform(k_pick, far.shape) < share[of]
+        eps = eps.at[:, plain:].set(jnp.where(picked, far, eps[:, plain:]))
+        if len(chols) == 1:
             # One matrix product avoids gathering n copies of the same factor.
-            offsets = eps @ self.chols[0].T
+            offsets = eps @ chols[0].T
         else:
-            offsets = jnp.einsum("nij,nj->ni", self.chols[comp], eps)
-        z = _wrap_cell(self.means[comp] + offsets, periods)
+            offsets = jnp.einsum("nij,nj->ni", chols[comp], eps)
+        z = self.means[comp] + offsets[:, np.argsort(order)]
+        z = _wrap_cell(z, fit.periods())
         return z, self.log_prob(z, fit)
 
 

@@ -887,12 +887,10 @@ class _Table(eqx.Module):
         lo, hi = (inner - r) / error, (outer - r) / error
         # Either side of the edge can have a probability that rounds to one.
         within = jnp.where(inner > 0, _log_normal_mass(lo, hi), log_ndtr(hi))
-        beyond = ndtr(-hi) + jnp.where(inner > 0, ndtr(lo), 0.0)
-        some = beyond > 0
+        beyond = jnp.where(inner > 0, log_ndtr(lo), -jnp.inf)
+        beyond = jnp.logaddexp(log_ndtr(-hi), beyond)
         log_shown = log_ndtr(above) + within
-        out = log_ndtr(above) + jnp.log(jnp.where(some, beyond, 1.0))
-        log_missed = log_ndtr(-above)
-        log_missed = jnp.where(some, jnp.logaddexp(log_missed, out), log_missed)
+        log_missed = jnp.logaddexp(log_ndtr(-above), log_ndtr(above) + beyond)
         log_missed = jnp.where(log_missed > 0, 0.0, log_missed)  # roundoff
         # The number in the image, except in the light of a dot.
         each = jnp.where(

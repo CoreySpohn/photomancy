@@ -182,6 +182,11 @@ class _FixedNoiseLikelihood(eqx.Module):
         """Total log normalization in the precision of the factors."""
         return self._factors[-1]
 
+    @property
+    def data_used(self):
+        """The data, NaN outside the mask."""
+        return jnp.where(self.mask, self.data, jnp.nan)
+
     def _like(self, x):
         """Cast a value to the precision of the factors."""
         return like(x, self._factors)

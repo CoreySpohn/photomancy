@@ -318,6 +318,21 @@ class AbstractTerm(eqx.Module):
         return self
 
     @property
+    def data_used(self) -> object:
+        """What was measured, a tree of numbers: what :meth:`draw` replaces.
+
+        NaN stands for a datum that does not count. The errors are not among them, since
+        they belong to the law of the noise, and two of those can be compared by their
+        evidences. A term that holds its data only as a law left them, such as the maps
+        of frames, gives these. The evidences of two fits compare only if this is the
+        same in both (:func:`~photomancy.infer.gain_over`).
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} has no data_used, so nobody knows whether two "
+            "evidences are of the same data. If they are, subtract them"
+        )
+
+    @property
     def noise_at(self) -> object:
         """What the density of the data was made at, such as the light of their noise.
 
@@ -1941,28 +1956,44 @@ class Fit(eqx.Module):
                 sizes.append(int(np.prod(shapes[key][name].shape, dtype=int)))
         return tuple(names), tuple(sizes)
 
+    def _along_flat(self, of_law, of_block) -> tuple:
+        """Return what each entry of the flat vector is told by its law or its block.
+
+        The order is that of :meth:`flat_layout`, so the tuple is assembled per block
+        through its ``coordinate_names`` and never by position.
+        """
+        out = []
+        for (key, name), size in zip(*self.flat_layout(), strict=True):
+            entry = self.free[key]
+            if name is None:
+                out += [of_law(entry)] * size
+            else:
+                told = dict(zip(entry.coordinate_names, of_block(entry), strict=True))
+                out += [told[name]] * size
+        return tuple(out)
+
     def periods(self) -> tuple[float | None, ...]:
         """Period of every entry of the flat unconstrained vector, ``None`` if none.
 
-        The order is that of :meth:`flat_layout`, so the tuple is assembled per block
-        through its ``coordinate_names`` and never by position. A leaf-law entry is
-        never periodic. The tuple is static (host values) and has the length of the
-        flat vector.
+        A leaf-law entry is never periodic. The tuple is static (host values) and has
+        the length of the flat vector.
 
         Returns:
             Tuple with one period per element of the flat vector (in the units of the
             block coordinate), or ``None`` where the element is not periodic.
         """
-        names, sizes = self.flat_layout()
-        out: list[float | None] = []
-        for (key, name), size in zip(names, sizes, strict=True):
-            if name is None:
-                out += [None] * size
-            else:
-                entry = self.free[key]
-                period = dict(zip(entry.coordinate_names, entry.periods, strict=True))
-                out += [period[name]] * size
-        return tuple(out)
+        return self._along_flat(lambda law: None, lambda block: block.periods)
+
+    def bounded(self) -> tuple[bool, ...]:
+        """Whether each entry of the flat vector has a bound of its value at infinity.
+
+        So has a value whose law ends somewhere, and a block coordinate that says so
+        (``AbstractBlock.bounded``). The density falls off there like an exponential,
+        slower than a normal law. The tuple is static, as :meth:`periods` is.
+        """
+        return self._along_flat(
+            lambda law: law.bounds != "real", lambda block: block.bounded
+        )
 
     def unravel(self, z) -> dict:
         """Unconstrained entries of flat vectors ``z (..., d)``.

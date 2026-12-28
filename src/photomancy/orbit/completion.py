@@ -241,6 +241,15 @@ class Completion(eqx.Module):
         """
         return self.shape_periods
 
+    def bounded(self):
+        """Which ``shape`` entries have a bound of their value at infinity.
+
+        Returns:
+            One boolean for each, as from ``Fit.bounded``.
+        """
+        every = self.fit_rest.bounded()
+        return tuple(every[i] for i in self.shape_idx)
+
     def split(self, z):
         """Return ``(shape, constants)`` of flat vectors ``z (..., d)``.
 

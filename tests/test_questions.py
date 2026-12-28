@@ -352,7 +352,8 @@ def test_draws_and_a_climb_name_the_same_that_only_the_prior_knows():
     """Fails if the prior is looked at in one draw, where it may be next to flat.
 
     One of three numbers is measured. All have a law that is even in their logarithm, so
-    the most probable draw has the other two at the low end of it.
+    the most probable draw has the other two at the low end of it. Their units there are
+    a millionth of that of the first, which fails if units decide what is known.
     """
     one = Loose(
         Straight(jnp.array([[1.0, 0.0, 0.0]])), gaussian_loglike(jnp.ones(1), 0.01)

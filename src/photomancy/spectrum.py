@@ -73,6 +73,11 @@ class SpectrumTerm(AbstractTerm):
         """
         return self.spectrum.likelihood(self._flux(model)).marginalize(()).constant
 
+    @property
+    def data_used(self) -> tuple:
+        """What each measurement says of the flux, under the law it was made with."""
+        return tuple(each.factor for each in self.spectrum.measurements)
+
     def predict(self, model):
         """Return what the data expect at ``model``, as ``Spectrum.expected``.
 

@@ -153,6 +153,9 @@ def test_the_max_bound_misses_a_true_pareto_tail_rarely():
 def test_khat_edge_cases_with_the_max_bound():
     """Flat weights give -inf, a short tail NaN, an exact plateau a finite value."""
     assert jit_khat(jnp.zeros(200)) == -jnp.inf
+    # Two large densities that are equal differ by a few steps of rounding.
+    steps = np.round(np.random.default_rng(0).normal(size=500))
+    assert jit_khat(jnp.asarray(2.0**-36 * steps)) == -jnp.inf
     short = np.zeros(500)
     short[:4] = [1.0, 2.0, 3.0, 4.0]
     assert jnp.isnan(jit_khat(jnp.asarray(short)))
