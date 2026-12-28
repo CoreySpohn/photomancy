@@ -56,7 +56,8 @@ def gain_over(one, other) -> jax.Array:
         raise ValueError(
             "the noise of these two was formed at different light, or their light is a "
             "line in the drift about different points, so their evidences do not "
-            "compare. Give the images of one of them to both"
+            "compare. Give the images of one of them to both. A climb draws a line of "
+            "its own, so the images of two climbs may leave out about and squares"
         )
     return jnp.where(same, one.log_evidence - other.log_evidence, jnp.nan)
 
