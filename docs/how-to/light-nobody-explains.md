@@ -398,10 +398,13 @@ real scatter of a planet's brightness over its quoted error, at 2, 3 and 4 lambd
 | --- | --- | --- | --- | --- |
 | all in the path | 1.03, 1.00, 0.97 | 0.99, 1.00, 0.97 | 0.93, 0.96, 0.94 | 1.00, 1.00, 0.97 |
 | a tenth of the light from the amplitude | 1.04, 1.02, 1.00 | 1.00, 1.00, 0.98 | 0.96, 0.98, 0.97 | 0.99, 0.99, 0.97 |
-| half of the light from the amplitude | 1.04, 1.00, 0.97 | 1.00, 0.99, 0.97 | 0.95, 0.97, 0.96 | 0.99, 0.99, 0.98 |
+| half of the light from the amplitude | 1.01, 1.00, 0.96 | 1.00, 0.99, 0.97 | 0.95, 0.97, 0.96 | 0.99, 0.99, 0.98 |
 
-Each number is known to 0.03 to 0.05. **So here the quoted error of a planet was right to a few percent**,
-and no factor from the empty places around the star was needed. Here means: 3 nm that nobody knows beside 30 nm
+Each number is known to 0.03 to 0.05. One exposure of the kind above gave 1.02, 1.01 and 0.98, over 40 smooth
+mirrors with half of the light from the amplitude.
+
+**So here the quoted error of a planet was right to a few percent**, and no factor from the empty places
+around the star was needed. Here means: 3 nm that nobody knows beside 30 nm
 that the model has, errors that stay the same in all exposures, both strengths and the slope learned from the
 same frames, a climb that came to rest, and no warning. For another telescope try it before you rely on
 it: draw a mirror with `errors.draw(key)`, draw its frames with `simulate`, and do all of the above with them.
@@ -427,13 +430,18 @@ errors were the same to one part in a thousand.
   with it, and 1.7 to 1.8 without. The misfit was above 39 there.
 - **A strength from elsewhere.** A slope that is held wrong by 0.5 moved the ratios by 0.05, and a strength
   that is held 1.5 times too small made one of them 1.17. Learn both.
-- **A climb that does not end, or ends on a wrong top.** The first is refused: a law about any other place
-  looks as clean as one about the top, and a planet read with it was off by 2 to 3 of its errors while the
-  misfits were small. Give it more steps, `learn_hyperparameters(fit, max_steps=200)`. A climb that needs many is
-  a sign that something is missing, such as the amplitude. The second gives a warning. It happens where the
-  unknown errors are not small beside the known ones, above all behind a design without any known errors, whose
-  light goes with the square of what is unknown. Each wrong end that we have seen had a misfit above 5. Then start
-  from another mirror, `start={"observers[hwo].telescope.wavefront_error.ripples": blank.draw(key).ripples}`.
+- **A climb that does not end.** It is refused: a law about any other place looks as clean as one about the
+  top, and a planet read with it was off by 2 to 3 of its errors while the misfits were small. Give it more
+  steps, `learn_hyperparameters(fit, max_steps=200)`. A climb that needs many is a sign that something is
+  missing, such as the amplitude.
+- **A climb that ends on a wrong top.** Light goes with the square of an error, and a climb that starts from
+  a mirror without errors can take that square for errors. So its first step counts the square as noise. As
+  long as it did not, 2 of 40 mirrors with one frame like the one above ended wrong. One of them had a misfit
+  below 1, and its empty places scattered by 1.6 to 2.8 times their quoted errors. With that step none did.
+  **This needs a model that knows most of the errors.** With 6 nm unknown beside the 30 nm, 3 of 40 climbs ended
+  wrong, two of them without a warning, and 4 more did not end. There climb from several mirrors too,
+  `start={"observers[hwo].telescope.wavefront_error.ripples": blank.draw(key).ripples}`, and keep the end with
+  the highest `peak.log_evidence`. One such start alone is worse than none.
 
 ## Which way to take when
 
