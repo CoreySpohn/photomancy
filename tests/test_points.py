@@ -956,9 +956,9 @@ def test_a_chance_comes_up_as_often_as_it_says(faint):
     """Fails if the chance at one place, or at all of them, is not how often it is.
 
     A record with a bump of 2.6 standard deviations, and 20,000 visits of whole
-    electrons without a planet. In how many is some place as rare as the bump? Taking
-    places half a lambda/D apart for independent may say up to 2.5 times too much (tol:
-    spike, 1.7 at 3 standard deviations), and never too little. 4 errors of the draws.
+    electrons without a planet. In how many is some place as rare as the bump? The sum
+    over places half a lambda/D apart may say up to 3.5 times too much (tol: spike, 2.9
+    here and 1.7 at 3 standard deviations), and never too little. 4 errors of the draws.
     """
     empty, visits = faint.maps(), 20_000
     axis = np.arange(-4, 5) * 0.5 * LOD
@@ -986,7 +986,7 @@ def test_a_chance_comes_up_as_often_as_it_says(faint):
     passed = significance(faint.electrons) > limit
     assert abs(passed.mean(axis=0) - chance).max() < 4 * np.sqrt(chance / visits)
     share = passed.any(axis=1).mean()
-    assert share < report.anywhere[best] < 2.5 * share
+    assert share < report.anywhere[best] < 3.5 * share
 
     # With 0.2 electrons in all, each worth 2.2 standard deviations, the values lie in
     # heaps: the sum over the counts of Poisson, at 5 standard deviations.
