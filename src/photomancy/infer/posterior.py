@@ -367,6 +367,9 @@ class Posterior(eqx.Module):
         samples: Entry dict with exactly the keys of ``fit.free``. A leaf-law entry is
             ``(*batch, N, *leaf_shape)``; a block entry is a dict of coordinate arrays
             ``(*batch, N, R)``. The draw axis is flat, in the backend's stored order.
+            **The draws are not equally probable:** each has its weight, and a mean, a
+            percentile or a histogram of them alone is wrong. :meth:`sample` takes equal
+            draws, and :meth:`forecast` averages with the weights.
         log_weights: Normalized log weights ``(*batch, N)``, float64
             (``logsumexp`` over ``N`` is zero). A slice that has no support is NaN.
         log_target: ``fit.log_density`` at the draws ``(*batch, N)``, float64: the
