@@ -344,20 +344,23 @@ def _errors(width, pixels, samples):
 # -- by hand --------------------------------------------------------------------------
 
 
-def _two_fluxes(moved=0.0):
+def _two_fluxes(moved=0.0, brighter=1.0, **told):
     """Maps of a flux g of S/N 3 everywhere, and of z with 4 and other units.
 
     The information on z falls with the distance, to 1e-5 of its best at 0.24 arcsec.
-    ``moved`` is what starlight moves z by, in its errors.
+    ``moved`` is what starlight moves z by, in its errors. The S/N of both grow with
+    ``brighter``.
     """
     lattice = _lattice(20.0, 0.3, 0.25)
     r = jnp.hypot(*lattice.grid.coordinates())
     even, root = jnp.ones_like(r), 0.01 * jnp.exp(-((r / 0.1) ** 2))
-    b, own = jnp.stack((3 * even, 4 * root)), jnp.zeros((2, *r.shape))
+    b, own = brighter * jnp.stack((3 * even, 4 * root)), jnp.zeros((2, *r.shape))
     A = jnp.eye(2)[..., None, None] * jnp.stack((even, root**2))
     moved = jnp.stack((0.1 * even, moved * root))
     law = ("g", "z"), jnp.array([[0.0, 1000.0]]), Epoch(), ("one",), ()
-    return PointEvidence(lattice, b, A, own, *law, 0.3, moved, jnp.zeros(()), 0.0)
+    return PointEvidence(
+        lattice, b, A, own, *law, 0.3, moved, jnp.zeros(()), 0.0, **told
+    )
 
 
 def test_a_place_with_two_fluxes_needs_both():
@@ -380,6 +383,20 @@ def test_a_place_with_two_fluxes_needs_both():
     np.testing.assert_allclose(report.chance, chance, rtol=1e-4)
     anywhere = 1 - (1 - norm.sf(3)) ** 3
     np.testing.assert_allclose(report.anywhere[:3], anywhere, rtol=1e-4)
+
+
+def test_a_bright_place_that_the_learned_numbers_did_not_leave_out_is_marked():
+    """Fails if a map trusts numbers that hold the light of the planet it finds.
+
+    The brighter flux is at S/N 8 and then at 12. One of three places was left out when
+    the frames gave their numbers, and a law without such numbers has nothing to say.
+    """
+    ring = 0.1 * np.array([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]])
+    whose = dict(learned_without=((0.1, 0.0, 0.05),))
+    some = np.array([0, MISFIT_LEFT_OUT, MISFIT_LEFT_OUT])
+    for brighter, told, words in ((2, whose, 0 * some), (3, whose, some), (3, {}, 0)):
+        status = _two_fluxes(brighter=brighter, **told).at(ring)[2]
+        np.testing.assert_array_equal(status, words)
 
 
 def test_a_table_needs_an_image_at_each_of_its_places(monkeypatch):

@@ -78,6 +78,7 @@ _FLOOR = 1e-5  # tol: physical, of the largest A, below which nothing is known
 _TILE = 8  # points along each side of a square whose images are read together
 _BATCH = _TILE**2  # places whose images are solved for together
 _PARTED = 0.5  # tol: statistical, lambda/D that a roll has to move a planet by
+_UNNAMED = 10.0  # tol: statistical, significance up to which a planet may be in numbers
 _BLIND = 4e-9  # tol: physical, of the largest A, below which b is error of reads
 _SHARED = dict(points=6, margin=5)  # reads of the light that two planets share
 _PIXELS = 512  # pixels whose images are filtered together
@@ -359,6 +360,9 @@ class PointEvidence(eqx.Module):
         parted_arcsec: Distance from the star from which on the rolls of a visit move a
             planet by half a lambda/D over leftover light that links no pixels, 0
             without any or with a reference star, and infinite for a single roll.
+        learned_without: The places ``(east, north, radius)`` in arcsec that were left
+            out when these same frames gave the numbers of their errors, or None if no
+            number came from them (``FrameLaw.learned_without``).
         noise: Law of ``b / sqrt(A)`` without a planet at each point, a batch of shape
             (F, y, x). A few kinds of counts stand for those of all pixels. None takes
             all noise for normal.
@@ -377,6 +381,9 @@ class PointEvidence(eqx.Module):
     moved: Array | None
     misfit: Array | None
     parted_arcsec: Array = eqx.field(converter=as_float_leaf)
+    learned_without: tuple[tuple[float, float, float], ...] | None = eqx.field(
+        static=True, default=None, kw_only=True
+    )
     noise: WeightedCounts | None = None
     _filtered: Array | None = eqx.field(default=None, repr=False)
 
@@ -414,7 +421,7 @@ class PointEvidence(eqx.Module):
         about 1e-9 of the largest ``A`` and 2e-7 of its own value.
 
         **Where the errors do not hold** a place carries ``MISFIT_LEFT_OUT``, and keeps
-        its numbers. Any of three things does it:
+        its numbers. Any of four things does it:
 
         - The law takes starlight as a line in the drift, and what that leaves out moves
           ``b / sqrt(A)`` there by more than one. Make the law with ``squares=True``, or
@@ -427,6 +434,12 @@ class PointEvidence(eqx.Module):
         - The rolls move a planet there by less than half a lambda/D, and the law has
           leftover light in which each pixel is alone (``correlation=None`` in all
           parts), which takes speckles for smaller than they are.
+        - The place stands above 10 in ``b / sqrt(A)``, and these frames gave the
+          numbers of their own errors (``records.learn_hyperparameters``) without a word
+          of a planet there. Its light is then in the numbers that judge it. Up to 10
+          that did little. A planet of 30 was read too bright by half an error to more
+          than one, with errors a third larger, and one of 100 made false planets
+          elsewhere. Put it into the scene with a free brightness, and learn again.
 
         **Leftover light that stands for an error of a few shapes** spoils the errors
         with any rolls, by a factor of 2 to 3, and no mark says so. State such an error
@@ -461,6 +474,13 @@ class PointEvidence(eqx.Module):
             moved = jnp.where(known, moved, 0.0)
             stays = jnp.all(jnp.abs(moved) <= SHIFT_LIMIT * width, axis=1)
             spoiled = spoiled | ~(stays & (self.misfit <= MISFIT_LIMIT))
+            if self.learned_without is not None:
+                bright = jnp.abs(b.reshape(-1, count)) > _UNNAMED * width
+                named = jnp.zeros(len(places), bool)
+                for east, north, radius in self.learned_without:
+                    apart = jnp.hypot(places[:, 0] - east, places[:, 1] - north)
+                    named = named | (apart <= radius)
+                spoiled = spoiled | (jnp.any(bright, axis=1) & ~named)
         word = jnp.where(spoiled, MISFIT_LEFT_OUT, 0)
         status = jnp.where(known.all(axis=1), word, SOURCE_UNKNOWN).reshape(shape)
         return b, A.reshape(*shape, count, count), status
@@ -1189,7 +1209,8 @@ def point_evidence(
         on_points(moved) if seen else None,
         misfit,
         parted,
-        jax.tree.map(law_on_lattice, noise),
+        noise=jax.tree.map(law_on_lattice, noise),
+        learned_without=law.learned_without,
     )
 
 

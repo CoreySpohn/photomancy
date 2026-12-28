@@ -26,6 +26,7 @@ observers by name (:class:`World`), and :class:`RowsTerm` is the likelihood of r
 """
 
 import math
+import warnings
 from collections.abc import Iterable, Mapping
 from dataclasses import fields, replace
 from functools import partial
@@ -35,6 +36,8 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from coronagraphoto import Learned
+from coronagraphoto import learn_hyperparameters as learn_from_law
 from coronagraphoto.exposure import Exposure, Frame, prepare_all
 from coronagraphoto.leftover import Leftover
 from coronagraphoto.visit import (
@@ -68,6 +71,7 @@ from photomancy.frames import (
     said_of,
     with_light_of_image,
 )
+from photomancy.infer.climb import REASONS, Peak, maximize, numbers_of
 from photomancy.infer.expansion import (
     AGAINST,
     TermExpansion,
@@ -76,10 +80,12 @@ from photomancy.infer.expansion import (
 from photomancy.infer.fit import (
     AbstractLinearGaussianTerm,
     AbstractTerm,
+    Fit,
     LinearGaussian,
 )
 
 _ROUNDED = 1e-6  # tol: algorithm, rounding of a covariance made in 32 bits
+_LEARNED = 0.1  # tol: statistical, share of the error of a number that is no move
 _ALONE = 1e-14  # tol: algorithm, share of the precision of a row that no other predicts
 
 __all__ = [
@@ -93,6 +99,7 @@ __all__ = [
     "Velocities",
     "World",
     "law_at",
+    "learn_hyperparameters",
     "sky_positions",
 ]
 
@@ -449,6 +456,9 @@ def law_at(peak, observer: str | None = None) -> FrameLaw:
     of this law lacks its photons, so the quoted error is too small, by up to 1.6 times
     at 20 and 2.7 at 80 in one trial.
 
+    **The climb has to have ended.** A law about any other place looks as clean as one
+    about the top, and what it says of a planet is not right. So a warning tells it.
+
     Args:
         peak: The end of a climb, from ``photomancy.infer.maximize``.
         observer: Name of the observatory, or None if the fit has images of one.
@@ -456,6 +466,14 @@ def law_at(peak, observer: str | None = None) -> FrameLaw:
     Raises:
         ValueError: If the fit has no such images, or those of several observatories.
     """
+    if not bool(peak.converged):
+        warnings.warn(
+            f"this climb has not come to rest: {REASONS[int(peak.stop)]}. Its law is "
+            "about a place that is not the top, and a planet read with it can be off "
+            "by more than its error, even where the misfits are small. Go on with "
+            "maximize(fit, peak, max_steps=200)",
+            stacklevel=2,
+        )
     fit = peak.climbed
     found = [
         (term, state)
@@ -480,6 +498,153 @@ def law_at(peak, observer: str | None = None) -> FrameLaw:
             center = assign(center, path, middle)
     ends = [(world.sky, world.observers[name]) for world in (peak.model, center)]
     return law_with(images, *ends, state, tuple(shared))
+
+
+def learn_hyperparameters(
+    fit: Fit,
+    start: object = None,
+    *,
+    without: Iterable[tuple[float, float, float]] = (),
+    turns: int = 10,
+    **climbing,
+) -> tuple[Peak, Learned]:
+    """Learn how large the errors are that nobody can name, from the frames themselves.
+
+    A telescope has errors that no model has. A fit can find those of its mirror, as the
+    ``ripples`` of ``Telescope.wavefront_error``, and integrate what is left, as the
+    leftover of its images. A few numbers say how large such errors are before the
+    frames, and nobody knows them::
+
+        ripples = "observers[hwo].telescope.wavefront_error.ripples"
+        fit = Fit(world, {ripples: Normal(0.0, 1.0), planet: light}, (images,))
+        peak, learned = learn_hyperparameters(fit)
+        maps = point_evidence(law_at(peak), ...)
+
+    It climbs to the most probable values (:func:`~photomancy.infer.maximize`), learns
+    the numbers that make the frames most likely about that place
+    (:func:`coronagraphoto.learn_hyperparameters`), and does both again until no number
+    moves by more than a tenth of its own error. A number that the frames do not tell
+    has no end to come to, and is not waited for.
+
+    **Each climb has to come to rest.** Where one does not, the numbers and all errors
+    would be about a place that is not the top, and :func:`~photomancy.infer.misfits`
+    can be small there all the same. So that is an error here. A climb that needs many
+    steps is a sign that the fit lacks something that the frames have: errors of
+    amplitude, for a mirror that has only those of the path.
+
+    **The frames have to fit at the end.** A warning says if they do not
+    (:func:`~photomancy.infer.misfits`). A mirror has wrong tops, and the light of
+    errors that no number stands for goes into those that are there.
+
+    **A planet belongs into the fit.** One that is in the scene gets any brightness
+    while the numbers are learned, so its light is not taken for an error. One that
+    nobody has named is: up to 10 times its quoted error that does little, and beyond it
+    the numbers, the planet and its error all come out wrong. So look at the map, put
+    what stands above 10 into the scene with a free brightness, and learn again. A law
+    refuses a new planet with numbers that were learned without it. Here a fit that
+    holds learned numbers starts from them, and learns them all anew.
+
+    Args:
+        fit: The fit, with images of one observatory on one detector. Its model has the
+            numbers to start from: in ``Telescope.wavefront_error.statistic``, and in
+            the parts of ``Images.image``.
+        start: Where the first climb starts, as for ``maximize``. The errors of a
+            mirror start best from none.
+        without: Places ``(east, north, radius)`` in arcsec from the star whose light
+            does not count, such as those of a planet that is not in the scene.
+        turns: Most times that the numbers are learned. A warning says if they were
+            too few.
+        **climbing: Options of ``maximize`` for each climb, such as ``max_steps=200``,
+            but no ``file``.
+
+    Returns:
+        The end of the last climb, whose ``climbed`` fit holds the numbers that were
+        learned, and what the frames say about each number.
+
+    Raises:
+        RuntimeError: If a climb does not come to rest.
+        ValueError: If the fit has no images or several sets of them, or if there is
+            nothing to learn.
+    """
+    if climbing.get("file") is not None:
+        raise ValueError("each climb here is one of another fit, so give no file")
+    found = [i for i, term in enumerate(fit.terms) if isinstance(term, Images)]
+    if len(found) != 1:
+        raise ValueError(f"learn from one set of images: this fit has {len(found)}")
+    (at,), without = found, tuple(without)
+    images = fit.terms[at]
+    path = f"{images._telescope}.wavefront_error"
+
+    def errors_of(model):
+        return resolve(model, path)
+
+    def held(fit, mirror, leftover, **whose):
+        """Return the fit with other numbers, and the mirror that goes with them."""
+        if mirror is not None:
+            mirror = replace(mirror, **whose)
+            model = eqx.tree_at(errors_of, fit.model, mirror)
+            fit = replace(fit, model=model)
+        if leftover is not None:
+            terms = list(fit.terms)
+            terms[at] = replace(terms[at], image=replace(leftover, **whose))
+            fit = replace(fit, terms=tuple(terms))
+        return fit, mirror
+
+    def climbed(fit, start):
+        peak = maximize(fit, start, **climbing)
+        if bool(peak.converged):
+            return peak
+        raise RuntimeError(
+            f"a climb did not come to rest: {REASONS[int(peak.stop)]}. Nothing can be "
+            "learned about such a place, even if the frames fit there. Give more "
+            "steps, such as max_steps=200. If that does not help, the fit may lack "
+            "something that the frames have: errors of the amplitude of the mirror, "
+            "or errors that change between the exposures"
+        )
+
+    # Whose light is in the numbers is written down at the end. Before that it would
+    # refuse a new planet, and compile each climb anew.
+    nobody = dict(learned_from=(), left_out=())
+    leftover = images.image
+    leftover = leftover if isinstance(leftover, Leftover) else None
+    fit, _ = held(fit, errors_of(fit.model), leftover, **nobody)
+    peak = climbed(fit, start)
+    for _ in range(turns):
+        learned = learn_from_law(law_at(peak), images.frames, without)
+        fit, mirror = held(fit, learned.wavefront_error, learned.leftover, **nobody)
+        model = peak.model
+        if mirror is not None:
+            model = eqx.tree_at(errors_of, model, mirror)
+        peak = climbed(fit, model)
+        ended = [
+            np.all(np.abs(moved) <= _LEARNED * learned.errors[name])
+            for name, moved in learned.moved.items()
+        ]
+        if all(ended):
+            break
+    else:
+        warnings.warn(
+            f"the numbers still move after {turns} turns. Start again from "
+            "peak.climbed, or give the errors fewer parts",
+            stacklevel=2,
+        )
+    one = learned.wavefront_error or learned.leftover
+    whose = dict(learned_from=one.learned_from, left_out=one.left_out)
+    told, _ = held(fit, errors_of(fit.model), learned.leftover, **whose)
+    peak = replace(peak, problem=replace(peak.problem, fit=told))
+    asked = numbers_of(peak).items()
+    over = {name: float(value) for name, (value, most) in asked if value > most}
+    if over:
+        worst = max(over, key=over.get)
+        warnings.warn(
+            f"the frames do not fit at the end: the misfit {worst!r} is "
+            f"{over[worst]:.1f}. Then it is a wrong top, or the frames hold something "
+            "that the fit lacks, such as errors of single pixels. The numbers that "
+            "were learned are wrong with it, and so are all errors: see "
+            "photomancy.infer.remarks",
+            stacklevel=2,
+        )
+    return peak, learned
 
 
 def _one_images(data: Iterable) -> Images | None:
