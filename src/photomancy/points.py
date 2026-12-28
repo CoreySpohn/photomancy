@@ -433,7 +433,8 @@ class PointEvidence(eqx.Module):
           50, without a mark. Put such a planet into the sky of the law.
         - The rolls move a planet there by less than half a lambda/D, and the law has
           leftover light in which each pixel is alone (``correlation=None`` in all
-          parts), which takes speckles for smaller than they are.
+          parts), which takes speckles for smaller than they are. Not where the errors
+          of the mirror are unknowns of the law, because those are the speckles.
         - The place stands above 10 in ``b / sqrt(A)``, and these frames gave the
           numbers of their own errors (``records.learn_hyperparameters``) without a word
           of a planet there. Its light is then in the numbers that judge it. Up to 10
