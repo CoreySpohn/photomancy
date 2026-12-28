@@ -113,7 +113,23 @@ print(posterior.samples["mu"].shape, posterior.log_weights.shape)
 A posterior is a cloud of weighted draws. The field `samples` holds the draws under the
 same keys as the free entries, `log_weights` holds their normalized log weights, and
 `log_target` holds the fit's own log density at each draw. The fit itself rides along as
-`posterior.fit`, so everything downstream can rebuild the model at any draw.
+`posterior.fit`, so everything downstream can rebuild the model at any draw. The entry of a
+block is a dictionary in turn, one array for each of its coordinates. To store all of it
+in one file, see "Keeping a posterior on disk" below.
+
+**The draws are not equally probable.** Each was made by a proposal and has a weight, so a plain
+mean, percentile or histogram of `samples` is that of the proposal. `sample` takes draws by their
+weights, and `forecast` averages a function of the model with them:
+
+```python continuation
+equal = posterior.sample(jax.random.key(1), (4000,))["mu"]
+averaged = posterior.forecast(lambda model: (model.mu, 0.0)).mean
+exact_mean = 3.3 / 0.25 / (1 + 3 / 0.25)  # the data sum to 3.3, each with a variance of 0.25
+
+print(f"exact {exact_mean:.2f}, equal draws {equal.mean():.2f}, forecast {averaged:.2f}")
+print(f"without the weights {posterior.samples['mu'].mean():.2f}, the mean of the prior")
+assert abs(averaged - exact_mean) < 0.05 and abs(equal.mean() - exact_mean) < 0.05
+```
 
 ## The evidence comes with an error
 
