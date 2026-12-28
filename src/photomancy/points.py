@@ -1525,6 +1525,11 @@ class Look(eqx.Module):
                 f"of them share (shared_light), not {len(self.shared)}"
             )
 
+    @property
+    def time_d(self) -> Array:
+        """Mean time of the visit, in days from the epoch of the star."""
+        return self.maps[0].time_s / d2s
+
     def log_ratio(self, places, contrasts) -> Array:
         """Return the log likelihood with the planets over that without them.
 
@@ -1595,7 +1600,7 @@ class Looks(AbstractTerm):
     @property
     def time_d(self) -> Array:
         """Mean time of each visit, in days from the epoch of the star."""
-        return jnp.stack([visit.maps[0].time_s for visit in self.visits]) / d2s
+        return jnp.stack([visit.time_d for visit in self.visits])
 
     def check(self, model) -> None:
         """Refuse a model without the star, or that counts time from another day.

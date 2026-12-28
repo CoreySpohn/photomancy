@@ -197,7 +197,8 @@ class Images(AbstractTerm):
             )
         return observers[self.observer]
 
-    def _law(self, model) -> FrameLaw:
+    def _law(self, model, **rules) -> FrameLaw:
+        """Return the law of the frames. ``rules`` are more of what ``law`` takes."""
         joint = law(
             model.sky,
             self._observatory(model),
@@ -206,6 +207,7 @@ class Images(AbstractTerm):
             image=self.image,
             noise_charge=self.noise_charge,
             time_bins=self.time_bins,
+            **rules,
         )
         joint = joint.for_status(joint.ordered(self.frames)[1])
         return with_light_of_image(joint, self.image_light)
