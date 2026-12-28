@@ -68,12 +68,18 @@ class ForwardTerm(AbstractTerm):
             builder from :mod:`photomancy.infer.likelihoods` that holds the data, an
             ``eqx.Module`` for the same reason as ``forward``. Draws need one with a
             ``draw(key, predicted)`` method that returns the likelihood holding the
-            drawn data.
+            drawn data, and a comparison of evidences one with ``data_used``, the data.
     """
 
     forward_fields = ("forward",)
     forward: eqx.Module
     likelihood: eqx.Module
+
+    @property
+    def data_used(self) -> object:
+        """The data of the likelihood, if it says which they are."""
+        known = hasattr(self.likelihood, "data_used")
+        return self.likelihood.data_used if known else super().data_used
 
     @property
     def reads(self) -> tuple[str, ...]:

@@ -318,6 +318,21 @@ class AbstractTerm(eqx.Module):
         return self
 
     @property
+    def data_used(self) -> object:
+        """What was measured, a tree of numbers: what :meth:`draw` replaces.
+
+        NaN stands for a datum that does not count. The errors are not among them, since
+        they belong to the law of the noise, and two of those can be compared by their
+        evidences. A term that holds its data only as a law left them, such as the maps
+        of frames, gives these. The evidences of two fits compare only if this is the
+        same in both (:func:`~photomancy.infer.gain_over`).
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} has no data_used, so nobody knows whether two "
+            "evidences are of the same data. If they are, subtract them"
+        )
+
+    @property
     def noise_at(self) -> object:
         """What the density of the data was made at, such as the light of their noise.
 
