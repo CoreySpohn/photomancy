@@ -6,13 +6,14 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import pytest
+from orbix.system import FrameChart
 from orbix.system.charts import CartesianChart, ClassicalChart
 from priorities import LogNormal, Uniform
 from skyscapes.population import AbstractOrbitLaw, OrbitLaw
 from written_maps import Said, looks, scene
 
+from photomancy.all_orbits import all_orbits
 from photomancy.all_orbits._climb import Effort
-from photomancy.all_orbits._new import all_orbits
 from photomancy.infer import Fit
 from photomancy.orbit import OrbitBlock
 from photomancy.records import RowsTerm, Velocimeter, Velocities, World
@@ -150,3 +151,14 @@ def test_an_angle_that_is_known_to_lie_at_its_seam_has_a_narrow_range():
     width = (group.high[at] - group.low[at]) / 2
     assert abs(width - 0.1) < 0.03
     assert group.low[at] < group.median[at] < group.high[at]
+
+
+@pytest.mark.medium(reason="a small search over one orbit, 6 s")
+def test_a_number_that_no_orbit_depends_on_is_not_told():
+    """Fails if a group tells the gauge of a chart as if the data knew it."""
+    law = OrbitLaw(Uniform(0.03, 0.15), a_AU=Uniform(1.5, 1.7))
+    block = OrbitBlock(FrameChart(), law, (0,), "sky[star].dynamics")
+    fit = Fit(World({"star": scene()}, {}), {ORBITS: block}, ())
+    effort = Effort(repeats=2, first=64, count=32, rounds=1, again=0)
+    names = all_orbits(fit, jax.random.key(0), effort=effort).groups[0].names
+    assert len(names) == 6 and not any("gauge" in name for name in names)

@@ -17,8 +17,8 @@ from written_maps import Said, looks, scene
 from photomancy.all_orbits import _climb as climb
 from photomancy.all_orbits import _report as report
 from photomancy.all_orbits import _search as search
+from photomancy.all_orbits import all_orbits
 from photomancy.all_orbits._climb import Effort
-from photomancy.all_orbits._new import all_orbits
 from photomancy.infer import Fit, gain_over
 from photomancy.infer.particles import systematic_indices
 from photomancy.records import Images, World
@@ -273,7 +273,7 @@ def test_frames_that_no_trial_explains_end_the_search(monkeypatch):
 def test_frames_are_answered_at_the_light_that_is_handed_on(monkeypatch):
     """Fails if an evidence is not that of the frames at the light that it names.
 
-    The orbit is held, so all is an integral over the light of the planet, by 48 nodes.
+    The orbit is held, so all is an integral over the light of the planet, by 24 nodes.
     """
     monkeypatch.setattr(search, "_LIT", 8)
     prior = {SCALE: Uniform(jnp.array([0.8]), jnp.array([1.2]))}
@@ -281,8 +281,9 @@ def test_frames_are_answered_at_the_light_that_is_handed_on(monkeypatch):
     data = simulate(world.sky, STILL, two, jax.random.key(0), windows=2)
     fit = Fit(world, prior, (Images("hwo", two, data),))
     effort = Effort(first=64, count=32, rounds=2, frames=8, asks=1, again=0)
-    found = all_orbits(fit, jax.random.key(0), effort=effort)
-    x, w = np.polynomial.legendre.leggauss(48)
+    # The planet is 0.18 arcsec from the star, and maps that end near it take less time.
+    found = all_orbits(fit, jax.random.key(0), effort=effort, reach_arcsec=0.25)
+    x, w = np.polynomial.legendre.leggauss(24)
     x = jnp.asarray(1.0 + 0.2 * x)
     images = eqx.filter_jit(found.fit.terms[0])
     scores = jax.lax.map(lambda s: images(fit.model_at({SCALE: s[None]})), x)

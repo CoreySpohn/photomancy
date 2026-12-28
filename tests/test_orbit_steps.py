@@ -251,6 +251,7 @@ def one_number(prior):
     return Fit(World({"star": scene()}, {}), {SCALE: prior}, ())
 
 
+@pytest.mark.medium(reason="1500 populations, which show a bias of a tenth, 7 s")
 def test_the_evidence_of_each_population_has_no_bias():
     """Fails if weights, draws or steps favor an answer.
 

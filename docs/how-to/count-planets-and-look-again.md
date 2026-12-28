@@ -266,8 +266,8 @@ print("dots", planet, "on days", when)
 print("size in AU, 16, 50 and 84 percent:", size_of(allowed))
 ```
 
-Three places in nine months leave the size open by a third. This uses the places alone. It is quick,
-and enough to choose a date. For the final numbers, fit the frames: they also hold the brightness, and
+Three places in nine months leave the size open by a third. This uses the places alone. It takes a
+minute or two, and it is enough to choose a date. For the final numbers, fit the frames: they also hold the brightness, and
 what a visit says where it shows nothing. `all_orbits` takes `Images` too, and
 [Fit a scene to the frames of a visit](fit-a-scene) then frees the starlight with the rest.
 
@@ -320,7 +320,7 @@ for name, t in (("largest gain", best), ("first good day", early)):
     )
 ```
 
-The gain rises until about day 800 and is nearly flat after that. **Of days that are worth about the
+The gain rises until about day 950 and is nearly flat after that. **Of days that are worth about the
 same, take the first.** You know sooner, and a forecast over four years is less sure than one over two.
 And look at the gray line: on none of the good days is the planet sure to show. The orbits that are
 allowed differ so much that some of them have it behind the mask.
@@ -350,8 +350,8 @@ for day in later[[early, best]]:
 print("size that we put in:", float(truth.dynamics.orbits.a_AU[which]))
 ```
 
-On the first good day the planet shows, and one visit makes the size of its orbit three times better
-known. On the day of the largest gain it is behind the mask, and the visit is lost.
+On the first good day the planet shows, and one visit makes the size of its orbit about four times
+better known. On the day of the largest gain it is behind the mask, and the visit is lost.
 
 **After a new visit, search all orbits again.** Do not go on with a climb (`maximize`) from the best orbit
 of before. We tried that with a fourth place after four years: from an old orbit that was too large by a

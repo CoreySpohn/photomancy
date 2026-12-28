@@ -128,7 +128,7 @@ def test_planets_are_looked_for_where_they_are_not_known():
 
     The orbit of the second planet of the first star is free, and the light of the only
     one of the second star, which reflects nothing in the band that is looked at. The
-    first planet of the third star is heavy, and pulls the star to and fro on its free
+    first planet of the third star is heavy, and pulls the star along on its free
     orbit, so the held one moves too. The planet of the last star is held.
     """
     sky = {"star": scene(2), "dark": scene(), "held": scene()}
@@ -206,7 +206,7 @@ def test_bright_planets_of_one_image_are_weighed_as_the_camera_does():
     score = eqx.filter_jit(lambda camera, world: camera(world))
     told = np.array([score(camera, world) for world in worlds]) - score(camera, dark)
     np.testing.assert_allclose(told, due, rtol=1e-9)
-    [stars] = frames.watched(fit, images, None, 1.0)
+    [stars] = frames.watched(fit, images, 0.35, 1.0)
     looks, tables = frames.looks_at(stars, dark, fit.model, camera, 900.0)
     # Both visits are read from the images of one table, since both planets are gray.
     assert len(tables) == 1 and looks.planets == (0, 1)

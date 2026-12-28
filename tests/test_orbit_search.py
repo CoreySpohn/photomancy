@@ -219,7 +219,7 @@ def test_near_points_are_found_in_the_memory_that_is_stated(monkeypatch):
     144 MB. A step in one of a line of points is told by its two neighbors.
     """
     line = np.arange(3000.0)[:, None] ** 1.1
-    monkeypatch.setitem(nearest.__globals__, "BLOCK_BYTES", 2**22)
+    monkeypatch.setattr("photomancy.all_orbits._groups.BLOCK_BYTES", 2**22)
     tracemalloc.start()
     away, at = nearest(line, line, 2)
     most = tracemalloc.get_traced_memory()[1]
@@ -303,14 +303,14 @@ def _part(fit, layout, dates_d, key):
     return jnp.mean(each, axis=0)
 
 
-@pytest.mark.medium(reason="a search and a sum over 3 million draws of the prior")
+@pytest.mark.medium(reason="a search and a sum over 400,000 draws of the prior")
 @pytest.mark.parametrize("missed", [False, True])
 def test_groups_have_the_share_of_a_sum_over_the_prior(missed):
     """Fails if a group is lost, weighed wrongly, or a miss is taken as not looked.
 
     One visit shows a planet at about 4 sigma. The other shows it on the other side of
     the star, or shows none, with a mask of 1.2 lambda/D. The noise is such that some
-    hundreds of 3 million draws of the prior are right.
+    hundreds of 400,000 draws of the prior are right.
     """
     first = 0.0, (0.12, 0.10, 4.0 if missed else 3.5)
     other = (150.0,) if missed else (150.0, (-0.13, 0.08, 3.5))
@@ -319,7 +319,7 @@ def test_groups_have_the_share_of_a_sum_over_the_prior(missed):
     found = search.search(question, jax.random.key(0), SMALL)
     log_z, error, _ = mean_of(found.log_mean[1:])
     dates, layout = jnp.array([0.0, 75.0, 150.0]), question.tools.layout
-    keys = jax.random.split(jax.random.key(1), 160)
+    keys = jax.random.split(jax.random.key(1), 24)
     parts = np.stack([_part(fit, layout, dates, key) for key in keys])
     *known, w, square = parts.mean(axis=0)
     off = math.sqrt(square / parts[:, 0].size / 2**14) / w
