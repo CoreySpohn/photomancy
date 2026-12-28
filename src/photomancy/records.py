@@ -807,6 +807,23 @@ def _velocity_rows(
     return jnp.where(_said(entry), entry.velocity_m_per_s, 0.0) - predicted, variance
 
 
+def _polar_covariance(offset: Array, polar_sd: Array) -> Array:
+    """Return the covariance of east and north at some places, ``(n, 2, 2)``.
+
+    The error of the distance lies along the line from the star. That of the angle lies
+    across it, and is the angle in radians times the distance.
+
+    Args:
+        offset: East and north in arcsec, ``(n, 2)``.
+        polar_sd: Errors of the distance in arcsec and of the angle in degrees,
+            ``(n, 2)``.
+    """
+    along = offset / jnp.linalg.norm(offset, axis=1, keepdims=True)
+    across = jnp.stack((offset[:, 1], -offset[:, 0]), axis=-1)
+    ways = (along, polar_sd[:, 0]), (across, jnp.deg2rad(polar_sd[:, 1]))
+    return sum(jnp.einsum("n,ni,nj->nij", sd**2, way, way) for way, sd in ways)
+
+
 class Positions(eqx.Module):
     """Positions on the sky, east and north.
 
@@ -819,13 +836,18 @@ class Positions(eqx.Module):
         target: The star's scene, by name.
         observer: Name of the :class:`Astrometer` among the observers.
         time_d: Dates in days from the scene's epoch, ``(n,)``.
-        planet: Index of the planet in the scene, or None.
+        planet: Index of the planet in the scene, or None. The first is 0. An orbix
+            solution counts the star too, and has it as body 1.
         offset_arcsec: East and north of each, ``(n, 2)``.
         covariance_arcsec2: Covariance of east and north, ``(2, 2)`` for all or
             ``(n, 2, 2)``. A position with an infinite entry in it says nothing.
         parents: Identities of the exposures that these positions were read from. A fit
             refuses positions whose frames are among its images.
         source: Index among the scene's ``field_sources``, or None.
+        polar_sd: Errors of the distance (arcsec) and of the angle (degrees), if they
+            were stated so, ``(n, 2)``, or None. An error in angle is as long on the sky
+            as the place is far from the star. So :meth:`RowsTerm.draw` forms the
+            covariance anew at the place that it draws. A row with a NaN keeps its own.
     """
 
     target: str = eqx.field(static=True)
@@ -836,6 +858,7 @@ class Positions(eqx.Module):
     covariance_arcsec2: Array = eqx.field(converter=as_float_leaf)
     parents: tuple[str, ...] = eqx.field(static=True, converter=tuple, default=())
     source: int | None = eqx.field(static=True, default=None, kw_only=True)
+    polar_sd: Array | None = eqx.field(converter=_optional, default=None, kw_only=True)
 
     def __check_init__(self):
         """Refuse rows that do not fit each other."""
@@ -844,6 +867,8 @@ class Positions(eqx.Module):
             raise ValueError("positions need east and north for each of their dates")
         if jnp.shape(self.covariance_arcsec2) not in ((2, 2), (*shape, 2, 2)):
             raise ValueError("positions need one 2 x 2 covariance, or one for each")
+        if self.polar_sd is not None and jnp.shape(self.polar_sd) != (*shape, 2):
+            raise ValueError("positions need two polar errors for each of their dates")
         if self.planet is not None and self.source is not None:
             raise ValueError("a position is that of a planet or that of a source")
         rows = self.time_d, self.offset_arcsec, self.covariance_arcsec2
@@ -864,7 +889,9 @@ class Positions(eqx.Module):
     ) -> "Positions":
         """Return positions that were measured as a distance and an angle.
 
-        The two errors are independent, and are taken to first order.
+        The two errors are independent, and are taken to first order. They are kept
+        beside the covariance that they give at these places. So rows that are only made
+        to be drawn (:meth:`RowsTerm.draw`) can stand at any place that is not the star.
 
         Args:
             target: The star's scene, by name.
@@ -888,15 +915,20 @@ class Positions(eqx.Module):
             for x in (separation_arcsec, separation_sd_arcsec, pa_deg, pa_sd_deg)
         )
         angle = jnp.deg2rad(angle)
-        out = jnp.stack((jnp.sin(angle), jnp.cos(angle)), axis=-1)
-        across = jnp.stack((out[..., 1], -out[..., 0]), axis=-1)
-        covariance = sum(
-            jnp.einsum("n,ni,nj->nij", sd**2, one, one)
-            for one, sd in ((out, far_sd), (across, far * jnp.deg2rad(angle_sd)))
-        )
-        return cls(
-            target, observer, time_d, planet, far[..., None] * out, covariance, **more
-        )
+        offset = far[:, None] * jnp.stack((jnp.sin(angle), jnp.cos(angle)), axis=-1)
+        polar_sd = jnp.stack((far_sd, angle_sd), axis=-1)
+        covariance = _polar_covariance(offset, polar_sd)
+        more["polar_sd"] = polar_sd
+        return cls(target, observer, time_d, planet, offset, covariance, **more)
+
+    def _measured_at(self, places: Array) -> "Positions":
+        """Return the entry with the covariance that its polar errors give elsewhere."""
+        if self.polar_sd is None:
+            return self
+        stated = _said(self) & ~jnp.any(jnp.isnan(self.polar_sd), axis=1)
+        there = _polar_covariance(places, self.polar_sd)
+        there = jnp.where(stated[:, None, None], there, self.covariance_arcsec2)
+        return replace(self, covariance_arcsec2=there)
 
     @property
     def known(self) -> Array:
@@ -1452,7 +1484,8 @@ def _joined(one, other):
     names = ("time_d", *_EACH[type(one)])
 
     def rest(entry):
-        entry = replace(entry, parents=()) if isinstance(entry, Positions) else entry
+        if isinstance(entry, Positions):
+            entry = replace(entry, parents=(), polar_sd=None)
         return eqx.tree_at(lambda e: [getattr(e, n) for n in names], entry, [0.0] * 3)
 
     if not _alike(rest(one), rest(other)):
@@ -1470,6 +1503,15 @@ def _joined(one, other):
         rows[name] = jnp.concatenate(parts)
     if isinstance(one, Positions):
         rows["parents"] = tuple(dict.fromkeys((*one.parents, *other.parents)))
+        if one.polar_sd is not None or other.polar_sd is not None:
+            # Rows that were measured east and north keep their covariance.
+            parts = [
+                jnp.nan if entry.polar_sd is None else entry.polar_sd
+                for entry in (one, other)
+            ]
+            sizes = one.time_d.size, other.time_d.size
+            parts = map(jnp.broadcast_to, parts, [(size, 2) for size in sizes])
+            rows["polar_sd"] = jnp.concatenate(list(parts))
     return replace(one, **rows)
 
 
@@ -1900,7 +1942,8 @@ class RowsTerm(AbstractLinearGaussianTerm):
 
         Each row has its own noise, and the spots of the star are drawn for all of them
         together. The constants that are integrated out are zero. A row that says
-        nothing stays as it is.
+        nothing stays as it is. The errors of a distance and an angle are those stated,
+        at the place that ``model`` predicts (``Positions.polar_sd``).
 
         Args:
             key: PRNG key.
@@ -1923,6 +1966,7 @@ class RowsTerm(AbstractLinearGaussianTerm):
             said = _said(one)
             if isinstance(one, Positions):
                 places = _places(one, sky[one.target], observers)
+                one = one._measured_at(places)
                 noise = jax.random.normal(key, places.shape)
                 noise = jnp.einsum("nij,nj->ni", one._root, noise)
                 said, name, values = said[:, None], "offset_arcsec", places + noise

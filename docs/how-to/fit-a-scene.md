@@ -33,6 +33,7 @@ from chargedup.integration import IntegratingDetector
 from coronagraphoto.exposure import Exposure
 from coronagraphoto.frames import simulate
 from coronagraphoto.observatory import Instrument, Observatory, Telescope
+from hwoutils.status import is_unknown
 from optixstuff import FramePlan, Pointing
 from optixstuff.light import BandRule, Pose
 from optixstuff.spectral import Band, Transmission
@@ -86,7 +87,7 @@ detector = IntegratingDetector(
 camera = Instrument(
     optics,
     "array",
-    BandRule.from_band(band, order=2),
+    BandRule.from_band(band, order=2),  # enough for 9 x 9 pixels; leave order out for others
     Transmission([3300.0, 3500.0], [0.5, 0.5]),
     Pose([0.0, 0.0]),
 )
@@ -104,6 +105,7 @@ exposures = tuple(
 )
 frames = simulate(sky, observatory, exposures, jax.random.key(1), windows=2)
 
+assert not any(np.any(is_unknown(frame.status)) for frame in frames)
 first, rolled = (np.asarray(frame.data) for frame in frames)
 panels = {"first": first, "rolled by 40 deg": rolled, "difference": first - rolled}
 fig, axes = plt.subplots(1, 3, figsize=(9, 2.8), layout="constrained")
@@ -116,6 +118,12 @@ plt.show()
 The starlight stays where it is when the telescope rolls, and the planet turns about it. In
 the difference of the two frames the starlight therefore cancels, and what is left is the
 planet, once positive and once negative, in the noise.
+
+**Ask for the status before you read `data`.** Every pixel has a number, also one that the camera
+could not compute, and `frame.status` marks those. Two wavelengths across the band are enough for the
+few pixels of this chip. On a larger one the outer pixels need more. `BandRule.from_band(band)`
+without `order` lets the observatory take as many as its pixels need. The marks are listed in
+[Charge and record](https://coronagraphoto.readthedocs.io/en/latest/explanation/charge_and_record.html).
 
 ## Say what is not known
 
