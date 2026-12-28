@@ -42,6 +42,7 @@ from photomancy.all_orbits._frames import (
 )
 from photomancy.all_orbits._groups import (
     BLOCK_BYTES,
+    NEIGHBORS,
     alike,
     families,
     in_one_order,
@@ -374,7 +375,8 @@ def _fits(question: Question, effort: Effort) -> bool:
     layout, repeats = question.tools.layout, effort.repeats + 1
     size, dates = layout.period.size, question.tools.dates_d.size
     first = effort.first * (6 + len(layout.rows))
-    later = repeats * effort.count * (4 * size + 6 * dates * len(layout.rows))
+    each = 4 * size + 6 * dates * len(layout.rows) + 2 * NEIGHBORS
+    later = repeats * effort.count * each
     most = 16 * max(first, later) + BLOCK_BYTES
     try:
         admit(most, DEFAULT_MAX_BYTES, "a search of more work")

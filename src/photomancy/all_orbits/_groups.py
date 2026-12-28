@@ -19,6 +19,7 @@ from photomancy.infer.fit import Fit
 
 _NEAR = 12  # points around one that say how dense they lie there
 _WIDER = 8  # times as many say how that number grows with distance
+NEIGHBORS = _WIDER * _NEAR
 BLOCK_BYTES = 2**27  # most memory for the distances that are held at once
 _LAW = 1e-6  # tol: statistical, log density that two names of one trial may differ by
 _SAME = 1e-8  # tol: algorithm, relative difference of two numbers that are one
@@ -204,7 +205,7 @@ def families(points, valley: float = 0.25) -> np.ndarray:
     n = len(points)
     if n <= _NEAR:
         return np.zeros(same.size, int)
-    away, at = nearest(points, points, _WIDER * _NEAR)
+    away, at = nearest(points, points, NEIGHBORS)
     thin = away[:, _NEAR]
     grown = np.median(np.log(away[:, -1] / thin))
     grown = grown / np.log((away.shape[1] - 1) / _NEAR) if n > _NEAR + 1 else 1.0
