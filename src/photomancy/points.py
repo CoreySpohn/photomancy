@@ -363,8 +363,9 @@ class PointEvidence(eqx.Module):
             place that was left out then: the light of any other is in the numbers. None
             before there are frames.
         parted_arcsec: Distance from the star from which on the rolls of a visit move a
-            planet by half a lambda/D over leftover light that links no pixels, 0
-            without any or with a reference star, and infinite for a single roll.
+            planet by half a lambda/D over leftover light that links no pixels, and
+            infinite for a single roll. It is 0 without such light, with a reference
+            star, and where the law tells it from speckles (``FrameLaw.turned``).
         learned_without: The places ``(east, north, radius)`` in arcsec that were left
             out when these same frames gave the numbers of their errors, or None if no
             number came from them (``FrameLaw.learned_without``).
@@ -461,9 +462,11 @@ class PointEvidence(eqx.Module):
           of 130 and 9 times at 2500. It was 1.5 times too small at 13 and 1.9 times at
           50, without a mark. Put such a planet into the sky of the law.
         - The rolls move a planet there by less than half a lambda/D, and the law has
-          leftover light in which each pixel is alone (``correlation=None`` in all
-          parts), which takes speckles for smaller than they are. Not where the errors
-          of the mirror are unknowns of the law, because those are the speckles.
+          leftover light in which each pixel is alone (``correlation=None``), which
+          takes speckles for smaller than they are. Not where the law tells the two
+          apart, by near pixels that go together or by unknown errors of the mirror up
+          to the edge of the window, if these are at least as strong or the frames gave
+          their size (``FrameLaw.turned``).
         - The place stands above 10 in ``b / sqrt(A)``, and these frames gave the
           numbers of their own errors (``records.learn_hyperparameters``) without a word
           of a planet there. Its light is then in the numbers that judge it. Up to 10
