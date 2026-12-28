@@ -13,7 +13,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hwoutils.leaves import as_float_leaf
+from hwoutils.leaves import as_float_leaf, require_range
 
 from photomancy.infer._precision import _as_wide
 from photomancy.infer.backends._flat import draw_template
@@ -56,6 +56,8 @@ def gauss_legendre_rule(low, high, n):
 
 def _axes_leaves(axes):
     """Make every node and weight array a working-precision leaf."""
+    for name, (_, weights) in dict(axes).items():
+        require_range(f"weights of axis {name!r}", weights, 0.0, open_low=True)
     return {
         name: tuple(as_float_leaf(x) for x in pair) for name, pair in dict(axes).items()
     }
@@ -105,9 +107,6 @@ class Grid(AbstractBackend):
                     f"Grid needs scalar degrees of freedom; {name!r} has shape "
                     f"{slots[name][2].shape}"
                 )
-            weights = np.asarray(self.axes[name][1])
-            if np.any(~(weights > 0)):
-                raise ValueError(f"axis {name!r} has a non-positive weight")
         nodes = [_as_wide(self.axes[n][0]) for n in names]
         wts = [_as_wide(self.axes[n][1]) for n in names]
         mesh = jnp.meshgrid(*nodes, indexing="ij")

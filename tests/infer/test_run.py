@@ -542,8 +542,8 @@ def test_grid_is_quadrature_with_the_exact_evidence():
     assert abs(mean - 1.5) < 1e-6 and abs(sd - WIDTH) < 1e-3
     gl = grid_run(fit, Grid({KEY: gauss_legendre_rule(0.0, HIGH, 32)}))
     assert abs(float(gl.log_evidence) - _exact_log_z()) < 1e-6
-    with pytest.raises(ValueError, match="non-positive weight"):
-        run(fit, Grid({KEY: (jnp.arange(3.0), jnp.array([1.0, -1.0, 1.0]))}), None)
+    with pytest.raises(ValueError, match="must be finite and in"):
+        Grid({KEY: (jnp.arange(3.0), jnp.array([1.0, -1.0, 1.0]))})
     with pytest.raises(ValueError, match="exactly the degrees of freedom"):
         run(fit, Grid({"x": midpoint_rule(0.0, 1.0, 3)}), None)
 
