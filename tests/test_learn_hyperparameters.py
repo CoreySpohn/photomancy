@@ -50,7 +50,7 @@ def round_stop(radius):
     return (r < 0.5) / (1 + np.exp(96 * (r - radius)))
 
 
-def world(mirror, sky=SCENE):
+def world(mirror, sky=SCENE, known_nm=63.0):
     """A telescope with a vortex and pixels of half a lambda/D, and this mirror.
 
     Of its errors 100 nm are known. Behind a design without any, the light goes with the
@@ -60,7 +60,7 @@ def world(mirror, sky=SCENE):
     x, y = map(np.asarray, pupil.coordinates())
     waves = ((2, 1, 0.3), (1, -2, 1.9), (-1.5, 3, 4.0), (3, 2.5, 5.2), (0.5, 4, 2.6))
     bent = sum(np.cos(2 * np.pi * (u * x + v * y) + phase) for u, v, phase in waves)
-    known = ModeBasis(jnp.asarray(bent)[None], jnp.array([63.0]), names=("known",))
+    known = ModeBasis(jnp.asarray(bent)[None], jnp.array([known_nm]), names=("known",))
     stop = SampledOptic(jnp.asarray(round_stop(0.38)), pupil, PlaneKind.PUPIL)
     path = (
         Stage("mask", MultiScaleVortex.build(6, N, q=8, window_size=4)),
@@ -96,12 +96,12 @@ def world(mirror, sky=SCENE):
     return World(sky, {"hwo": observatory})
 
 
-def fit_of(start, truth, sky=SCENE, **widths):
+def fit_of(start, truth, sky=SCENE, known_nm=63.0, **widths):
     """Return a fit of the mirror that starts from none, on frames of another world."""
     blank = [Frame(e.identity, jnp.zeros((13, 13)), 0) for e in TWO_ROLLS]
     free = {f"{MIRROR}.ripples": Normal(0.0, 1.0)}
     free |= {path: Normal(1.0, width) for path, width in widths.items()}
-    fit = Fit(world(start, sky), free, (Images("hwo", TWO_ROLLS, blank),))
+    fit = Fit(world(start, sky, known_nm), free, (Images("hwo", TWO_ROLLS, blank),))
     seen = with_frames(fit, truth, jax.random.key(1))
     return refilled(fit, seen.terms[0].frames)
 
@@ -142,6 +142,40 @@ def test_the_kind_of_a_mirror_and_its_planet_come_from_the_same_frames():
         assert abs(step) < 0.1 * more.errors[name]
 
 
+@pytest.mark.slow(reason="three climbs in 256 ripples and the light of a planet")
+def test_the_square_of_an_error_is_noise_in_the_first_step_alone():
+    """Fails if a climb ends elsewhere than one from the true mirror.
+
+    Of the errors 10 nm are known and 15 are not, so much of their light goes with the
+    square. A start with 1e-9 of each ripple is not taken for a mirror without errors,
+    and its climb ends at a wrong top. Fails too if some of that noise is left in the
+    errors at the end, or if it takes light from a planet of 30 quoted errors that the
+    fit starts without.
+    """
+    start = WavefrontErrorMap.zeros(KIND, D, 4, path_only=True)
+    drawn = start.draw(jax.random.key(3))
+    fit = fit_of(start, world(drawn, known_nm=6.0), known_nm=6.0, **{FLUX: 1e3})
+    ripples, none = f"{MIRROR}.ripples", {FLUX: jnp.zeros(1)}
+    plain, peak, best = (
+        maximize(fit, none | more, max_steps=200)
+        for more in (
+            {ripples: jnp.full(drawn.ripples.shape, 1e-9)},
+            {},
+            {ripples: drawn.ripples},
+        )
+    )
+    print(*(float(one.log_evidence) for one in (plain, peak, best)))
+    print(*(one.mean[FLUX] for one in (plain, peak, best)), best.sd[FLUX])
+    assert plain.log_evidence < best.log_evidence - 10
+    np.testing.assert_allclose(peak.log_evidence, best.log_evidence, atol=0.01)
+    for name, width in best.sd.items():
+        np.testing.assert_allclose(peak.sd[name], width, rtol=1e-3)
+        off = (peak.mean[name] - best.mean[name]) / width
+        np.testing.assert_allclose(off, 0.0, atol=0.02)
+    flux, width = (part[FLUX].item() for part in (peak.mean, peak.sd))
+    assert 25 < flux / width < 40 and abs(flux - 1.0) < 3 * width
+
+
 @pytest.mark.slow(reason="two climbs and a law of a leftover")
 def test_a_mirror_that_is_held_still_keeps_the_word_of_who_gave_its_numbers():
     """Fails if a leftover that is learned on other frames puts its own name there."""
@@ -161,12 +195,20 @@ def test_a_mirror_that_is_held_still_keeps_the_word_of_who_gave_its_numbers():
 
 @pytest.mark.slow(reason="two climbs and a law of 256 ripples")
 def test_too_few_turns_are_told_and_one_set_of_images_is_asked_for():
-    """Fails if numbers that still move, or a climb that did not end, look finished."""
+    """Fails if numbers that still move, or a climb that did not end, look finished.
+
+    Or if nobody hears that the pixels of the frames have errors that the fit lacks.
+    """
     start = WavefrontErrorMap.zeros(KIND, D, 4, path_only=True)
     truth = world(start.draw(jax.random.key(5)))
     fit = fit_of(replace(start, statistic=KIND.moved(path=-1.1)), truth)
-    with pytest.warns(UserWarning, match="still move after 1 turns"):
-        learn_hyperparameters(fit, turns=1)
+    wrong = 1 + 0.015 * jax.random.normal(jax.random.key(6), (13, 13))
+    frames = [replace(one, data=one.data * wrong) for one in fit.terms[0].frames]
+    with pytest.warns(UserWarning) as told:
+        learn_hyperparameters(refilled(fit, frames), turns=1)
+    told = [str(one.message) for one in told]
+    for words in ("still move after 1 turns", "the frames do not fit at the end"):
+        assert any(words in one for one in told), told
     # A place beside the top gives no numbers, and no law without a word.
     with pytest.raises(RuntimeError, match="did not come to rest: too many steps"):
         learn_hyperparameters(fit, max_steps=1)
