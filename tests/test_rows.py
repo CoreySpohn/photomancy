@@ -182,8 +182,11 @@ def test_a_row_with_an_infinite_error_says_nothing(kind):
 def test_draws_have_the_noise_of_the_rows(kind):
     """Fails if a draw loses an error, a correlation, or touches an empty row.
 
-    Or if two instruments draw one noise. 2000 draws: a mean, a variance and a
-    correlation within four of their own errors.
+    Or if two instruments draw one noise. The relative places are stated with errors of
+    4 mas in distance and 1 degree in angle at places that are not those of the planet.
+    A draw has these two errors at the place of the planet, in its noise and in its
+    covariance. 2000 draws: a mean, a variance and a correlation within four of their
+    own errors.
     """
     term = _new_term(kind)
     term = replace(term, data=[with_empty_rows(one) for one in term.data])
@@ -199,7 +202,17 @@ def test_draws_have_the_noise_of_the_rows(kind):
             extra = WHO[one.observer].extra_m_per_s
             z = away / np.sqrt(np.asarray(one.sd_m_per_s[:real]) ** 2 + extra**2)
         else:
-            z = np.linalg.solve(one._root[:real], away[..., None])[..., 0]
+            root = np.asarray(one._root[:real])
+            if kind == "relative":
+                place = _predicted(kind, np.asarray(one.time_d[:real]))
+                far = np.hypot(*place.T)[:, None]
+                turned = np.stack((place[:, 1], -place[:, 0]), axis=-1)
+                root = np.stack((0.004 * place / far, np.radians(1) * turned), axis=-1)
+            told = np.asarray(more.covariance_arcsec2)[:, :real]
+            np.testing.assert_allclose(
+                told, np.broadcast_to(root @ root.swapaxes(1, 2), told.shape), rtol=1e-9
+            )
+            z = np.linalg.solve(root, away[..., None])[..., 0]
             both = np.mean(z[..., 0] * z[..., 1], axis=0)
             assert np.all(np.abs(both) < 4 / np.sqrt(2000))
         assert np.all(np.abs(z.mean(axis=0)) < 4 / np.sqrt(2000))
@@ -265,6 +278,13 @@ def test_later_rows_join_those_that_they_share_a_zero_with():
     )
     both = RowsTerm((first,), WHO).merged(RowsTerm((then,), WHO))
     assert both.parents[:2] == ("r1", "r2")
+    # Places that were measured east and north keep their covariance in a draw.
+    flat = replace(then, polar_sd=None, time_d=_TIMES + 3)
+    [mixed] = both.merged(RowsTerm((flat,), WHO)).draw(jax.random.key(0), _scene()).data
+    kept = np.isclose(mixed.covariance_arcsec2[-4:], flat.covariance_arcsec2, rtol=0)
+    assert kept.all() and not np.any(
+        mixed.covariance_arcsec2[4:8] == mixed.covariance_arcsec2[-4:]
+    )
     turned = RowsTerm((first,), {"ccd": Astrometer(north_sd_deg=0.5)})
     assert turned.marginalizes == ("north and scale of ccd",)
     assert both.marginalizes == ()
