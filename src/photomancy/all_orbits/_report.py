@@ -2,6 +2,7 @@
 
 import math
 from dataclasses import replace
+from itertools import product
 
 import equinox as eqx
 import jax
@@ -28,10 +29,8 @@ from photomancy.points import _BLIND, Looks, PointEvidence, Responses
 from photomancy.records import Images, World
 
 _ROUGH = 0.2  # tol: statistical, error of an evidence that is told
-_LEFT = 0.5  # tol: statistical, log likelihood of a planet beyond the maps that is told
 _FEW = 0.01  # tol: statistical, share of the orbits below which nothing is told
 _ODDS = 20  # tol: statistical, searches of which one may have missed more than is told
-_AROUND = 24  # directions in which the rim of a map is read
 _MORE = "ask with more work, such as effort=found.effort.more()"
 
 FATES = ("shown", "hidden", "too faint", "not looked at")
@@ -223,10 +222,10 @@ class Orbits(eqx.Module):
     def evidence_error(self) -> Array:
         """Standard error of the evidence for this :attr:`camera`, or infinite.
 
-        It is how the populations scatter, or what the number of families allows if that
-        is more. It holds neither what no population met (:attr:`unseen`), nor that the
-        camera was chosen from the same frames: another search chooses a light that is a
-        little different, and its evidence moves by more than this error.
+        It is how the populations scatter. It holds neither what no population met
+        (:attr:`unseen`), nor that the camera was chosen from the same frames: another
+        search chooses a light that is a little different, and its evidence moves by
+        more than this error.
         """
         return jnp.where(self.known, self.draws.log_evidence_se, jnp.inf)
 
@@ -356,15 +355,12 @@ def _mean(log_w, values, family, repeats: int) -> tuple[Array, Array]:
     return mean, jnp.where(jnp.isnan(mean), jnp.inf, error)
 
 
-def _families(log_w, family) -> float:
-    """Return how many families of equal weight know as much as these draws."""
-    return float(_norm(jax.nn.softmax(log_w), family, len(family)) ** -2)
-
-
 def _share(log_w, where, family, repeats: int, free: bool) -> tuple[Array, Array]:
     """Return the probability of what is marked, and its error."""
     share, error = _mean(log_w, where, family, repeats)
-    return share, jnp.hypot(error, 1 / _families(log_w, family)) if free else error
+    # One over the number of families of equal weight that would know as much.
+    least = _norm(jax.nn.softmax(log_w), family, len(family)) ** 2
+    return share, jnp.hypot(error, least) if free else error
 
 
 @eqx.filter_jit
@@ -419,19 +415,17 @@ def _sights(
 
 
 @eqx.filter_jit
-def seen_by(maps: PointEvidence, place, light, weights) -> tuple[Array, ...]:
+def seen_by(maps: PointEvidence, place, light) -> tuple[Array, Array]:
     """Say what one visit does with one planet of each draw.
 
     Args:
         maps: The maps of the planet at the visit.
         place: Where it is, (n, 2).
         light: Its contrast, (n,).
-        weights: Weight of each draw. They add to one.
 
     Returns:
-        The place in ``FATES`` (n,), what the frames show there in units of the noise
-        (n,), the share of the orbits that go beyond the maps, and what a planet of
-        theirs adds to the log likelihood just before it leaves them.
+        The place in ``FATES``, and what the frames show there in units of the noise,
+        (n,) each.
     """
     b, A, known = jax.vmap(maps._told)(place)
     most = jnp.max(maps.A)
@@ -440,14 +434,7 @@ def seen_by(maps: PointEvidence, place, light, weights) -> tuple[Array, ...]:
     beyond = jnp.hypot(*place.T) > maps.reach_arcsec
     some = known & (A > _BLIND * most)
     shown = jnp.where(some, b / jnp.sqrt(jnp.where(some, A, 1.0)), jnp.nan)
-
-    turn = jnp.arange(_AROUND) * 2 * jnp.pi / _AROUND
-    rim = maps.reach_arcsec * (1 - 1e-9) * jnp.stack((jnp.sin(turn), jnp.cos(turn)), 1)
-    gone = weights * beyond
-    share = jnp.sum(gone)
-    adds = 0.5 * jnp.sum(gone * light**2) * jnp.max(jax.vmap(maps._told)(rim)[1])
-    adds = adds / jnp.where(share > 0, share, 1.0)
-    return jnp.where(beyond, 3, fate), shown, share, adds
+    return jnp.where(beyond, 3, fate), shown
 
 
 @eqx.filter_jit
@@ -530,7 +517,7 @@ def _spoiled(fit: Fit, looks: Looks, samples, weights) -> Array:
     return weights @ jax.lax.map(one, samples, batch_size=1024)
 
 
-def remarked(answer: Answer, stated: bool, groups, maps, edges, draws) -> list:
+def remarked(answer: Answer, stated: bool, groups, maps, draws) -> list:
     """Say what a reader has to know before the numbers of an answer are used.
 
     Args:
@@ -538,8 +525,6 @@ def remarked(answer: Answer, stated: bool, groups, maps, edges, draws) -> list:
         stated: Whether the light of the noise was given.
         groups: The groups.
         maps: As in :class:`Orbits`.
-        edges: For each visit and planet the reach of its maps in arcsec, the share of
-            the orbits that go beyond, and what such a planet still adds.
         draws: As in :class:`Orbits`.
     """
     out, error = [], float(draws.log_evidence_se)
@@ -559,17 +544,12 @@ def remarked(answer: Answer, stated: bool, groups, maps, edges, draws) -> list:
         out.append(
             "there are groups with more light than the noise was formed with, so "
             "shares are rough"
-            + (". Take the images of the search that finds more" if stated else "")
+            + (". Take the camera of the search that finds more" if stated else "")
         )
-    for (v, k), (reach, share, adds) in edges.items():
-        if share > _FEW and adds > _LEFT:
-            out.append(
-                f"at visit {v + 1}, {share:.0%} of the orbits of "
-                f"{groups[0].planets[k]} are beyond {reach:.3g} arcsec, where the maps "
-                "end, and count as not looked at. A planet just there still changes "
-                f"the log likelihood by about {adds:.1f}"
-            )
-        places = _sources(groups, k, v, 1 / maps[v][k].lattice.cutoff)
+    for (v, visit), k in product(enumerate(maps), range(len(groups[0].planets))):
+        if visit[k] is None:
+            continue
+        places = _sources(groups, k, v, 1 / visit[k].lattice.cutoff)
         if len(places) > 1:
             told = "; ".join(
                 f"({e:.3f}, {n:.3f}) arcsec in group " + ", ".join(map(str, members))
@@ -637,7 +617,7 @@ def _visits_of(answer: Answer, star, planets) -> tuple[Bands | None, tuple]:
 
 
 def _groups(answer: Answer, draws, view, group, family, star, planets, maps, bands):
-    """Return the groups, and what ``remarked`` takes as ``edges``.
+    """Return the groups.
 
     Args:
         answer: The answer.
@@ -650,7 +630,7 @@ def _groups(answer: Answer, draws, view, group, family, star, planets, maps, ban
         maps: The maps.
         bands: When and in which light the visits looked, or None without visits.
     """
-    fit, log_w, weights = draws.fit, draws.log_weights, jnp.exp(draws.log_weights)
+    fit, log_w = draws.fit, draws.log_weights
     n, names, circle = len(log_w), (), jnp.zeros(0, bool)
     values = jnp.zeros((n, 0))
     if fit.free:
@@ -672,18 +652,16 @@ def _groups(answer: Answer, draws, view, group, family, star, planets, maps, ban
         jnp.full(shape, FATES.index("not looked at")),
         jnp.full_like(light, jnp.nan),
     )
-    edges = {}
     for v, visit in enumerate(maps):
         for k, one in enumerate(visit):
             if one is None:
                 continue
-            here, told, *edge = seen_by(one, place[:, k, v], light[:, k, v], weights)
+            here, told = seen_by(one, place[:, k, v], light[:, k, v])
             fate, shown = fate.at[:, k, v].set(here), shown.at[:, k, v].set(told)
-            edges[v, k] = float(one.reach_arcsec), *map(float, edge)
     marked = group[:, None] == np.arange(group.max() + 1)
     shares = _share(log_w, marked, family, answer.effort.repeats, bool(fit.free))
     seen = place, away, turns, forward, fate, shown
-    groups = tuple(
+    return tuple(
         described(
             names,
             tuple(f"planet {k}" for k in planets),
@@ -697,7 +675,6 @@ def _groups(answer: Answer, draws, view, group, family, star, planets, maps, ban
         )
         for share, error, mine in zip(*shares, marked.T, strict=True)
     )
-    return groups, edges
 
 
 def _at_light(answer: Answer) -> tuple[Fit, float]:
@@ -738,8 +715,9 @@ def reported(answer: Answer, stated: bool) -> Orbits:
         log_z, error = math.nan, math.nan
         log_w, height, z = (jnp.full_like(a, jnp.nan) for a in (log_w, height, z))
     elif fit.free:
-        # A sum over families has the error that their number allows.
-        error = max(error, _families(log_w, family) ** -0.5)
+        # No scatter is no proof that nothing is missed. So no evidence is told better
+        # than one of the first draws.
+        error = math.hypot(error, 1 / first)
     samples, volume = fit.from_flat(z)
     info, kind = None, "monte_carlo"
     parts = samples, log_w, height - volume, log_z, error, fit, info, kind
@@ -758,8 +736,8 @@ def reported(answer: Answer, stated: bool) -> Orbits:
         order = jax.lax.collapse(jnp.asarray(order[1:]), 0, 2)
         view = fit.from_flat(jnp.take_along_axis(z, order, axis=1))[0]
         told = star, planets, maps, bands
-        groups, edges = _groups(answer, draws, view, group, family, *told)
-        remarks = remarked(answer, stated, groups, maps, edges, draws)
+        groups = _groups(answer, draws, view, group, family, *told)
+        remarks = remarked(answer, stated, groups, maps, draws)
     return Orbits(
         groups,
         draws,

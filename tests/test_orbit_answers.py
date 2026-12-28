@@ -148,7 +148,8 @@ def test_what_is_not_known_has_no_numbers_and_what_is_missed_is_said():
         np.testing.assert_allclose(found.unseen, math.log(20) / (8 * 256))
         assert np.all(np.isfinite(found.log_each))
         if found.known:
-            assert found.log_evidence == 0 and found.evidence_error >= 1 / 8
+            assert found.log_evidence == 0
+            np.testing.assert_allclose(found.evidence_error, 1 / (8 * 256))
             assert any("same evidence to the last digit" in r for r in found.remarks)
             assert "misses a part of 1e-03 of the priors" in str(found)
             continue
