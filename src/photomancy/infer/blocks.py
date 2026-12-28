@@ -211,6 +211,22 @@ class AbstractBlock(eqx.Module):
             Scalar natural-log density, ``-inf`` where the density is zero.
         """
 
+    def log_prob_rows(self, x: dict[str, ArrayLike], model) -> Array:
+        """Return :meth:`log_prob` as the parts that are drawn apart from each other.
+
+        A block draws all its coordinates together, so there is one part. A block of
+        rows that do not know of each other returns one for each row, and entry ``i`` of
+        each coordinate is then of row ``i``.
+
+        Args:
+            x: Coordinates, one scalar array per name in ``coordinate_names``.
+            model: The model whose paths the block reads.
+
+        Returns:
+            Log densities, ``(rows,)``, whose sum is :meth:`log_prob`.
+        """
+        return jnp.reshape(self.log_prob(x, model), (1,))
+
     @abstractmethod
     def sample(self, key, model) -> dict[str, Array]:
         """Return one draw of coordinates from the density of :meth:`log_prob`.

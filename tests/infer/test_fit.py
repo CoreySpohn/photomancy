@@ -729,7 +729,7 @@ def test_each_entry_has_its_prior_given_those_before_it(chained):
     The parts expected are those of the laws, at the model that holds the mass. A leaf
     law is asked in the flat vector, so it has the slope of its map there too.
     """
-    fit, _, z = chained
+    fit, keys, z = chained
     x, volume = fit.from_flat(z)
     model, priors = eqx.filter_jit(fit.flat_priors)(z)
     assert float(model.dynamics.star.mass_Msun) == pytest.approx(8.0)
@@ -744,6 +744,10 @@ def test_each_entry_has_its_prior_given_those_before_it(chained):
     due = np.log(share * (1 - share))
     np.testing.assert_allclose(told["planets[0].physical_model.Ag"], due, rtol=1e-9)
     np.testing.assert_allclose(jnp.sum(priors), fit.log_prior(x) + volume, rtol=1e-12)
+    parts = fit.flat_parts()
+    assert [sorted(set(keys[parts == p])) for p in range(3)] == [
+        [key] for key in sorted(fit.free)
+    ]
 
 
 def test_some_numbers_are_drawn_anew_given_the_others(chained):
@@ -764,14 +768,17 @@ def test_some_numbers_are_drawn_anew_given_the_others(chained):
 
     old = np.tile(z, (256, 1))
     new, period_d = map(np.asarray, drawn(orbit))
-    np.testing.assert_allclose(new[:, ~orbit], old[:, ~orbit], rtol=1e-12)
+    np.testing.assert_array_equal(new[:, ~orbit], old[:, ~orbit])
     log_p, ends = np.log(period_d), np.log(PERIOD_RANGE)
     assert ends[0] <= log_p.min() and log_p.max() <= ends[1]
     error = (ends[1] - ends[0]) / np.sqrt(12 * log_p.size)
     assert abs(log_p.mean() - np.mean(ends)) < 4 * error
     new, _ = map(np.asarray, drawn(~orbit))
-    np.testing.assert_allclose(new[:, orbit], old[:, orbit], rtol=1e-9)
+    np.testing.assert_array_equal(new[:, orbit], old[:, orbit])
     assert np.all(np.std(new[:, ~orbit], axis=0) > 0)
+    # Nor does one so far out that the map to the value and back would round it.
+    far = jnp.where(keys == "planets[0].physical_model.Ag", 40.0, z)
+    np.testing.assert_array_equal(fit.redraw(many[0], far, 0 * z > 0), far)
 
 
 # ----- an orbit fit through a block on a real Scene ------------------------------
