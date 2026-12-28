@@ -201,12 +201,17 @@ for i, t in enumerate([250.0, 450.0, 700.0]):
     )
     history.append((3 + i, np.percentile(elements["period_d"], [5, 50, 95])))
     print(f"{t:5.0f} d: log evidence {float(posterior.log_evidence):.3f}")
+    print(f"       {posterior.reason}")
 ```
 
-The evidence of each step is finite here. When an estimate fails a condition of the
-evidence contract (see [Fits and posteriors](../explanation/fit-and-posterior)), the
-evidence and its error come back NaN while the draws are still returned. A NaN is a
-refusal, never a number to compare, and `posterior.reason` says what was wrong.
+Two of these evidences are NaN. A NaN is a refusal, never a number to compare, and
+`posterior.reason` says why. At 450 days the cloud was drawn anew, and `any_epoch` did not
+meet the condition that it sets for an evidence. It tries several sizes and directions for
+each shape of an orbit, and here too few of them came near the places (see
+[Fits and posteriors](../explanation/fit-and-posterior), "Proposal validity"). At 700 days
+the new place only changed the weights of the same draws, so the evidence stays missing.
+The draws themselves are returned in every case, and they are what the rest of this page
+reads.
 
 The 90 percent interval of the period narrows as the epochs arrive, from thousands of
 days with two epochs to tens of days with five, and the median settles on the true

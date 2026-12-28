@@ -40,7 +40,6 @@ import matplotlib.pyplot as plt
 import numpy as np
 from hwoutils.constants import Mjup2kg, Msun2kg, arcsec2mas, mas2arcsec
 from orbix.system import Body, ClassicalChart, SkyFrame, System, reflect_line_of_sight
-from orbix.viz import plot_sky_track
 from priorities import LogUniform, Uniform
 from skyscapes.population import OrbitLaw
 
@@ -140,22 +139,30 @@ covariance belongs to a place. Here are the ten places with their errors:
 
 ```{code-cell} ipython3
 def sky(ax):
-    """Label the axes of a piece of sky, with east to the left as it is seen from below."""
+    """Draw the star and label the axes. East is on the left, as it is seen from below."""
     ax.set(xlabel="east of the star [arcsec]", ylabel="north of the star [arcsec]", aspect="equal")
-    ax.plot(0, 0, "*", color=role("star"), mec="black", mew=0.5, ms=13)
+    ax.set(xlim=(0.22, -0.28), ylim=(-0.12, 0.2))
+    ax.plot(0, 0, "*", color=role("star"), mec="black", mew=0.5, ms=13, zorder=5)
 
 
-fig, ax = plt.subplots(figsize=(5.2, 4.6), layout="constrained")
-for place, error in zip(np.column_stack((east, north)), covariance):
-    ep.plot.cov_ellipse(place, error, ax=ax, color=role("data"))
-ax.plot(east, north, ".", color=role("data"))
-for day, x, y in zip(days, east, north):
-    ax.annotate(f"{day / 365.25:.1f} yr", (x, y), (7, 7), textcoords="offset points", fontsize=8)
+def places(ax):
+    """Draw the ten places, each with an outline of one standard deviation."""
+    ax.plot(east, north, ".", color=role("data"), zorder=3)
+    for place, error in zip(np.column_stack((east, north)), covariance):
+        ep.plot.cov_ellipse(place, error, ax=ax, color=role("data"), ellipse_kw={"zorder": 3})
+
+
+fig, ax = plt.subplots(figsize=(5.6, 4.0), layout="constrained")
 sky(ax)
-ax.set(xlim=(0.22, -0.27), ylim=(-0.12, 0.2));
+places(ax)
+beside = {0.0: (-14, -16), 790.0: (-38, -4)}  # two labels that would lie on another
+for day, x, y in zip(days, east, north):
+    at = beside.get(day, (7, 6))
+    ax.annotate(f"{day / 365.25:.1f} yr", (x, y), at, textcoords="offset points", fontsize=8)
 ```
 
-Each outline holds one standard deviation.
+Each outline holds one standard deviation. The first place and the one after 5.7 years lie almost
+on top of each other, so one turn takes about that long, or a whole fraction of it.
 
 **The planet has two numbers.** In an orbix `System` the star is body 0, so the planet is body
 1, as in `system.solve(days).offset_arcsec(1)`. `Positions` counts the planets alone, so the
@@ -203,25 +210,22 @@ for name in ("period_d", "a_AU", "e", "cos_i"):
     print(f"{name:9s}{low:8.3f}  {middle:8.3f}  {high:8.3f} {true_elements[name]:8.3f}")
 ```
 
+Two of three such intervals hold the true value. So one of these four may well miss it, as the
+size of the orbit does here.
+
 ```{code-cell} ipython3
 draws = posterior.sample(jax.random.key(3), (60,))
-tracks = jax.vmap(fit.model_at)(draws).orbits
-some = jax.tree.map(lambda leaf: leaf[:, 0], tracks)  # sixty orbits of the one planet
-
-fig, ax = plt.subplots(figsize=(5.2, 4.6), layout="constrained")
 turn = np.linspace(0, 1.02 * true_elements["period_d"], 400)
-plot_sky_track(
-    some,
-    time_d=turn,
-    dist_pc=15.0,
-    ax=ax,
-    source_ids=["orbits that the data allow"] * 60,
-    weights=np.full(60, 0.1),
-    observations=(np.column_stack((east, north)), east_sd * mas2arcsec, north_sd * mas2arcsec),
-)
-ax.plot(*truth.solve(turn).offset_arcsec(1), "--", color=role("truth"), label="orbit that made the data")
+tracks = jax.vmap(lambda x: jnp.stack(fit.model_at(x).solve(turn).offset_arcsec(1)))(draws)
+
+fig, ax = plt.subplots(figsize=(5.6, 4.0), layout="constrained")
+fan = ep.scene.sky_fan(tracks, ax=ax, colors=[role("posterior")] * 60, fan_kw={"alpha": 0.12})
+[line] = ax.plot(*truth.solve(turn).offset_arcsec(1), "--", color=role("truth"))
 sky(ax)
-ax.legend(frameon=False, fontsize="small", loc="lower left");
+places(ax)
+fan.artists["lines"][0].set_label("sixty orbits that the data allow")
+line.set_label("orbit that made the data")
+ax.legend(frameon=False, fontsize="small", loc="upper left");
 ```
 
 ## Each track belongs to two orbits
@@ -242,7 +246,6 @@ for system, style, name in ((one, "-", "an orbit"), (other, "--", "its mirror im
     right.plot(turn / 365.25, away, style, color=role("posterior"), label=name)
     print(name, {k: round(float(v[0]), 2) for k, v in system.orbits.to_classical().items()})
 sky(left)
-left.invert_xaxis()
 right.set(xlabel="years", ylabel="behind the star [AU]")
 right.legend(frameon=False, fontsize="small");
 ```
@@ -265,8 +268,8 @@ first = np.abs(np.asarray(elements["W_rad"]) - true_elements["W_rad"]) < np.pi /
 print(f"draws on the side that made the data: {first.mean():.0%}")
 ```
 
-The two islands in the panel of the angles are the two solutions. The mean of `W_rad` lies
-between them, where no orbit is.
+Period and tilt have one peak each. The two angles, `W_rad` and `w_rad`, have two, half a turn
+apart. The mean of `W_rad` lies between its peaks, where no orbit is.
 
 The model of a single draw, `fit.model_at(draw)`, is always one of the two and does not know of
 the other. For places that does no harm. Whatever depends on near and far, such as the velocity of
@@ -310,7 +313,8 @@ best = eqx.tree_at(lambda s: s.planets.mass_Msun, best, jnp.array([JUPITER]))
 mirrored = eqx.tree_at(lambda s: s.orbits, best, reflect_line_of_sight(best.orbits, 0))
 ends = {"an orbit": maximize(weigh, best), "its mirror image": maximize(weigh, mirrored)}
 for name, end in ends.items():
-    print(f"{name:17s}", {who: round(float(off), 1) for who, off in misfits(end).items()})
+    off = misfits(end)
+    print(f"{name:17s}", {who: round(float(off[who]), 1) for who in ("camera", "spectrograph")})
 ```
 
 The numbers say by how many standard deviations each instrument is away from what the fit
@@ -331,7 +335,9 @@ print(f"mass in Jupiter masses: {middle:.2f}, 68 percent from {low:.2f} to {high
 ```
 
 All draws of `NUTS` have the same weight, so here the percentiles of `samples` are right as they
-stand.
+stand. The true mass lies just outside the interval, which happens to one of three.
+`NUTS` needs the start that the search gave it. If you have none, `NestedSampling()` finds the
+orbit by itself. Here it takes a few minutes and gives the same mass.
 
 ## The dates
 
@@ -365,29 +371,37 @@ for one, two in zip(windows(chance), windows(sharper)):
     print(" to ".join(one), " ", " to ".join(two))
 ```
 
+This is the list. The velocities move its dates by a few days only, because the places already
+say where the planet will stand on the sky. What the velocities add is the mass, and which of the
+two orbits it is. Here is the probability behind the list:
+
 ```{code-cell} ipython3
 fig, ax = plt.subplots(figsize=(8.4, 3.0), layout="constrained")
-ax.plot(dates, chance, color=role("posterior"), label="from the places alone")
-ax.plot(dates, sharper, "--", color=role("model"), label="with the velocities")
+listed = chance >= 0.9
+ax.plot(dates, chance, color=role("posterior"), label="probability from all orbits")
+pale = {"color": role("posterior"), "alpha": 0.12, "lw": 0}
+ax.fill_between(dates, 0, 1.05, where=listed, label="days on the list", **pale)
 ep.plot.ref_line(ax, 0.9, "0.9", color=role("reference"))
-ax.set(ylabel="chance to be outside the mask", ylim=(0, 1.05))
-ax.legend(frameon=False, fontsize="small", loc="lower left");
+ax.set(ylabel="chance to be\noutside the mask", ylim=(0, 1.05))
+ax.legend(frameon=False, fontsize="small", loc=(0.64, 0.3));
 ```
 
-Between the windows the planet passes behind the mask or close beside it. The planet is where the
-orbits agree best, so the edges of the windows grow softer with the years.
+Between the windows the planet passes behind the mask. The edges are not sharp, because each orbit
+comes out from behind the mask on a day of its own.
 
 The probabilities come from draws and have an error of their own, about
-`sqrt(p (1 - p) / n)` for draws that are worth `n` equal ones. A date at the edge of a window can
-move by that much:
+`sqrt(p (1 - p) / n)` for draws that are worth `n` equal ones. How many days is that? Move the
+limit of 0.9 by two such errors and read the first window again:
 
 ```{code-cell} ipython3
 worth = float(kish_ess(posterior.log_weights))
 error = np.sqrt(0.9 * 0.1 / worth)
-moved = [windows(chance, 0.9 + step * error) for step in (-2, 2)]
 print(f"error of a chance of 0.9: {error:.4f}")
-print("two errors looser: ", moved[0][0], "\ntwo errors stricter:", moved[1][0])
+for name, step in (("two errors lower", -2), ("as it is", 0), ("two errors higher", 2)):
+    print(f"{name:18s}", *windows(chance, 0.9 + step * error)[0])
 ```
+
+So the draws are enough for a list in days.
 
 ### The same without the weights
 
@@ -403,16 +417,28 @@ resampled = np.asarray(yes).mean(axis=0)
 
 print(f"largest error without the weights:  {np.abs(unweighted - chance).max():.3f}")
 print(f"largest error of 4000 equal draws:  {np.abs(resampled - chance).max():.3f}")
-print("days on the list with the weights:", int((chance >= 0.9).sum()))
-print("days on the list without them:    ", int((unweighted >= 0.9).sum()))
-print("first window:", windows(chance)[0], "without them:", windows(unweighted)[0])
+for name, answer in (("with the weights", chance), ("without them", unweighted)):
+    end = windows(answer)[0][1]
+    print(f"{name:17s} {(answer >= 0.9).sum()} days on the list, first window ends {end}")
 ```
 
-Nothing warns you of this, since a mean of numbers is a mean of numbers. `any_epoch` draws more
-widely than the data allow, so that no orbit is missed, and gives the far ones little weight.
-Without the weights these orbits count in full, and the windows come out too short. Where a proposal
-is too narrow they come out too long. There are two right ways: `forecast`, and draws from
-`sample`.
+```{code-cell} ipython3
+fig, ax = plt.subplots(figsize=(8.4, 3.0), layout="constrained")
+ax.plot(dates, chance, color=role("posterior"), label="with the weights")
+ax.plot(dates, resampled, ":", color=role("posterior"), lw=3, label="4000 equal draws from sample")
+ax.plot(dates, unweighted, "--", color=role("alert"), label="without the weights: wrong")
+ep.plot.ref_line(ax, 0.9, "0.9", color=role("reference"))
+ax.set(ylabel="chance to be\noutside the mask", ylim=(0, 1.05))
+ax.set_xlim(np.datetime64("2028-10-01"), np.datetime64("2029-10-01"))
+ax.legend(frameon=False, fontsize="small", loc=(0.35, 0.4));
+```
+
+This is the gap between the first two windows. Nothing warns you of the wrong curve, since a mean
+of numbers is a mean of numbers. `any_epoch` draws more widely than the data allow, so that no
+orbit is missed, and gives the far ones little weight. Without the weights these orbits count in
+full. Some of them have the planet behind the mask when all orbits that fit have it outside, so the
+wrong curve stays below one even far from the gap, and the windows come out too short. There are
+two right ways: `forecast`, and draws from `sample`.
 
 ### Was the list right?
 
@@ -420,10 +446,12 @@ This once we know the orbit that made the data:
 
 ```{code-cell} ipython3
 outside = np.asarray(shows(truth)[0])
-listed = chance >= 0.9
-print(f"{listed.sum()} days on the list, the planet is outside on {(listed & outside).sum()} of them")
+found = (listed & outside).sum()
+print(f"{listed.sum()} days on the list, and the planet is outside on {found} of them")
 print(f"{outside.sum()} days on which it is outside in truth")
 ```
+
+The days that the list leaves out lie at the edges, where fewer than nine of ten orbits agree.
 
 ## What the list leaves out
 
