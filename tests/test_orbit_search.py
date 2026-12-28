@@ -87,8 +87,8 @@ def test_only_the_star_whose_orbits_are_free_is_looked_up():
     light = LogUniform(0.2 * jnp.ones(2), 5.0 * jnp.ones(2))
     free = {**fit.free, "sky[other].planets[0].flux_scale": light}
     layout = search.Question.of(Fit(World(sky, {}), free, fit.terms), 0.25).tools.layout
-    *others, (key, place, power, at) = layout.scales
-    assert others == [None, None] and (key, place, power) == (SCALE, 0, 1)
+    *others, (key, place, at) = layout.scales
+    assert others == [None, None] and (key, place) == (SCALE, 0)
     assert np.flatnonzero(layout.light[2]).tolist() == [at]
 
 

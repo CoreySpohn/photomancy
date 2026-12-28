@@ -4,6 +4,8 @@ A planet of known light at a known place, behind a mask or none, in noise of a s
 size. So what a search or a term should say of them is known by hand.
 """
 
+from typing import ClassVar
+
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
@@ -12,6 +14,7 @@ from hwoutils.epoch import Epoch
 from skyscapes.physical_model import LambertianPhysicalModel
 from skyscapes.scene import FlatStar, Planet, Scene
 
+from photomancy.infer import AbstractTerm
 from photomancy.points import _MAP_STEP, Look, Looks, PointEvidence, _lattice, _points
 
 LOD, REACH = 0.105, 0.45  # arcsec
@@ -108,3 +111,19 @@ def looks(count, *visits, target="star", **rules):
     """Return a term of several visits, each a date and the planets that it shows."""
     each = [look(count, date_d, *planets, **rules) for date_d, *planets in visits]
     return Looks(each, target, tuple(range(count)))
+
+
+class Said(AbstractTerm):
+    """What is said of a world, as a function."""
+
+    law: callable
+    reads: ClassVar[tuple[str, ...]] = ()
+    forward_fields: ClassVar[tuple[str, ...]] = ()
+
+    def __call__(self, model):
+        """Return the log density."""
+        return self.law(model)
+
+    def draw(self, key, model):
+        """Refuse: nothing is drawn here."""
+        raise NotImplementedError

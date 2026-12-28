@@ -26,7 +26,6 @@ that their planets stand in one, and each counts by the exact ratio of the two l
 """
 
 import math
-from dataclasses import replace
 
 import equinox as eqx
 import jax
@@ -43,7 +42,7 @@ from orbix.system.charts import CartesianChart
 from orbix.system.rotation import from_axis_angle
 from priorities import from_real
 
-from photomancy.all_orbits._layout import Bands, Layout, scales_of, visits_to
+from photomancy.all_orbits._layout import Bands, Layout, visits_to
 from photomancy.infer.fit import Fit
 from photomancy.infer.particles import categorical_indices
 from photomancy.orbit.blocks import _stack, at_epoch
@@ -62,8 +61,6 @@ _THERE = 1e-6  # tol: algorithm, miss of a place over its distance from the star
 _WIDE = 0.05, 0.6  # least and largest scatter of the log of a new brightness
 _LED = 0.5  # share of first draws whose planet is turned to a dot
 _ALIKE = 16.0, 25.0, 49.0  # squares of the significances above which dots are alike
-_TURNED = 8  # draws by which it is told whether a prior knows a direction
-_EVEN_LAW = 1e-6  # tol: algorithm, log density that a turn of an orbit may change by
 
 
 # -- where the visits have light ------------------------------------------------------
@@ -184,7 +181,8 @@ class Tools(eqx.Module):
         places: Where the visits have light, or None without a visit.
         dates_d: Dates at which places and velocities are taken, ``(D,)``.
         tasks: Kind and planet of each step of a round, ``(T, 2)``.
-        led: Planets that first draws may turn to a dot. Their priors know no direction.
+        led: Planets that first draws may turn to a dot. The laws of their orbits
+            promise that they know no direction (``AbstractOrbitLaw.isotropic``).
     """
 
     layout: Layout
@@ -216,8 +214,9 @@ class Tools(eqx.Module):
             places = Places.of(visits, resolve(fit.model, layout.scene).dist_pc)
         dates_d = as_float_leaf(dates_d)
         if places is not None:
-            layout = replace(layout, scales=scales_of(fit, layout, places.bands))
-            led = tuple(p for p in layout.turning if bool(_even(fit, layout, p)))
+            blocks = [fit.blocks[key] for key in layout.orbits]
+            even = {row for one in blocks if one.law.isotropic for row in one.rows}
+            led = tuple(p for p in layout.turning if layout.rows[p] in even)
             dates_d = jnp.concatenate((places.bands.time_d, dates_d))
         if not dates_d.size:
             dates_d = jnp.zeros(1)
@@ -354,7 +353,7 @@ def _slopes(fit: Fit, layout: Layout, z) -> Array:
         if one is None:
             out.append(jnp.ones(()))
             continue
-        key, i, *_ = one
+        key, i, _ = one
         value, volume = from_real(fit.free[key], u[key])
         out.append(jnp.exp(jnp.ravel(volume)[i]) / jnp.ravel(value)[i])
     return jnp.stack(out)
@@ -366,9 +365,9 @@ def _brighter(fit: Fit, layout: Layout, z, planet, factor) -> Array:
     for p, one in enumerate(layout.scales):
         if one is None:
             continue
-        key, i, power, _ = one
+        key, i, _ = one
         value = jnp.ravel(x[key])
-        value = value.at[i].multiply(jnp.where(p == planet, factor ** (1 / power), 1.0))
+        value = value.at[i].multiply(jnp.where(p == planet, factor, 1.0))
         x[key] = value.reshape(jnp.shape(x[key]))
     return fit.to_flat(x)
 
@@ -393,32 +392,6 @@ def _turned(orbits: FrameOrbit, row, old, new, turn=0.0) -> FrameOrbit:
     quat = after(from_axis_angle(new, turn), after(way, orbits.quat[row]))
     quat = orbits.quat.at[row].set(quat / jnp.linalg.norm(quat))
     return eqx.tree_at(lambda o: o.quat, orbits, quat)
-
-
-@eqx.filter_jit
-def _even(fit: Fit, layout: Layout, planet: int) -> Array:
-    """Return whether the prior of an orbit knows no direction in space.
-
-    Then the density of some draws stays as it is when the orbit is turned any way.
-    """
-    row, name = layout.rows[planet], f"{layout.scene}.dynamics.orbits"
-
-    def one(key) -> Array:
-        draw, *ways = jax.random.split(key, 3)
-        z = fit.to_flat(fit.sample_prior(draw))
-        model = _model(fit, z)
-        old, new = (jax.random.normal(way, (3,)) for way in ways)
-        old, new = old / jnp.linalg.norm(old), new / jnp.linalg.norm(new)
-        orbits = _turned(resolve(model, name), row, old, new)
-        turned = _written(fit, layout, z, model, orbits)
-        laws = [
-            jnp.sum(fit.flat_priors(at)[1]) - _measure(fit, layout, at, now)
-            for at, now in ((z, model), (turned, _model(fit, turned)))
-        ]
-        return jnp.abs(laws[0] - laws[1])
-
-    off = jax.vmap(one)(jax.random.split(jax.random.key(0), _TURNED))
-    return jnp.all(off < _EVEN_LAW)
 
 
 def first_draw(fit: Fit, tools: Tools, key, squares) -> tuple[Array, Array]:
@@ -508,8 +481,8 @@ def first_draw(fit: Fit, tools: Tools, key, squares) -> tuple[Array, Array]:
         q = q + jnp.log(2 * jnp.pi * jnp.linalg.norm(seen, axis=1) * abs(seen[:, 2]))
         q = q - 2 * jnp.log(places.step_AU)
         if planet in lights:
-            *_, power, number = layout.scales[planet]
-            q = q + lights[planet] + jnp.log(jnp.abs(power * slopes[planet]))
+            *_, number = layout.scales[planet]
+            q = q + lights[planet] + jnp.log(jnp.abs(slopes[planet]))
             q = q - priors[layout.part[number]]
         log_w = log_w - jnp.log(1 - _LED + _LED * jnp.mean(jnp.exp(q)))
     return z, jnp.where(good, log_w, -jnp.inf)

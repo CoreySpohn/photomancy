@@ -1,10 +1,8 @@
 """Which numbers of a fit belong to which planet, and what they do to its light."""
 
-import math
 import re
 
 import equinox as eqx
-import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.model_paths import resolve
@@ -12,11 +10,6 @@ from jax import Array
 
 from photomancy.infer.fit import Fit
 from photomancy.orbit.blocks import OrbitBlock
-
-_FACTORS = 2.0, 8.0  # by which a number is changed to see what it does to the light
-_TRIED = 4  # draws of the prior in which that is seen
-_SAME = 1e-9  # tol: algorithm, relative change that counts as none
-_POWER = 1e-6  # tol: algorithm, difference of two powers that are one
 
 
 class Layout(eqx.Module):
@@ -35,9 +28,9 @@ class Layout(eqx.Module):
         swaps: Orders of the vector that exchange two planets of the star whose orbits
             are free, ``(W, d)``.
         swapped: The two planets of each.
-        scales: For each planet the entry that scales its light, the place in it, the
-            power with which the light goes, and the place in the flat vector. None
-            where nothing free does that and nothing else.
+        scales: For each planet the entry that is a factor on its light and on nothing
+            else, its ``flux_scale``, with the place in it and that in the flat vector.
+            None where that is not free.
         orbits: Keys of the free orbits that the steps can turn and move.
         scene: Path of the star whose orbits are free, or None.
         turning: Planets whose orbits are free.
@@ -75,9 +68,13 @@ class Layout(eqx.Module):
         # The coordinates of a chart with a gauge cannot be told from an orbit alone.
         free = [k for k, b in blocks.items() if isinstance(b, OrbitBlock)]
         orbits = [k for k in free if not blocks[k].chart.gauge_unit_size]
-        owner, label, moving, shines = [], [], [], []
+        owner, label, moving, shines, factors = [], [], [], [], {}
         for (key, name), size in zip(names, sizes, strict=True):
-            owner += _owners(fit, key, size)
+            mine = _owners(fit, key, size)
+            if key.endswith(".flux_scale") and key in fit.leaf_laws:
+                each = enumerate(mine)
+                factors |= {one: (key, i, len(owner) + i) for i, one in each if one}
+            owner += mine
             label += [(re.sub(r"planets\[\d+\]", "planets", key), name)] * size
             moving += [key in free] * size
             shines += [re.search(r"\.planets\[\d+\]\.", key) is not None] * size
@@ -107,7 +104,7 @@ class Layout(eqx.Module):
             jnp.asarray(_sets(own, np.array(moving, bool), part)),
             jnp.asarray(_swaps(own, pairs)),
             tuple(pairs),
-            (None,) * len(planets),
+            tuple(map(factors.get, planets)),
             tuple(orbits),
             stars[0] if stars else None,
             tuple(i for i, planet in enumerate(planets) if planet in turning),
@@ -131,15 +128,38 @@ def _owners(fit: Fit, key: str, size: int) -> list[tuple[str, int] | None]:
     block = fit.blocks.get(key)
     if isinstance(block, OrbitBlock):
         return [(_star(block), row) for row in block.rows]
-    if (found := re.match(r"(.*)\.planets\[(\d+)\]\.", key)) is not None:
-        scene, group = resolve(fit.model, found[1]), int(found[2])
-        start = sum(one.n_planets for one in scene.planets[:group])
-        if size == scene.planets[group].n_planets:
-            rows = scene.body_index[start : start + size]
-            return [(found[1], int(row)) for row in rows]
+    if len(group := _group_of(fit, key)) == size:
+        return group
     if (found := re.match(r"(.*)\.dynamics\.planets\.mass_Msun$", key)) is not None:
         return [(found[1], row) for row in range(size)]
     return [None] * size
+
+
+def _group_of(fit: Fit, path: str) -> list[tuple[str, int]]:
+    """Return the planets of the group that a path is in, by their star and row."""
+    if (found := re.match(r"(.*)\.planets\[(\d+)\]\.", path)) is None:
+        return []
+    scene, group = resolve(fit.model, found[1]), int(found[2])
+    start = sum(one.n_planets for one in scene.planets[:group])
+    rows = scene.body_index[start : start + scene.planets[group].n_planets]
+    return [(found[1], int(row)) for row in rows]
+
+
+def with_free_numbers(fit: Fit) -> set[tuple[str, int]]:
+    """Return the planets of which some number is free, by their star and row.
+
+    What is free for a whole group of planets is free for each of them.
+    """
+    names, sizes = fit.flat_layout()
+    found = {
+        one
+        for (key, _), size in zip(names, sizes, strict=True)
+        for one in _owners(fit, key, size)
+    }
+    for key in fit.free:
+        written = fit.blocks[key].writes if key in fit.blocks else (key,)
+        found |= {one for path in written for one in _group_of(fit, path)}
+    return found - {None}
 
 
 def _labels(mine, label) -> list:
@@ -224,76 +244,3 @@ class Bands(eqx.Module):
         return at[solved.scene_planet_indices] - at[0], self.weights[visit] @ cube[
             ..., 0
         ]
-
-
-def scales_of(fit: Fit, layout: Layout, bands: Bands) -> tuple:
-    """Find for each planet a free number that scales its light and does nothing else.
-
-    A number is taken if, in some draws from the prior and at all visits, a change of it
-    by 2 and by 8 changes the light of its planet by ``2**p`` and ``8**p`` with one
-    ``p``, and neither the light of another nor any place.
-
-    Returns:
-        What :attr:`Layout.scales` holds.
-    """
-    names, sizes = fit.flat_layout()
-    own, start, numbers = np.asarray(layout.own), 0, []
-    for (key, _), size in zip(names, sizes, strict=True):
-        if key in fit.leaf_laws and fit.leaf_laws[key].event_dim == 0:
-            numbers += [
-                (key, i, start + i, int(planet))
-                for i in range(size)
-                for planet in np.flatnonzero(own[:, start + i])
-                if layout.stars[planet] == layout.scene
-            ]
-        start += size
-    out = [None] * len(layout.rows)
-    if not numbers:
-        return tuple(out)
-
-    keys, which = jax.random.split(jax.random.key(0), _TRIED), tuple(numbers)
-    found = [_scaled(fit, bands, key, layout.scene, which) for key in keys]
-    found = jax.device_get(found)
-    for n, (key, i, at, planet) in enumerate(numbers):
-        body = layout.bodies[planet]
-        power = _power([(before, after[n]) for before, after in found], body)
-        if power is not None and out[planet] is None:
-            out[planet] = (key, i, power, at)
-    return tuple(out)
-
-
-@eqx.filter_jit
-def _scaled(fit: Fit, bands: Bands, key, scene: str, numbers) -> tuple:
-    """Return what all visits see at a draw, and after a change of each number."""
-    x = fit.sample_prior(key)
-
-    def seen(x):
-        now, visits = resolve(fit.model_at(x), scene), jnp.arange(len(bands.time_d))
-        return jax.vmap(lambda v: bands.seen(now, v))(visits)
-
-    def times(key, i, factor):
-        value = jnp.ravel(x[key]).at[i].multiply(factor)
-        return {**x, key: value.reshape(jnp.shape(x[key]))}
-
-    more = [[seen(times(k, i, f)) for f in _FACTORS] for k, i, *_ in numbers]
-    return seen(x), more
-
-
-def _power(found, body: int) -> float | None:
-    """Return the power with which one light goes, or None if it is not scaled alone."""
-    powers = []
-    for (places, light), changed in found:
-        rest = np.arange(light.shape[1]) != body
-        for factor, (moved, bright) in zip(_FACTORS, changed, strict=True):
-            if not np.allclose(places, moved, rtol=_SAME, atol=_SAME):
-                return None
-            if not np.allclose(light[:, rest], bright[:, rest], rtol=_SAME, atol=0):
-                return None
-            with np.errstate(all="ignore"):
-                ratio = np.log(bright[:, body] / light[:, body])
-            powers.append(ratio / math.log(factor))
-    powers = np.concatenate(powers)
-    one = np.all(np.isfinite(powers)) and np.ptp(powers) < _POWER
-    if not one or abs(powers[0]) < _POWER:
-        return None
-    return float(np.round(np.mean(powers), 6))

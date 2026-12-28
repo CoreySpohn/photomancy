@@ -18,7 +18,7 @@ from jax import Array
 from photomancy.infer.climb import Peak, compiled, expand, maximize
 from photomancy.infer.fit import Fit
 from photomancy.infer.place import TURN
-from photomancy.orbit.blocks import _SystemRowsBlock, at_epoch
+from photomancy.orbit.blocks import OrbitBlock, ThieleInnesBlock, at_epoch
 from photomancy.records import Images, RowsTerm
 
 __all__ = ["OtherTilt", "at_mean_date", "other_tilt"]
@@ -138,12 +138,16 @@ def at_mean_date(fit: Fit) -> Fit:
 
     Args:
         fit: The fit. The dates are those of the velocities and positions of a star in
-            its :class:`~photomancy.records.RowsTerm`. An orbit without any stays. A row
-            with an infinite error has no say.
+            its :class:`~photomancy.records.RowsTerm`. An orbit without any stays, and
+            so does one whose law is not the same at any epoch
+            (``AbstractOrbitLaw.stationary``): stated anew it would have another prior.
+            A row with an infinite error has no say.
     """
     model = fit.model
     for path, block in fit.blocks.items():
-        if not isinstance(block, _SystemRowsBlock):
+        if not isinstance(block, OrbitBlock | ThieleInnesBlock):
+            continue
+        if not block.law.stationary:
             continue
         rows = [term for term in fit.terms if isinstance(term, RowsTerm)]
         found = [term.dates_at(model, block.system) for term in rows]
