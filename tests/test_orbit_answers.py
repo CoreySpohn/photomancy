@@ -113,6 +113,19 @@ def test_an_error_is_the_larger_of_two_that_are_told():
     assert share == 0 and error == 1 / 4  # one of four families
 
 
+def test_an_evidence_that_few_families_carry_has_their_error():
+    """Fails if populations that agree by luck hide that few first draws made them.
+
+    Eight draws of equal weight are four families, so the squares of their shares add
+    to 1 / 4. In each of two populations four trials were drawn of others once, so half
+    of that is chance. Had they been drawn twice, all of it would be, and one of the
+    first draws is what the evidence is known to at best.
+    """
+    log_w, half, effort = jnp.zeros(8), jnp.arange(8) // 2, Effort(repeats=2, first=50)
+    told = [report._rough(log_w, half, chance, effort) for chance in (0, 1 / 4, 1 / 2)]
+    np.testing.assert_allclose(told, [0.5, math.sqrt(1 / 8), 1 / 100])
+
+
 def test_a_mean_of_few_numbers_has_the_error_of_few():
     """Fails if the scatter is told for another number of populations.
 
