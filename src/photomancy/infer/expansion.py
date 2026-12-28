@@ -266,9 +266,19 @@ def columns(push, size: int) -> Array:
 
 
 def downward(matrix: Array) -> Array:
-    """Return the part of a symmetric matrix with eigenvalues above zero."""
-    values, vectors = eigh((matrix + matrix.T) / 2)
-    return (vectors * jnp.maximum(values, 0.0)) @ vectors.T
+    """Return the part of a symmetric matrix with eigenvalues above zero.
+
+    A matrix that has a Cholesky factor is that part itself. The factor says so at a
+    small part of the cost of the eigenvalues.
+    """
+    matrix = (matrix + matrix.T) / 2
+
+    def clipped():
+        values, vectors = eigh(matrix)
+        return (vectors * jnp.maximum(values, 0.0)) @ vectors.T
+
+    whole = jnp.all(jnp.isfinite(jnp.linalg.cholesky(matrix)))
+    return jax.lax.cond(whole, lambda: matrix, clipped)
 
 
 class TermExpansion(AbstractExpansion):
