@@ -35,7 +35,9 @@ of both share. :func:`shared_light` makes a table of that for any two places, an
 
 **As data of a fit** the maps of several visits are one term, :class:`Looks`, for all
 planets of a star together. :class:`~photomancy.measurements.PointEvidenceTerm` is that
-for one planet, of a bare system too.
+for one planet, of a bare system too. Under the edge of a mask the two differ. A map by
+itself says nothing where ``A`` is below 1e-5 of its largest value, and a visit of
+:class:`Looks` still counts a bright planet there, as the frames do.
 """
 
 import math

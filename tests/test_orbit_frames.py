@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 from coronagraphoto.exposure import Exposure, Frame, prepare_all
 from coronagraphoto.frames import simulate
+from hwoutils.status import is_unknown
 from optixstuff import FramePlan, Pointing
 from orbix.system.charts import EccentricityVectorChart
 from priorities import LogUniform, Normal, Uniform
@@ -169,12 +170,18 @@ def test_bright_planets_of_one_image_are_weighed_as_the_camera_does():
     The frames show two planets without noise, 1.0 lambda/D apart in the first visit and
     2.5 in the second. The numbers expected are sums over the pixels, for these planets
     with their light and with other light. Neither the light of a trial nor its place
-    may change the noise.
+    may change the noise. In the last trial a bright planet is under the edge of a mask
+    at both visits, where a map by itself says nothing and the frames say 24 against it.
     """
     fit = asked(2)
     x = jnp.array([[1.0, 1.4], [1.1, 1.1], [0.3, 1.4], [1.0, 0.2]])
     base = fit.entries_at(fit.model)
     worlds = [fit.model_at({**base, SCALE: 0.6 * one}) for one in x]
+    inside = scene(2, a_AU=jnp.array([0.9, 2.6]))
+    inside = eqx.tree_at(
+        lambda s: s.planets[0].flux_scale, inside, jnp.array([2.0, 0.6])
+    )
+    worlds.append(replace(fit.model, sky={"star": inside}))
     images = fit.terms[0]
     dark = frames.without(fit.model, {"star": (0, 1)})
 
@@ -203,6 +210,9 @@ def test_bright_planets_of_one_image_are_weighed_as_the_camera_does():
     looks, tables = frames.looks_at(stars, dark, fit.model, camera, 900.0)
     # Both visits are read from the images of one table, since both planets are gray.
     assert len(tables) == 1 and looks.planets == (0, 1)
+    places, _ = looks.predict(worlds[-1])
+    for visit, place in zip(looks.visits, places[:, 0], strict=True):
+        assert is_unknown(visit.maps[0].at(place)[2])
     # tol: physical, a map lets no planet move between the frames of a visit
     np.testing.assert_allclose([looks(world) for world in worlds], due, atol=0.2)
 
