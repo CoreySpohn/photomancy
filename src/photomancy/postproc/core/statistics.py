@@ -93,8 +93,14 @@ def student_t_sf(t: jnp.ndarray, df: jnp.ndarray) -> jnp.ndarray:
     t, df = t.astype(dtype), df.astype(dtype)
     safe_df = jnp.maximum(df, 1e-6)
     held = stop_gradient(t)
-    x = safe_df / (safe_df + held**2)
-    tail = 0.5 * betainc(safe_df / 2.0, 0.5, x)
+    # Near zero df / (df + t**2) rounds to one. Evaluate the mass
+    # between zero and |t| from the complementary argument instead.
+    middle = jnp.abs(held) < 0.5
+    x = jnp.where(middle, held**2, safe_df) / (safe_df + held**2)
+    a = jnp.where(middle, 0.5, safe_df / 2.0)
+    b = jnp.where(middle, safe_df / 2.0, 0.5)
+    mass = 0.5 * betainc(a, b, x)
+    tail = jnp.where(middle, 0.5 - mass, mass)
     sf = jnp.where(held >= 0, tail, 1.0 - tail)
     # The slope of betainc is infinity times nothing around t = 0. That of the chance is
     # the density, here at the middle of a step of zero, for a right second slope too.

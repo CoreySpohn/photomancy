@@ -34,6 +34,17 @@ def test_student_t_sf_matches_scipy_reference(t, df, expected):
     assert result == pytest.approx(expected, abs=1e-5)
 
 
+def test_student_t_sf_resolves_small_signals(precision):
+    """A resolvable probability shift can have t squared below one ulp of df."""
+    step = 0.002 if precision == jnp.float32 else 1e-7
+    t = jnp.asarray([-step, step], precision)
+    found = jax.jit(student_t_sf)(t, jnp.asarray(200.0, precision))
+    expected = stats.t.sf(np.asarray(t), 200.0)
+    np.testing.assert_allclose(
+        found, expected, rtol=0, atol=8 * np.finfo(precision).eps
+    )
+
+
 def test_student_t_sf_is_vectorized():
     """Test that student_t_sf handles vectorized inputs."""
     t = jnp.array([0.0, 1.0, 2.5])
