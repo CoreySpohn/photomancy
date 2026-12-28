@@ -1,6 +1,7 @@
 """One climb for every fit: orbits, frames of two telescopes, a file, a start."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import equinox as eqx
 import jax
@@ -45,6 +46,7 @@ from photomancy.infer import (
 )
 from photomancy.infer.climb import (
     REASONS,
+    _lowest,
     _off,
     _top,
     begin,
@@ -526,6 +528,26 @@ def test_only_what_curves_upward_is_taken_out_of_a_matrix():
     ):
         matrix = jnp.array([[diagonal, beside], [beside, diagonal]])
         np.testing.assert_allclose(downward(matrix), left, atol=1e-15)
+
+
+def test_a_curvature_with_a_root_can_still_be_that_of_a_lowest_point():
+    """Fails if a root alone says top where an entry takes some of the curvature back.
+
+    By hand: of a curvature of 4 an entry takes back 4.2 or 4.8, which leaves -0.05 and
+    -0.2 of it. One tenth counts. Without such an entry a root is all that is asked.
+    """
+
+    def lowest(last, back=None):
+        near = SimpleNamespace(upward=lambda: back)
+        entry = SimpleNamespace(expand=lambda *args: near)
+        problem = SimpleNamespace(terms=(entry,))
+        state = SimpleNamespace(place=None, entries=(None,), share=None)
+        return bool(_lowest(problem, state, jnp.diag(jnp.array([1.0, last]))))
+
+    assert not lowest(4.0)
+    assert all(lowest(last) for last in (0.0, -1.0, jnp.nan, jnp.inf))
+    assert not lowest(4.0, jnp.diag(jnp.array([0.0, 4.2])))
+    assert lowest(4.0, jnp.diag(jnp.array([0.0, 4.8])))
 
 
 def test_the_evidence_is_that_of_the_top_from_any_place_beside_it():

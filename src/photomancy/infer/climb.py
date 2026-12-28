@@ -465,10 +465,12 @@ def _top(problem, state, root) -> tuple[Array, Array]:
 def _lowest(problem, state, curvature) -> Array:
     """Say whether the log density curves upward somewhere at the end, or is flat."""
     lower = jnp.linalg.cholesky(curvature)
-    for near in expand(problem, state):
-        more = near.upward()
-        curvature = curvature if more is None else curvature - more
-    half = solve_triangular(lower, curvature, lower=True)
+    more = [near.upward() for near in expand(problem, state)]
+    more = [one for one in more if one is not None]
+    if not more:
+        # In units of its own root this curvature is one along every direction.
+        return ~jnp.all(jnp.isfinite(lower))
+    half = solve_triangular(lower, curvature - _sum(more, 0.0), lower=True)
     sizes = eigvalsh(solve_triangular(lower, half.T, lower=True))
     return ~(sizes[0] > -_UPWARD)
 
