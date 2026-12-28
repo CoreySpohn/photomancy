@@ -777,6 +777,33 @@ def test_model_reads_the_draw_through_the_fit(cloud):
         cloud.model_at(cloud.log_weights.size)
 
 
+def test_forecast_of_a_fixed_model():
+    """Only the noise remains when every parameter is known."""
+    fit = _leaf_fit().hold(KEY)
+    post = grid_run(fit, Grid({}))
+
+    def predict(model):
+        return model.planets[0].Rp_Rearth[0], jnp.array(2.0)
+
+    for batch in (None, 1):
+        result = post.forecast(predict, batch_size=batch)
+        assert result.mean == predict(fit.model)[0]
+        assert result.noise_variance == 2.0
+        assert result.spread_variance == 0.0
+
+
+def test_update_of_a_fixed_model():
+    """With one possible model each new term adds its own log likelihood."""
+    fit = _leaf_fit().hold(KEY)
+    post = grid_run(fit, Grid({}))
+    term = _Gauss(jnp.asarray(0.4))
+    gate = dict(min_n_eff=None, max_khat=None)
+    added = post.append_term(term, **gate)
+    replaced = post.replace_term(0, term, **gate)
+    np.testing.assert_allclose(added.log_evidence, post.log_evidence + term(fit.model))
+    np.testing.assert_allclose(replaced.log_evidence, term(fit.model))
+
+
 def test_forecast_obeys_the_law_of_total_variance(cloud):
     """``noise + spread`` is the variance of the mixture of per-draw predictives.
 

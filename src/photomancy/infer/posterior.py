@@ -835,6 +835,10 @@ class Posterior(eqx.Module):
             return new - was, ~opened
 
         dead = jnp.isneginf(self.log_weights)
+        if not self.samples:
+            # All draws describe the same fixed model.
+            ratio, covered = one(self.samples)
+            return jnp.where(dead, -jnp.inf, ratio), covered
         # A draw without weight is asked too, unless a swap has made it NaN.
         numbers = jax.vmap(lambda x: jnp.all(jnp.isfinite(ravel_pytree(x)[0])))
         usable = jnp.where(dead & ~numbers(self.samples), -jnp.inf, 0.0)
@@ -972,8 +976,9 @@ class Posterior(eqx.Module):
         def one(x):
             return fn(fit.model_at(x))
 
-        if batch_size is None:
-            means, variances = jax.vmap(one)(samples)
+        if batch_size is None or not samples:
+            # A fixed model has weights but no coordinate leaf to map over.
+            means, variances = jax.vmap(one, axis_size=self.log_weights.size)(samples)
         else:
             means, variances = jax.lax.map(one, samples, batch_size=batch_size)
         w = jnp.exp(_as_wide(self.log_weights))
