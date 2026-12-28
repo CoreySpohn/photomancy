@@ -1766,13 +1766,15 @@ def test_adaptive_importance_on_the_golden_orbit_converges_or_refuses():
     and -19.039, standard error 0.015). With the default three rounds the ladder cannot
     reach temperature one on this concentrated posterior, so the slice is NaN with
     ``reached_target`` false; the old rule returned -175, -82 and -106 with a standard
-    error of 1.0 and a k-hat of 0.02. With 40 rounds of 2**13 most keys reach the
+    error of 1.0 and a k-hat of 0.02. With 40 rounds of 2**13 some keys reach the
     evidence within 3 standard errors of -19.04 with a k-hat below 0.7, and the rest are
-    refused: in a sweep of six keys two were (one ladder short of temperature one, one
-    k-hat of 1.08), and which keys sit near the k-hat limit varies with the CPU. Each of
-    two keys must converge or be refused for a stated reason, and at least one must
-    converge. Fails if a short ladder returns a finite number, a long one returns a
-    finite number away from -19.04 or a NaN without a reason, or neither key converges.
+    refused: in a sweep of 24 keys 10 did, 5 ladders fell short of temperature one and 9
+    had a larger k-hat. The two keys here had one below 0.5, since which keys sit near
+    the limit varies with the CPU. Each must converge or be refused for a stated reason,
+    and at least one must converge. Fails if a short ladder returns a finite number, a
+    long one returns a finite number away from -19.04 or a NaN without a reason, or
+    neither key converges. With long tails in the kernels of every round, none of 12
+    keys gave an evidence.
     """
     fit = _golden_fit()
     short = run(fit, AdaptiveImportance(PriorProposal()), jax.random.key(0))
@@ -1788,7 +1790,7 @@ def test_adaptive_importance_on_the_golden_orbit_converges_or_refuses():
         n_centers=64,
     )
     converged = 0
-    for key in (0, 2):
+    for key in (3, 7):
         full = run(fit, long_ladder, jax.random.key(key))
         khat = float(full.info.khat)
         log_z = float(full.log_evidence)

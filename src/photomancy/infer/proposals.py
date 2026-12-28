@@ -340,6 +340,8 @@ class MixtureProposal(AbstractDensityProposal):
     an angle, about the square of its width in radians given the angles before it, goes
     anywhere on the circle. At a width of 0.03 (a value 30 of its widths from the bound)
     either costs 0.1 per cent of the draws for each coordinate, and at 0.1 less than 1.
+    The kernels of a cloud (:meth:`from_cloud`) lie wherever an angle can be, and their
+    own widths say nothing of that. They have the tails to bounds alone.
 
     Draws are reduced to the cell of every periodic coordinate and ``log_q`` is the
     wrapped density (module docstring). For each draw and component the sum over images
@@ -360,14 +362,17 @@ class MixtureProposal(AbstractDensityProposal):
         log_pi: Normalized component log weights ``(K,)``; a component with ``-inf`` is
             never drawn.
         n_images: Number of images on each side of every periodic coordinate.
+        tails: The long tails that the components have: ``"all"``, those to ``"bounds"``
+            alone, or ``"none"``.
     """
 
     means: jax.Array
     chols: jax.Array
     log_pi: jax.Array
     n_images: int = eqx.field(static=True, default=2)
+    tails: str = eqx.field(static=True, default="all")
 
-    def __init__(self, means, covs, log_pi=None, *, n_images: int = 2):
+    def __init__(self, means, covs, log_pi=None, *, n_images=2, tails="all"):
         """Build the mixture.
 
         Args:
@@ -377,6 +382,7 @@ class MixtureProposal(AbstractDensityProposal):
             log_pi: Unnormalized component log weights ``(K,)`` (equal when ``None``);
                 NaN counts as zero weight.
             n_images: Images on each side of every periodic coordinate.
+            tails: ``"all"``, ``"bounds"`` or ``"none"``.
         """
         means = _as_wide(means)
         covs = _as_wide(covs)
@@ -388,9 +394,12 @@ class MixtureProposal(AbstractDensityProposal):
         self.chols = jnp.linalg.cholesky(covs)
         self.log_pi = jax.nn.log_softmax(_as_wide(log_pi))
         self.n_images = n_images
+        self.tails = tails
 
     def __check_init__(self):
-        """Refuse components, matrices and weights that do not pair."""
+        """Refuse components, matrices and weights that do not pair, and odd tails."""
+        if self.tails not in ("all", "bounds", "none"):
+            raise ValueError(f"tails is all, bounds or none, got {self.tails!r}")
         count, d = self.means.shape if self.means.ndim == 2 else (0, 0)
         # One weight would count for every component, and the density would be K fold.
         if self.log_pi.shape != (count,) or self.chols.shape not in (
@@ -407,6 +416,12 @@ class MixtureProposal(AbstractDensityProposal):
     def dim(self) -> int:
         """Length of the flat vector."""
         return self.means.shape[-1]
+
+    def with_tails(self, tails: str) -> "MixtureProposal":
+        """Return the same mixture with other long tails."""
+        parts = dict(n_images=self.n_images, tails=tails)
+        other = type(self)(self.means, jnp.eye(self.dim), self.log_pi, **parts)
+        return eqx.tree_at(lambda q: q.chols, other, self.chols)
 
     @classmethod
     def from_cloud(
@@ -475,7 +490,7 @@ class MixtureProposal(AbstractDensityProposal):
         size = jnp.diag(cov)
         cov = cov + jnp.diag(jnp.where(size > 0, 1e-6 * size, 1e-14))
         idx = systematic_indices(key, log_w, n_centers)
-        return cls(x[idx], cov, None, n_images=n_images)
+        return cls(x[idx], cov, None, n_images=n_images, tails="bounds")
 
     def _in_order(self, fit):
         """Return the coordinates in the order of drawing, with the factors in it.
@@ -488,7 +503,8 @@ class MixtureProposal(AbstractDensityProposal):
             the Cholesky factors, the periods of the angles, and for all but the first
             part the share of steps that are not normal.
         """
-        periods, bounded = np.array(fit.periods(), float), np.array(fit.bounded())
+        periods = np.array(fit.periods(), float)
+        bounded = np.array(fit.bounded()) & (self.tails != "none")
         part = np.where(np.isfinite(periods), 1, np.where(bounded, 2, 0))
         order = np.argsort(part, kind="stable")
         plain, last = (int(i) for i in np.searchsorted(part[order], (1, 2)))
@@ -498,6 +514,7 @@ class MixtureProposal(AbstractDensityProposal):
             chols = jnp.swapaxes(jnp.linalg.qr(turned, mode="r"), 1, 2)
         own = jnp.diagonal(chols, axis1=1, axis2=2)[:, plain:last]
         even = 1 - 1 / (1 + (two_pi / turns * own) ** 2)
+        even = jnp.where(self.tails == "all", even, 0.0)
         far = jnp.minimum(1.0, jnp.linalg.norm(chols[:, last:], axis=-1))
         return order, plain, last, chols, turns, jnp.hstack((even, far))
 
@@ -548,12 +565,13 @@ class MixtureProposal(AbstractDensityProposal):
                         part = part + steps[:, a, c] * turn
                     beyond = at // strides[a] % counts[a] - most[a]
                     moved.append(beyond - jnp.round(part / widths[:, a]))
-                    step = part + widths[:, a] * moved[-1]
-                    # What may be anywhere counts once, in the nearest image.
-                    even = jnp.where(beyond == 0, share[:, a], 0.0) * root_two_pi
-                    even = jnp.log(even / jnp.abs(widths[:, a]))
-                    normal = jnp.log1p(-share[:, a]) - 0.5 * step**2
-                    each += jnp.logaddexp(normal, even)
+                    own = -0.5 * (part + widths[:, a] * moved[-1]) ** 2
+                    if self.tails == "all":
+                        # What may be anywhere counts once, in the nearest image.
+                        even = jnp.where(beyond == 0, share[:, a], 0.0) * root_two_pi
+                        even = jnp.log(even / jnp.abs(widths[:, a]))
+                        own = jnp.logaddexp(jnp.log1p(-share[:, a]) + own, even)
+                    each += own
 
                 def tail(i, total):
                     step = rows[..., plain + i] - centers[:, plain + i]
