@@ -563,9 +563,11 @@ def learn_hyperparameters(
 
     Raises:
         RuntimeError: If a climb does not come to rest.
-        ValueError: If the fit has no images or several sets of them, or if there is
-            nothing to learn.
+        ValueError: If the fit has no images or several sets of them, if there is
+            nothing to learn, or without any turn.
     """
+    if turns < 1:
+        raise ValueError(f"learning takes one turn or more, got turns={turns}")
     if climbing.get("file") is not None:
         raise ValueError("each climb here is one of another fit, so give no file")
     found = [i for i, term in enumerate(fit.terms) if isinstance(term, Images)]
