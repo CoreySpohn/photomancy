@@ -25,6 +25,7 @@ from hwoutils.status import OBJECT_UNRESOLVED
 from hwoutils.testing import ulps
 from jax.flatten_util import ravel_pytree
 from priorities import Normal, Uniform
+from scipy.stats import norm
 from skyscapes.physical_model import LambertianPhysicalModel
 from skyscapes.scene import Planet
 from term_utils import grid_run
@@ -377,6 +378,31 @@ def test_a_mode_has_its_own_width_on_the_seam_and_beside_another(split_cloud, mi
     law = cluster_to_mixture(pair, 2, jax.random.key(3))
     widths = jnp.ravel(law.component_distribution.scale_tril)
     np.testing.assert_allclose(widths, 0.001, rtol=1e-4)
+
+
+def test_a_mode_on_the_seam_does_not_lose_to_a_worse_fit():
+    """Fails if an angle beside the seam counts as a turn away from its mode.
+
+    Three modes at 0, 2 and 4 rad, each 0.05 rad wide. The draws just below 0 stand
+    at 2 pi. A fit that joins two modes into a wide one must not win for being less
+    wrong about them.
+    """
+    middle = np.array([0.0, 2.0, 4.0])
+    even = norm.ppf((np.arange(64) + 0.5) / 64)
+    draws = (middle[:, None] + 0.05 * even / np.std(even)).ravel()
+    cloud = SimpleNamespace(
+        samples={KEY: jnp.mod(draws, two_pi)},
+        log_weights=jnp.zeros(draws.size),
+        fit=SimpleNamespace(periods=lambda: (two_pi,)),
+    )
+    for seed in range(4):
+        law = cluster_to_mixture(cloud, 3, jax.random.key(seed))
+        parts = law.component_distribution
+        places = np.sort(np.mod(parts.loc[:, 0] + 1.0, two_pi)) - 1.0
+        np.testing.assert_allclose(places, middle, atol=1e-6)
+        np.testing.assert_allclose(parts.scale_tril[:, 0, 0], 0.05, rtol=1e-5)
+        weights = jax.nn.softmax(law.mixing_logits)
+        np.testing.assert_allclose(weights, 1 / 3, rtol=1e-6)
 
 
 def test_the_widths_of_a_cloud_follow_its_unit(split_cloud):

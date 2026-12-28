@@ -47,9 +47,7 @@ from hwoutils.leaves import (
     is_concrete,
     is_traced,
 )
-from hwoutils.lowrank import solve_modes
 from hwoutils.precision import float_dtype, host_build, like, require_float64
-from hwoutils.quadratic import Quadratic
 from scipy.special import betaln
 
 from photomancy.infer._precision import _as_wide
@@ -120,14 +118,17 @@ _OBSERVATIONS = as_bulk_leaf
 
 
 def _noise_factors(sigma, mask, basis, log_const):
-    """Build the fixed-noise normalization and any low-rank factors once.
+    """Build the fixed-noise normalization and the factor of any modes once.
 
     Concrete noise is factored in float64 on the host, even with x64 disabled,
     and the factors are stored at the working precision. Traced noise is
     factored in the trace at the working precision.
 
     Returns:
-        ``(whitened, cholesky, log_norm)`` with a basis, else ``(log_norm,)``.
+        ``(columns, log_norm)`` with a basis, else ``(log_norm,)``. The columns are
+        orthonormal, shape ``(size + rank, rank)``: the whitened basis times ``t``, and
+        below it the matrix ``t`` that turns the prior of the modes into what is known
+        of them after the data.
     """
     working = float_dtype()
     traced = any(is_traced(x) for x in (sigma, mask, basis))
@@ -141,18 +142,16 @@ def _noise_factors(sigma, mask, basis, log_const):
         def build_modes(basis, sigma):
             dtype = float_dtype()
             w = jnp.asarray(basis, dtype) / jnp.asarray(sigma, dtype).ravel()[:, None]
-            model = Quadratic.from_whitened(
-                w, prior_root=jnp.eye(w.shape[1], dtype=dtype)
-            )
-            # Positive diagonal keeps the public lower Cholesky convention.
-            lower = model.R.T * jnp.sign(jnp.diag(model.R))
-            return w, lower, model.logdet() / 2
+            # A solve with the matrix of their products would lose twice the digits
+            # where two modes are nearly one.
+            both = jnp.vstack((w, jnp.eye(w.shape[1], dtype=dtype)))
+            columns, triangle = jnp.linalg.qr(both)
+            return columns, jnp.sum(jnp.log(jnp.abs(jnp.diag(triangle))))
 
-        w, chol, penalty = host_build(build_modes, basis, sigma)
-        norm = norm - (penalty if working == np.float64 else np.asarray(penalty))
-        factors = (
-            (np.asarray(w), np.asarray(chol)) if working != np.float64 else (w, chol)
-        )
+        columns, penalty = host_build(build_modes, basis, sigma)
+        if working != np.float64:
+            columns, penalty = np.asarray(columns), np.asarray(penalty)
+        norm, factors = norm - penalty, (columns,)
     return tuple(as_float_leaf(f) for f in (*factors, norm))
 
 
@@ -304,10 +303,10 @@ class LowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
     ``a ~ N(0, I)`` and are marginalized for each image. Reusing the basis does
     not couple the coefficients of separate likelihood instances.
 
-    The Woodbury identity and matrix determinant lemma reduce the calculation to
-    a rank-sized system. See Rasmussen and Williams (2006), *Gaussian Processes
-    for Machine Learning*, appendix A.3, for the matrix inversion and determinant
-    lemmas. The quadratic is evaluated as a sum of squares to avoid cancellation.
+    The modes are fitted with their prior as rows of their own, by an orthonormal
+    basis of both (a QR factorization). So the work for an image is two products with
+    ``rank`` columns, modes that nearly repeat each other keep their digits, and the
+    quadratic is a sum of squares, the misfit and the prior of the fitted modes.
 
     Construct outside JAX tracing: the fixed covariance is factored on the host
     in double precision and stored at the working precision. Every method
@@ -326,16 +325,6 @@ class LowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
     def U(self):
         """Basis in the storage precision, zero outside the mask."""
         return self.basis
-
-    @property
-    def whitened(self):
-        """Whitened basis in the precision of the factors."""
-        return self._factors[0]
-
-    @property
-    def cholesky(self):
-        """Cholesky factor of the whitened Gram matrix plus the identity."""
-        return self._factors[1]
 
     def __init__(self, data, sigma, basis, mask=None):
         """Prepare a fixed covariance from observations and a flattened basis.
@@ -374,8 +363,14 @@ class LowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
     def _whiten(self, image):
         return (jnp.where(self.mask, image, 0) / self._like(self.sigma)).ravel()
 
-    def _coefficients(self, z):
-        return solve_modes(self.cholesky, self.whitened.T @ z)
+    def _left(self, rows):
+        """Take the fit of the modes out of rows, an image and then the prior."""
+        columns = self._factors[0]
+        return rows - columns @ (columns.T @ rows)
+
+    def _misfit(self, z):
+        """Return what the fit leaves of a whitened image, and minus the modes."""
+        return self._left(jnp.append(z, jnp.zeros(self.basis.shape[1], z.dtype)))
 
     def solve(self, image):
         """Apply the masked inverse covariance; return an image shaped like data.
@@ -389,15 +384,10 @@ class LowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
         Returns:
             Image with the shape of ``data``, zero at excluded pixels.
         """
-        z = self._whiten(self._like(image))
-        if self.U.shape[1]:
-            modes = self._coefficients(z)
-            z = z - self.whitened @ modes
-            # What is left along a mode is its coefficient. Where a mode is far above
-            # the noise the difference has lost it to rounding, and it is put back.
-            lost = self.whitened.T @ z - modes
-            z = z - self.whitened @ solve_modes(self.cholesky, lost)
-        return z.reshape(self.data.shape) / self._like(self.sigma)
+        # What is left of an image like a mode far above the noise is mostly rounding,
+        # and a second time takes out the part of it that is like a mode.
+        left = self._left(self._misfit(self._whiten(self._like(image))))
+        return left[: self.data.size].reshape(self.data.shape) / self._like(self.sigma)
 
     def posterior_term(self, predicted):
         """Return ``U E[a | data, predicted]`` for the unit Gaussian coefficients.
@@ -413,9 +403,8 @@ class LowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
         """
         data = self._like(self.data)
         z = self._whiten(data - jnp.where(self.mask, self._like(predicted), 0))
-        if not self.U.shape[1]:
-            return jnp.zeros_like(data)
-        return (self._like(self.U) @ self._coefficients(z)).reshape(data.shape)
+        modes = -self._misfit(z)[data.size :]
+        return (self._like(self.U) @ modes).reshape(data.shape)
 
     def __call__(self, predicted):
         """Return the normalized log density; ``predicted`` broadcasts to data.
@@ -433,16 +422,8 @@ class LowRankGaussianLogLikelihood(_FixedNoiseLikelihood):
         predicted = _as_wide(jnp.where(self.mask, predicted, 0))
         data = _as_wide(self.data)
         sigma = _as_wide(self.sigma)
-        z = (predicted - data) / sigma
-        return self._score(z.ravel(), *self._factors)
-
-    @staticmethod
-    def _score(z, whitened, chol, log_norm):
-        if not whitened.shape[1]:
-            return log_norm - jnp.sum(0.5 * z**2)
-        a = solve_modes(chol, whitened.T @ z)
-        # Avoid subtracting two large quadratic forms for strongly aligned images.
-        return log_norm - 0.5 * (jnp.sum((z - whitened @ a) ** 2) + jnp.sum(a**2))
+        left = self._misfit(((predicted - data) / sigma).ravel())
+        return self.log_norm - 0.5 * jnp.sum(left**2)
 
 
 def residual_basis(residuals, rank, mask=None):

@@ -170,6 +170,8 @@ def with_empty_rows(entry, count=3):
     }
     if isinstance(entry, Positions) and count:
         more["covariance_arcsec2"][size] = np.diag([np.inf, 1e-6])
+    if isinstance(entry, Positions) and entry.polar_sd is not None:
+        more["polar_sd"] = longer(entry.polar_sd, np.nan, (2,))
     return replace(entry, time_d=longer(entry.time_d, np.nan), **more)
 
 

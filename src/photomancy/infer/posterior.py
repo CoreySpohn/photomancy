@@ -41,7 +41,12 @@ from priorities import AbstractDistribution, Mixture, MultivariateNormal
 
 from photomancy.infer._precision import _as_wide
 from photomancy.infer.blocks import AbstractBlock
-from photomancy.infer.diagnostics import kish_ess, pareto_khat
+from photomancy.infer.diagnostics import (
+    HOW_TO_AVERAGE,
+    kish_ess,
+    pareto_khat,
+    worth_in_words,
+)
 from photomancy.infer.evidence import importance_evidence
 from photomancy.infer.fit import Fit, _check_draws, _wide_coordinates, _write_block
 from photomancy.infer.particles import (
@@ -119,6 +124,20 @@ class ReweightInfo(eqx.Module):
     refused: jax.Array
     support_covered: jax.Array
     log_mass_ratio: jax.Array
+
+    def in_words(self, log_weights) -> str:
+        """Say in words what the draws are worth under the new density.
+
+        Args:
+            log_weights: The log weights of the draws after the gate, shape ``(S,)``.
+        """
+        if not bool(self.refused):
+            return f"{worth_in_words(kish_ess(log_weights))}. {HOW_TO_AVERAGE}"
+        if not bool(self.support_covered):
+            why = "the new priors may reach where the old ones did not"
+        else:
+            why = f"{worth_in_words(self.n_eff)} (k-hat {float(self.khat):.2f})"
+        return f"refused: {why}. Run the new fit, as photomancy.infer.update does"
 
 
 class UpdateInfo(eqx.Module):
@@ -367,6 +386,9 @@ class Posterior(eqx.Module):
         samples: Entry dict with exactly the keys of ``fit.free``. A leaf-law entry is
             ``(*batch, N, *leaf_shape)``; a block entry is a dict of coordinate arrays
             ``(*batch, N, R)``. The draw axis is flat, in the backend's stored order.
+            **The draws are not equally probable:** each has its weight, and a mean, a
+            percentile or a histogram of them alone is wrong. :meth:`sample` takes equal
+            draws, and :meth:`forecast` averages with the weights.
         log_weights: Normalized log weights ``(*batch, N)``, float64
             (``logsumexp`` over ``N`` is zero). A slice that has no support is NaN.
         log_target: ``fit.log_density`` at the draws ``(*batch, N)``, float64: the
@@ -466,11 +488,19 @@ class Posterior(eqx.Module):
         For weighted draws, what they are worth, and why they carry no evidence.
         """
         self._require_slice("reason")
-        agreement = getattr(self.info, "agreement", None)
+        info = self.info
+        if isinstance(info, UpdateInfo):  # speak of the draws that were kept
+            info = info.refit if bool(info.reweight.refused) else info.reweight
+        agreement = getattr(info, "agreement", None)
         if agreement is not None:
             return agreement.reason
-        weighted = getattr(self.info, "importance", self.info)
-        if hasattr(weighted, "in_words"):
+        weighted = getattr(info, "importance", info)
+        kept = isinstance(weighted, ReweightInfo) and not bool(weighted.refused)
+        if kept and not is_unknown(self.status):  # a mark of the chains comes first
+            words = weighted.in_words(self.log_weights)
+            none = "There is no evidence, because there was none before these weights"
+            return f"{words}. {none}" if bool(jnp.isnan(self.log_evidence)) else words
+        if hasattr(weighted, "in_words") and not kept:
             return weighted.in_words(self.log_weights)
         if not is_unknown(self.status):
             return "no chains were compared, and none is marked"
@@ -1037,7 +1067,7 @@ def cluster_to_mixture(posterior, n_modes, key, *, keys=None, init=None, n_steps
     that separates the modes. For two modes, besides the random starts, one start
     splits the coordinate whose draws lie most nearly at equal distances on either
     side of its mean. The fit with the highest weighted mean log density under the
-    returned mixture wins.
+    returned mixture wins, with angles taken the short way around.
 
     A rare mode can escape the random starts. Even two equally common modes can
     be missed if they overlap on every coordinate or another coordinate shows
@@ -1154,14 +1184,13 @@ def cluster_to_mixture(posterior, n_modes, key, *, keys=None, init=None, n_steps
         each = assign(*modes)
         count = jnp.sum(each > 0, axis=0)
         # The floor that stabilizes assignment can span many widths of a mode.
-        means, covs, mass = moments(modes[0], each, 1e-6)
-        log_mass = jnp.log(jnp.maximum(mass, 1e-30))
-        law = Mixture(log_mass, MultivariateNormal(means, jnp.linalg.cholesky(covs)))
-        return law, jnp.any((count > 0) & (count <= d))
+        few = jnp.any((count > 0) & (count <= d))
+        return moments(modes[0], each, 1e-6), few
 
     def fits(start):
-        law, few = rounds(start)
-        score = w @ jnp.where(w > 0, law.log_prob(x), 0.0)
+        modes, few = rounds(start)
+        # Not by the density of the mixture, which takes an angle for a plain number.
+        score = w @ jax.nn.logsumexp(scores(*modes), axis=0)
         return jnp.where(few | jnp.isnan(score), -jnp.inf, score)
 
     if init is None:
@@ -1176,7 +1205,9 @@ def cluster_to_mixture(posterior, n_modes, key, *, keys=None, init=None, n_steps
             pair = jnp.stack((mean - shift, mean + shift))
             starts = jnp.concatenate((starts, pair[None]))
         centers = starts[jnp.argmax(jax.lax.map(fits, starts))]
-    law, few = rounds(centers)
+    (means, covs, mass), few = rounds(centers)
+    log_mass = jnp.log(jnp.maximum(mass, 1e-30))
+    law = Mixture(log_mass, MultivariateNormal(means, jnp.linalg.cholesky(covs)))
     return eqx.error_if(
         law,
         few,

@@ -304,6 +304,28 @@ def test_update_appends_without_an_index_and_keeps_a_passing_cloud(cloud):
     np.testing.assert_array_equal(refused.info.khat, ungated.info.khat)
 
 
+def test_the_reason_after_an_update_is_that_of_the_draws_it_returns(cloud):
+    """A reweighted cloud says what it is worth, and a refit says what the refit says.
+
+    Fails if: the reason is the same for a kept cloud, a refused one and a refit, or
+    that of a refit differs from the reason of the same run on its own.
+    """
+    near, far = _Gauss(jnp.asarray(1.6)), _Gauss(jnp.asarray(3.0))
+    key = jax.random.key(1)
+    kept = update(cloud, near, LAPLACE, key, **GATE)
+    worth = f"worth {float(kish_ess(kept.log_weights)):.0f} equal ones"
+    assert worth in kept.reason and "forecast" in kept.reason
+    assert cloud.append_term(near, **GATE).reason == kept.reason
+    lost = eqx.tree_at(lambda p: p.log_evidence, cloud, jnp.asarray(jnp.nan))
+    assert "no evidence" in lost.append_term(near, **GATE).reason
+    assert "no evidence" not in kept.reason
+    refused = cloud.append_term(far, **GATE)
+    assert refused.reason.startswith("refused") and "k-hat" in refused.reason
+    moved = update(cloud, far, LAPLACE, key, **GATE)
+    assert bool(moved.info.reweight.refused)
+    assert moved.reason == run(moved.fit, LAPLACE, key).reason != kept.reason
+
+
 class _NanAbove(_Gauss):
     """Gaussian that is NaN for radii above 1.5."""
 

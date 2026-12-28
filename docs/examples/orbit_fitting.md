@@ -71,8 +71,11 @@ period_true
 Each epoch measures the separation to 10 milliarcseconds and the position angle to 4
 degrees. The helper below lays out the epochs as `Positions` in a `RowsTerm` and lets the term
 draw a noisy realization at the truth, which is how a simulation makes data from a known
-orbit. The values passed for the separation and the position angle only fill the layout,
-and `draw` replaces them.
+orbit. The separation and the position angle in the layout are placeholders. `draw` replaces
+them, and forms the errors at the place that it draws, because an error of 4 degrees is longer
+on the sky the farther the planet is from the star. For measured data give the measured values
+and leave out `draw`. The page [From ten measured offsets to a list of dates](offsets_to_dates)
+begins with such a table.
 
 ```{code-cell} ipython3
 def astrometry(times, key):
@@ -198,12 +201,17 @@ for i, t in enumerate([250.0, 450.0, 700.0]):
     )
     history.append((3 + i, np.percentile(elements["period_d"], [5, 50, 95])))
     print(f"{t:5.0f} d: log evidence {float(posterior.log_evidence):.3f}")
+    print(f"       {posterior.reason}")
 ```
 
-The evidence of each step is finite here. When an estimate fails a condition of the
-evidence contract (see [Fits and posteriors](../explanation/fit-and-posterior)), the
-evidence and its error come back NaN while the draws are still returned. A NaN is a
-refusal, never a number to compare, and `posterior.reason` says what was wrong.
+Two of these evidences are NaN. A NaN is a refusal, never a number to compare, and
+`posterior.reason` says why. At 450 days the cloud was drawn anew, and `any_epoch` did not
+meet the condition that it sets for an evidence. It tries several sizes and directions for
+each shape of an orbit, and here too few of them came near the places (see
+[Fits and posteriors](../explanation/fit-and-posterior), "Proposal validity"). At 700 days
+the new place only changed the weights of the same draws, so the evidence stays missing.
+The draws themselves are returned in every case, and they are what the rest of this page
+reads.
 
 The 90 percent interval of the period narrows as the epochs arrive, from thousands of
 days with two epochs to tens of days with five, and the median settles on the true
@@ -262,124 +270,8 @@ The period and the semi-major axis lie on a ridge because the star mass is not k
 exactly. Kepler's third law ties the two only through the mass, and its prior allows ten
 percent either way.
 
-## Places and velocities with MCMC samplers
+## Velocities, and the mass of the planet
 
-A fit of an orbit needs no camera and no frames. `Positions` holds measured places of
-the planet, east and north of the star, and `Velocities` the measured velocities of the
-star. `RowsTerm` is their likelihood in `photomancy.infer.Fit`, so every sampler of
-`photomancy.infer` runs them. The zero of the velocity instrument is integrated out, so
-it is no free entry. Here the planet has the mass of Jupiter, the places are those of
-five epochs, and twenty velocities good to 3 m/s cover 900 days.
-
-```{code-cell} ipython3
-from photomancy.records import (
-    Astrometer,
-    Positions,
-    RowsTerm,
-    Velocimeter,
-    Velocities,
-)
-
-massive = System.from_classical(
-    Body(jnp.asarray(1.0)),
-    Body(jnp.array([9.5e-4])),  # about one Jupiter mass
-    SkyFrame(jnp.asarray(10.0)),
-    a_AU=jnp.array([1.5]),
-    e=jnp.array([0.3]),
-    i_rad=jnp.array([0.8]),
-    W_rad=jnp.array([1.2]),
-    w_rad=jnp.array([0.5]),
-    M0_rad=jnp.array([2.0]),
-)
-keys = jax.random.split(jax.random.key(40))
-
-place_times = jnp.array([0.0, 60.0, 250.0, 450.0, 700.0])
-places = jnp.stack(massive.solve(place_times).offset_arcsec(1), axis=-1)
-places = places + 0.005 * jax.random.normal(keys[0], places.shape)
-positions = Positions(
-    "star", "camera", place_times, 0, places, 0.005**2 * jnp.eye(2)
-)
-
-velocity_times = jnp.linspace(0.0, 900.0, 20)
-speeds = massive.solve(velocity_times).radial_velocity_m_per_s(0)
-speeds = speeds + 3.0 * jax.random.normal(keys[1], speeds.shape)
-velocities = Velocities(
-    "star", "spectrograph", velocity_times, speeds, 3.0, perspective_removed=True
-)
-
-rows = RowsTerm(
-    (positions, velocities),
-    {"camera": Astrometer(), "spectrograph": Velocimeter()},
-)
-```
-
-The free entries are the orbit, the star mass and the planet mass. NUTS and MCLMC need a
-density with no wall, so the orbit is freed here by an `OrbitBlock` in a classical chart,
-which carries the bounds of its law onto its coordinates. The star mass is its own
-entry, and the planet mass has a log-uniform prior from a hundredth to ten Jupiter
-masses.
-
-```{code-cell} ipython3
-from orbix.system import ClassicalChart
-from photomancy.orbit import OrbitBlock
-
-block = OrbitBlock(
-    ClassicalChart(),
-    OrbitLaw(period_d=LogUniform(100.0, 3000.0), eccentricity=kipping_eccentricity()),
-    rows=(0,),
-    system="",
-)
-free = {
-    "orbits": block,
-    "star.mass_Msun": Uniform(0.9, 1.1),
-    "planets.mass_Msun": LogUniform(1e-5, 1e-2),
-}
-orbit_fit = Fit(massive, free, (rows,))
-```
-
-An orbit posterior can have several separate modes. Nested sampling looks for them over
-the whole prior and gives the evidence. NUTS and MCLMC then start their chains at draws
-of that result, which they take with its weights.
-
-```{code-cell} ipython3
-:tags: [remove-stderr]
-
-from photomancy.infer import MCLMC, NUTS, NestedSampling
-
-nested = run(orbit_fit, NestedSampling(), jax.random.key(41))
-nuts = run(orbit_fit, NUTS(init=nested), jax.random.key(42))
-mclmc = run(orbit_fit, MCLMC(init=nested), jax.random.key(43))
-
-
-def summary(posterior):
-    """Median and width of the period (days) and the planet mass (Jupiter masses)."""
-    draws = posterior.sample(jax.random.key(44), (4000,))
-    systems = jax.vmap(posterior.fit.model_at)(draws)
-    mass = np.asarray(systems.planets.mass_Msun[:, 0]) / 9.546e-4
-    period = np.asarray(systems.orbits.period_d[:, 0])
-    return {
-        "period_d": (np.median(period), np.std(period)),
-        "mass_Mjup": (np.median(mass), np.std(mass)),
-    }
-
-
-for name, one in [("nested", nested), ("NUTS", nuts), ("MCLMC", mclmc)]:
-    print(name, summary(one))
-```
-
-Before the numbers of a chain sampler are used, its chains have to agree with each other.
-`run` compares them and warns if they do not. `reason` says how it went, and
-`info.agreement` holds the numbers for each value, see
-[Fits and posteriors](../explanation/fit-and-posterior).
-
-```{code-cell} ipython3
-print("NUTS:", nuts.reason)
-print("MCLMC:", mclmc.reason)
-```
-
-The medians of all three look alike, and still only the chains of NUTS pass. Those of MCLMC
-walk so slowly here that ten times as many draws did not pass either, so its numbers are not
-the ones to quote.
-
-With few epochs and no velocities, chains get stuck. Then use `any_epoch`, as above, on a
-`RowsTerm` of the positions alone and a `ThieleInnesBlock`.
+This page has places alone, which do not weigh the planet.
+[From ten measured offsets to a list of dates](offsets_to_dates) adds velocities of the star, frees
+the mass of the planet, and turns the orbits into dates for the next image.
