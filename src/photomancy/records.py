@@ -569,7 +569,7 @@ def learn_hyperparameters(
             numbers to start from: in ``Telescope.wavefront_error.statistic``, and in
             the parts of ``Images.image``.
         start: Where the first climb starts, as for ``maximize``. The errors of a
-            mirror start best from none.
+            mirror start best from none, as it says there.
         without: Places ``(east, north, radius)`` in arcsec from the star whose light
             does not count, such as those of a planet that is not in the scene.
         turns: Most times that the numbers are learned. A warning says if they were

@@ -917,6 +917,13 @@ def maximize(
     end does not fit the data, :attr:`Peak.reason` says so. With frames it often cannot:
     a planet that is missed at one visit is lost in the sum of all pixels.
 
+    **The errors of a mirror start best from none.** Light goes with the square of an
+    error, and a step is a line. So where the ``ripples`` of a ``WavefrontErrorMap`` are
+    free and start at zero, the first step counts that square as noise. Without it a
+    climb can take the square for errors, and end at a wrong top that may even fit. All
+    later steps have the noise of the frames alone, and so has the answer. A start with
+    other ripples has no such step.
+
     **A long climb goes into a file.** With ``file="star.fit"`` the climb is written
     there every few steps. The same call goes on from the file if the program was
     stopped, and ends where it would have ended: to the last bit on the same processor,
