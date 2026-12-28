@@ -11,39 +11,32 @@ kernelspec:
 
 # Tell a fit about starlight that no model explains
 
-A model of a telescope is never complete. Some ripples of its mirrors are not in it, so a
-part of the starlight in a frame is light that the model did not predict. That light comes in
-speckles, and a speckle is as wide as a planet. A fit that believes its model to be complete
-has only two words for such a spot: noise, or planet. It is far too bright for noise.
+A model of a telescope is never complete. Some errors of its mirror are not in it, so a part of
+the starlight in a frame is light that the model did not predict. That light comes in speckles, and
+a speckle is as wide as a planet. A fit that believes its model to be complete has only two words
+for such a spot: noise, or planet. It is far too bright for noise.
 
-This page shows what goes wrong then, and how to state the light so that the quoted error of
-a planet holds:
+This page shows what goes wrong then, and what to do about it:
 
-1. Say what the unexplained light is made of, as the parts of a `Leftover`.
-2. Learn the few numbers of these parts from the frames of the star itself, with
-   `coronagraphoto.learn_leftover`. The place that you ask about is left out.
-3. Ask places **without** a planet how far the light there is from none, and make the error of your
-   planet larger by that.
+1. Give the telescope the errors of its mirror that nobody knows, and let the fit find them.
+2. Learn from the same frames how large such errors are. One function does both,
+   `learn_hyperparameters`.
+3. Read a warning if there is one. Then map the planets as always.
 
 ## A telescope that we know to 90 percent
 
-The mirror has ripples of 30 nm. Our model has those, but not another 3 nm. Real frames would
-come from a file. Here we draw them, so that we know what the answer should be.
+The mirror has errors of 30 nm. Our model has those, but not some 3 nm more. Real frames would come
+from a file. Here we draw them, so that we know what the answer should be.
 
 ```{code-cell} ipython3
+from dataclasses import replace
+
 import jax
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
 from chargedup import IntegratingDetector as Hardware
 from chargedup.integration import IntegratingDetector
-from coronagraphoto import (
-    Leftover,
-    ModelErrors,
-    PixelErrors,
-    Speckles,
-    learn_leftover,
-)
 from coronagraphoto.exposure import Exposure, prepare_all
 from coronagraphoto.frames import simulate
 from coronagraphoto.observatory import Instrument, Observatory, Telescope
@@ -53,6 +46,8 @@ from optixstuff import FramePlan, Pointing
 from optixstuff.grids import Frame, PixelGrid
 from optixstuff.light import BandRule
 from optixstuff.spectral import Band, Transmission
+from optixstuff.wavefront_error import PowerLawWavefrontError
+from optixstuff.wavefront_error_map import WavefrontErrorMap
 from physicaloptix.core import Field, PlaneKind
 from physicaloptix.elements import (
     AngularMask,
@@ -63,80 +58,88 @@ from physicaloptix.elements import (
 from physicaloptix.live import LiveOptics
 from physicaloptix.path import OpticalPath, Stage
 from physicaloptix.transforms import FullBandFraunhofer
-from priorities import Grain
+from priorities import Normal
 from skyscapes.light import sources
 from skyscapes.physical_model import GridPhysicalModel
 from skyscapes.scene import FlatStar, Planet, Scene
 
 from photomancy import Responses, point_evidence
+from photomancy.infer import Fit, misfits
+from photomancy.records import Images, World, law_at, learn_hyperparameters
 
 jax.config.update("jax_enable_x64", True)
 
 band, diameter_m = Band(525.0, 575.0), 6.0
 lod = float(lambda_d_to_arcsec(1.0, 550.0, diameter_m))  # one lambda/D in arcsec
-pupil = PixelGrid.pupil(64)
+pupil = PixelGrid.pupil(40)
 x, y = map(np.asarray, pupil.coordinates())
 radius = np.hypot(x, y)
 
 
-def ripples(seed):
+def ripples(seed, most):
     """Return 200 ripples of random direction, 1 nm in all."""
     rng = np.random.default_rng(seed)
-    waves = rng.uniform(-12, 12, (200, 2))  # cycles across the mirror
+    waves = rng.uniform(-most, most, (200, 2))  # cycles across the mirror
     phases = rng.uniform(0, 2 * np.pi, 200)
     total = 0.0
     for (u, v), phase in zip(waves, phases):
-        height = max(np.hypot(u, v), 1.5) ** -1.25
+        height = max(np.hypot(u, v), 1.5) ** -1.25 * (np.hypot(u, v) < most)
         total = total + height * np.cos(2 * np.pi * (u * x + v * y) + phase)
     inside = total[radius < 0.47]
     return (total - inside.mean()) / inside.std()
 
 
-def telescope(surface_nm):
-    """Return the observatory whose mirror has this surface."""
-    opening, stop = (
-        jax.nn.sigmoid(200 * (edge - radius)) * (radius < 0.5) for edge in (0.47, 0.31)
+opening, stop = (
+    jax.nn.sigmoid(200 * (edge - radius)) * (radius < 0.5) for edge in (0.47, 0.31)
+)
+lens = FullBandFraunhofer(pupil, Frame(band.low_nm, diameter_m, "circumscribed"), 2)
+path = OpticalPath(
+    (
+        Stage("mask", AngularMask(BandLimitedRoundMask(25.0), lens)),
+        Stage("stop", SampledOptic(stop, pupil, PlaneKind.PUPIL)),
     )
-    lens = FullBandFraunhofer(pupil, Frame(band.low_nm, diameter_m, "circumscribed"), 2)
-    path = OpticalPath(
-        (
-            Stage("mask", AngularMask(BandLimitedRoundMask(25.0), lens)),
-            Stage("stop", SampledOptic(stop, pupil, PlaneKind.PUPIL)),
-        )
-    )
-    surface = ModeBasis(jnp.asarray(surface_nm)[None], jnp.ones(1), names=("mirror",))
-    field = Field(opening, pupil, PlaneKind.PUPIL)
-    optics = LiveOptics(field, path, band, diameter_m, surface, batch_size=8)
-    detector = IntegratingDetector(
-        Hardware(
-            pixel_scale_arcsec=0.46 * lod,
-            shape=(26, 26),
-            qe=0.8,
-            dark_current_e_per_pixel_s=1e-3,
-            read_noise_e_rms=2.0,
-        ),
-        offset_e=3.0,
-    )
-    passes = Transmission([525.0, 575.0], [0.5, 0.5])
-    camera = Instrument(optics, "chip", BandRule.from_band(band, order=2), passes)
-    collects = Telescope(optics.open_area_m2())
-    return Observatory(collects, {"chip": detector}, {"camera": camera})
-
-
-known = 30.0 * ripples(1)
-model = telescope(known)
-real = telescope(known + 3.0 * ripples(3))
+)
+optics = LiveOptics(
+    Field(opening, pupil, PlaneKind.PUPIL),
+    path,
+    band,
+    diameter_m,
+    ModeBasis(30.0 * ripples(1, 12)[None], jnp.ones(1), names=("known",)),
+    batch_size=8,
+    point_star_arcsec=1e-3,  # draw a star smaller than this as one point
+)
+hardware = Hardware(
+    pixel_scale_arcsec=0.46 * lod,
+    shape=(21, 21),
+    qe=0.8,
+    dark_current_e_per_pixel_s=1e-3,
+    read_noise_e_rms=2.0,
+)
+camera = Instrument(
+    optics,
+    "chip",
+    BandRule.from_band(band, order=2),
+    Transmission([525.0, 575.0], [0.5, 0.5]),
+)
+model = Observatory(
+    Telescope(optics.open_area_m2()),
+    {"chip": IntegratingDetector(hardware, offset_e=3.0)},
+    {"camera": camera},
+)
 ```
 
-The star has a planet of 1.2e-3 of its light, 3.6 lambda/D away. It is seen in five exposures,
-at five places 1.5 mas apart behind the mask. Such a dither helps to tell the light of the star,
-which changes with its place behind the mask, from that of a planet.
+The 3 nm that the model lacks are half errors of the path of the light, and half errors of its
+amplitude, as an uneven coating makes them. The star has a planet of 1.2e-3 of its light, 3.6
+lambda/D away.
 
 ```{code-cell} ipython3
 CONTRAST = 1.2e-3
+missing = 3.0 * np.sqrt(0.5) * np.stack((ripples(3, 7), ripples(4, 7)))
+disturbed = optics.with_errors(missing[0], 2 * np.pi / 550.0 * missing[1])
+real = replace(model, instruments={"camera": replace(camera, optics=disturbed)})
 
 
-def star(brightness_jy, contrast):
+def star(contrast):
     planet = GridPhysicalModel(
         jnp.linspace(500.0, 600.0, 4),
         jnp.array([0.0, 90.0, 180.0]),
@@ -144,7 +147,7 @@ def star(brightness_jy, contrast):
         held="linear",
     )
     return Scene.from_classical(
-        FlatStar(brightness_jy, 1e-4),
+        FlatStar(3e3, 1e-4),
         Planet(jnp.ones(1), planet),
         star_mass_Msun=1.0,
         planet_mass_Msun=0.0,
@@ -159,30 +162,27 @@ def star(brightness_jy, contrast):
     )
 
 
-dither_mas = [(0.0, 0.0), (1.5, 0.0), (-1.5, 0.0), (0.0, 1.5), (0.0, -1.5)]
-exposures = tuple(
-    Exposure(
-        f"exposure {i}",
-        target="target",
-        instrument="camera",
-        start_s=1100.0 * i,
-        pointing=Pointing(0.0, jnp.array(place)),
-        plan=FramePlan(1000.0, 1),
-    )
-    for i, place in enumerate(dither_mas)
+exposure = Exposure(
+    "one",
+    target="star",
+    instrument="camera",
+    start_s=0.0,
+    pointing=Pointing(0.0),
+    plan=FramePlan(1000.0, 5),
 )
-names = [exposure.identity for exposure in exposures]
-sky, no_planet = {"target": star(3e3, CONTRAST)}, {"target": star(3e3, 0.0)}
+exposures = (exposure,)
+sky = {"star": star(CONTRAST)}
+alone = {"star": replace(star(CONTRAST), valid=jnp.array([False]))}  # no planet
 frames = simulate(sky, real, exposures, jax.random.key(1), windows=1)
 ```
 
 ## How much light the model misses
 
-`law` says what the frames should look like, and how far noise may move them. Here is a
-frame, what the model says about it, and what is left over in units of the noise:
+`law` says what the frame should look like, and how far noise may move it. Here is the frame, what
+the model says about it, and what is left over in units of the noise:
 
 ```{code-cell} ipython3
-blind = law(no_planet, model, exposures)
+blind = law(alone, model, exposures)
 frame = np.asarray(frames[0].data)
 said = np.asarray(blind.pixels.center[0])
 left = (frame - said) / np.sqrt(np.asarray(blind.pixels.variance[0]))
@@ -194,7 +194,7 @@ for ax, image, title, top in (
 ):
     fig.colorbar(ax.imshow(image, origin="lower", vmin=0, vmax=top), ax=ax)
     ax.set_title(title)
-shown = axes[2].imshow(left, origin="lower", cmap="RdBu_r", vmin=-60, vmax=60)
+shown = axes[2].imshow(left, origin="lower", cmap="RdBu_r", vmin=-150, vmax=150)
 fig.colorbar(shown, ax=axes[2])
 axes[2].set_title("left over, in units of the noise")
 for ax in axes:
@@ -207,7 +207,7 @@ print(f"typical size of what is left: {np.sqrt(np.mean(left**2)):.0f} times the 
 By eye the model is good. But photon noise of a bright star is a small thing, and beside it the
 missing part is large.
 
-## What a fit makes of it
+## What a map makes of it
 
 We ask at every place around the star how bright a planet there would be, and with what error.
 [Map the evidence for a planet](likelihood-ratio-map) explains the two steps. Then we look at 36
@@ -215,19 +215,15 @@ places on a circle of 3 lambda/D and 36 on one of 4 lambda/D, and leave out thos
 planet. **There is no planet at any of these places.**
 
 ```{code-cell} ipython3
-ready = prepare_all(no_planet, model, exposures)
 one = prepare_all(sky, model, exposures)[0]
 light = sources(one.scene, one.passband, one.start_s, one.stop_s)
 planet = np.asarray(light.offset_arcsec[1])  # where the planet is
-reach = 4.8 * lod
-dither = 1.5e-3  # arcsec, the farthest that an exposure points away from the star
-table = Responses.tabulate(one, light.flux[1] / CONTRAST, reach + dither)
+reach = 4.4 * lod
+table = Responses.tabulate(one, light.flux[1] / CONTRAST, reach)
 
 
-def map_of(leftover=None):
-    joint = law(no_planet, model, exposures, image=leftover)
-    by_name = dict(zip(names, ready, strict=True))
-    return point_evidence(joint, table, by_name, frames, reach_arcsec=reach)
+def map_of(joint):
+    return point_evidence(joint, table, {"one": one}, frames, reach_arcsec=reach)
 
 
 angle = np.linspace(0, 2 * np.pi, 36, endpoint=False)
@@ -249,91 +245,101 @@ def judge(maps):
         )
 
 
-maps_blind = map_of()
+maps_blind = map_of(blind)
 judge(maps_blind)
 ```
 
-Every empty place holds a "planet", at tens to hundreds of times the quoted error. The
-error counts photons, and photons are not what limits these frames.
+Every empty place holds a "planet", at tens to hundreds of times the quoted error. The error counts
+photons, and photons are not what limits this frame.
 
-## Say what the light is made of
+## Give the telescope the errors that nobody knows
 
-`Leftover` states such light. It has one unknown pattern, which stays the same over the exposures,
-and that pattern is a sum of parts. Each part is one cause, with a size in every pixel and with a
-likeness from pixel to pixel:
-
-- **`Speckles`**: a ripple that the model lacks adds a weak wave to the wave of the star, and the
-  light of the two together is a speckle. `law` takes from the optics how near pixels go together.
-  The weak wave passes the same stop as the light of a planet, so it has the same width and the same
-  side lights. And it stands beside **the star's own wave in the model**: where that changes its sign
-  from one speckle of the star to the next, the light of the two does as well.
-- **`ModelErrors`**: what the model has wrong over larger scales, here over 5 pixels.
-- **`PixelErrors`**: what each pixel does by itself, such as an error of its gain.
-
-A fourth one, `EvenLight`, is for light that does not follow the image of the star at all. We have
-none here.
-
-The law also knows that the pattern changes when the star moves behind the mask, in proportion to
-the step and with its square. A step of one lambda/D changes it by about twice its own size, and the
-law allows up to 7 times. So a dither leaves little more than the mean of the exposures.
-
-## Learn the numbers from the star itself
-
-Each part has one number, and we do not know them. `learn_leftover` finds those that make the frames
-most likely. It needs a law with a leftover to start from, whose numbers may be off by several times.
-
-One thing must not happen: that the light of a planet is taken for a speckle. So name the place that
-you ask about, and every known planet, in `without`:
+An error of the mirror is a sum of ripples. One of `n` waves across the mirror puts light `n`
+lambda/D from the star. A `WavefrontErrorMap` holds a cosine and a sine for each ripple, once for the
+path of the light and once for its amplitude. Each counts in units of the size that a
+`PowerLawWavefrontError` gives it, so before any frame all of them are independent numbers with a
+scatter of one. For the first guess of that size, a factor of three either way does no harm.
 
 ```{code-cell} ipython3
-start = Leftover(
-    names,
-    parts=(
-        Speckles(0.1),
-        ModelErrors(0.03, Grain.from_width(5.0)),
-        PixelErrors(0.01),
-    ),
+guess = PowerLawWavefrontError.from_rms(
+    path_rms_nm=1.0,
+    slope=2.0,  # the power falls as the frequency to minus this
+    cycles_per_m=(0.3 / diameter_m, 7 / diameter_m),  # none beyond
+    tau_s=jnp.inf,  # they stay as they are
+    amplitude_rms=0.01,
 )
-hidden = (*planet, 2.0 * lod)  # east, north and radius in arcsec
-learned, errors = learn_leftover(
-    law(no_planet, model, exposures, image=start), frames, without=[hidden]
-)
-speckles, wide, pixels = learned.parts
-for what, value, error in (
-    ("speckles", speckles.share.values[0], errors[0][0]),
-    ("model errors", wide.share.values[0], errors[1][0]),
-    ("single pixels", pixels.gain, errors[2][0]),
-):
-    print(f"{what}: {100 * value:.2f} percent, known to a factor of {jnp.exp(error):.3g}")
+blank = WavefrontErrorMap.zeros(guess, diameter_m, waves=8)
+print(f"{blank.ripples.size} unknown numbers for {frame.size} pixels")
+hwo = replace(model, telescope=replace(model.telescope, wavefront_error=blank))
 ```
 
-A mirror that is known to 90 percent leaves speckles of more than a quarter of the light, because
-their light is a wave that adds to the waves that are there already. A part that the frames do
-not need falls until it changes nothing, and is then known to no factor at all.
+There are more unknown numbers than pixels, and that is no harm. What the frame cannot tell keeps
+its scatter of one, and the error of a planet holds that.
+
+`waves` is the highest number of waves across the mirror. **Take half the width of the window in lambda/D,
+and 10 more**: errors beyond the window still send light into it. Here we know that the errors end at 7
+waves, and say so in `cycles_per_m`, so 8 are enough. In a trial they went on to 8 waves, and the last of
+them had no ripple. The scatter of empty places was then 2.4 times the quoted error, and the misfit, at
+2.9, did not tell. So `learn_hyperparameters` warns if the statistic goes on where the ripples end.
+
+## Find them, and learn how large they are
+
+Now the ripples are free values of a [fit](fit-a-scene), like any other. How large they are before the
+frame is a second question, and nobody knows that either. `learn_hyperparameters` climbs to the most
+probable mirror, learns the strength of the path, that of the amplitude and the slope from the frame
+about it, and climbs again, until neither changes.
+
+The planet that we suspect is one more free value, so that its light is not taken for an error:
+
+```{code-cell} ipython3
+fit = Fit(
+    World(sky, {"hwo": hwo}),
+    {
+        "observers[hwo].telescope.wavefront_error.ripples": Normal(0.0, 1.0),
+        "sky[star].planets[0].flux_scale": Normal(0.0, 10.0),
+    },
+    (Images("hwo", exposures, frames),),
+)
+peak, learned = learn_hyperparameters(fit)
+
+kind = learned.wavefront_error.statistic
+path_nm2, amplitude = (float(power) for power in kind.at(jnp.array(5 / diameter_m)))
+share = amplitude / (amplitude + path_nm2 * (2 * np.pi / 550.0) ** 2)
+print(f"slope: {float(kind.slope):.1f}, share of the amplitude: {share:.2f} of the light")
+for name, error in learned.errors.items():
+    print(f"{name}: known to +-{float(error):.2f}")
+```
+
+Do the frames fit now? {func}`~photomancy.infer.misfits` counts in standard deviations of what noise
+does, so a number of 1 or 2 is nothing. `learn_hyperparameters` has asked the same, and would have
+warned above 5.
+
+```{code-cell} ipython3
+for name, value in misfits(peak).items():
+    print(f"{name}: {float(value):.1f}")
+flux, error = (
+    float(np.ravel(part["sky[star].planets[0].flux_scale"])[0]) * CONTRAST
+    for part in (peak.mean, peak.sd)
+)
+print(f"planet: {flux:.2e} +- {error:.1e}, put in: {CONTRAST:.2e}")
+```
 
 ## The same places again
 
+`law_at` gives the law of the frame about the end of the fit, with all that the fit does not know. A map
+from it asks for one planet more, beside the one that is in the fit:
+
 ```{code-cell} ipython3
-maps_told = map_of(learned)
+maps_told = map_of(law_at(peak))
 judge(maps_told)
-```
-
-The quoted errors are some 70 times larger. The light at the empty places still scatters more than
-they say, but by a factor of one to three and no longer of a hundred and more. The planet that we put
-in is still there, with an error that we correct below:
-
-```{code-cell} ipython3
-b, A, _ = maps_told.at(planet)
-flux, error = float(b[0] / A[0, 0]), float(A[0, 0] ** -0.5)
-print(f"planet: {flux:.2e} +- {error:.1e}, put in: {CONTRAST:.2e}")
 
 axis = np.linspace(-reach, reach, 71)
 places = np.stack(np.meshgrid(axis, axis), axis=-1)
 asked = np.hypot(places[..., 0], places[..., 1]) < 0.97 * reach
 fig, axes = plt.subplots(1, 2, figsize=(8.6, 3.4), layout="constrained")
 for ax, maps, title, top in (
-    (axes[0], maps_blind, "without the entry", 400),
-    (axes[1], maps_told, "with it", 10),
+    (axes[0], maps_blind, "the model as it was", 400),
+    (axes[1], maps_told, "the mirror found, the planet in the fit", 5),
 ):
     b, A, _ = maps.at(places)
     sure = np.where(asked, b[..., 0] / np.sqrt(A[..., 0, 0]), np.nan)
@@ -350,113 +356,99 @@ axes[0].set_ylabel("north (lambda/D)")
 plt.show()
 ```
 
-The circle is around the real planet, and the two color scales differ by a factor of 40. On the
-left nearly every place holds a sure planet, or a sure hole. On the right the planet is what
-stands out.
+The circle is around the real planet, and the two color scales differ by a factor of 80. On the left
+nearly every place holds a sure planet, or a sure hole. On the right nothing stands above 5.
 
 ## Do the errors hold?
 
-One star says little: around it there are only some tens of independent places. We did the above
-for 48 other sets of missing ripples, without any planet. Over all places the flux scattered by so
-many times its quoted error:
+One star says little: around it there are only some tens of independent places. So we did this for 48
+other mirrors without a planet, with five exposures and with two at rolls 180 degrees apart. Half of
+the errors were smooth ones as above, and half had the same strength at all scales. These are the
+real scatter of a planet's brightness over its quoted error, at 2, 3 and 4 lambda/D:
 
-| distance | quoted error alone | with the factor below |
-| --- | --- | --- |
-| 2 lambda/D | 1.5 | 1.2 |
-| 3 lambda/D | 1.6 | 1.2 |
-| 4 lambda/D | 1.9 | 1.1 |
+| the errors that nobody knows | smooth, five exposures | smooth, two rolls | even, five exposures | even, two rolls |
+| --- | --- | --- | --- | --- |
+| all in the path | 1.03, 1.00, 0.97 | 0.99, 1.00, 0.97 | 0.93, 0.96, 0.94 | 1.00, 1.00, 0.97 |
+| a tenth of the light from the amplitude | 1.04, 1.02, 1.00 | 1.00, 1.00, 0.98 | 0.96, 0.98, 0.97 | 0.99, 0.99, 0.97 |
+| half of the light from the amplitude | 1.04, 1.00, 0.97 | 1.00, 0.99, 0.97 | 0.95, 0.97, 0.96 | 0.99, 0.99, 0.98 |
 
-So the quoted errors alone are right to a factor of two and no better. The law has the star's own wave,
-but it assumes two things of the missing one: that it is as strong at each place as the light of the
-star around there, and that it is different at each point of the mirror. Neither is quite so for smooth
-ripples. We have not traced which of the two costs more. Low noise shows it: with one exposure in place
-of five, and the parts `Speckles` and `PixelErrors`, the three numbers were 1.4, 1.4 and 1.6.
+Each number is known to 0.03 to 0.05. **So the quoted error of a planet is right to a few percent**, and
+no factor from the empty places around the star is needed.
 
-## The error to quote
+**Do not leave out the amplitude.** With `path_only=True` the same mirrors gave 1.0 where all was in the
+path. With a tenth of the light from the amplitude they gave up to 1.3, and with half of it up to 4.3. The
+misfits stayed small in most of these fits. What told was the slope: it came out below zero, as if errors
+grew toward small scales. With both, a mirror that has no errors of amplitude costs nothing: the quoted
+errors were the same to one part in a thousand.
 
-Places without a planet show how far the law is off. Take a ring around **your own star**, as
-far out as the planet, and leave out the part of it that lies within 2.5 lambda/D of the planet.
-`scatter` says by how much light at these places exceeds the quoted error, and that is the factor
-that your planet's error lacks. Never make an error smaller this way: with few places the
-number is below 1 by chance.
+## What this does not hold
 
-```{code-cell} ipython3
-ring = np.hypot(*planet) * circle
-away = ring[np.hypot(*(ring - planet).T) > 2.5 * lod]
-factor = max(1.0, float(maps_told.scatter(away)))
-print(f"factor from {len(away)} places: {factor:.2f}")
-print(f"planet: {flux:.2e} +- {factor * error:.1e}, put in: {CONTRAST:.2e}")
-```
+- **A planet that nobody has named.** Its light goes into the errors of the mirror. Up to 10 times its
+  quoted error that did little. One of 30 came out too bright by half an error to more than one, and one
+  of 100 made false planets elsewhere. So look at the map, put what stands above 10 into the scene with a
+  free brightness, and learn again. A map marks such a place with `MISFIT_LEFT_OUT`.
+- **Errors that change between the exposures.** Beside 3 nm that stay, 0.03 nm that change from one roll
+  to the other did no harm. With 0.3 nm planets scattered by 2.3 to 2.9 times their quoted errors. The
+  misfit stood above 5 in all of 16 such fits, so you are told. Then give the telescope a drift of
+  modes with names, or take the law of a small window, below.
+- **Errors of the pixels.** Give the fit `Leftover(names, PixelErrors(0.01))` as the `image` of its
+  `Images`, and its size is learned with the rest. With pixels off by 1 percent the ratio was 0.98 to 1.08
+  with it, and 1.7 to 1.8 without. The misfit was above 39 there.
+- **A strength from elsewhere.** A slope that is held wrong by 0.5 moved the ratios by 0.05, and a strength
+  that is held 1.5 times too small made one of them 1.17. Learn both.
+- **A climb that does not end, or ends on a wrong top.** The first is refused: a law about any other place
+  looks as clean as one about the top, and a planet read with it was off by 2 to 3 of its errors while the
+  misfits were small. Give it more steps, `learn_hyperparameters(fit, max_steps=200)`. A climb that needs many is
+  a sign that something is missing, such as the amplitude. The second gives a warning. It happens where the
+  unknown errors are not small beside the known ones, above all behind a design without any known errors, whose
+  light goes with the square of what is unknown. Each wrong end that we have seen had a misfit above 5. Then start
+  from another mirror, `start={"observers[hwo].telescope.wavefront_error.ripples": blank.draw(key).ripples}`.
 
-For the last column of the table each place of a ring in turn played the planet, and its factor came
-from the rest of the ring. The factor is as good as the number of places that are left. Places
-nearer than a lambda/D to each other show the same speckle, so 36 places on a ring count as fewer:
+## Which way to take when
 
-| distance | independent places left | the factor is known to |
-| --- | --- | --- |
-| 2 lambda/D | 5 | 30 percent |
-| 3 lambda/D | 11 | 20 percent |
-| 4 lambda/D | 16 | 18 percent |
+| what nobody knows | what to give |
+| --- | --- |
+| errors of the mirror that stay, and optics that propagate the light | `Telescope.wavefront_error` with free ripples, as here |
+| errors of single pixels, or of the model over larger scales | `PixelErrors` and `ModelErrors` in a `Leftover`, beside the ripples |
+| modes with names that drift | `Telescope.drift` |
+| errors without names that change during the visit | `Telescope.unknown` and `coronagraphoto.near.law_near`, for a small window around one place |
+| anything, with optics that are a table of images and have no pupil | `Speckles` in a `Leftover`, below |
 
-At 2 lambda/D five places are left, and we would not quote an error from them. Below 1.25 lambda/D
-no place of the ring is far enough from the planet. A second planet in the ring, which you may not
-know of, makes the factor larger, and so does the light that a very bright planet spills over the
-ring. Then the error is safe, and larger than it has to be.
-
-If the factor is far from one with many places, the light has a cause that is not among the parts.
-Look at what is left of the frames before you make an error larger.
-
-**A likeness that is wrong** makes errors wrong without any mark. `Speckles` can only use the wave of
-the star that your model has. Where the model has it badly wrong, take `Speckles(..., alike="picture")`,
-the mean over all stars: near pixels then go together as in the picture of a point source, without a
-sign. Optics that are a table of pictures, and not a path from the pupil to the image, give no wave,
-and get this by themselves. On this telescope it is the worse of the two: its errors were 1.8 to 2.1
-times too small, and the real ones 1.2 to 1.4 times as large.
-
-If your optics cannot show a point beside the star, or the stop is not the one of the model, give the
-parts a grain of your own as `alike`. A grain that is the same in all directions is not enough behind a
-stop with holes. On frames that we drew from a law behind such a stop, real errors were 2.0 times the
-quoted ones with a grain that is the mean over all directions, and 1.01 times with the likeness from the
-optics.
+Speckles that a table of images cannot explain go into the law as a pattern that is unknown in each pixel,
+and as wide as a point source. `learn_hyperparameters` learns its size in the same way, from
+`Images(..., image=Leftover(names, parts=(Speckles(0.1), PixelErrors(0.01))))`. This law knows nothing of how
+a mirror makes speckles, so its errors are larger and hold less well. On the telescope of this page the real
+scatter was 1.8 to 2.1 times the quoted error. Look at places without a planet, `maps.scatter(places)`, and
+make the error of your planet larger by that factor. Where you have a pupil, there is no reason to take it.
 
 ## Where each number came from
 
 | number | from |
 | --- | --- |
-| noise of each pixel | the detector and the modeled light, in `law` |
-| size of each part | the frames of the star, by `learn_leftover` |
-| how near pixels go together | the optics: the waves of the star and of a point source |
-| how the light goes with the pointing and its square | the five exposures; up to 7 times the pattern for one lambda/D |
-| factor on the quoted error | the scatter at empty places around the star, away from the planet |
-| nothing | the place that is asked about |
+| noise of each pixel | the detector and the light of the star that was found, in `law_at` |
+| the errors of this mirror | the frames of the star, by the fit |
+| how large such errors are | the same frames, by `learn_hyperparameters` |
+| what the frames cannot tell of the mirror | the size that was learned, in the error of the planet |
 
-The last line matters most. Numbers that were learned at the place of a planet hold the light of
-that planet, and call it a speckle. A law refuses that by name:
+The numbers know whose frames they came from, and which planets were in the fit. A law refuses to judge a
+planet that was not:
 
 ```{code-cell} ipython3
-careless, _ = learn_leftover(law(no_planet, model, exposures, image=start), frames)
+found = peak.climbed.model.observers["hwo"]
+careless = replace(found.telescope.wavefront_error, left_out=())
+careless = replace(found.telescope, wavefront_error=careless)
 try:
-    law(sky, model, exposures, image=careless)
+    law(sky, replace(found, telescope=careless), exposures)
 except ValueError as refused:
     print(refused)
 ```
 
-Numbers that another star has told go into your own law as `Leftover(names, learned.parts)`, with the
-names of your own exposures.
+## What it costs
 
-## In a fit
+A step of the climb draws one image for each ripple in each exposure, and solves for all of them. On one core
+of 2.3 GHz the whole way took 10 to 12 minutes for five exposures of 26 by 26 pixels and 1216 ripples of the
+path alone, and up to 30 for twice as many of path and amplitude. The memory was 3.6 GB for 2432 ripples and one
+such exposure.
 
-A fit takes the same entry, in `Images(observer, exposures, frames, image=learned)`, and
-[fit a scene](fit-a-scene) shows the rest. The values of the star and of the optics that such a fit
-moves take up a part of the light, so learn with the same values free: give the law that you learn
-from a `coronagraphoto.visit.Shared` value for each of them.
-
-A fit does not know the factor on the quoted error. Make the maps as above, and put their factor
-on the error of the planet yourself.
-
-**What it costs.** Parts that link pixels make one matrix of all pixels by all pixels, so time grows
-with the cube of their number and memory with the square. For 80 by 80 pixels a score took 5 seconds
-on four cores and a turn of learning 9, with 2.5 GB. 160 by 160 pixels need 16 times that memory. The
-wave of the star at 9 wavelengths took 17 seconds more, once for each law. A law that needs more
-memory than `Leftover.max_bytes` says so before it starts. The links do well in 32 bits: a score took
-half the time, and quoted errors were the same to 1 in 10,000. The optics of this page need 64.
+A star with a size is drawn as several points, and each takes an image of its own. `point_star_arcsec`, for a
+star that is much smaller than lambda/D, saves that: here it is one image instead of seven.
