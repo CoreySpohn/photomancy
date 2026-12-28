@@ -4,6 +4,8 @@ Maps that are written down stand for frames, so all numbers expected are sums by
 """
 
 import math
+from dataclasses import replace
+from types import SimpleNamespace
 
 import equinox as eqx
 import jax
@@ -13,8 +15,9 @@ import pytest
 from orbix.system.charts import EccentricityVectorChart
 from priorities import LogUniform, Uniform
 from skyscapes.population import OrbitLaw
-from written_maps import looks, scene
+from written_maps import look, looks, scene
 
+from photomancy import PointEvidenceTerm
 from photomancy.all_orbits import _search as search
 from photomancy.all_orbits._climb import Effort, Path, mean_of
 from photomancy.all_orbits._groups import (
@@ -22,10 +25,14 @@ from photomancy.all_orbits._groups import (
     alike,
     families,
     in_one_order,
+    led_families,
+    numbers_of,
     places_of,
+    ranked,
 )
 from photomancy.infer import Fit
 from photomancy.orbit import OrbitBlock
+from photomancy.points import Looks
 from photomancy.records import Astrometer, Positions, RowsTerm, World
 
 pytestmark = pytest.mark.float64_only(reason="orbits, and light of 1e-10")
@@ -43,7 +50,67 @@ def asked(planets, *terms, sky=None, **observers):
     return Fit(world, {ORBITS: free, SCALE: light}, terms)
 
 
+def test_two_entries_that_share_an_unknown_both_have_to_say_so():
+    """Fails if what one entry forgets is taken as forgotten by another one.
+
+    Two visits name one drift. Their sum is the density of both only if each of the two
+    was made for a drift that starts anew.
+    """
+    first, other = (look(1, date_d) for date_d in (0.0, 150.0))
+    first, other = (
+        replace(one, maps=(replace(one.maps[0], unknowns=("drift",)),))
+        for one in (first, other)
+    )
+    said = {"independent": ("drift",)}
+    path = {"system_path": "sky[star]"}
+    for one, two in (({}, said), (said, {})):
+        terms = (
+            Looks((first,), "star", **one),
+            PointEvidenceTerm(other.maps, **path, **two),
+        )
+        with pytest.raises(ValueError, match="name the unknowns"):
+            search.Question.of(asked(1, *terms), 0.25)
+    terms = (
+        Looks((first,), "star", **said),
+        PointEvidenceTerm(other.maps, **path, **said),
+    )
+    search.Question.of(asked(1, *terms), 0.25)
+
+
+def test_only_the_star_whose_orbits_are_free_is_looked_up():
+    """Fails if a free light at another star is sought among the planets of this one.
+
+    The other star has two planets, and the first only one.
+    """
+    fit = asked(1, looks(1, (0.0, (0.1, 0.1, 7.0))))
+    sky = {**fit.model.sky, "other": scene(2)}
+    light = LogUniform(0.2 * jnp.ones(2), 5.0 * jnp.ones(2))
+    free = {**fit.free, "sky[other].planets[0].flux_scale": light}
+    layout = search.Question.of(Fit(World(sky, {}), free, fit.terms), 0.25).tools.layout
+    *others, (key, place, power, at) = layout.scales
+    assert others == [None, None] and (key, place, power) == (SCALE, 0, 1)
+    assert np.flatnonzero(layout.light[2]).tolist() == [at]
+
+
 # -- groups ---------------------------------------------------------------------------
+
+
+def test_the_pilot_alone_says_what_the_parts_are():
+    """Fails if a population that counts has a say in where the frames are asked.
+
+    The pilot has two clouds, far apart along the first number. Were each number
+    measured by its scatter in all rows, a wide last row would push them together.
+    """
+    rng, layout = np.random.default_rng(0), SimpleNamespace(period=np.zeros(2))
+    z = rng.uniform(-1, 1, (4, 800, 2)) * [0.25, 1.0]
+    z[..., 0] += np.where(np.arange(800) < 400, -4.0, 4.0)
+    labels = []
+    for wide in (1.0, 50.0):
+        now = z.copy()
+        now[-1, :, 0] *= wide
+        labels.append(led_families(numbers_of(layout, now), 0.25)[0])
+    assert len(np.unique(labels[0])) == 2
+    np.testing.assert_array_equal(*labels)
 
 
 @pytest.mark.parametrize("dimensions", [1, 3])
@@ -66,6 +133,7 @@ def test_two_hills_are_one_above_the_stated_valley(dimensions):
         assert np.sum(sizes > 300) == count
 
 
+@pytest.mark.medium(reason="orbits of 64 trials for two orders of planets, 7 s")
 @pytest.mark.parametrize("known", ["nothing", "radius", "positions"])
 def test_planets_are_exchanged_where_nothing_tells_them_apart(known):
     """Fails if a planet changes its name where the data know it, or keeps it elsewhere.
@@ -110,12 +178,20 @@ def test_planets_are_exchanged_where_nothing_tells_them_apart(known):
     assert np.all(straight <= crossed)
 
 
+def test_the_heavier_group_of_the_pilot_comes_first():
+    """Fails if groups are ranked the other way, or by what the counted rows say."""
+    label = np.array([[7, 7, 3, 3], [7, 7, 3, 3]])
+    weight = np.array([[0.4, 0.4, 0.1, 0.1], [0.1, 0.1, 0.4, 0.4]])
+    np.testing.assert_array_equal(ranked(label, weight), [[0, 0, 1, 1]] * 2)
+
+
 def test_the_trials_for_the_frames_keep_every_sum():
     """Fails if a small part gets no trial, or one that counts for too much.
 
     Of 1000 trials the parts have 0.95, 0.05 and 1e-6 of the weight, and one more has
-    none. Each of the three has to be asked, with its own share, and the mean of any
-    number over a part is that of its trials.
+    none. Each of the three has to be asked, with its own share. The ``n`` trials that
+    are drawn of a part stand one in each ``n``-th of its weight, so the mean of their
+    places is known to an ``n``-th of the range.
     """
     rng = np.random.default_rng(0)
     part = np.repeat([0, 1, 2, 3], [400, 300, 200, 100])
@@ -123,12 +199,16 @@ def test_the_trials_for_the_frames_keep_every_sum():
     own = rng.uniform(0.5, 1.5, 1000)
     own = own * share[part] / np.bincount(part, own)[part]
     log_w = jnp.log(jnp.asarray(own * 1000))[None]
-    z = jnp.asarray(np.stack((part, rng.normal(size=1000)), axis=1))[None]
-    some, log_ratio = search._some_of_each(jax.random.key(0), z, log_w, part[None], 64)
-    label, weight = np.asarray(some[0, :, 0]).astype(int), np.exp(log_ratio[0])
-    assert set(label) == {0, 1, 2}
-    told = np.bincount(label, weight) / 64
+    at, log_ratio = search._some_of_each(jax.random.key(0), log_w, part[None], 64)
+    at, weight = np.asarray(at[0]), np.exp(log_ratio[0])
+    assert set(part[at]) == {0, 1, 2}
+    told = np.bincount(part[at], weight) / 64
     np.testing.assert_allclose(told, share[:3], rtol=1e-12)
+    for name, size in ((0, 400), (1, 300)):
+        mine, some = part == name, part[at] == name
+        due = np.average(np.arange(1000)[mine], weights=own[mine])
+        mean = np.average(at[some], weights=weight[some])
+        assert abs(mean - due) < size / some.sum()
 
 
 # -- what a search finds --------------------------------------------------------------
@@ -138,7 +218,7 @@ def sides(places):
     """Say of an orbit where the planet is on three dates, from places in AU."""
     return jnp.stack(
         (
-            places[0, 2] > 0,  # nearer to us than the star
+            places[0, 2] > 0,  # beyond the star
             places[1, 0] > 0,  # east of it between the visits
             jnp.linalg.norm(places[2, :2]) < 1.0,
         )

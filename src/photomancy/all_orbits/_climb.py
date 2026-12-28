@@ -6,8 +6,11 @@ by ``prior * low * (high / low)**s``. At each new strength the trials are weighe
 what changed, drawn again by these weights, and moved about by steps that keep the law
 at this strength (:mod:`._steps`). The product of the mean weights is the evidence
 (Neal 2001, Del Moral et al. 2006). It has no bias, whatever the steps are and however
-few, and neither has the share of any region. So the only error is scatter, and several
-populations show it.
+few, and neither has the evidence of any part of the prior. So the only error of either
+is scatter, and several populations show it.
+
+A share is the evidence of a part over that of all. A ratio of two numbers without bias
+has some: about its relative variance, so it is small where its scatter is.
 
 **The populations do not know each other's answer.** The first is a pilot: the strengths
 are chosen from it, and it is not counted. Each other one takes the directions of its
@@ -17,7 +20,9 @@ mean.
 """
 
 import math
+from dataclasses import replace
 from functools import cache
+from itertools import chain
 from typing import NamedTuple
 
 import equinox as eqx
@@ -28,10 +33,10 @@ from jax import Array
 from jax.scipy.special import logsumexp
 from priorities import Mixture
 
-from photomancy.all_orbits._steps import Guides, Tools, proposed
+from photomancy.all_orbits._steps import Guides, Tools, first_draw, proposed
 from photomancy.infer.diagnostics import kish_temperature
 from photomancy.infer.fit import Fit
-from photomancy.infer.particles import systematic_indices
+from photomancy.infer.particles import categorical_indices, systematic_indices
 from photomancy.postproc.core.statistics import student_t_sf
 
 _ONE_SIGMA = 0.8413  # chance to lie below plus one standard deviation
@@ -52,8 +57,9 @@ class Effort(NamedTuple):
         rounds: Rounds of steps at each strength.
         frames: Trials in each population for which the frames themselves are asked.
         asks: How often they are asked anew for each, at each strength.
-        again: How often the work may be raised before the answer is calculated, where
-            the populations of a small search do not agree.
+        again: How often in all the work may be raised before the answer is calculated,
+            where the populations of a small search do not agree. Zero leaves it as it
+            is. No raise is made that would need more than 2 GiB of memory.
     """
 
     repeats: int = 8
@@ -66,7 +72,7 @@ class Effort(NamedTuple):
     again: int = 2
 
     def more(self) -> "Effort":
-        """Return about four times the work."""
+        """Return about four times the work, with as many raises beyond it."""
         return self._replace(
             first=4 * self.first,
             count=2 * self.count,
@@ -80,15 +86,18 @@ class Trials(eqx.Module):
 
     Attributes:
         z: Flat vectors, ``(R, N, d)``.
-        priors: Log prior of each free entry, ``(R, N, E)``.
+        priors: Log prior of each part that is drawn apart, ``(R, N, P)``.
         low: Log density of the data that count in full from the start, ``(R, N)``.
         high: Log density of the data that count in full at the end, ``(R, N)``.
+        founder: The draw from the prior that each trial descends from, ``(R, N)``.
+            Those of one founder are a family, and only families are independent.
     """
 
     z: Array
     priors: Array
     low: Array
     high: Array
+    founder: Array
 
     @property
     def gain(self) -> Array:
@@ -137,7 +146,7 @@ class Path(eqx.Module):
         return self.fit if self.spread is None else self.spread
 
     def at(self, z) -> tuple[Array, Array, Array]:
-        """Return the log prior of each entry and both scores of one flat vector."""
+        """Return the log prior of each part and both scores of one flat vector."""
         good = jnp.all(jnp.isfinite(z))
         z = jnp.where(good, z, 0.0)
         model, priors = self.drawn.flat_priors(z)
@@ -150,10 +159,9 @@ class Path(eqx.Module):
         high = more + _score(self.high, model)
         return priors, *(jnp.where(some, x, -jnp.inf) for x in (low, high))
 
-    def trials(self, z) -> Trials:
-        """Return the trials at some flat vectors, ``(..., d)``."""
-        parts = jax.lax.map(self.at, z.reshape(-1, z.shape[-1]), batch_size=self.batch)
-        return Trials(z, *(a.reshape(*z.shape[:-1], *a.shape[1:]) for a in parts))
+    def trials(self, z, founder) -> Trials:
+        """Return the trials at some flat vectors, ``(N, d)``, with their founders."""
+        return Trials(z, *jax.lax.map(self.at, z, batch_size=self.batch), founder)
 
 
 def evened(fit: Fit) -> Fit | None:
@@ -162,19 +170,22 @@ def evened(fit: Fit) -> Fit | None:
     A part with little prior may hold most of the answer, as the wide noise of a bad
     point does. Its own draws would be few or none. So the draws are made with weights
     ``(1 - e) w + e / M`` for the ``M`` parts, and the ratio of the priors is counted
-    with the data. With ``n`` such numbers ``e = 1 / 2n``. Then the ratio is nowhere
-    above ``(1 - e)**-n <= 2``, however many there are.
+    with the data. Where a draw takes at most ``n`` such choices, ``e = 1 / 2n``. Then
+    the ratio is nowhere above ``(1 - e)**-n <= 2``, however many there are.
     """
 
     def is_mixture(x) -> bool:
         return isinstance(x, Mixture)
 
-    def holds(law) -> bool:
-        return any(map(is_mixture, jax.tree.leaves(law, is_leaf=is_mixture)))
+    def depth(law) -> int:
+        """Return how many mixtures stand within each other."""
+        found = filter(is_mixture, jax.tree.leaves(law, is_leaf=is_mixture))
+        return max((1 + depth(one.component_distribution) for one in found), default=0)
 
     names, sizes = fit.flat_layout()
-    mixed = {key for key in fit.free if holds(fit.free[key])}
-    n = sum(size for (key, _), size in zip(names, sizes, strict=True) if key in mixed)
+    n = sum(
+        size * depth(fit.free[key]) for (key, _), size in zip(names, sizes, strict=True)
+    )
     if not n:
         return None
 
@@ -208,33 +219,78 @@ def _rows(function, *trees):
 
 
 @eqx.filter_jit
-def _asked(path: Path, z) -> Trials:
-    return path.trials(z)
+def _asked(path: Path, z, founder) -> Trials:
+    return path.trials(z, founder)
 
 
-def asked(path: Path, z) -> Trials:
+def asked(path: Path, z, founder) -> Trials:
     """Return the trials at the flat vectors of several populations, ``(R, N, d)``."""
-    return _rows(lambda z: _asked(path, z), z)
+    return _rows(lambda *each: _asked(path, *each), z, founder)
+
+
+class Draws(NamedTuple):
+    """First draws of one population, by what they can be made from again.
+
+    Attributes:
+        made_from: What :func:`~._steps.first_draw` makes each from.
+        log_weight: Log of the prior over the density each was drawn with, ``(N,)``.
+        gain: Log density of all data, ``(N,)``.
+    """
+
+    made_from: tuple[Array, Array]
+    log_weight: Array
+    gain: Array
 
 
 @eqx.filter_jit
-def _drawn(path: Path, key, count: int) -> Trials:
-    """Draw one population from the prior, ``(N, ...)``."""
+def _drawn(path: Path, tools: Tools, key, count: int) -> Draws:
+    """Draw one population, and keep only how much each draw counts."""
+    seed, where = jax.random.split(key)
+    squares = jnp.zeros((count, 0), int)
+    if tools.led:
+        law = tools.places.first_law().ravel()
+        squares = categorical_indices(where, law, (count, len(tools.led)))
+    made_from = jax.random.split(seed, count), squares
 
-    def one(key):
-        z = path.drawn.to_flat(path.drawn.sample_prior(key))
-        return Trials(z, *path.at(z))
+    def one(made_from):
+        z, log_weight = first_draw(path.drawn, tools, *made_from)
+        return log_weight, path.at(z)[-1]
 
-    return jax.lax.map(one, jax.random.split(key, count), batch_size=path.batch)
+    return Draws(made_from, *jax.lax.map(one, made_from, batch_size=path.batch))
 
 
 @eqx.filter_jit
-def _next_strength(pilot: Trials, log_weight, strength, share) -> Array:
+def _kept(path: Path, tools: Tools, key, draws: Draws, strength, count: int):
+    """Raise the data on some first draws, and draw ``count`` of them.
+
+    Returns:
+        The trials, and the log of the mean weight of all draws.
+    """
+    log_w = draws.log_weight + strength * draws.gain
+    total = logsumexp(log_w)
+    log_w = jnp.where(jnp.isfinite(total), log_w - total, -math.log(log_w.size))
+    at = systematic_indices(key, log_w, count)
+
+    def one(made_from):
+        return first_draw(path.drawn, tools, *made_from)[0]
+
+    some = jax.tree.map(lambda a: a[at], draws.made_from)
+    z = jax.lax.map(one, some, batch_size=path.batch)
+    return path.trials(z, at), total - math.log(log_w.size)
+
+
+@eqx.filter_jit
+def _next_strength(gain, log_weight, strength, share) -> Array:
     """Return how far the data can go up with some effective share of the pilot left.
 
     A rise that no strength allows is taken as small as numbers go.
+
+    Args:
+        gain: What the full strength adds to the log density of each trial.
+        log_weight: Its weight at the strength where the data are.
+        strength: That strength.
+        share: The share.
     """
-    gain = pilot.gain
     base = log_weight - jnp.where(gain == -jnp.inf, 0.0, strength * gain)
     after = kish_temperature(base, gain, strength, share)
     least = jnp.maximum(_LEAST, jnp.nextafter(strength, 1.0))
@@ -262,20 +318,6 @@ def _resampled(key, trials: Trials, log_weight, count: int) -> Trials:
 
     keys = jax.random.split(key, len(log_weight))
     return jax.vmap(one)(keys, log_weight, trials)
-
-
-@eqx.filter_jit
-def _first_rise(path: Path, key, first: int, count: int, strength):
-    """Draw a population from the prior, raise the data, and draw ``count`` of it.
-
-    Returns:
-        The trials, and the log of the mean weight of the first draws.
-    """
-    keys = jax.random.split(key)
-    trials = jax.tree.map(lambda a: a[None], _drawn(path, keys[0], first))
-    log_weight, gain = _weighed(trials, jnp.zeros((1, first)), 0.0, strength)
-    kept = _resampled(keys[1], trials, log_weight, count)
-    return jax.tree.map(lambda a: a[0], (kept, gain))
 
 
 @eqx.filter_jit
@@ -317,7 +359,7 @@ def _moved(
         new, ratio, fresh, _ = proposed(
             path.fit, path.drawn, tools, guides, strength, make, trials.z
         )
-        there = path.trials(new)
+        there = path.trials(new, trials.founder)
         # What was drawn from the prior has the density of the way there.
         ratio = ratio + jnp.sum(
             jnp.where(fresh, trials.priors - there.priors, 0.0), axis=-1
@@ -346,9 +388,10 @@ def _moved_by_reading(
 
     def ask(trials, key):
         chain, accept = jax.random.split(key)
-        start = Trials(trials.z, trials.priors, jnp.zeros_like(trials.low), trials.low)
+        start = replace(trials, low=jnp.zeros_like(trials.low), high=trials.low)
         end = _moved(reading, tools, jnp.ones(()), steps, guides, chain, start)
-        there = Trials(end.z, end.priors, end.high, path.trials(end.z).high)
+        there = path.trials(end.z, end.founder)
+        there = replace(there, low=end.high)
         gain = strength * (there.gain - trials.gain)
         return _accepted(accept, trials, there, gain), None
 
@@ -402,51 +445,50 @@ class Rise(NamedTuple):
     alive: bool
 
 
-def _dead(pilot: Trials, effort: Effort) -> Rise:
+def _dead(size: int, effort: Effort) -> Rise:
     """Return what is left where no pilot has a trial that the data allow.
 
     There is no way up without one, so the other populations are not asked.
+
+    Args:
+        size: Length of a flat vector.
+        effort: The work.
     """
     shape = effort.repeats + 1, effort.count
-    some = jnp.arange(effort.count) % effort.first
-
-    def few(a):
-        return jnp.broadcast_to(a[some], (shape[0], *a[some].shape))
-
-    trials = jax.tree.map(few, pilot)
-    return Rise(trials, jnp.zeros(shape), jnp.full(shape[0], -jnp.inf), False)
+    none = jnp.full_like(jnp.zeros(shape), -jnp.inf)
+    parts = jnp.zeros((*shape, size)), none[..., None], none, none
+    return Rise(Trials(*parts, jnp.zeros(shape, int)), none, none[:, 0], False)
 
 
 def begun(path: Path, tools: Tools, key, effort: Effort) -> Rise:
-    """Draw all populations from the prior and switch the data of ``path`` on."""
-    keys = jax.random.split(key, 4)
+    """Draw all populations and switch the data of ``path`` on, from none of them."""
+    keys, first = jax.random.split(key, 5), effort.first
     # A pilot without a trial that the data allow says nothing, and it is not counted.
     # So another may be drawn in its place, as often as there are others.
     for again in jax.random.split(keys[0], effort.repeats):
-        pilot = _drawn(path, again, effort.first)
-        if bool(jnp.any(jnp.isfinite(pilot.law(1.0)))):
+        pilot = _drawn(path, tools, again, first)
+        if bool(jnp.any(jnp.isfinite(pilot.log_weight + pilot.gain))):
             break
     else:
-        return _dead(pilot, effort)
-    # The draws of the pilot say how far the data can go up at once.
-    share = jnp.asarray(min(effort.count / effort.first, 1.0))
-    even = jnp.zeros(effort.first)
-    strength = _next_strength(pilot, even, jnp.zeros(()), share)
-    trials, total = _rows(
-        lambda key: _first_rise(path, key, effort.first, effort.count, strength),
-        jax.random.split(keys[1], effort.repeats + 1),
-    )
-    if not bool(jnp.isfinite(total[0])):
-        # It drew nothing that the data allow. The draws that chose the strength did.
-        pilot = jax.tree.map(lambda a: a[None], pilot)
-        weight, gain = _weighed(pilot, even[None], 0.0, strength)
-        pilot = _resampled(keys[0], pilot, weight, effort.count)
-        trials = jax.tree.map(lambda a, b: a.at[:1].set(b), trials, pilot)
-        total = total.at[0].set(gain[0])
+        return _dead(tools.layout.period.size, effort)
+    # Its draws say how far the data can go up at once.
+    share = jnp.asarray(min(effort.count / first, 1.0))
+    strength = _next_strength(pilot.gain, pilot.log_weight, jnp.zeros(()), share)
+    others = jax.random.split(keys[1], effort.repeats)
+    others = (_drawn(path, tools, one, first) for one in others)
+    rows = [
+        _kept(path, tools, one, draws, strength, effort.count)
+        for one, draws in zip(
+            jax.random.split(keys[2], effort.repeats + 1),
+            chain([pilot], others),
+            strict=True,
+        )
+    ]
+    trials, total = jax.tree.map(lambda *each: jnp.stack(each), *rows)
     steps = effort.rounds * len(tools.tasks)
-    trials = moved(path, tools, keys[2], trials, strength, steps)
+    trials = moved(path, tools, keys[3], trials, strength, steps)
     none = jnp.zeros_like(trials.low)
-    return risen(path, tools, keys[3], trials, none, effort, (strength, total))
+    return risen(path, tools, keys[4], trials, none, effort, (strength, total))
 
 
 def risen(
@@ -471,11 +513,11 @@ def risen(
     strength, total = (jnp.zeros(()), jnp.zeros(len(log_weight))) if begins else start
     steps = effort.rounds * len(tools.tasks)
     while strength < 1:
-        pilot = jax.tree.map(lambda a: a[0], trials)
-        if not bool(jnp.any(jnp.isfinite(pilot.law(1.0) + log_weight[0]))):
+        gain = trials.gain[0]
+        if not bool(jnp.any(jnp.isfinite(gain + log_weight[0]))):
             return Rise(trials, log_weight, total, False)
         share = jnp.asarray(effort.share)
-        after = _next_strength(pilot, log_weight[0], strength, share)
+        after = _next_strength(gain, log_weight[0], strength, share)
         log_weight, gain = _weighed(trials, log_weight, strength, after)
         total = total + gain
         if after == 1 and begins:
@@ -503,6 +545,8 @@ def mean_of(log_each) -> tuple[float, float, float]:
     top, n = log_each.max(), len(log_each)
     if not np.isfinite(top):
         return -math.inf, math.inf, 0.0
+    if n < 2:
+        return float(top), math.inf, 1.0
     z = np.exp(log_each - top)
     error = z.std(ddof=1) / math.sqrt(n) / z.mean() * few_repeats(n)
     counted = z.sum() ** 2 / (z**2).sum()

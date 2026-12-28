@@ -27,26 +27,28 @@ class Layout(eqx.Module):
 
     Attributes:
         period: Period of each number, or zero, ``(d,)``.
-        entry: Free entry of each number, in the order of ``sorted(fit.free)``.
+        part: Which numbers the prior draws together (``Fit.flat_parts``).
         own: The numbers of the orbit, light and mass of each planet, ``(P, d)``.
         light: Those of the light of each planet, ``(P, d)``. A mass is none: it says
             how fast the orbit is.
         sets: Numbers that a draw from the prior can replace together, ``(S, d)``.
-        swaps: Orders of the vector that exchange two planets, ``(W, d)``.
+        swaps: Orders of the vector that exchange two planets of the star whose orbits
+            are free, ``(W, d)``.
         swapped: The two planets of each.
-        scales: For each planet the entry that scales its light, the place in it, and
-            the power with which the light goes, or None where nothing free does that
-            and nothing else.
+        scales: For each planet the entry that scales its light, the place in it, the
+            power with which the light goes, and the place in the flat vector. None
+            where nothing free does that and nothing else.
         orbits: Keys of the free orbits that the steps can turn and move.
         scene: Path of the star whose orbits are free, or None.
         turning: Planets whose orbits are free.
+        stars: Path of the star of each planet.
         rows: Row of each planet in the chain of the orbits.
         bodies: Place of each planet among those of the scene, which is the order of its
             light and of its places.
     """
 
     period: Array
-    entry: Array
+    part: tuple[int, ...] = eqx.field(static=True)
     own: Array
     light: Array
     sets: Array
@@ -56,6 +58,7 @@ class Layout(eqx.Module):
     orbits: tuple[str, ...] = eqx.field(static=True)
     scene: str | None = eqx.field(static=True)
     turning: tuple[int, ...] = eqx.field(static=True)
+    stars: tuple[str, ...] = eqx.field(static=True)
     rows: tuple[int, ...] = eqx.field(static=True)
     bodies: tuple[int, ...] = eqx.field(static=True)
 
@@ -68,24 +71,20 @@ class Layout(eqx.Module):
                 orbit do so around one star.
         """
         names, sizes = fit.flat_layout()
-        keys, blocks = sorted(fit.free), fit.blocks
+        blocks, part = fit.blocks, fit.flat_parts()
         # The coordinates of a chart with a gauge cannot be told from an orbit alone.
         free = [k for k, b in blocks.items() if isinstance(b, OrbitBlock)]
         orbits = [k for k in free if not blocks[k].chart.gauge_unit_size]
-        owner, label, entry, whole, shines = [], [], [], [], []
+        owner, label, moving, shines = [], [], [], []
         for (key, name), size in zip(names, sizes, strict=True):
             owner += _owners(fit, key, size)
             label += [(re.sub(r"planets\[\d+\]", "planets", key), name)] * size
-            entry += [keys.index(key)] * size
-            law = fit.leaf_laws.get(key)
-            alone = key in free or (law is not None and law.event_dim == 0)
-            whole += [not alone] * size
+            moving += [key in free] * size
             shines += [re.search(r"\.planets\[\d+\]\.", key) is not None] * size
         planets = sorted({one for one in owner if one is not None})
-        entry, count = np.array(entry, int), len(owner)
+        count = len(owner)
         own = [[one == planet for one in owner] for planet in planets]
-        own = np.array(own, bool).reshape(-1, count)
-        moving = np.array([keys[e] in free for e in entry], bool)
+        own = np.array(own, bool).reshape(len(planets), count)
         stars = sorted({_star(blocks[k]) for k in free})
         if len(stars) > 1:
             raise ValueError(
@@ -95,22 +94,24 @@ class Layout(eqx.Module):
             (i, j)
             for i in range(len(planets))
             for j in range(i)
-            if _labels(own[i], label) == _labels(own[j], label)
+            if planets[i][0] == planets[j][0] == next(iter(stars), None)
+            and _labels(own[i], label) == _labels(own[j], label)
         ]
         turning = {(_star(blocks[k]), row) for k in orbits for row in blocks[k].rows}
         period = [0.0 if period is None else period for period in fit.periods()]
         return cls(
             jnp.array(period),
-            jnp.asarray(entry),
+            tuple(part.tolist()),
             jnp.asarray(own),
             jnp.asarray(own & np.array(shines, bool)),
-            jnp.asarray(_sets(own, moving, entry, np.array(whole, bool))),
+            jnp.asarray(_sets(own, np.array(moving, bool), part)),
             jnp.asarray(_swaps(own, pairs)),
             tuple(pairs),
             (None,) * len(planets),
             tuple(orbits),
             stars[0] if stars else None,
             tuple(i for i, planet in enumerate(planets) if planet in turning),
+            tuple(star for star, _ in planets),
             tuple(row for _, row in planets),
             tuple(resolve(fit.model, s).body_index.index(row) for s, row in planets),
         )
@@ -154,28 +155,20 @@ def _swaps(own, pairs) -> np.ndarray:
         order = np.arange(own.shape[1])
         order[a], order[b] = b, a
         orders.append(order)
-    return np.array(orders, int).reshape(-1, own.shape[1])
+    return np.array(orders, int).reshape(len(pairs), own.shape[1])
 
 
-def _sets(own, moving, entry, whole) -> np.ndarray:
+def _sets(own, moving, part) -> np.ndarray:
     """Return the sets of numbers that a draw from the prior replaces together.
 
-    All of them, the orbit and the rest of each planet and both, and each entry that is
-    of no planet. An entry whose numbers are drawn together (``whole``) is in a set with
-    all of its numbers or with none.
+    All of them, the orbit and the rest of each planet and both, and each part that is
+    of no planet. A part is in a set with all of its numbers or with none.
     """
-    entries = [entry == e for e in np.unique(entry)]
-    sets = [np.ones(entry.size, bool)]
+    sets = [np.ones(part.size, bool)]
     for mine in own:
-        parts = mine & moving, mine & ~moving, mine
-        sets += [part.copy() for part in parts if part.any()]
-    for one in entries:
-        rest = one & ~own.any(axis=0)
-        sets += [rest] if rest.any() else []
-    for part in sets:
-        for one in entries:
-            if (part & one).any() and whole[one].any():
-                part |= one
+        sets += [mine & moving, mine & ~moving, mine]
+    sets += [(part == p) & ~own.any(axis=0) for p in np.unique(part)]
+    sets = [np.isin(part, part[one]) for one in sets if one.any()]
     return np.unique(np.array(sets), axis=0)
 
 
@@ -248,9 +241,10 @@ def scales_of(fit: Fit, layout: Layout, bands: Bands) -> tuple:
     for (key, _), size in zip(names, sizes, strict=True):
         if key in fit.leaf_laws and fit.leaf_laws[key].event_dim == 0:
             numbers += [
-                (key, i, int(planet))
+                (key, i, start + i, int(planet))
                 for i in range(size)
                 for planet in np.flatnonzero(own[:, start + i])
+                if layout.stars[planet] == layout.scene
             ]
         start += size
     out = [None] * len(layout.rows)
@@ -260,11 +254,11 @@ def scales_of(fit: Fit, layout: Layout, bands: Bands) -> tuple:
     keys, which = jax.random.split(jax.random.key(0), _TRIED), tuple(numbers)
     found = [_scaled(fit, bands, key, layout.scene, which) for key in keys]
     found = jax.device_get(found)
-    for n, (key, i, planet) in enumerate(numbers):
+    for n, (key, i, at, planet) in enumerate(numbers):
         body = layout.bodies[planet]
         power = _power([(before, after[n]) for before, after in found], body)
         if power is not None and out[planet] is None:
-            out[planet] = (key, i, power)
+            out[planet] = (key, i, power, at)
     return tuple(out)
 
 
@@ -281,7 +275,7 @@ def _scaled(fit: Fit, bands: Bands, key, scene: str, numbers) -> tuple:
         value = jnp.ravel(x[key]).at[i].multiply(factor)
         return {**x, key: value.reshape(jnp.shape(x[key]))}
 
-    more = [[seen(times(k, i, f)) for f in _FACTORS] for k, i, _ in numbers]
+    more = [[seen(times(k, i, f)) for f in _FACTORS] for k, i, *_ in numbers]
     return seen(x), more
 
 

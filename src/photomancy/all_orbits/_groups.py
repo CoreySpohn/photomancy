@@ -6,6 +6,7 @@ sum of the weights of its trials, and right for whatever groups.
 
 import equinox as eqx
 import jax
+import jax.numpy as jnp
 import numpy as np
 from hwoutils.model_paths import resolve
 from jax import Array
@@ -40,7 +41,7 @@ def places_of(fit: Fit, layout: Layout, z, dates_d) -> Array:
 @eqx.filter_jit
 def _laws(path: Path, z) -> Array:
     """Return the log density of some trials, prior and data."""
-    return path.trials(z).law(1.0)
+    return path.trials(z, jnp.arange(len(z))).law(1.0)
 
 
 @eqx.filter_jit
@@ -133,13 +134,21 @@ def in_one_order(places, swaps, exchanges, middle) -> tuple[np.ndarray, np.ndarr
 def numbers_of(layout: Layout, z) -> np.ndarray:
     """Return flat vectors as points, with angles on circles, all of a like width.
 
-    They tell trials apart where no orbit is free.
+    They tell trials apart where no orbit is free. The width is that in the pilot, so
+    no point of it depends on another population.
+
+    Args:
+        layout: Which numbers are angles.
+        z: Several populations, the pilot first, ``(1 + R, N, d)``.
+
+    Returns:
+        The points, ``(1 + R, N, D)``.
     """
     z, period = np.asarray(z), np.asarray(layout.period)
-    angle = 2 * np.pi * z[:, period > 0] / period[period > 0]
-    plain = z[:, period == 0]
-    plain = plain / np.maximum(plain.std(axis=0), 1e-300)
-    return np.concatenate((plain, np.sin(angle), np.cos(angle)), axis=1)
+    angle = 2 * np.pi * z[..., period > 0] / period[period > 0]
+    plain = z[..., period == 0]
+    plain = plain / np.maximum(plain[0].std(axis=0), 1e-300)
+    return np.concatenate((plain, np.sin(angle), np.cos(angle)), axis=-1)
 
 
 def nearest(points, known, count: int) -> tuple[np.ndarray, np.ndarray]:
@@ -205,6 +214,24 @@ def families(points, valley: float = 0.25) -> np.ndarray:
                 both = members[names[0]] + members.pop(name)
                 members[names[0]] = sorted(both, key=thin.__getitem__)
     return family[same.ravel()]
+
+
+def led_families(points, valley: float = 0.25) -> np.ndarray:
+    """Return families of which the pilot alone says what they are.
+
+    A trial of another population is of the family of the nearest one in the pilot. So
+    what is done with the pilot on account of its families depends on nothing else.
+
+    Args:
+        points: The points of several populations, the pilot first, ``(1 + R, N, D)``.
+        valley: As for :func:`families`.
+
+    Returns:
+        A label for each, ``(1 + R, N)``.
+    """
+    own = families(points[0], valley)
+    others = nearest(np.concatenate(points[1:]), points[0], 1)[1]
+    return np.concatenate((own, own[others[:, 0]])).reshape(points.shape[:2])
 
 
 def ranked(family, weights) -> np.ndarray:

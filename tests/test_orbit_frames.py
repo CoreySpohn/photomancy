@@ -82,10 +82,14 @@ def test_a_visit_ends_a_day_after_its_last_exposure():
 
 
 def test_light_beyond_a_known_one_is_told_in_sigmas():
-    """Fails if the square of a significance is told: 2 in each of four pixels are 4."""
-    known = jnp.full((2, 2), 100.0), jnp.zeros((1, 1))
-    new = known[0] + 20.0, known[1] - 5.0
-    np.testing.assert_allclose(frames.beyond(new, known), 4.0)
+    """Fails if the square of a significance is told, or the noise of a dark pixel.
+
+    More light by 2 sigma in each of four pixels makes 4 sigma. One pixel goes from 1 to
+    4 electrons, by 3 sigma, so all make 5. One that got darker says nothing.
+    """
+    known = jnp.full((2, 2), 100.0), jnp.array([[1.0, 5.0]])
+    new = known[0] + 20.0, jnp.array([[4.0, 0.0]])
+    np.testing.assert_allclose(frames.beyond(new, known), 5.0)
 
 
 def test_the_light_of_a_planet_is_weighed_as_the_camera_counts_it(monkeypatch):
@@ -276,7 +280,9 @@ def test_the_noise_is_that_of_the_light_of_all_groups(monkeypatch):
     near = 1e-5 * jax.random.normal(jax.random.key(0), (2, 2, 40, 7))
     z = jnp.stack((here, beyond))[:, None] + near
     even = jnp.zeros((2, 80))
-    found = search.Found(jnp.zeros(2), z.reshape(2, 80, 7), even, even, True, ())
+    founder = jnp.zeros((2, 80), int)
+    parts = z.reshape(2, 80, 7), even, even, founder
+    found = search.Found(jnp.zeros(2), *parts, True, ())
     light = search.light_of(question, camera, found)
     each = [
         camera.charge(fit.model_at(fit.from_flat(one)[0])) for one in (here, beyond)
