@@ -310,6 +310,10 @@ for name, error in learned.errors.items():
     print(f"{name}: known to +-{float(error):.2f}")
 ```
 
+The strengths are logarithms, so 0.1 is 10 percent. A learned strength is the most probable one, and that
+is not the average: over 200 mirrors with one frame each it lay some 6 percent low. Its quoted error of 20
+percent covers that.
+
 Do the frames fit now? {func}`~photomancy.infer.misfits` counts in standard deviations of what noise
 does, so a number of 1 or 2 is nothing. `learn_hyperparameters` has asked the same, and would have
 warned above 5.
@@ -359,6 +363,30 @@ plt.show()
 The circle is around the real planet, and the two color scales differ by a factor of 80. On the left
 nearly every place holds a sure planet, or a sure hole. On the right nothing stands above 5.
 
+## Why the fit comes before the map
+
+A law with the ripples in it could map the frame at once, without a fit. It knows how large the errors
+are, and that seems to be enough. But a law takes the light of the ripples for a straight line, about
+the mirror that stands in the model, and light goes with the square of an error.
+
+So we drew 1500 mirrors without a planet, for a smaller telescope with 19 nm of known errors, and asked at
+eight places around each. The threshold was one that noise should pass once in 100 times. It passed
+
+| the unknown errors | with a line about no errors | with that line, and the squared light as noise | with a line about the mirror that was found |
+| --- | --- | --- | --- |
+| 0.15 nm and 0.14 percent of amplitude | 1.1 times | 1.0 times | 1.0 times |
+| 1.5 nm and 1.4 percent | 29 times | 2.0 times | 1.0 times |
+| 3 nm and 2.8 percent | 83 times | 2.9 times | 1.1 times |
+
+The first column holds only while the errors are very small. In the second the squared light counts with its
+right mean and its right size, and it still fails: such light is not normal noise, and large values are
+more common. Its quoted errors are 1.4 and 3.4 times as large, too. About the mirror that was found, only a
+little is left to know, and for that a line is enough.
+
+A map tells you if it was made without the fit. The camera is asked once more at the mirror that the frames
+gave, and `maps.shift` says by how many quoted errors the light beyond the line moves a place. Where that
+could double the chance of a false alarm, all places carry `MISFIT_LEFT_OUT`.
+
 ## Do the errors hold?
 
 One star says little: around it there are only some tens of independent places. So we did this for 48
@@ -372,8 +400,11 @@ real scatter of a planet's brightness over its quoted error, at 2, 3 and 4 lambd
 | a tenth of the light from the amplitude | 1.04, 1.02, 1.00 | 1.00, 1.00, 0.98 | 0.96, 0.98, 0.97 | 0.99, 0.99, 0.97 |
 | half of the light from the amplitude | 1.04, 1.00, 0.97 | 1.00, 0.99, 0.97 | 0.95, 0.97, 0.96 | 0.99, 0.99, 0.98 |
 
-Each number is known to 0.03 to 0.05. **So the quoted error of a planet is right to a few percent**, and
-no factor from the empty places around the star is needed.
+Each number is known to 0.03 to 0.05. **So here the quoted error of a planet was right to a few percent**,
+and no factor from the empty places around the star was needed. Here means: 3 nm that nobody knows beside 30 nm
+that the model has, errors that stay the same in all exposures, both strengths and the slope learned from the
+same frames, a climb that came to rest, and no warning. For another telescope try it before you rely on
+it: draw a mirror with `errors.draw(key)`, draw its frames with `simulate`, and do all of the above with them.
 
 **Do not leave out the amplitude.** With `path_only=True` the same mirrors gave 1.0 where all was in the
 path. With a tenth of the light from the amplitude they gave up to 1.3, and with half of it up to 4.3. The
