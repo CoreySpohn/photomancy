@@ -135,7 +135,8 @@ def numbers_of(layout: Layout, z) -> np.ndarray:
     """Return flat vectors as points, with angles on circles, all of a like width.
 
     They tell trials apart where no orbit is free. The width is that in the pilot, so
-    no point of it depends on another population.
+    no point of it depends on another population. A number that is one and the same in
+    all of the pilot stays as it is.
 
     Args:
         layout: Which numbers are angles.
@@ -147,7 +148,8 @@ def numbers_of(layout: Layout, z) -> np.ndarray:
     z, period = np.asarray(z), np.asarray(layout.period)
     angle = 2 * np.pi * z[..., period > 0] / period[period > 0]
     plain = z[..., period == 0]
-    plain = plain / np.maximum(plain[0].std(axis=0), 1e-300)
+    wide = plain[0].std(axis=0)
+    plain = plain / np.where(wide > 0, wide, 1.0)
     return np.concatenate((plain, np.sin(angle), np.cos(angle)), axis=-1)
 
 

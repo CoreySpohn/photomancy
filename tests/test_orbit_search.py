@@ -111,6 +111,9 @@ def test_the_pilot_alone_says_what_the_parts_are():
         labels.append(led_families(numbers_of(layout, now), 0.25)[0])
     assert len(np.unique(labels[0])) == 2
     np.testing.assert_array_equal(*labels)
+    # A pilot whose trials are all of one point has one part, and it has no width.
+    z[0] = 0.5
+    assert not np.any(led_families(numbers_of(layout, z), 0.25))
 
 
 @pytest.mark.parametrize("dimensions", [1, 3])
