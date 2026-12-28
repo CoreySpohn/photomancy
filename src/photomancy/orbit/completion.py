@@ -198,9 +198,11 @@ class Completion(eqx.Module):
                 orphans.append(owner)
         if orphans:
             raise ValueError(
-                f"free entries {sorted(set(orphans))} are neither orbit coordinates "
-                f"of the block {key!r} nor leaves a term proposes "
-                "(AbstractProposingTerm.leaf_path); a completion cannot draw them"
+                f"nothing here draws {sorted(set(orphans))}. This engine draws the "
+                f"orbit of the block {key!r}, and another value only where a term "
+                "proposes it, as a ReportTerm does with its leaf_path. Velocities do "
+                "not propose a mass: for a free mass use an OrbitBlock with a "
+                "ClassicalChart, and NestedSampling or NUTS, which move every value"
             )
         shape_idx, periods = tuple(shape_idx), fit.periods()
         scale = _data_scale_AU(linear, target) if scale_AU is None else scale_AU

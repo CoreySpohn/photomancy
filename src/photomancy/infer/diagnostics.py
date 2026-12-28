@@ -125,6 +125,16 @@ def kish_ess(log_weights):
     return _over_batch(_kish, log_weights)
 
 
+HOW_TO_AVERAGE = (
+    "For a mean or a percentile use the weights (forecast) or equal draws (sample)"
+)
+
+
+def worth_in_words(n_eff):
+    """Say how many equal draws the weighted ones are worth."""
+    return f"the draws have weights, and are worth {float(n_eff):.0f} equal ones"
+
+
 def khat_threshold(n_draws):
     """Return the usable-tail limit ``min(1 - 1/log10(S), 0.7)`` for ``S`` draws.
 

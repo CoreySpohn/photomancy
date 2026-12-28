@@ -41,7 +41,12 @@ from priorities import AbstractDistribution, Mixture, MultivariateNormal
 
 from photomancy.infer._precision import _as_wide
 from photomancy.infer.blocks import AbstractBlock
-from photomancy.infer.diagnostics import kish_ess, pareto_khat
+from photomancy.infer.diagnostics import (
+    HOW_TO_AVERAGE,
+    kish_ess,
+    pareto_khat,
+    worth_in_words,
+)
 from photomancy.infer.evidence import importance_evidence
 from photomancy.infer.fit import Fit, _check_draws, _wide_coordinates, _write_block
 from photomancy.infer.particles import (
@@ -119,6 +124,20 @@ class ReweightInfo(eqx.Module):
     refused: jax.Array
     support_covered: jax.Array
     log_mass_ratio: jax.Array
+
+    def in_words(self, log_weights) -> str:
+        """Say in words what the draws are worth under the new density.
+
+        Args:
+            log_weights: The log weights of the draws after the gate, shape ``(S,)``.
+        """
+        if not bool(self.refused):
+            return f"{worth_in_words(kish_ess(log_weights))}. {HOW_TO_AVERAGE}"
+        if not bool(self.support_covered):
+            why = "the new priors may reach where the old ones did not"
+        else:
+            why = f"{worth_in_words(self.n_eff)} (k-hat {float(self.khat):.2f})"
+        return f"refused: {why}. Run the new fit, as photomancy.infer.update does"
 
 
 class UpdateInfo(eqx.Module):
@@ -367,6 +386,9 @@ class Posterior(eqx.Module):
         samples: Entry dict with exactly the keys of ``fit.free``. A leaf-law entry is
             ``(*batch, N, *leaf_shape)``; a block entry is a dict of coordinate arrays
             ``(*batch, N, R)``. The draw axis is flat, in the backend's stored order.
+            **The draws are not equally probable:** each has its weight, and a mean, a
+            percentile or a histogram of them alone is wrong. :meth:`sample` takes equal
+            draws, and :meth:`forecast` averages with the weights.
         log_weights: Normalized log weights ``(*batch, N)``, float64
             (``logsumexp`` over ``N`` is zero). A slice that has no support is NaN.
         log_target: ``fit.log_density`` at the draws ``(*batch, N)``, float64: the
@@ -469,11 +491,19 @@ class Posterior(eqx.Module):
         For weighted draws, what they are worth, and why they carry no evidence.
         """
         self._require_slice("reason")
-        agreement = getattr(self.info, "agreement", None)
+        info = self.info
+        if isinstance(info, UpdateInfo):  # speak of the draws that were kept
+            info = info.refit if bool(info.reweight.refused) else info.reweight
+        agreement = getattr(info, "agreement", None)
         if agreement is not None:
             return agreement.reason
-        weighted = getattr(self.info, "importance", self.info)
-        if hasattr(weighted, "in_words"):
+        weighted = getattr(info, "importance", info)
+        kept = isinstance(weighted, ReweightInfo) and not bool(weighted.refused)
+        if kept and not is_unknown(self.status):  # a mark of the chains comes first
+            words = weighted.in_words(self.log_weights)
+            none = "There is no evidence, because there was none before these weights"
+            return f"{words}. {none}" if bool(jnp.isnan(self.log_evidence)) else words
+        if hasattr(weighted, "in_words") and not kept:
             return weighted.in_words(self.log_weights)
         if not is_unknown(self.status):
             return "no chains were compared, and nothing was refused"

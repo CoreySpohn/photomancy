@@ -205,8 +205,8 @@ def test_words_tell_the_number_of_their_round():
         parts = jnp.array(temperatures), worth, reached, as_float_leaf(khat), yes
         return ImportanceInfo(3, *parts, jnp.zeros((), int)).in_words(weights)
 
-    assert "worth 33, and they carry an evidence" in said()
-    assert "worth 33, and a few of them hold much" in said(khat=2.0)
+    assert "worth 33 equal ones. They carry an evidence" in said()
+    assert "worth 33 equal ones, but a few of them hold" in said(khat=2.0)
     assert "were worth 22.0. Take more" in said(reached=~yes)
     refused = (
         said(temperatures=(jnp.nan, 1.0, 1.0)),
