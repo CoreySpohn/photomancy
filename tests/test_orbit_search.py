@@ -3,7 +3,9 @@
 Maps that are written down stand for frames, so all numbers expected are sums by hand.
 """
 
+import itertools
 import math
+import tracemalloc
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -26,6 +28,7 @@ from photomancy.all_orbits._groups import (
     families,
     in_one_order,
     led_families,
+    nearest,
     numbers_of,
     places_of,
     ranked,
@@ -88,7 +91,8 @@ def test_only_the_star_whose_orbits_are_free_is_looked_up():
     free = {**fit.free, "sky[other].planets[0].flux_scale": light}
     layout = search.Question.of(Fit(World(sky, {}), free, fit.terms), 0.25).tools.layout
     *others, (key, place, at) = layout.scales
-    assert others == [None, None] and (key, place) == (SCALE, 0)
+    assert [one[0] for one in others] == ["sky[other].planets[0].flux_scale"] * 2
+    assert (key, place) == (SCALE, 0)
     assert np.flatnonzero(layout.light[2]).tolist() == [at]
 
 
@@ -181,11 +185,59 @@ def test_planets_are_exchanged_where_nothing_tells_them_apart(known):
     assert np.all(straight <= crossed)
 
 
-def test_the_heavier_group_of_the_pilot_comes_first():
-    """Fails if groups are ranked the other way, or by what the counted rows say."""
-    label = np.array([[7, 7, 3, 3], [7, 7, 3, 3]])
-    weight = np.array([[0.4, 0.4, 0.1, 0.1], [0.1, 0.1, 0.4, 0.4]])
-    np.testing.assert_array_equal(ranked(label, weight), [[0, 0, 1, 1]] * 2)
+def test_three_planets_are_taken_in_the_best_of_their_six_orders():
+    """Fails if exchanges of two at a time get stuck, or numbers go with other planets.
+
+    Three planets stand in a triangle, and those of the one trial in one that is turned
+    by 50 degrees. In four of the six orders no exchange of two makes the distances
+    smaller. By hand, a point of the unit circle is ``2 - 2 cos(50)`` from its neighbor,
+    as a square, so the least sum is three times that. The numbers are the angles.
+    """
+    angle = 2 * np.pi * np.arange(3) / 3
+    orders = np.array(list(itertools.permutations(range(3))))
+    turned = angle[orders] + np.deg2rad(50)
+
+    def places(angle):
+        return np.stack([np.cos(angle), np.sin(angle), 0 * angle], -1)[..., None, :]
+
+    swaps = np.array([[1, 0, 2], [2, 1, 0], [0, 2, 1]])
+    exchanges = ((0, 1, 0), (1, 2, 0), (2, 2, 1))
+    order, now = in_one_order(places(turned), swaps, exchanges, places(angle))
+    least = 3 * (2 - 2 * np.cos(np.deg2rad(50)))
+    cost = np.sum((now - places(angle)) ** 2, axis=(1, 2, 3))
+    np.testing.assert_allclose(cost, least)
+    np.testing.assert_allclose(places(np.take_along_axis(turned, order, axis=1)), now)
+    # If only the first two may be exchanged, the third stays where it is.
+    _, now = in_one_order(places(turned), swaps, exchanges[:1], places(angle))
+    np.testing.assert_array_equal(now[:, 2], places(turned)[:, 2])
+
+
+def test_near_points_are_found_in_the_memory_that_is_stated(monkeypatch):
+    """Fails if all distances are held at once, or if a part of the points is lost.
+
+    The distances of 3000 points from one another, with the places of the nearest, take
+    144 MB. A step in one of a line of points is told by its two neighbors.
+    """
+    line = np.arange(3000.0)[:, None] ** 1.1
+    monkeypatch.setitem(nearest.__globals__, "BLOCK_BYTES", 2**22)
+    tracemalloc.start()
+    away, at = nearest(line, line, 2)
+    most = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert most < 1.1 * 2**22
+    np.testing.assert_array_equal(at[:, 0], np.arange(3000))
+    due = np.append(line[1, 0] - line[0, 0], np.diff(line[:, 0]))
+    np.testing.assert_allclose(away[:, 1], due)
+
+
+def test_the_most_probable_group_comes_first():
+    """Fails if the pilot has a say in what the counted rows have, or none in the rest.
+
+    The label 5 is met by the pilot alone, and so is 4, which is heavier there.
+    """
+    label = np.array([[7, 3, 5, 4], [7, 3, 3, 3]])
+    weight = np.array([[0.8, 0.05, 0.05, 0.1], [0.1, 0.1, 0.4, 0.4]])
+    np.testing.assert_array_equal(ranked(label, weight), [[1, 0, 3, 2], [1, 0, 0, 0]])
 
 
 def test_the_trials_for_the_frames_keep_every_sum():
@@ -202,7 +254,8 @@ def test_the_trials_for_the_frames_keep_every_sum():
     own = rng.uniform(0.5, 1.5, 1000)
     own = own * share[part] / np.bincount(part, own)[part]
     log_w = jnp.log(jnp.asarray(own * 1000))[None]
-    at, log_ratio = search._some_of_each(jax.random.key(0), log_w, part[None], 64)
+    how = log_w, part[None], np.arange(1000)[None], 64
+    at, log_ratio, chance = search._some_of_each(jax.random.key(0), *how)
     at, weight = np.asarray(at[0]), np.exp(log_ratio[0])
     assert set(part[at]) == {0, 1, 2}
     told = np.bincount(part[at], weight) / 64
@@ -212,6 +265,10 @@ def test_the_trials_for_the_frames_keep_every_sum():
         due = np.average(np.arange(1000)[mine], weights=own[mine])
         mean = np.average(at[some], weights=weight[some])
         assert abs(mean - due) < size / some.sum()
+    # No trial has the weight of one that is drawn. So the squares of the shares of the
+    # drawn ones are what the whole had, and what the draws add.
+    squares = np.sum((weight / 64) ** 2)
+    np.testing.assert_allclose(np.sum((own / own.sum()) ** 2) + chance[0], squares)
 
 
 # -- what a search finds --------------------------------------------------------------

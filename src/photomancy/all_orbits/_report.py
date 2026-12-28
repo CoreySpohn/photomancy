@@ -133,9 +133,8 @@ class Orbits(eqx.Module):
     why. Only :attr:`log_each` still tells what each population found.
 
     Attributes:
-        groups: The groups, the most probable first. Which one that is says a population
-            that is not counted, or the first of two equal ones would always be quoted
-            with a little too much.
+        groups: The groups, the most probable first. So the first of two equal ones is
+            quoted with a little too much, by about half of its error.
         draws: Draws of all groups with their weights, their evidence and the fit that
             they are of, as every sampler of ``photomancy.infer`` returns them. A later
             visit can be added with ``draws.append_term`` without a new search, while
@@ -311,9 +310,13 @@ class Orbits(eqx.Module):
             )
         if self.known and self.fit.free:
             digits = max(1 - math.floor(math.log10(error)), 0)
+            law = ""
+            if any(isinstance(term, Images) for term in self.fit.terms):
+                law = " and the light and the drift that its images state. How these"
+                law += " were chosen is not in the error"
             lines.append(
                 f"log evidence {value:.{digits}f} +- {error:.{digits}f}, for what the "
-                f"draws met. One of {_ODDS} such answers misses a part of "
+                f"draws met{law}. One of {_ODDS} such answers misses a part of "
                 f"{self.unseen:.0e} of the priors. What the data say there is in none "
                 "of the errors below, nor in this one"
             )
@@ -366,14 +369,15 @@ def _rough(log_w, family, chance, effort: Effort) -> float:
     """Return the error of an evidence, as the families of draws tell it.
 
     A family adds its weight to the evidence. So the sum of the squares of their shares
-    is the relative variance, less what these scatter by where trials were only drawn
-    again (:attr:`Rise.chance`), which changes no evidence. (See Lee and Whiteley 2018,
-    Biometrika 105, 609.) No scatter is no proof that nothing is missed. So no evidence
-    is told better than one of the first draws.
+    is the relative variance, less what it is where no evidence was lost
+    (:attr:`Rise.chance`, for each population). (See Lee and Whiteley 2018, Biometrika
+    105, 609, for trials that are redrawn one by one. Here they are redrawn together,
+    which adds less.) No scatter is no proof that nothing is missed. So no evidence is
+    told better than one of the first draws.
     """
     w, repeats = jax.nn.softmax(log_w), effort.repeats
-    row = jnp.arange(len(w)) * repeats // len(w)
-    seen = _norm(w, family, len(w)) ** 2 - chance * _norm(w, row, repeats) ** 2
+    of_each = jnp.sum(w.reshape(repeats, -1), axis=1)
+    seen = _norm(w, family, len(w)) ** 2 - jnp.sum(chance * of_each**2)
     return math.sqrt(max(float(seen), (repeats * effort.first) ** -2))
 
 
@@ -401,6 +405,21 @@ def _values(problem: FitProblem, samples) -> Array:
         return jnp.concatenate(parts)
 
     return jax.lax.map(one, samples, batch_size=2048)
+
+
+def _periods(problem: FitProblem) -> np.ndarray:
+    """Return the full turn of each of these values that is an angle, or zero."""
+    fit, out = problem.fit, 2 * np.pi * problem.circles
+    keys = [
+        key
+        for (key, _), size in zip(*fit.flat_layout(), strict=True)
+        for _ in range(size)
+    ]
+    own = np.array([period or 0.0 for period in fit.periods()])
+    for key, at in problem.spans.items():
+        if problem.units[key].kind != "quantile":
+            out[at] = own[np.array(keys) == key]
+    return out
 
 
 @eqx.filter_jit
@@ -460,7 +479,7 @@ def seen_by(maps: PointEvidence, place, light) -> tuple[Array, Array]:
 
 
 @eqx.filter_jit
-def described(names, planets, share, share_error, log_w, height, values, circle, seen):
+def described(names, planets, share, share_error, log_w, height, values, period, seen):
     """Return one group.
 
     Args:
@@ -471,15 +490,18 @@ def described(names, planets, share, share_error, log_w, height, values, circle,
         log_w: Log weight of each draw, minus infinity for one of another group.
         height: Log density of each.
         values: The free values of each, (n, F).
-        circle: Whether each value is an angle.
+        period: The full turn of each value that is an angle, and zero of others.
         seen: Places, distances beyond the star, turns and whether these go from north
             through east, fates, and what the frames show, of each draw.
     """
     place, away, turns, forward, fate, shown = seen
-    middle = [weighted_mean(log_w, f(values)) for f in (jnp.sin, jnp.cos)]
-    middle = jnp.where(circle, jnp.arctan2(*middle), 0.0)
+    circle = period > 0
+    turn = jnp.where(circle, period, 1.0)
+    angle = 2 * jnp.pi * values / turn
+    middle = [weighted_mean(log_w, f(angle)) for f in (jnp.sin, jnp.cos)]
+    middle = jnp.where(circle, jnp.arctan2(*middle) * turn / (2 * jnp.pi), 0.0)
     off = values - middle
-    off = jnp.where(circle, jnp.mod(off + jnp.pi, 2 * jnp.pi) - jnp.pi, off)
+    off = jnp.where(circle, jnp.mod(off + turn / 2, turn) - turn / 2, off)
     points = weighted_quantile(log_w, off, jnp.array([0.16, 0.5, 0.84])) + middle
 
     # One slice for each planet and visit, with the draws behind.
@@ -653,12 +675,14 @@ def _groups(answer: Answer, draws, view, group, family, star, planets, maps, ban
         bands: When and in which light the visits looked, or None without visits.
     """
     fit, log_w = draws.fit, draws.log_weights
-    n, names, circle = len(log_w), (), jnp.zeros(0, bool)
-    values = jnp.zeros((n, 0))
+    n, names, period, values = len(log_w), (), jnp.zeros(0), jnp.zeros((len(log_w), 0))
     if fit.free:
         best = fit.model_at(take_draws(view, jnp.argmax(draws.log_target)))
         problem = at_model(fit, best)[0]
-        names, circle, values = problem.names, problem.circles, _values(problem, view)
+        # A gauge is a number of a chart that no orbit depends on.
+        told = np.array([".gauge[" not in name for name in problem.names], bool)
+        names = tuple(np.array(problem.names)[told].tolist())
+        period, values = _periods(problem)[told], _values(problem, view)[:, told]
     shape = n, len(planets), len(maps)
     place, light, away = jnp.zeros((*shape, 2)), jnp.zeros(shape), jnp.zeros(shape)
     turns = forward = jnp.zeros(shape[:2])
@@ -692,7 +716,7 @@ def _groups(answer: Answer, draws, view, group, family, star, planets, maps, ban
             jnp.where(mine, log_w, -jnp.inf),
             draws.log_target,
             values,
-            circle,
+            period,
             seen,
         )
         for share, error, mine in zip(*shares, marked.T, strict=True)
@@ -736,7 +760,7 @@ def reported(answer: Answer, stated: bool) -> Orbits:
         log_z, error = math.nan, math.nan
         log_w, height, z = (jnp.full_like(a, jnp.nan) for a in (log_w, height, z))
     elif fit.free:
-        error = max(error, _rough(log_w, family, found.chance, answer.effort))
+        error = max(error, _rough(log_w, family, found.chance[1:], answer.effort))
     samples, volume = fit.from_flat(z)
     info, kind = None, "monte_carlo"
     parts = samples, log_w, height - volume, log_z, error, fit, info, kind

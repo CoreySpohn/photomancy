@@ -5,7 +5,7 @@ and says the log of the density of the way back over that of the way there. It i
 taken with the chance of Metropolis and Hastings, which keeps a law exactly. So a step
 may be clumsy, and it is never wrong.
 
-Six kinds are taken in turn, in an order that is drawn:
+The kind of each is drawn from six, whatever came before it:
 
 - ``numbers``: along the difference of two other trials, in all numbers at once.
 - ``planet``: the same in the numbers of one planet.

@@ -31,6 +31,7 @@ from photomancy.all_orbits._climb import (
     evened,
     mean_of,
     risen,
+    rounded,
 )
 from photomancy.all_orbits._frames import (
     Camera,
@@ -40,6 +41,7 @@ from photomancy.all_orbits._frames import (
     without,
 )
 from photomancy.all_orbits._groups import (
+    BLOCK_BYTES,
     alike,
     families,
     in_one_order,
@@ -167,7 +169,7 @@ class Found(NamedTuple):
     founder: Array
     alive: bool
     exchanges: tuple
-    chance: float = 0.0
+    chance: Array
 
     @property
     def some(self) -> bool:
@@ -244,12 +246,9 @@ def _parts(question: Question, found: Found) -> np.ndarray:
     label = led_families(points, question.valley)
     if question.looks:
         label = 2 * label + np.stack([_blind(question, one) for one in found.z])
-    names, at = np.unique(label[0], return_inverse=True)
-    weight = np.bincount(at, np.exp(np.asarray(found.log_weight[0])))
-    rank = np.append(np.empty(len(names), int), len(names))
-    rank[np.argsort(-weight, kind="stable")] = np.arange(len(names))
-    place = np.minimum(np.searchsorted(names, label), len(names) - 1)
-    return rank[np.where(names[place] == label, place, len(names))]
+    weight = np.zeros(label.shape)
+    weight[0] = np.exp(np.asarray(found.log_weight[0]))
+    return np.minimum(ranked(label, weight), len(np.unique(label[0])))
 
 
 def _numbers(mass, count: int) -> np.ndarray:
@@ -262,7 +261,9 @@ def _numbers(mass, count: int) -> np.ndarray:
     return number
 
 
-def _some_of_each(key, log_weight, part, count: int) -> tuple[Array, Array]:
+def _some_of_each(
+    key, log_weight, part, founder, count: int
+) -> tuple[Array, Array, Array]:
     """Choose some trials of each population, with each of its parts among them.
 
     Which ones of a part is drawn by their weights, and they carry the share that the
@@ -273,12 +274,14 @@ def _some_of_each(key, log_weight, part, count: int) -> tuple[Array, Array]:
         key: PRNG key.
         log_weight: Weight of each trial, ``(1 + R, N)``.
         part: The part of each, ``(1 + R, N)``.
+        founder: The first draw that each descends from, ``(1 + R, N)``.
         count: How many are chosen of each population.
 
     Returns:
-        Places in the populations, and the logs of their weights, ``(1 + R, count)``.
+        Places in the populations, and the logs of their weights, ``(1 + R, count)``,
+        and what this adds to :attr:`Rise.chance`, ``(1 + R,)``.
     """
-    chosen, log_ratio = [], []
+    chosen, log_ratio, chance = [], [], np.zeros(len(part))
     for r, key_r in enumerate(jax.random.split(key, len(part))):
         w = np.exp(np.asarray(log_weight[r] - jnp.max(log_weight[r])))
         w = w / w.sum()
@@ -293,10 +296,12 @@ def _some_of_each(key, log_weight, part, count: int) -> tuple[Array, Array]:
             with np.errstate(divide="ignore"):
                 log_p = jnp.asarray(np.log(w[some] / mass[name]))
             mine = systematic_indices(keys[name], log_p, int(n))
+            chance[r] += mass[name] ** 2 * rounded(founder[r, some], log_p, int(n))
             chosen.append(some[np.asarray(mine)])
             log_ratio.append(np.full(n, math.log(mass[name] * count / n)))
     both = np.concatenate(chosen), np.concatenate(log_ratio)
-    return tuple(jnp.asarray(one).reshape(len(part), count) for one in both)
+    both = (jnp.asarray(one).reshape(len(part), count) for one in both)
+    return *both, jnp.asarray(chance)
 
 
 # -- one search -----------------------------------------------------------------------
@@ -316,7 +321,8 @@ def _held(question: Question, effort: Effort) -> Found:
     trials = asked(path, jnp.zeros((*shape, 0)), jnp.zeros(shape, int))
     height = trials.law(1.0)
     alive = bool(jnp.isfinite(height[0, 0]))
-    return _found(Rise(trials, jnp.zeros(shape), height[:, 0], alive))
+    chance = jnp.zeros(shape[0])
+    return _found(Rise(trials, jnp.zeros(shape), height[:, 0], alive, chance))
 
 
 def search(question: Question, key, effort: Effort) -> Found:
@@ -335,7 +341,9 @@ def search(question: Question, key, effort: Effort) -> Found:
     if question.full is None:
         return first
     part = _parts(question, first)
-    at, log_weight = _some_of_each(keys[1], first.log_weight, part, effort.frames)
+    at, log_weight, chance = _some_of_each(
+        keys[1], first.log_weight, part, first.founder, effort.frames
+    )
     # The frames are the last entry.
     path = Path(
         question.fit,
@@ -348,7 +356,7 @@ def search(question: Question, key, effort: Effort) -> Found:
     trials = asked(path, z, jnp.take_along_axis(first.founder, at, axis=1))
     rise = risen(path, tools, keys[2], trials, log_weight, effort, reading=reading)
     log_mean = first.log_mean + rise.log_mean
-    chance = first.chance + 1 / effort.frames + rise.chance
+    chance = first.chance + chance + rise.chance
     return _found(rise._replace(log_mean=log_mean, chance=chance), exchanges)
 
 
@@ -367,8 +375,9 @@ def _fits(question: Question, effort: Effort) -> bool:
     size, dates = layout.period.size, question.tools.dates_d.size
     first = effort.first * (6 + len(layout.rows))
     later = repeats * effort.count * (4 * size + 6 * dates * len(layout.rows))
+    most = 16 * max(first, later) + BLOCK_BYTES
     try:
-        admit(16 * max(first, later), DEFAULT_MAX_BYTES, "a search of more work")
+        admit(most, DEFAULT_MAX_BYTES, "a search of more work")
     except MemoryLimit:
         return False
     return True

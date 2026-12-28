@@ -9,12 +9,9 @@ at this strength (:mod:`._steps`). The product of the mean weights is the eviden
 few, and neither has the evidence of any part of the prior. So the only error of either
 is scatter, and several populations show it.
 
-A share is the evidence of a part over that of all. A ratio of two numbers without bias
-has some: about its relative variance, so it is small where its scatter is.
-
 **The populations do not know each other's answer.** The first is a pilot: the strengths
 are chosen from it, and it is not counted. Each other one takes the directions of its
-steps from the one before it, and draws the order of its steps for itself. So, given all
+steps from the one before it, and draws the kinds of its steps for itself. So, given all
 before it, each is an unbiased estimate of its own, and their scatter is that of their
 mean.
 """
@@ -41,6 +38,7 @@ from photomancy.postproc.core.statistics import student_t_sf
 
 _ONE_SIGMA = 0.8413  # chance to lie below plus one standard deviation
 _LEAST = 2.0**-60  # tol: algorithm, smallest step up of the strength from none
+_PATIENCE = 100  # rises in which the strength has to double, or there is no way up
 
 
 class Effort(NamedTuple):
@@ -53,7 +51,8 @@ class Effort(NamedTuple):
         repeats: Populations that are counted, besides the pilot.
         first: Draws from the prior in each.
         count: Trials in each from then on.
-        share: Effective share of the pilot that a rise of the data leaves.
+        share: Effective share of the pilot that a rise of the data leaves, between 0
+            and 1. The nearer to 1, the more and the smaller are the rises.
         rounds: Rounds of steps at each strength.
         frames: Trials in each population for which the frames themselves are asked.
         asks: How often they are asked anew for each, at each strength.
@@ -264,7 +263,7 @@ def _kept(path: Path, tools: Tools, key, draws: Draws, strength, count: int):
     """Raise the data on some first draws, and draw ``count`` of them.
 
     Returns:
-        The trials, and the log of the mean weight of all draws.
+        The trials, the log of the mean weight of all draws, and :attr:`Rise.chance`.
     """
     log_w = draws.log_weight + strength * draws.gain
     total = logsumexp(log_w)
@@ -276,7 +275,8 @@ def _kept(path: Path, tools: Tools, key, draws: Draws, strength, count: int):
 
     some = jax.tree.map(lambda a: a[at], draws.made_from)
     z = jax.lax.map(one, some, batch_size=path.batch)
-    return path.trials(z, at), total - math.log(log_w.size)
+    chance = 1 / log_w.size + rounded(jnp.arange(log_w.size), log_w, count)
+    return path.trials(z, at), total - math.log(log_w.size), chance
 
 
 @eqx.filter_jit
@@ -307,14 +307,37 @@ def _weighed(trials: Trials, log_weight, before, after) -> tuple[Array, Array]:
     return w, logsumexp(w, axis=-1) - jnp.log(w.shape[-1])
 
 
+def rounded(family, log_weight, count: int) -> Array:
+    """Return what the squares of the shares of families grow by in a redraw.
+
+    A systematic redraw gives a family that stands together with ``m`` times one of
+    ``count`` parts of the weight the whole number below ``m`` of trials or the one
+    above, and ``m`` in the mean. So the mean of the square of its share grows by
+    ``p (1 - p) / count**2``, with ``p`` the broken part of ``m``.
+
+    Args:
+        family: Family of each trial of a population, ``(N,)``. One that does not stand
+            together counts as several.
+        log_weight: Their weights, normalized to a sum of one.
+        count: How many are drawn.
+    """
+    run = jnp.cumsum(jnp.diff(family, prepend=family[:1]) != 0)
+    part = count * jax.ops.segment_sum(jnp.exp(log_weight), run, len(run)) % 1.0
+    return jnp.sum(part * (1 - part)) / count**2
+
+
 @eqx.filter_jit
-def _resampled(key, trials: Trials, log_weight, count: int) -> Trials:
-    """Draw trials again by their weights, each population from itself."""
+def _resampled(key, trials: Trials, log_weight, count: int) -> tuple[Trials, Array]:
+    """Draw trials again by their weights, each population from itself.
+
+    Beside them comes what :func:`rounded` returns for each population.
+    """
 
     def one(key, w, mine):
         w = jnp.where(jnp.any(jnp.isfinite(w)), w, 0.0)
-        at = systematic_indices(key, w - logsumexp(w), count)
-        return jax.tree.map(lambda a: a[at], mine)
+        w = w - logsumexp(w)
+        at = systematic_indices(key, w, count)
+        return jax.tree.map(lambda a: a[at], mine), rounded(mine.founder, w, count)
 
     keys = jax.random.split(key, len(log_weight))
     return jax.vmap(one)(keys, log_weight, trials)
@@ -327,7 +350,7 @@ def _guides(path: Path, tools: Tools, z) -> Guides:
 
 def _led(path: Path, tools: Tools, z) -> Guides:
     """Give each population that before it as guides, and the pilot itself."""
-    guides = _rows(lambda z: _guides(path, tools, z), z)
+    guides = _rows(lambda z: _guides(path, tools, z), z[:-1])
     before = jnp.maximum(jnp.arange(len(z)) - 1, 0)
     return jax.tree.map(lambda a: a[before], guides)
 
@@ -437,15 +460,16 @@ class Rise(NamedTuple):
         log_mean: Log of the evidence that each population gives, minus infinity where
             the data left it no trial.
         alive: Whether the pilot had trials that the data allow.
-        chance: Sum of ``1 / N`` over all times that ``N`` trials were drawn of others.
-            The shares of families scatter by that much although no evidence was lost.
+        chance: How much of the sum of the squares of the shares of the families of each
+            population is no sign of an error: the ``1 / N`` that ``N`` first draws of
+            equal weight have, and what redraws add (:func:`rounded`).
     """
 
     trials: Trials
     log_weight: Array
     log_mean: Array
     alive: bool
-    chance: float = 0.0
+    chance: Array
 
 
 def _dead(size: int, effort: Effort) -> Rise:
@@ -460,7 +484,8 @@ def _dead(size: int, effort: Effort) -> Rise:
     shape = effort.repeats + 1, effort.count
     none = jnp.full_like(jnp.zeros(shape), -jnp.inf)
     parts = jnp.zeros((*shape, size)), none[..., None], none, none
-    return Rise(Trials(*parts, jnp.zeros(shape, int)), none, none[:, 0], False)
+    trials = Trials(*parts, jnp.zeros(shape, int))
+    return Rise(trials, none, none[:, 0], False, jnp.zeros(shape[0]))
 
 
 def begun(path: Path, tools: Tools, key, effort: Effort) -> Rise:
@@ -487,11 +512,11 @@ def begun(path: Path, tools: Tools, key, effort: Effort) -> Rise:
             strict=True,
         )
     ]
-    trials, total = jax.tree.map(lambda *each: jnp.stack(each), *rows)
+    trials, total, chance = jax.tree.map(lambda *each: jnp.stack(each), *rows)
     steps = effort.rounds * len(tools.tasks)
     trials = moved(path, tools, keys[3], trials, strength, steps)
     none = jnp.zeros_like(trials.low)
-    start = strength, total, 1 / first + 1 / effort.count
+    start = strength, total, chance
     return risen(path, tools, keys[4], trials, none, effort, start)
 
 
@@ -512,10 +537,13 @@ def risen(
         reading: The path that ends at ``path.low``, by which the steps are made. The
             terms of ``path.high`` are then asked once for each chain of steps. None
             asks them at each step.
+
+    Raises:
+        ValueError: If the data go up by so little at a time that there is no end to it.
     """
-    begins = start is None
-    start = (jnp.zeros(()), jnp.zeros(len(log_weight)), 0.0) if begins else start
-    strength, total, chance = start
+    begins, none = start is None, jnp.zeros(len(log_weight))
+    strength, total, chance = (jnp.zeros(()), none, none) if begins else start
+    rises, before = 0, strength
     steps = effort.rounds * len(tools.tasks)
     while strength < 1:
         gain = trials.gain[0]
@@ -531,10 +559,18 @@ def risen(
             some = jnp.isfinite(gain)[:, None]
             log_weight = log_weight - jnp.where(some, gain[:, None], 0.0)
             return Rise(trials, jnp.where(some, log_weight, 0.0), total, True, chance)
-        strength, begins = after, False
+        strength, begins, rises = after, False, rises + 1
+        if rises % _PATIENCE == 0:
+            if strength < 2 * before:
+                raise ValueError(
+                    f"the data are switched on to {float(strength):.1e} after {rises} "
+                    f"rises, and hardly go up any more: each may leave {effort.share} "
+                    "of the pilot. Allow less with Effort.share"
+                )
+            before = strength
         key, first, second = jax.random.split(key, 3)
-        trials = _resampled(first, trials, log_weight, log_weight.shape[1])
-        chance = chance + 1 / log_weight.shape[1]
+        trials, more = _resampled(first, trials, log_weight, log_weight.shape[1])
+        chance = chance + more
         log_weight = jnp.zeros_like(trials.low)
         how = second, trials, strength, steps, reading, effort.asks
         trials = moved(path, tools, *how)

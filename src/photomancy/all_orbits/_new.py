@@ -18,8 +18,10 @@ between the images or two. :func:`~photomancy.infer.maximize` climbs to one of t
    and moved about by steps that keep the right law
    (:mod:`photomancy.all_orbits._climb`). What is lost on the way is the evidence.
 2. This is done eight times over, by populations that do not know of each other's
-   answer. Each has the right evidence and the right shares in the mean, however few
-   its worlds are. So the only error is scatter, and the eight show it.
+   answer. Each has the right evidence in the mean, however few its worlds are, and so
+   has each part of the priors. A share is a ratio of two such numbers. It is off by
+   about its variance, which is small where the eight agree. So the error is scatter,
+   and the eight show it.
 3. The frames of a visit take milliseconds for each world, and there are millions. So
    maps of what the frames say about a planet at any place
    (:func:`~photomancy.points.point_evidence`) lead the search, and the frames decide
@@ -72,6 +74,11 @@ def _check(fit: Fit, effort: Effort, valley: float) -> None:
         raise ValueError(
             "a search needs two populations, or nothing says how well it knows, and "
             f"some of everything else, not {effort}"
+        )
+    if not effort.share < 1:
+        raise ValueError(
+            "a rise that leaves all of the pilot is none: Effort.share is between 0 "
+            f"and 1, not {effort.share}"
         )
     if not 0 < valley < 1:
         raise ValueError(

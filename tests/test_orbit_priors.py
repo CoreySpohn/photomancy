@@ -6,7 +6,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import pytest
-from orbix.system.charts import CartesianChart
+from orbix.system.charts import CartesianChart, ClassicalChart
 from priorities import LogNormal, Uniform
 from skyscapes.population import AbstractOrbitLaw, OrbitLaw
 from written_maps import Said, looks, scene
@@ -121,3 +121,32 @@ def test_a_law_of_orbits_that_promises_nothing_is_taken_as_it_is(knows):
     found = all_orbits(fit, jax.random.key(0), effort=effort)
     assert found.known and found.evidence_error < 0.1
     assert abs(found.log_evidence - due) < 4 * found.evidence_error
+
+
+@pytest.mark.medium(reason="a search over the six numbers of one orbit, 10 s")
+def test_an_angle_that_is_known_to_lie_at_its_seam_has_a_narrow_range():
+    """Fails if an angle of a law without unit coordinates is taken for a line.
+
+    The data know the node to 0.1 rad about north, which is 0 and a full turn. So the
+    range of 68 percent is 0.2 wide, and the evidence is ``exp(-100) I_0(100)``.
+    """
+    law = OrbitLaw(Uniform(0.03, 0.15), a_AU=Uniform(1.5, 1.7))
+    law = Uneven(law, "cos_i", 0.5, 0.5)  # the density of the base, and no more known
+
+    def data(model):
+        node = model.sky["star"].dynamics.orbits.to_classical()["W_rad"][0]
+        return (jnp.cos(node) - 1) / 0.1**2
+
+    block = OrbitBlock(ClassicalChart(), law, (0,), "sky[star].dynamics")
+    fit = Fit(World({"star": scene()}, {}), {ORBITS: block}, (Said(data),))
+    effort = Effort(first=2**11, count=256, rounds=4, again=0)
+    found = all_orbits(fit, jax.random.key(0), effort=effort)
+    due = jnp.log(jax.scipy.special.i0e(100.0))
+    assert found.known and found.evidence_error < 0.2
+    assert abs(found.log_evidence - due) < 4 * found.evidence_error
+    group = found.groups[0]
+    at = group.names.index(f"{ORBITS}.W_rad")
+    assert abs(jnp.sin(group.median[at])) < 0.05
+    width = (group.high[at] - group.low[at]) / 2
+    assert abs(width - 0.1) < 0.03
+    assert group.low[at] < group.median[at] < group.high[at]

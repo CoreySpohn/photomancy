@@ -20,6 +20,7 @@ from photomancy.all_orbits import _search as search
 from photomancy.all_orbits._climb import Effort
 from photomancy.all_orbits._new import all_orbits
 from photomancy.infer import Fit, gain_over
+from photomancy.infer.particles import systematic_indices
 from photomancy.records import Images, World
 
 pytestmark = pytest.mark.float64_only(reason="log densities, and light of 1e-10")
@@ -65,13 +66,38 @@ def test_an_evidence_that_few_families_carry_has_their_error():
     """Fails if populations that agree by luck hide that few first draws made them.
 
     Eight draws of equal weight are four families, so the squares of their shares add
-    to 1 / 4. In each of two populations four trials were drawn of others once, so half
-    of that is chance. Had they been drawn twice, all of it would be, and one of the
-    first draws is what the evidence is known to at best.
+    to 1 / 4. Each of two populations has half of the weight. If a sum of 1 / 4 in one
+    of them is no sign of an error, 1 / 16 less is left. If one of 1 / 2 is none in
+    both, nothing is left, and one of the first draws is what the evidence is known to
+    at best.
     """
     log_w, half, effort = jnp.zeros(8), jnp.arange(8) // 2, Effort(repeats=2, first=50)
-    told = [report._rough(log_w, half, chance, effort) for chance in (0, 1 / 4, 1 / 2)]
-    np.testing.assert_allclose(told, [0.5, math.sqrt(1 / 8), 1 / 100])
+    chances = jnp.array([[0.0, 0.0], [0.25, 0.0], [0.5, 0.5]])
+    told = [report._rough(log_w, half, chance, effort) for chance in chances]
+    np.testing.assert_allclose(told, [0.5, math.sqrt(3 / 16), 1 / 100])
+
+
+def test_a_redraw_adds_to_the_squares_of_shares_what_is_said():
+    """Fails if the count of a family is taken to scatter more or less than it does.
+
+    Three families have 0.1, 0.25 and 0.65 of the weight, so 0.4, 1 and 2.6 of four
+    trials. By hand, the squares of their shares grow by ``2 * 0.24 / 16`` in the mean.
+    Trials of equal weight stay what they are in a redraw of as many. The mean of 4000
+    redraws is known to a sixtieth of the largest that one can add, 0.13.
+    """
+    family = jnp.array([0, 0, 5, 3, 3])
+    weight = jnp.array([0.02, 0.08, 0.25, 0.3, 0.35])
+    said = climb.rounded(family, jnp.log(weight), 4)
+    np.testing.assert_allclose(said, 0.03)
+    np.testing.assert_allclose(climb.rounded(family, jnp.full(5, -jnp.log(5)), 5), 0)
+
+    def squares(key):
+        at = systematic_indices(key, jnp.log(weight), 4)
+        return jnp.sum((jnp.bincount(family[at], length=6) / 4) ** 2)
+
+    each = jax.vmap(squares)(jax.random.split(jax.random.key(0), 4000))
+    grown = each - (0.1**2 + 0.25**2 + 0.65**2)
+    assert abs(grown.mean() - said) < 4 * each.std() / math.sqrt(4000)
 
 
 def test_a_mean_of_few_numbers_has_the_error_of_few():
@@ -138,6 +164,36 @@ def test_an_answer_needs_two_populations():
         all_orbits(fit, jax.random.key(0), effort=Effort(repeats=1))
 
 
+def test_a_rise_has_to_leave_less_than_all_of_the_pilot():
+    """Fails if a search goes on for ever because its data hardly go up.
+
+    A rise that leaves nearly all of the pilot is so small that a hundred of them do
+    not switch the data on to twice what a hundred before them did.
+    """
+    known = Normal(0.3, 0.005)
+    fit = one_number(
+        lambda model: known.log_prob(light(model)), Uniform(jnp.zeros(1), jnp.ones(1))
+    )
+    effort = Effort(first=128, count=32, rounds=1, again=0)
+    with pytest.raises(ValueError, match="between 0 and 1"):
+        all_orbits(fit, jax.random.key(0), effort=effort._replace(share=1.0))
+    with pytest.raises(ValueError, match="hardly go up"):
+        all_orbits(fit, jax.random.key(0), effort=effort._replace(share=1 - 1e-6))
+
+
+def test_a_table_says_how_probable_what_it_leaves_out_is():
+    """Fails if a group is left out of the table and nothing says so."""
+    fit = one_number(lambda model: 0 * light(model), Uniform(jnp.zeros(1), jnp.ones(1)))
+    effort = Effort(first=64, count=16, rounds=1, again=0)
+    found = all_orbits(fit, jax.random.key(0), effort=effort)
+    [group] = found.groups
+    shares = np.array([0.9, 0.095, 0.003, 0.002])
+    groups = tuple(replace(group, share=share) for share in jnp.asarray(shares))
+    text = str(replace(found, groups=groups))
+    assert "1. probability 0.900" in text and "2. probability 0.095" in text
+    assert "3. " not in text and "2 more with a probability of 0.005 together" in text
+
+
 # -- the whole way --------------------------------------------------------------------
 
 
@@ -166,7 +222,7 @@ def test_the_work_is_raised_once_for_all_and_the_answer_is_a_new_search(monkeypa
         # One population holds the evidence.
         log_mean = jnp.full_like(even[:, 0], -40.0).at[:2].set(0.0)
         parts = z, even, even, jnp.zeros((rows, 32), int)
-        return search.Found(log_mean, *parts, True, ())
+        return search.Found(log_mean, *parts, True, (), even[:, 0])
 
     turn = iter(range(100))
     monkeypatch.setattr(search, "_LIT", 1)
@@ -205,7 +261,7 @@ def test_frames_that_no_trial_explains_end_the_search(monkeypatch):
         even = jnp.zeros((rows, 32))
         log_mean = jnp.full_like(even[:, 0], -jnp.inf).at[0].set(0.0)
         parts = z, even, even, jnp.zeros((rows, 32), int)
-        return search.Found(log_mean, *parts, True, ())
+        return search.Found(log_mean, *parts, True, (), even[:, 0])
 
     monkeypatch.setattr(search, "search", stub)
     effort = Effort(first=64, count=32, rounds=1, again=0)
@@ -244,6 +300,9 @@ def test_frames_are_answered_at_the_light_that_is_handed_on(monkeypatch):
     assert group.significance[0, 1] > max(5, group.significance[0, 0])
     dark = images(search.without(fit.model, {"star": (0,)}))
     np.testing.assert_allclose(found.log_dark, dark, rtol=1e-12)
+    # Who reads the number reads in the same line what was chosen for it.
+    [line] = [one for one in str(found).splitlines() if "log evidence" in one]
+    assert "the light and the drift that its images state" in line
 
 
 def test_a_fit_with_nothing_free_has_the_density_of_its_data():

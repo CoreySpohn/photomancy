@@ -8,6 +8,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from hwoutils.memory import largest_batch
 from hwoutils.model_paths import resolve
 from jax import Array
 
@@ -18,7 +19,7 @@ from photomancy.infer.fit import Fit
 
 _NEAR = 12  # points around one that say how dense they lie there
 _WIDER = 8  # times as many say how that number grows with distance
-_CHUNK = 512  # points whose neighbors are sought at once
+BLOCK_BYTES = 2**27  # most memory for the distances that are held at once
 _LAW = 1e-6  # tol: statistical, log density that two names of one trial may differ by
 _SAME = 1e-8  # tol: algorithm, relative difference of two numbers that are one
 
@@ -73,7 +74,7 @@ def alike(path: Path, layout: Layout, z, dates_d) -> tuple[tuple[int, int, int],
         For each the place of the exchange among those of the layout, and the two
         planets by their places in the scene.
     """
-    if not layout.turning:
+    if not layout.turning or not layout.swapped:
         return ()
     fit, out = path.fit, []
     law, places = _laws(path, z), places_of(fit, layout, z, dates_d)
@@ -100,8 +101,8 @@ def in_one_order(places, swaps, exchanges, middle) -> tuple[np.ndarray, np.ndarr
     """Return for each trial the order of its numbers in which it is looked at.
 
     Else each solution would be seen twice, or six times for three planets. Planets that
-    nothing tells apart are taken in the order in which they are nearer, on the sky, to
-    those of one trial.
+    nothing tells apart are taken in that of all their orders in which they are nearest,
+    on the sky, to those of one trial.
 
     Args:
         places: As :func:`places_of` gives them, ``(n, K, D, 3)``.
@@ -112,23 +113,25 @@ def in_one_order(places, swaps, exchanges, middle) -> tuple[np.ndarray, np.ndarr
     Returns:
         Orders ``(n, d)``, and the places in this order, ``(n, K, D, 3)``.
     """
-    places, swaps, trials = (
-        np.asarray(places),
-        np.asarray(swaps),
-        np.arange(len(places)),
-    )
-    order = np.tile(np.arange(swaps.shape[1]), (len(places), 1))
-    who = np.tile(np.arange(places.shape[1]), (len(places), 1))
+    places, swaps = np.asarray(places), np.asarray(swaps)
+    # Every order of the planets that the exchanges lead to, and that of the numbers.
+    orders = {tuple(range(places.shape[1])): np.arange(swaps.shape[1])}
+    names = list(orders)
+    for name in names:
+        for s, i, j in exchanges:
+            other = list(name)
+            other[i], other[j] = name[j], name[i]
+            if tuple(other) not in orders:
+                orders[tuple(other)] = orders[name][swaps[s]]
+                names.append(tuple(other))
     on_sky, near = places[..., :2], np.asarray(middle)[..., :2]
     away = [np.sum((on_sky - one) ** 2, axis=(2, 3)) for one in near]
     away = np.stack(away, axis=-1)  # (n, planet of the trial, planet of the middle)
-    for s, i, j in exchanges * len(near):
-        now = away[trials, who[:, i], i] + away[trials, who[:, j], j]
-        other = away[trials, who[:, j], i] + away[trials, who[:, i], j]
-        some = np.flatnonzero(other < now)
-        order[some] = order[some][:, swaps[s]]
-        who[some[:, None], [i, j]] = who[some[:, None], [j, i]]
-    return order, np.take_along_axis(places, who[:, :, None, None], axis=1)
+    total = [away[:, name, np.arange(len(near))].sum(axis=1) for name in names]
+    best = np.argmin(total, axis=0)
+    who = np.array(names)[best][:, :, None, None]
+    order = np.array([orders[name] for name in names])[best]
+    return order, np.take_along_axis(places, who, axis=1)
 
 
 def numbers_of(layout: Layout, z) -> np.ndarray:
@@ -162,15 +165,20 @@ def nearest(points, known, count: int) -> tuple[np.ndarray, np.ndarray]:
         count: How many of them, the nearest first.
     """
     middle, count = known.mean(axis=0), min(count, len(known))
+    each = 16 * len(known) + 16 * count * known.shape[1]
+    block = largest_batch(max(len(points), 1), each, max(BLOCK_BYTES, each))
     points, known = points - middle, known - middle
-    squares, out = np.sum(known**2, axis=1), []
-    for some in np.array_split(points, -(-len(points) // _CHUNK)):
+    squares = np.sum(known**2, axis=1)
+
+    def one(some):
         far = squares - 2 * some @ known.T  # but for the square of the point itself
         at = np.argpartition(far, count - 1, axis=1)[:, :count]
         away = np.linalg.norm(some[:, None] - known[at], axis=2)
         order = np.argsort(away, axis=1, kind="stable")
-        out.append([np.take_along_axis(one, order, axis=1) for one in (away, at)])
-    away, at = (np.concatenate(one) for one in zip(*out, strict=True))
+        return [np.take_along_axis(each, order, axis=1) for each in (away, at)]
+
+    out = [one(some) for some in np.array_split(points, -(-len(points) // block))]
+    away, at = (np.concatenate(each) for each in zip(*out, strict=True))
     return away, at
 
 
@@ -239,9 +247,9 @@ def led_families(points, valley: float = 0.25) -> np.ndarray:
 def ranked(family, weights) -> np.ndarray:
     """Return the families numbered from the most probable to the least.
 
-    The pilot, row 0, says which is the more probable. If the populations that count
-    did, the first of two equal families would always be quoted with a little too much.
-    Those that the pilot does not have follow, by their weight in the others.
+    The populations that count say which is the more probable, and the pilot, row 0,
+    has a say only in the order of what they do not have. So the first of two equal
+    families is quoted with a little too much, by about half of its error.
 
     Args:
         family: Label of each trial, ``(1 + R, N)``.
@@ -254,5 +262,5 @@ def ranked(family, weights) -> np.ndarray:
         for rows in (slice(0, 1), slice(1, None))
     )
     rank = np.empty(len(names), int)
-    rank[np.lexsort((-others, -pilot))] = np.arange(len(names))
+    rank[np.lexsort((-pilot, -others))] = np.arange(len(names))
     return rank[at]
