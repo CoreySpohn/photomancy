@@ -46,6 +46,9 @@ _MAX_BOUND_LEVEL = 1e-3
 # one) are tied: values that went through logsumexp or a subtraction differ by
 # rounding even when they are mathematically equal.
 _TIE_ULPS = 64
+# Under its own normal law a normal posterior has log weights that are one number and
+# the rounding of two densities, which are large where there are many data.
+_FLAT = 1e-6  # tol: statistical, spread in nats that is no tail
 
 
 def _tied(diff, value):
@@ -209,10 +212,11 @@ def _khat(log_weights):
     bound = (top - cutoff_lw) / -jnp.log1p(-level)
     shape = jnp.minimum(shape, bound)
 
-    # Rounding-flat weights have no tail at all; a tail with fewer than five
+    # Flat weights have no tail at all; a tail with fewer than five
     # distinct exceedances cannot be fitted and fails closed.
     low = jnp.min(jnp.where(jnp.isfinite(lw), lw, jnp.inf))
     flat = _tied(top - low, jnp.maximum(jnp.abs(top), jnp.abs(low)))
+    flat = flat | (top - low <= _FLAT)
     return jnp.select(
         [endless | (n_finite < 1), flat | (n_fit == 0), n_distinct < _MIN_EXCEEDANCES],
         [jnp.nan, -jnp.inf, jnp.nan],
@@ -230,10 +234,10 @@ def pareto_khat(log_weights):
     log weights are dropped. A value below 0.5 means finite variance, at or
     below ``khat_threshold(S)`` usable, and at or above 1 no finite mean.
 
-    Rounding ties count as ties: log weights within 64 float epsilons of one
-    another over the whole slice are flat and return ``-inf``, and draws within
-    that tolerance of the cutoff are left out of the fit (discrete weight
-    levels such as quadrature or bin-probability weights).
+    Log weights within a millionth of one another over the whole slice are flat and
+    return ``-inf``. Rounding ties count as ties: draws within 64 float epsilons of
+    the cutoff are left out of the fit (discrete weight levels such as quadrature
+    or bin-probability weights).
 
     The fitted shape is capped by the bound that the largest ratio puts on a
     Pareto tail: with ``n`` distinct exceedances, cutoff ``u`` and largest ratio
