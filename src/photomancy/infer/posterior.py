@@ -1037,7 +1037,7 @@ def cluster_to_mixture(posterior, n_modes, key, *, keys=None, init=None, n_steps
     that separates the modes. For two modes, besides the random starts, one start
     splits the coordinate whose draws lie most nearly at equal distances on either
     side of its mean. The fit with the highest weighted mean log density under the
-    returned mixture wins.
+    returned mixture wins, with angles taken the short way around.
 
     A rare mode can escape the random starts. Even two equally common modes can
     be missed if they overlap on every coordinate or another coordinate shows
@@ -1154,14 +1154,13 @@ def cluster_to_mixture(posterior, n_modes, key, *, keys=None, init=None, n_steps
         each = assign(*modes)
         count = jnp.sum(each > 0, axis=0)
         # The floor that stabilizes assignment can span many widths of a mode.
-        means, covs, mass = moments(modes[0], each, 1e-6)
-        log_mass = jnp.log(jnp.maximum(mass, 1e-30))
-        law = Mixture(log_mass, MultivariateNormal(means, jnp.linalg.cholesky(covs)))
-        return law, jnp.any((count > 0) & (count <= d))
+        few = jnp.any((count > 0) & (count <= d))
+        return moments(modes[0], each, 1e-6), few
 
     def fits(start):
-        law, few = rounds(start)
-        score = w @ jnp.where(w > 0, law.log_prob(x), 0.0)
+        modes, few = rounds(start)
+        # Not by the density of the mixture, which takes an angle for a plain number.
+        score = w @ jax.nn.logsumexp(scores(*modes), axis=0)
         return jnp.where(few | jnp.isnan(score), -jnp.inf, score)
 
     if init is None:
@@ -1176,7 +1175,9 @@ def cluster_to_mixture(posterior, n_modes, key, *, keys=None, init=None, n_steps
             pair = jnp.stack((mean - shift, mean + shift))
             starts = jnp.concatenate((starts, pair[None]))
         centers = starts[jnp.argmax(jax.lax.map(fits, starts))]
-    law, few = rounds(centers)
+    (means, covs, mass), few = rounds(centers)
+    log_mass = jnp.log(jnp.maximum(mass, 1e-30))
+    law = Mixture(log_mass, MultivariateNormal(means, jnp.linalg.cholesky(covs)))
     return eqx.error_if(
         law,
         few,
