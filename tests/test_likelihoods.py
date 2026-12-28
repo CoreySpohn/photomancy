@@ -378,8 +378,8 @@ def test_low_rank_dense_density_and_conditional_mean(storage, monkeypatch):
     def refactor(*args, **kwargs):
         pytest.fail("a score must reuse the fixed covariance factor")
 
-    monkeypatch.setattr(jnp.linalg, "cholesky", refactor)
-    monkeypatch.setattr(np.linalg, "cholesky", refactor)
+    monkeypatch.setattr(jnp.linalg, "qr", refactor)
+    monkeypatch.setattr(np.linalg, "qr", refactor)
     sigma, basis = sigma.astype(np.float64), basis.astype(np.float64)
     used_basis = basis[mask.ravel()]
     cov = np.diag(sigma[mask] ** 2) + used_basis @ used_basis.T
@@ -391,7 +391,7 @@ def test_low_rank_dense_density_and_conditional_mean(storage, monkeypatch):
         with pytest.raises(PrecisionError, match="canonical"):
             like(masked_prediction)
         return
-    assert like.whitened.dtype == like.cholesky.dtype == np.float64
+    assert like.log_norm.dtype == np.float64
     with jax.debug_nans(True):
         np.testing.assert_allclose(like(masked_prediction), expected, rtol=1e-12)
     solved = np.linalg.solve(cov, data[mask] - predicted[mask])
@@ -473,6 +473,28 @@ def test_low_rank_float32_large_aligned_residual(data, basis):
     variance = 1 + np.sum(basis.astype(float) ** 2, axis=1)
     expected = stats.norm.logpdf(data, scale=np.sqrt(variance)).sum()
     np.testing.assert_allclose(value, expected, rtol=1e-12)
+
+
+@pytest.mark.float64_only(reason="likelihood values need double precision")
+def test_two_modes_that_are_nearly_one():
+    """Fails if a solve loses twice the digits where two modes repeat each other.
+
+    The modes ``(a, b, 0)`` and ``(a, -b, 0)`` have the covariance ``(2 a^2, 2 b^2, 0)``
+    and nothing beside its diagonal, so the pixels are independent normal numbers. With
+    ``b`` a tenth of the noise and ``a`` 3e7 times it, the products of the modes round
+    ``b`` away. An image as large as ``a`` leaves its rounding, 1e-8 of the noise.
+    """
+    a, b, sigma = 3e7, 0.1, np.array([0.5, 1.0, 2.0])
+    data = np.array([a, 0.3, 1.0])
+    basis = np.array([[a, a], [b, -b], [0.0, 0.0]])
+    like = low_rank_gaussian_loglike(data, sigma, basis)
+    light = np.array([2 * a**2, 2 * b**2, 0.0])
+    whole = light + sigma**2
+    expected = stats.norm.logpdf(data, scale=np.sqrt(whole)).sum()
+    np.testing.assert_allclose(like(0.0), expected, rtol=1e-12)
+    np.testing.assert_allclose(like.solve(data), data / whole, atol=1e-7)
+    modes = like.posterior_term(0.0)
+    np.testing.assert_allclose(modes, light / whole * data, rtol=1e-14, atol=1e-8)
 
 
 def test_low_rank_amplitude_statistics():
