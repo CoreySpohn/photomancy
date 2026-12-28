@@ -244,7 +244,10 @@ def _advance(
                 back = _sum((apply(step) for apply in pushed), back)
                 return solve_triangular(root, back, lower=True)
 
-            y, products, miss, capped, _ = _cg(product, rhs, _SOLVED, max_products)
+            target = _SOLVED * jnp.linalg.norm(rhs)
+            solve = _cg(product, rhs, target, max_products)
+            y, products = solve.step, solve.products
+            miss, capped = solve.residual, solve.capped | solve.failed
         step = solve_triangular(root.T, y)
         moved = [line.follow(step) for line in lines]
         promised = 0.5 * (slope @ step + damping * step @ step)
@@ -258,7 +261,7 @@ def _advance(
             return jnp.where(rhs @ rhs > 0, free @ free / (rhs @ rhs), 1.0)
 
         hidden = jax.lax.cond(damping > 0, undamped, lambda: jnp.ones_like(damping))
-        left = hidden * (promised + 0.5 * miss**2 * rhs @ rhs)
+        left = hidden * (promised + 0.5 * miss**2)
         left = jnp.where(capped, jnp.inf, left)
         # A state that is taken a part of the way hides the rest of its step.
         left = left / state.share**2
