@@ -267,6 +267,7 @@ def test_a_trial_hands_on_the_light_that_the_drift_scatters():
         drift_nm: object = 0.0
         charge: object = 0.0
         spread_nm: object = 0.0
+        square: object = 5.0
 
     near = SimpleNamespace(
         camera=lambda *_: (jnp.ones(2), jnp.zeros(2, int), jnp.array([7.0, 9.0])),
@@ -282,6 +283,7 @@ def test_a_trial_hands_on_the_light_that_the_drift_scatters():
     )
     _, fresh = FrameExpansion.trial(near, None, Fields())
     np.testing.assert_array_equal(fresh.charge, [8.0, 11.0])
+    assert fresh.square == 0  # the noise of the first step alone
 
 
 def test_light_in_electrons_does_not_depend_on_the_neighbors_of_a_pixel():
