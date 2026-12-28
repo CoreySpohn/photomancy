@@ -670,6 +670,14 @@ def test_a_step_that_is_held_back_does_not_end_a_climb():
     end = climb(problem, start, until=1, tol=1e-3, formed=True, max_products=20)
     assert abs(end.place[0]) < start.place[0]
 
+    # Loosening the damping after each success causes two overshoots in
+    # succession. Only the third solve should use the Hessian and a radius.
+    start = replace(start, damping=jnp.full_like(start.damping, 350000.0))
+    end = climb(problem, start, until=3, tol=1e-3, formed=True, max_products=20)
+    assert jnp.all(end.trace["tries"][:2] > 1)
+    np.testing.assert_array_equal(end.trace["radius"][:2], 0)
+    assert end.trace["radius"][2] > 0 and end.trace["products"][2] == 1
+
 
 class Pull(Steep):
     """Data that know the first number to a tenth, one width from its prior."""
@@ -828,6 +836,135 @@ def test_a_climb_between_two_places_that_send_it_to_each_other_ends():
     place, said = climbed(Jump(jnp.zeros(2)), [0.3, 0.0])
     assert "to and fro" in said
     assert 0 <= place[0] < 0.025
+
+
+class Pair(eqx.Module):
+    """A model of two numbers."""
+
+    first: jax.Array
+    second: jax.Array
+
+
+class SquareExpansion(JumpExpansion):
+    """A measurement of the square of the first number, with error 0.5."""
+
+    def trial(self, place, state):
+        """Return the log density with the error held."""
+        return -2 * (place[0] ** 2 - 1) ** 2, state
+
+    def form(self, coarse):
+        """Return the information from the slope of the square."""
+        return jnp.diag(jnp.array([16 * self.place[0] ** 2, 0.0]))
+
+
+class LaggingSquare(SquareExpansion):
+    """The same square after a lagging state has settled."""
+
+    lags = True
+
+
+class Square(Steep):
+    """A square that supplies its information by products or as a matrix."""
+
+    matrix: bool = eqx.field(static=True)
+    lags: bool = eqx.field(static=True, default=False)
+
+    def __call__(self, model):
+        """Return the log density of the measurement."""
+        return -2 * (model.first**2 - 1) ** 2
+
+    def expand(self, problem, place, state, share):
+        """Return the line and score at this place."""
+        value = self(problem.model_at(place))
+        kind = LaggingSquare if self.lags else SquareExpansion
+        near = kind(place, jnp.array(0.25, place.dtype), value, None)
+        return replace(near, matrix=near.form(False)) if self.matrix else near
+
+
+@pytest.mark.parametrize("matrix,lags", [(False, False), (True, False), (True, True)])
+def test_a_rest_beside_a_saddle_is_not_called_a_top(matrix, lags, tmp_path):
+    """A slope near zero hides a gain of 49/32 at x^2 = 7/8.
+
+    The second value is at its maximum, the first near a minimum, so a step of Gauss
+    and Newton promises nothing. A climb goes on from there, also from its file and
+    after a look that had too few products. With a lag it moves nothing and says so.
+    Fails if the look is left out, or if the sign of its curvature is wrong.
+    """
+    model = Pair(jnp.array(1e-6), jnp.array(3.0))
+    free = {"first": Normal(0.0, 1.0), "second": Normal(3.0, 1.0)}
+    fit = Fit(model, free, (Square(matrix, lags),))
+    whole = maximize(fit)
+    if lags:
+        assert not whole.converged and "start beside it" in whole.reason
+        return
+    assert whole.converged, whole.reason
+    assert abs(whole.model.first**2 - 7 / 8) < 0.025
+    file = tmp_path / "square.fit"
+    first = maximize(fit, file=file, max_steps=1)
+    assert first.state.quiet and not first.converged
+    limited = maximize(fit, first, max_products=1)
+    assert not limited.converged and "max_products" in limited.reason
+    assert maximize(fit, limited).converged
+    second = maximize(fit, file=file, max_steps=2)
+    assert second.state.trace["gain"][1] > 1e-3
+    assert difference(second, maximize(fit, max_steps=2)) is None
+    assert difference(whole, maximize(fit, file=file)) is None
+
+
+class Held(Jump):
+    """The same data, whose noise can be stated."""
+
+    noise: jax.Array | None = None
+
+    def begin(self, problem, place):
+        """Return the variance at a place, or the one that is stated."""
+        if self.noise is not None:
+            return self.noise
+        return super().expand(problem, place, None, None).variance
+
+    def expand(self, problem, place, state, share):
+        """Return the data with this noise."""
+        near = HeldExpansion(place, state, place[0], None, state, self.noise)
+        near = replace(near, matrix=near.form(False))
+        return replace(near, value=near.trial(place, None)[0])
+
+    def stated(self, state):
+        """Return the data with the noise of an end."""
+        return replace(self, noise=state)
+
+
+class HeldExpansion(JumpExpansion):
+    """These data about a place, which hand on the noise of the next one."""
+
+    noise: jax.Array | None = None
+
+    def line(self, damping):
+        """Return the line, along which the noise stays."""
+        near = super().line(damping)
+        return Line(near.slope, near.product, lambda step: (self.state, 0.0))
+
+    def trial(self, place, state):
+        """Return the density with the noise held, and the noise of the other place."""
+        there = jnp.where(place[0] < 0.012, 1.05, 1.0).astype(place.dtype)
+        value = super().trial(place, state)[0]
+        return value, there if self.noise is None else self.noise
+
+
+def test_the_way_out_of_two_such_places_is_the_one_that_the_reason_names():
+    """Fails if a climb with the noise of its end does not come to rest.
+
+    A larger ``tol`` also ends it, and can end other climbs beside a saddle.
+    """
+    model = Pair(jnp.array(0.0), jnp.array(3.0))
+    free = {"first": Normal(0.0, 1.0), "second": Normal(3.0, 1.0)}
+    peak = maximize(Fit(model, free, (Held(jnp.zeros(2)),)), {"first": 0.3})
+    assert "maximize(peak.fit, peak.model)" in peak.reason
+    end = maximize(peak.fit, peak.model)
+    assert end.converged, end.reason
+    # The top for one of the two noises, with a prior of width one about zero.
+    variance = float(end.fit.terms[0].noise)
+    top = 100 * (1 - 1 / variance) / (100 * (1 + 1 / variance) + 1)
+    assert abs(float(end.model.first) - top) < 0.005
 
 
 def test_an_unfinished_solve_cannot_end_a_climb():

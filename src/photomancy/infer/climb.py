@@ -10,7 +10,10 @@
 entries as products (:mod:`photomancy.infer.expansion`), and conjugate gradients solve
 with them, preconditioned by a cheaper form of the same information that serves as long
 as it helps. A step that does not give a part of the gain that it promised is damped
-until it does.
+until it does. After two steps in succession that promised badly, the climb goes on with
+the Hessian of the density, its noise held, inside of a ball that grows and shrinks with
+what the steps give. With a drift, whose volume changes a step late, it stays with the
+steps of Gauss and Newton.
 
 **What a step compares.** An entry holds its noise, and all else that it took from the
 place, while a step is tried. So two densities differ by what the model predicts and by
@@ -22,7 +25,11 @@ free values in the quantiles of their priors (:mod:`photomancy.infer.place`), wh
 every posterior has a top. For normal priors it is the usual one.
 
 **It has converged** when a step promises less than ``tol``, every entry is expanded
-anew at the same place, and a step still promises less.
+anew at the same place, and a look with the Hessian of the density there, its noise
+held, finds nothing better. The look follows the slope and one
+fixed random direction, so that a direction that curves upward shows although the slope
+has no part along it. It can miss one that is orthogonal to both. With a drift it moves
+nothing: the free values, with the drift held, are only asked whether they curve upward.
 """
 
 import os
@@ -40,7 +47,7 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.files import difference, load, save
 from hwoutils.leaves import is_concrete
-from hwoutils.linalg import eigvalsh, svd
+from hwoutils.linalg import eigh, eigvalsh, svd
 from hwoutils.model_paths import assign, resolve
 from hwoutils.numerics import roundoff
 from hwoutils.precision import require_float64
@@ -48,7 +55,7 @@ from jax import Array
 from jax.scipy.linalg import solve_triangular
 from priorities import Gaussian
 
-from photomancy.infer._cg import _cg
+from photomancy.infer._cg import _cg, _lanczos
 from photomancy.infer.expansion import AGAINST, AbstractProblem, downward
 from photomancy.infer.fit import AbstractTerm, Fit
 from photomancy.infer.place import FitProblem, at_model
@@ -62,6 +69,7 @@ _LEAST = 1e-2  # tol: algorithm, damping that counts as none, in prior widths
 _FLAT = 1e-6  # tol: algorithm, curvature that counts as none, in prior widths
 _SHARE = 1 / 128  # tol: algorithm, least part of the way that a state is taken
 _STALE = 8  # tol: algorithm, products of a solve after which the form is made anew
+_STALE_TRUE = 30  # tol: algorithm, the same for a true Hessian solve
 _UPWARD = 0.1  # tol: algorithm, upward curvature that counts, over that of the end
 _TRIES = 12  # dampings that one step may try
 _BACK = 1e-2  # tol: algorithm, miss of a step that returns to where the last one began
@@ -81,11 +89,13 @@ REASONS = (
     "the volume of the drift does not settle",
     "the probability still curves upward along the drift",
     "it stands at a lowest point along some value: start beside it",
-    "it goes to and fro between two places where the noise differs: take a larger tol",
+    "it goes to and fro between two places where the noise differs: go on with the "
+    "noise of this end, maximize(peak.fit, peak.model)",
+    "too few products to finish a step or the look at the end: increase max_products",
 )
 """Why a climb ended, in the order of ``Peak.stop``."""
 
-_ROW = ("gain", "promised", "left", "damping", "tries", "products")
+_ROW = ("gain", "promised", "left", "damping", "tries", "products", "radius")
 
 
 class ClimbState(eqx.Module):
@@ -98,6 +108,9 @@ class ClimbState(eqx.Module):
         phase: 0 before the entries are formed, 1 after the start was put off a flat
             spot, and 2 on the way.
         damping: Added to the precision of each value at the last step.
+        bad: Consecutive poor predictions, held at two once using true curvature.
+        radius: Radius of the next trust region in the coarse metric, or zero
+            before the first such step.
         quiet: Whether the last step promised nothing.
         steps: Steps taken.
         stop: 0, or why the climb has ended, a place in ``REASONS``.
@@ -106,8 +119,11 @@ class ClimbState(eqx.Module):
         share: Part of the way that a lagging state is taken.
         off: Whether something integrated was put off a saddle.
         information: The coarse form of the information of the entries that are dear.
-        age: Products of the last solve with it, or infinity before there is one.
-        trace: The last steps: gain, promised gain and what else a step reports.
+        age: Products in the longest solve of the last step, or infinity
+            when the coarse form needs rebuilding.
+        trace: The last steps in a circular buffer. Each row gives actual and
+            predicted gain, estimated remaining gain, damping, trials, total
+            products and trust radius (zero for a damped step).
     """
 
     begun: Array
@@ -115,6 +131,8 @@ class ClimbState(eqx.Module):
     entries: tuple
     phase: Array
     damping: Array
+    bad: Array
+    radius: Array
     quiet: Array
     steps: Array
     stop: Array
@@ -136,8 +154,12 @@ class _Trial(NamedTuple):
     entries: tuple
     small: Array
     taken: Array
-    row: tuple[Array, ...]
-    most: Array
+    gain: Array
+    promised: Array
+    left: Array
+    products: Array
+    longest: Array
+    radius: Array
 
 
 def _sum(parts, start):
@@ -175,6 +197,8 @@ def begin(problem: AbstractProblem, place: Array) -> ClimbState:
         entries=entries,
         phase=count,
         damping=zero,
+        bad=count,
+        radius=zero,
         quiet=no,
         steps=count,
         stop=count,
@@ -186,6 +210,119 @@ def begin(problem: AbstractProblem, place: Array) -> ClimbState:
         age=never,
         trace={name: jnp.full(_KEPT, jnp.nan, place.dtype) for name in _ROW},
     )
+
+
+def _held(problem, nears, place, known):
+    """Return the slope of the log density and its Hessian, with the noise held.
+
+    ``scale`` takes a slope into units of the coarse information ``known``, and
+    ``unscale`` takes a step in these units back.
+    """
+    root = jnp.linalg.cholesky(known)
+
+    def density(there):
+        scores = (near.trial(there, near.state)[0] for near in nears)
+        return _sum(scores, problem.log_prior(there))
+
+    def scale(slope):
+        return solve_triangular(root, slope, lower=True)
+
+    def unscale(step):
+        return solve_triangular(root.T, step)
+
+    return *jax.linearize(jax.grad(density), place), scale, unscale
+
+
+def _newton(problem, state, nears, known, budget):
+    """Solve for the top of the quadratic of the held log density inside of a ball.
+
+    The radius is that of the last such step, or at first the length of the last step,
+    in units of the coarse information.
+
+    Returns:
+        The solve, its step, the gain along the slope, and the radius.
+    """
+    slope, hessian, scale, unscale = _held(problem, nears, state.place, known)
+    rhs = scale(slope)
+    length = jnp.sqrt(state.last @ known @ state.last)
+    radius = jnp.where(state.radius > 0, state.radius, length)
+    radius = jnp.where(radius > 0, radius, 1.0)
+
+    def product(step):
+        return scale(-hessian(unscale(step)))
+
+    target = 0.1 * jnp.linalg.norm(rhs)
+    solve = _cg(product, rhs, target, budget, radius=radius)
+    return solve, unscale(solve.step), rhs @ solve.step, radius
+
+
+def _look(problem, state, nears, score, known, tol, budget):
+    """Look for a better place about a rest, with the Hessian of the held log density.
+
+    In units of the coarse information it goes to the top of the model, or along the
+    direction that curves upward the most, no farther than one unit. The slope can have
+    almost no part along that direction, so one fixed random direction of length
+    ``sqrt(tol)`` is added to it. Its part along any one direction is about
+    ``sqrt(tol / n)`` for ``n`` values, and the look goes on until it sees that part.
+
+    Returns:
+        Why the climb ends here, or 0 if a better place was found, that place, its
+        entries, its gain and the number of products.
+    """
+    place = state.place
+    slope, hessian, scale, unscale = _held(problem, nears, place, known)
+    gradient = scale(slope)
+    draw = jax.random.normal(jax.random.key(0), place.shape, dtype=place.dtype)
+    draw *= jnp.sqrt(tol) / jnp.linalg.norm(draw)
+    # Along the slope, so that the two do not cancel.
+    rhs = gradient + jnp.where(draw @ gradient < 0, -draw, draw)
+    basis, small, products, complete = _lanczos(
+        lambda y: scale(-hessian(unscale(y))),
+        rhs,
+        _SOLVED * jnp.sqrt(tol / place.size),
+        budget,
+    )
+    failed = ~jnp.all(jnp.isfinite(small))
+    sizes, ways = eigh(jnp.where(failed, 0.0, small))
+    share = ways[0] * jnp.linalg.norm(rhs)
+    upward = sizes[0] < -_UPWARD
+    top = ways @ (share / jnp.where(sizes > 0, sizes, 1.0))
+    top = top / jnp.maximum(jnp.linalg.norm(top), 1.0)
+    way = jnp.where(share[0] < 0, -ways[:, 0], ways[:, 0])
+    way = jnp.where(sizes[0] > 0, top, way)
+    linear, curve = (basis @ gradient) @ way, way @ small @ way
+    step = unscale(way @ basis)
+
+    # At an exact symmetry, as of an orbit seen edge on, other values can still have a
+    # slope. Ask the values that never moved and have none, so that no branch is chosen
+    # by chance.
+    tied = jnp.zeros((), bool)
+    if all(near.matrix is not None for near in nears):
+        still = jnp.abs(place - state.begun) < _TIED
+        part = jnp.where(still & (jnp.abs(slope) < _TIED), step, 0.0)
+        tied = part @ hessian(part) > _FLAT * (part @ part)
+
+    def worth(c):
+        way, _, _, gain = c
+        return ~(gain > tol) & (way * linear - 0.5 * way**2 * curve > tol)
+
+    def shorten(c):
+        way, _, _, _ = c
+        there = place + way * step
+        gain, entries = score(there)
+        return way / 4, there, entries, gain
+
+    lags = any(near.lags for near in nears)
+    here = tuple(near.state for near in nears)
+    way = jnp.where(tied | failed | lags, 0.0, 1.0)
+    _, there, entries, gain = jax.lax.while_loop(
+        worth, shorten, (way, place, here, jnp.zeros(()))
+    )
+    better = gain > tol
+    why = jnp.where(upward | tied, 7, jnp.where(complete, 1, 9))
+    why = jnp.where(better, 0, jnp.where(failed, 3, why)).astype(jnp.int32)
+    place, entries = _pick(better, (there, entries), (place, here))
+    return why, place, entries, jnp.where(better, gain, 0.0), products
 
 
 def _advance(
@@ -200,25 +337,54 @@ def _advance(
     before, prior_slope = jax.value_and_grad(problem.log_prior)(place)
     prior = downward(problem.precision(place))
     value = before + _sum((near.value for near in nears), 0.0)
-
+    scores = jnp.isfinite(value)
+    lags = any(near.lags for near in nears)
     moves = _off(problem, nears, state, prior, prior_slope, tol)
     leaves = jnp.any(moves != 0)
+    # A step has to tell first whether a drift settles. All else is looked at.
+    looks = state.quiet & scores & ~leaves & (not lags)
+    true = (state.bad >= 2) & ~state.quiet & (not lags)
 
-    # A matrix at hand is part of every product. The others are pushed and pulled, and
-    # their coarse form serves as long as the solves with it stay short.
+    # Matrices supplied by entries cost nothing extra. Keep a coarse form of
+    # the others until the products become costly. Even a fresh Gauss-Newton
+    # matrix can be several products away from the Hessian.
     dear = [near for near in nears if near.matrix is None]
     at_hand = _sum((n.matrix for n in nears if n.matrix is not None), prior)
     information, known = state.information, at_hand
+    refresh = state.age > jnp.where(true, _STALE_TRUE, _STALE)
     if dear and formed:
         information = jax.lax.cond(
-            (state.age > _STALE) & ~leaves,
+            refresh & ~leaves,
             lambda: _sum((near.form(True) for near in dear), jnp.zeros((size, size))),
             lambda: information,
         )
         known = known + information
-    # The curvature that counts as none, or that rounding leaves where there is none.
     none = roundoff(jnp.max(jnp.diagonal(known)), n_ops=size)
-    none = jnp.maximum(none, _FLAT)
+    metric = known + jnp.maximum(none, _FLAT) * jnp.eye(size)
+    zero, count = jnp.zeros(()), jnp.zeros((), jnp.int32)
+    no = jnp.zeros((), bool)
+    here = tuple(near.state for near in nears)
+    first = _Trial(
+        tries=count,
+        damping=state.damping,
+        place=place,
+        entries=here,
+        small=no,
+        taken=no,
+        gain=zero,
+        promised=zero,
+        left=jnp.full_like(zero, jnp.inf),
+        products=count,
+        longest=count,
+        radius=zero,
+    )
+
+    def score(there, states):
+        scored = [
+            near.trial(there, own) for near, own in zip(nears, states, strict=True)
+        ]
+        new = _sum((score for score, _ in scored), problem.log_prior(there))
+        return new - value, tuple(own for _, own in scored)
 
     def attempt(last: _Trial) -> _Trial:
         damping = jnp.where(
@@ -228,8 +394,7 @@ def _advance(
         slope = _sum((line.slope for line in lines), prior_slope)
         root = jnp.linalg.cholesky(known + damping * jnp.eye(size))
         rhs = solve_triangular(root, slope, lower=True)
-        # What is not dear is in the root as it is: by itself it needs one solve.
-        y, products, miss, capped = rhs, jnp.zeros((), jnp.int32), 0.0, False
+        y, products, miss, capped = rhs, count, 0.0, False
         if dear:
             pushed = [
                 line.product
@@ -243,109 +408,166 @@ def _advance(
                 back = _sum((apply(step) for apply in pushed), back)
                 return solve_triangular(root, back, lower=True)
 
-            y, products, miss, capped, _ = _cg(product, rhs, _SOLVED, max_products)
+            target = _SOLVED * jnp.linalg.norm(rhs)
+            solve = _cg(product, rhs, target, max_products - last.products)
+            y, products = solve.step, solve.products
+            miss, capped = solve.residual, solve.capped | solve.failed
         step = solve_triangular(root.T, y)
         moved = [line.follow(step) for line in lines]
         promised = 0.5 * (slope @ step + damping * step @ step)
         promised = _sum((gain for _, gain in moved), promised)
 
-        # The most that can still be gained: what the solve left, and what the damping
-        # hides, which is little along a direction that the data know.
+        # What the solve left and what the damping hides, which is little
+        # along a direction well determined by data.
         def undamped():
-            free = jnp.linalg.cholesky(known + none * jnp.eye(size))
-            free = solve_triangular(free, slope, lower=True)
+            free = solve_triangular(jnp.linalg.cholesky(metric), slope, lower=True)
             return jnp.where(rhs @ rhs > 0, free @ free / (rhs @ rhs), 1.0)
 
         hidden = jax.lax.cond(damping > 0, undamped, lambda: jnp.ones_like(damping))
-        left = hidden * (promised + 0.5 * miss**2 * rhs @ rhs)
+        left = hidden * (promised + 0.5 * miss**2) / state.share**2
         left = jnp.where(capped, jnp.inf, left)
-        # A state that is taken a part of the way hides the rest of its step.
-        left = left / state.share**2
         small = left < tol
-        there = _pick(small, place, place + step)
-        states = _pick(
-            small, tuple(near.state for near in nears), tuple(own for own, _ in moved)
-        )
-        scored = [
-            near.trial(there, own) for near, own in zip(nears, states, strict=True)
-        ]
-        new = _sum((score for score, _ in scored), problem.log_prior(there))
-        gain = new - value
-        return _Trial(
-            last.tries + 1,
-            damping,
-            there,
-            tuple(own for _, own in scored),
-            small,
-            small | (gain > _WORTH * promised),
-            (gain, promised, left, damping, last.tries + 1.0, products * 1.0),
-            jnp.maximum(last.most, products * 1.0),
+        there = jnp.where(small, place, place + step)
+        states = _pick(small, here, tuple(own for own, _ in moved))
+        gain, after = score(there, states)
+        return last._replace(
+            tries=last.tries + 1,
+            damping=damping,
+            place=there,
+            entries=after,
+            small=small,
+            taken=small | (gain > _WORTH * promised),
+            gain=gain,
+            promised=promised,
+            left=left,
+            products=last.products + products,
+            longest=jnp.maximum(last.longest, products),
         )
 
-    scores = jnp.isfinite(value)  # or there is nothing to try
-    no = jnp.zeros((), bool)
-    first = _Trial(
-        jnp.zeros((), jnp.int32),
-        state.damping,
-        place,
-        tuple(near.state for near in nears),
-        no,
-        no,
-        (jnp.asarray(jnp.nan),) * len(_ROW),
-        jnp.zeros(()),
-    )
-    end = jax.lax.while_loop(
-        lambda last: ~last.taken & (last.tries < _TRIES) & scores & ~leaves,
-        attempt,
-        first,
-    )
-    gain, promised, left, *_ = end.row
+    def trying(last):
+        return ~last.taken & (last.tries < _TRIES)
+
+    def damped():
+        def allowed(last):
+            return trying(last) & (last.products < max_products) & scores & ~leaves
+
+        return jax.lax.while_loop(allowed, attempt, first), state.radius
+
+    def bounded():
+        solve, step, linear, radius = _newton(
+            problem, state, nears, metric, max_products
+        )
+        # A step that was cut short says nothing of what is left.
+        cut = solve.edge | solve.capped | solve.failed
+        left = jnp.where(cut, jnp.inf, solve.gain + 0.5 * solve.residual**2)
+        small = left < tol
+        length = jnp.linalg.norm(solve.step)
+        start = first._replace(
+            damping=zero,
+            small=small,
+            taken=small,
+            promised=jnp.where(solve.failed, jnp.nan, solve.gain),
+            left=left,
+            products=solve.products,
+            longest=solve.products,
+            radius=radius,
+        )
+
+        def shorten(last):
+            part = 0.25**last.tries
+            there = place + part * step
+            gain, after = score(there, here)
+            model = part * ((1 - part) * linear + part * solve.gain)
+            return last._replace(
+                tries=last.tries + 1,
+                place=there,
+                entries=after,
+                taken=gain > _WORTH * model,
+                gain=gain,
+                promised=model,
+                radius=jnp.where(last.tries == 0, radius, part * length),
+            )
+
+        end = jax.lax.while_loop(
+            lambda last: trying(last) & ~solve.failed, shorten, start
+        )
+        # A step that was shortened reached the edge of its smaller ball.
+        edge = solve.edge | (end.tries > 1)
+        used = jnp.minimum(length, end.radius)
+        grow = edge & (end.gain > 0.75 * end.promised)
+        radius = jnp.where(grow, 2 * used, end.radius)
+        radius = jnp.where(end.gain < 0.25 * end.promised, used / 4, radius)
+        return end, jnp.where(end.taken & ~small, radius, state.radius)
+
+    if lags:
+        end, radius = damped()
+    else:
+        end, radius = jax.lax.cond(true & scores & ~leaves, bounded, damped)
+    gain, promised, left = end.gain, end.promised, end.left
+    ratio = gain / jnp.where(promised > 0, promised, 1.0)
     less, more = end.damping / _GROW, jnp.maximum(end.damping * _GROW, 1.0)
     less = jnp.where(less < _LEAST, 0.0, less)
-    change = jnp.where(gain < 0.25 * promised, more, end.damping)
-    change = jnp.where(gain > 0.75 * promised, less, change)
+    change = jnp.where(ratio < 0.25, more, end.damping)
+    change = jnp.where(ratio > 0.75, less, change)
     stop = jnp.where(end.small & state.quiet, 1, 0)
-    # A slope that is no number promises none either.
-    stop = jnp.where(~end.taken, jnp.where(jnp.isfinite(promised), 2, 3), stop)
-    stop = jnp.where(scores, stop, 3).astype(jnp.int32)
+    refused = jnp.where(end.products >= max_products, 9, 2)
+    stop = jnp.where(end.taken, stop, refused)
+    stop = jnp.where(scores & jnp.isfinite(promised), stop, 3).astype(jnp.int32)
 
-    lags, step = any(near.lags for near in nears), end.place - place
+    # A step of Gauss and Newton promises little beside a saddle too.
+    looks |= stop == 1
+    stop, goal, seen, gain, asked = jax.lax.cond(
+        looks,
+        lambda: _look(
+            problem, state, nears, lambda x: score(x, here), metric, tol, max_products
+        ),
+        lambda: (stop, end.place, end.entries, gain, count),
+    )
+    end = end._replace(place=goal, entries=seen)
+    products = jnp.where(looks, asked, end.products)
+    left = jnp.where(looks, state.left, left)
+
+    step = end.place - place
     if not lags:
-        # The noise of real frames can jump with their light. Then each of two places
-        # may send a climb to the other, for ever, and with a gain at its own noise.
+        # Two places may send a climb back and forth at their own noise.
         miss = jnp.linalg.norm(step + state.last)
         returns = miss < _BACK * jnp.linalg.norm(step)
         stop = jnp.where((stop == 0) & returns, 8, stop)
 
-    # An end keeps what its entries were made of, so that they can be made again.
     stop, leave, beside = _put_off(nears, state, stop)
-    after = _pick(leave, beside, _pick(stop == 0, end.entries, entries))
-
     share = state.share
     if lags:
         # Two steps that answer each other: the lagging state is taken half as far.
         back = step @ state.last < 0
         share = jnp.where(back, share / 2, 2 * share)
         share = jnp.where(stop == 0, jnp.clip(share, _SHARE, 1.0), state.share)
+
+    # An end keeps the inputs that reproduce its expansion.
+    after = _pick(leave, beside, _pick(stop == 0, end.entries, entries))
+    bad = (end.tries > 1) | (ratio < 1 / 3) | (ratio > 3)
+    streak = jnp.where(bad & ~end.small, state.bad + 1, 0)
+    streak = jnp.where(true | looks, state.bad, streak)
     at = state.steps % _KEPT
-    trace = {
-        name: state.trace[name].at[at].set(end.row[i]) for i, name in enumerate(_ROW)
-    }
+    row = gain, promised, left, end.damping, end.tries, products, end.radius
+    trace = {name: state.trace[name].at[at].set(row[i]) for i, name in enumerate(_ROW)}
     stepped = replace(
         state,
         place=jnp.where(stop == 0, end.place, place),
         entries=after,
         phase=jnp.full_like(state.phase, 2),
-        damping=jnp.where(end.small, end.damping, change),
-        quiet=end.small & ~leave,
+        damping=jnp.where(end.small | looks, end.damping, jnp.where(true, 0.0, change)),
+        bad=jnp.where(lags, 0, streak),
+        radius=radius,
+        # What ran out of products is asked again. A look that moved begins anew.
+        quiet=jnp.where(stop == 9, state.quiet, end.small & ~looks & ~leave),
         steps=state.steps + 1,
         stop=stop,
         left=left,
-        last=step,
+        last=jnp.where((stop == 0) & jnp.any(step != 0), step, state.last),
         share=share,
         off=state.off | leave,
         information=information,
-        age=end.most,
+        age=jnp.where(looks, asked, end.longest).astype(place.dtype),
         trace=trace,
     )
     moved = replace(
@@ -563,10 +785,16 @@ class Peak(eqx.Module):
         return unsettled(self.state)
 
     @property
+    def trace(self) -> dict[str, Array]:
+        """The last steps, as in :class:`ClimbState`, indexed from zero modulo 128."""
+        return self.state.trace
+
+    @property
     def converged(self) -> Array:
         """Whether neither a step nor a new expansion changes anything.
 
-        That is a maximum, and maybe not the largest.
+        That is a maximum as far as one random direction can tell, and maybe not
+        the largest.
         """
         return self.state.stop == 1
 
@@ -944,10 +1172,12 @@ def maximize(
         file: Where to write the climb, or None.
         save_every: Steps between two writes.
         tol: Gain in log probability that is not worth a step. A gain of 0.005 is a
-            tenth of a width.
+            tenth of a width. A larger one is no cure for a climb that does not end. It
+            can end beside a saddle, where a step promises little and much is left.
         max_steps: Most steps, those of a file or of a ``start`` included.
-        max_products: Most products of the information of the data in one step. With
-            frames, each is a push and a pull through the camera.
+        max_products: Most conjugate-gradient products in one step, including
+            retries and the check at rest. Each applies the information of
+            the data or the Hessian of the held log density to a direction.
         formed: Whether to form a coarse matrix of the information of frames, which
             makes the solves short. False for more values than can be pushed.
         flat: Whether to climb the density of the flat vector of the fit, on which
@@ -956,7 +1186,7 @@ def maximize(
             they say little, this one can have its top at infinity.
         quick: Whether to propagate in 32 bits the light that only says how to get to
             the top. What says where the top is stays in 64 bits: every density, and
-            the slope of each step. So the end is the same. Its quoted errors and the
+            the slope and Hessian products of each true step. Its quoted errors and the
             volume in :attr:`Peak.log_evidence` are those of light in 32 bits. For a
             star behind a mask of JWST that changed the evidence by 1e-4. In a hole of
             2e-10 of the star it was 0.01, and 0.2 percent of a quoted error.
@@ -987,7 +1217,10 @@ def maximize(
     problem, state = replace(before.problem, quick=quick), before.state
     if before.curvature is not None and is_concrete(state):
         ended, left = int(state.stop), float(state.left)
-        if (ended == 1 and left > tol) or (ended == 8 and left < tol):
+        if ended == 9 and int(state.steps) < max_steps:
+            # A larger budget can finish a previously truncated check.
+            state = replace(state, stop=jnp.zeros_like(state.stop))
+        elif (ended == 1 and left > tol) or (ended == 8 and left < tol):
             # It has ended for another ``tol`` than this one.
             on = jnp.zeros_like(state.stop), jnp.zeros_like(state.quiet)
             state = replace(state, stop=on[0], quiet=on[1])

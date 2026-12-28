@@ -216,7 +216,7 @@ fit, with frames or without.
 
 | Ask | It answers | What to do |
 |---|---|---|
-| 1. `peak.reason` | Did the climb end where nothing changes any more? | If it ran out of steps, go on: `maximize(fit, peak, max_steps=200)` |
+| 1. `peak.reason` | Did the climb end where nothing changes any more? | If it ran out of steps, go on: `maximize(fit, peak, max_steps=200)`. If it ran out of products, go on with a larger `max_products` |
 | 2. `misfits(peak)` | Do the data fit? One number for each observer and some more, about 0 +- 1 where all is right | If `remarks(peak)` names one, the values can be anywhere. Go to 3 before you quote one |
 | 3. `residuals(peak)` | Where do they not fit? Each pixel and each row, in standard deviations | Mark a bad pixel, add what the sky lacks, fit again |
 | 4. `held_by_prior(peak)` | Which combinations of values do the data say less about than the priors? | Their errors come from you, not from the data |
