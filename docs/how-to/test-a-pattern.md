@@ -29,7 +29,7 @@ x = jax.random.normal(model, (96,))
 y = 0.6 * x + 0.2 + jax.random.normal(noise, x.shape)
 mirror = x * jnp.tile(jnp.array([1, -1]), 48)
 question = dict(law=Normal(0., 1.), columns=jnp.full((96, 1), 0.3),
-                judge="new", teachers=("training",), controls={"mirror": mirror})
+                source="new", learned_from=("training",), controls={"mirror": mirror})
 fit = fit_patterns(y, x, key=bank, **question)
 print(fit)
 ```

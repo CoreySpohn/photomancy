@@ -14,7 +14,7 @@ from priorities import Gaussian, GridNoise, Normal, SetLaw
 from photomancy.infer import fit_patterns, plant_patterns, random_phases
 
 pytestmark = pytest.mark.float64_only(reason="Pattern measurements require float64")
-SOURCE = dict(judge="target", teachers=("reference",))
+SOURCE = dict(source="target", learned_from=("reference",))
 TOL = 1e-9  # tol: algorithm, dense comparisons in well-conditioned tiny systems
 
 
@@ -216,8 +216,9 @@ def test_refusals_and_no_open_light():
     """A missing denominator is not a zero share. Ambiguous fits are refused."""
     x = np.array([1.0, 0.0])
     args = dict(law=Normal(0.0, 1.0), draws=np.tile(x, (200, 1)))
-    with pytest.raises(ValueError, match="judge"):
-        fit_patterns(x, x, judge="ref", teachers=("ref",), **args)
+    for source in ("ref", None):
+        with pytest.raises(ValueError, match="learned_from"):
+            fit_patterns(x, x, source=source, learned_from=("ref",), **args)
     with pytest.raises(ValueError, match="200"):
         fit_patterns(x, x, **SOURCE, law=args["law"], draws=args["draws"][:-1])
     with pytest.raises(ValueError, match="independent"):

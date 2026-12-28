@@ -192,12 +192,12 @@ def fit_patterns(
     data,
     patterns,
     *,
-    judge,
-    teachers,
     law=None,
     columns=None,
     status=None,
     count=None,
+    source=None,
+    learned_from=(),
     controls=None,
     draws=random_phases,
     key=None,
@@ -207,7 +207,7 @@ def fit_patterns(
 ) -> PatternFit:
     """Fit all sizes together, replacing one column at a time. Requires float64.
 
-    Choose patterns independently of the judge. Random directions must sample
+    Choose patterns independently of these data. Random directions must sample
     comparable standardized errors. A signal leaking into the draws can inflate
     the errors and a coherent bias can escape them. For a direction chosen after
     seeing the sign, use the either-sign count. These are conditional comparisons.
@@ -216,14 +216,16 @@ def fit_patterns(
         data: Observations, or an hwoutils Quadratic with H, g and c0 equal to
             the information, score and *unsubtracted* half chi square at zero.
         patterns: Vector or (coordinates, patterns) array. Flatten images first.
-        judge: Identifier of the source being tested.
-        teachers: All training source identifiers, empty for independent designs.
         law: Fixed priorities.Normal or SetLaw including the baseline mean.
             Omit for a Quadratic. SetLaw retains its solve accuracy limits.
         columns: Optional extra nuisance columns, each scaled by one prior sigma.
             Multiply by a prior covariance root first for correlated nuisances.
         status: Recorded status words for SetLaw. Default all recorded.
         count: Number of measured directions before fitting, required for products.
+        source: Name of the star, visit or exposure that the data are of. Required
+            where learned_from is given.
+        learned_from: Names of all those whose data gave the patterns. The source
+            cannot be one of them, as its own noise would be in the pattern.
         controls: Named arrays shaped like patterns, e.g. turns and reflections.
         draws: JAX function (key, vector) -> vector or a bank shaped
             (draws, coordinates, patterns), last axis optional for one pattern.
@@ -237,8 +239,13 @@ def fit_patterns(
         Gaussian law. Share errors are unreliable near zero open light.
     """
     require_float64("pattern fit")
-    if judge is None or judge == "" or isinstance(teachers, str) or judge in teachers:
-        raise ValueError("Name an independent judge outside the teachers")
+    if isinstance(learned_from, str):
+        raise ValueError("Give learned_from as a tuple of names")
+    if learned_from and (not source or source in learned_from):
+        raise ValueError(
+            "The patterns were learned from other data. Name the source of these "
+            "data, which cannot be one of learned_from"
+        )
     x = _matrix(patterns)
     if x.ndim != 2 or x.shape[1] == 0 or batch_size < 1:
         raise ValueError("Expected pattern columns and a positive batch size")
@@ -369,7 +376,7 @@ def plant_patterns(
         worlds: Number per truth.
         expected: Desired decisions at one, half, zero and the substitute.
         columns: Nuisance columns sampled and fitted with unit Gaussian priors.
-        **question: Remaining fit_patterns arguments including judge and teachers.
+        **question: The other arguments of fit_patterns, such as learned_from.
 
     Returns:
         Dictionary of correct counts out of worlds for each truth.
