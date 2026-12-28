@@ -28,7 +28,7 @@ import jax
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
-from chargedup import IntegratingDetector as Hardware
+from chargedup import DetectorHardware
 from chargedup.integration import IntegratingDetector
 from coronagraphoto.exposure import Exposure
 from coronagraphoto.frames import simulate
@@ -76,7 +76,7 @@ optics = ToyCoronagraph(
     band, 6.5, 1.4, stop=0.6, order=60, wavefront_nm=[0.0, 20.0, 30.0]
 )
 detector = IntegratingDetector(
-    Hardware(
+    DetectorHardware(
         pixel_scale_arcsec=0.05,
         shape=(9, 9),
         qe=0.8,
@@ -186,7 +186,10 @@ and free them for the climb:
 % Not run: the orbit is held on this page.
 ```python notest
 found = all_orbits(Fit(world, {ORBIT: orbit, FLUX: law_of_flux}, data), key)
-peak = maximize(Fit(world, {ORBIT: orbit, FLUX: law_of_flux, STATIC: law_of_modes}, data), found.start(0))
+peak = maximize(
+    Fit(world, {ORBIT: orbit, FLUX: law_of_flux, STATIC: law_of_modes}, data),
+    found.start(0),
+)
 ```
 
 For measured places alone, whose orbit is freed with a `ThieleInnesBlock`, start from the best draw of
@@ -296,7 +299,7 @@ the planet:
 
 % Not run: two more climbs would double the time of this page.
 ```python notest
-images = with_planet.fit.terms[0]          # they state the light where that climb ended
+images = with_planet.fit.terms[0]  # they state the light where that climb ended
 without = without_planet.fit.replace_term(0, images)
 gain = gain_over(
     run(with_planet.fit, Laplace(init=with_planet), key),

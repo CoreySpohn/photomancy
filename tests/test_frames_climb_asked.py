@@ -8,8 +8,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from chargedup import IntegratingDetector as Hardware
-from chargedup import InterpixelCapacitance
+from chargedup import DetectorHardware, InterpixelCapacitance
 from chargedup.integration import IntegratingDetector
 from coronagraphoto.exposure import Frame, prepare_all
 from coronagraphoto.leftover import EvenLight, Leftover
@@ -293,7 +292,7 @@ def test_light_in_electrons_does_not_depend_on_the_neighbors_of_a_pixel():
     frames couples leftover light itself, so 7 of the record are 7 electrons.
     """
     ipc = InterpixelCapacitance([[0, 0, 0], [0.4, 0, 0.4], [0, 0, 0]])
-    chip = Hardware(pixel_scale_arcsec=0.05, shape=(1, 1), ipc=ipc)
+    chip = DetectorHardware(pixel_scale_arcsec=0.05, shape=(1, 1), ipc=ipc)
     one = SimpleNamespace(detector=IntegratingDetector(chip), plan=FramePlan(1.0, 1))
     light = jnp.full((1, 1), 7.0)
     size, adds = _electrons_of(light, one, light)
@@ -434,7 +433,7 @@ def test_a_window_of_coupled_pixels_with_a_star_image_is_asked_too():
     share = 0.01
     kernel = jnp.zeros((3, 3)).at[1].set(share).at[:, 1].set(share)
     kernel = kernel.at[1, 1].set(1 - 4 * share)
-    whole = Hardware(
+    whole = DetectorHardware(
         pixel_scale_arcsec=0.05,
         shape=(13, 13),
         qe=0.8,

@@ -25,7 +25,7 @@ import jax
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
-from chargedup import IntegratingDetector as Hardware
+from chargedup import DetectorHardware
 from chargedup.integration import IntegratingDetector
 from coronagraphoto.exposure import Exposure, prepare_all
 from coronagraphoto.frames import simulate
@@ -73,7 +73,7 @@ optics = ToyCoronagraph(
     band, 6.5, 1.4, stop=0.6, order=60, wavefront_nm=[0.0, 20.0, 30.0]
 )
 detector = IntegratingDetector(
-    Hardware(
+    DetectorHardware(
         pixel_scale_arcsec=0.05,
         shape=(9, 9),
         qe=0.8,

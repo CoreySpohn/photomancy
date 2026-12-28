@@ -19,7 +19,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from chargedup import IntegratingDetector as Hardware
+from chargedup import DetectorHardware
 from chargedup.integration import IntegratingDetector
 from hwoutils.constants import GM_SUN_AU3_PER_D2, Mearth2kg, Msun2kg, Rearth2AU
 from hwoutils.leaves import as_float_leaf
@@ -1257,7 +1257,9 @@ def test_refuses_a_static_detector_field_as_static_structure():
     class _Model(eqx.Module):
         detector: IntegratingDetector
 
-    model = _Model(IntegratingDetector(Hardware(pixel_scale_arcsec=0.01, shape=(8, 8))))
+    model = _Model(
+        IntegratingDetector(DetectorHardware(pixel_scale_arcsec=0.01, shape=(8, 8)))
+    )
     with pytest.raises(ValueError, match="static field that fixes structure"):
         Fit(model, {"detector.hardware.pixel_scale_arcsec": Normal(0.01, 0.001)})
     with pytest.raises(ValueError, match="free the node through a block"):

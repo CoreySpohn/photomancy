@@ -7,8 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from chargedup import IntegratingDetector as Hardware
-from chargedup import InterpixelCapacitance
+from chargedup import DetectorHardware, InterpixelCapacitance
 from chargedup.integration import IntegratingDetector
 from coronagraphoto.exposure import Frame, prepare_all
 from coronagraphoto.leftover import EvenLight, Leftover
@@ -222,7 +221,7 @@ def two_cameras():
     optic = ToyCoronagraph(
         band, 6.5, 1.4, stop=0.6, order=28, wavefront_nm=[0.0, -15.0, 25.0]
     )
-    hardware = Hardware(
+    hardware = DetectorHardware(
         pixel_scale_arcsec=0.05,
         shape=(7, 7),
         qe=0.8,
@@ -415,7 +414,7 @@ def test_draws_are_weighed_with_noise_that_pixels_share():
     1e-6 here. At the truth no misfit stands out.
     """
     kernel = np.array([[0.0, 0.006, 0.0], [0.007, 0.974, 0.007], [0.0, 0.006, 0.0]])
-    hardware = Hardware(
+    hardware = DetectorHardware(
         pixel_scale_arcsec=0.05,
         shape=(13, 13),
         qe=0.8,

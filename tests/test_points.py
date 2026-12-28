@@ -14,7 +14,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from chargedup import IntegratingDetector as Hardware
+from chargedup import DetectorHardware
 from chargedup.counting import CountingDetector
 from chargedup.coupling import InterpixelCapacitance
 from chargedup.integration import IntegratingDetector
@@ -106,7 +106,7 @@ def _observatory(drift_nm=5.0):
         BAND, 6.5, 1.4, stop=0.6, order=60, wavefront_nm=[0.0, 20.0, 30.0]
     )
     chip = IntegratingDetector(
-        Hardware(
+        DetectorHardware(
             shape=(15, 15),
             pixel_scale_arcsec=0.05,
             qe=0.8,
@@ -308,7 +308,7 @@ def _errors(width, pixels, samples):
     )
     optic = LiveOptics(entrance, OpticalPath(()), band, 6.5)
     chip = IntegratingDetector(
-        Hardware(
+        DetectorHardware(
             shape=(pixels, pixels),
             pixel_scale_arcsec=width * lod,
             qe=1.0,
@@ -751,11 +751,13 @@ class Faint:
         )
         if kind == "coupled":
             parts["ipc"] = InterpixelCapacitance.from_kernel(LEAK)
-        chip = IntegratingDetector(Hardware(**parts))
+        chip = IntegratingDetector(DetectorHardware(**parts))
         if kind == "counting":
             self.frames = 50
             parts["read_noise_e_rms"] = 100.0
-            chip = CountingDetector(Hardware(**parts), em_gain=5e3, threshold_e=500.0)
+            chip = CountingDetector(
+                DetectorHardware(**parts), em_gain=5e3, threshold_e=500.0
+            )
         observatory = dataclasses.replace(_observatory(0.0), detectors={"array": chip})
         plan = FramePlan(SECONDS / self.frames, self.frames)
         exposures = [dataclasses.replace(e, plan=plan) for e in EXPOSURES[:2]]
@@ -902,7 +904,7 @@ def test_read_noise_that_couples_is_no_light():
     """
     parts = dict(shape=(15, 15), pixel_scale_arcsec=0.05, qe=0.8)
     parts |= dict(dark_current_e_per_pixel_s=0.0, read_noise_e_rms=0.0)
-    chip = IntegratingDetector(Hardware(**parts))
+    chip = IntegratingDetector(DetectorHardware(**parts))
     observatory = dataclasses.replace(_observatory(0.0), detectors={"array": chip})
     sky, chances = {"a": _sky(0.0, star=300.0, a_AU=60.0)}, []
     for before in (0.0, 99.0):
@@ -928,7 +930,7 @@ def test_photons_of_a_planet_scatter_as_the_stated_noise_does():
     """Fails if an exposure that states 1.2 for each electron adds 1 for a planet's."""
     parts = dict(shape=(15, 15), pixel_scale_arcsec=0.05, qe=0.8)
     parts |= dict(dark_current_e_per_pixel_s=0.0, read_noise_e_rms=0.0)
-    chip = IntegratingDetector(Hardware(**parts))
+    chip = IntegratingDetector(DetectorHardware(**parts))
     observatory = dataclasses.replace(_observatory(0.0), detectors={"array": chip})
     sky = {"a": _sky(0.0, star=3e3, a_AU=60.0)}
 
@@ -1297,7 +1299,7 @@ def _of_size(size_m, built):
             BAND, size_m, 1.4 * scale, stop=0.6, order=60, wavefront_nm=[0, 20.0, 30.0]
         )
         instrument = dataclasses.replace(instrument, optics=optic)
-        hardware = Hardware(
+        hardware = DetectorHardware(
             shape=(15, 15),
             pixel_scale_arcsec=0.05 * scale,
             qe=0.8,

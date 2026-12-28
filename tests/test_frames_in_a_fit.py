@@ -8,7 +8,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from chargedup import IntegratingDetector as Hardware
+from chargedup import DetectorHardware
 from chargedup.counting import CountingDetector
 from coronagraphoto.exposure import Frame, prepare_all
 from coronagraphoto.frames import simulate
@@ -572,7 +572,7 @@ def test_full_pixels_that_count_show_all_of_the_unexplained_light():
     """
     parts = dict(pixel_scale_arcsec=0.05, shape=(5, 5), qe=0.8)
     parts |= dict(dark_current_e_per_pixel_s=0.0, read_noise_e_rms=100.0)
-    chip = CountingDetector(Hardware(**parts), em_gain=5e3, threshold_e=500.0)
+    chip = CountingDetector(DetectorHardware(**parts), em_gain=5e3, threshold_e=500.0)
     observatory = telescope(modes=(), order=24, nodes=1)
     observatory = replace(observatory, detectors={"array": chip})
     sky, plan = {"a": system(3e3, 1e-9)}, FramePlan(2.5, 400)

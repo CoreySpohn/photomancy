@@ -24,7 +24,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from chargedup import IntegratingDetector as Hardware
+from chargedup import DetectorHardware
 from chargedup.integration import IntegratingDetector
 from coronagraphoto.exposure import Exposure, prepare_all
 from coronagraphoto.frames import simulate
@@ -74,7 +74,7 @@ def scene(flux, a_AU=2.2):
 
 band = Band(3300.0, 3310.0)
 chip = IntegratingDetector(
-    Hardware(
+    DetectorHardware(
         shape=(15, 15),
         pixel_scale_arcsec=0.05,
         qe=0.8,

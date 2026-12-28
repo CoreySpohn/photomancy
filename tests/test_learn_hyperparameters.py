@@ -7,7 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from chargedup import IntegratingDetector as Hardware
+from chargedup import DetectorHardware
 from chargedup.integration import IntegratingDetector
 from coronagraphoto import Leftover, PixelErrors
 from coronagraphoto.exposure import Frame
@@ -82,7 +82,7 @@ def world(mirror, sky=SCENE, known_nm=63.0):
         Transmission([3300, 3310], [0.5, 0.5]),
         Pose([0.0, 0.0]),
     )
-    chip = Hardware(
+    chip = DetectorHardware(
         pixel_scale_arcsec=0.05,
         shape=(13, 13),
         qe=0.8,

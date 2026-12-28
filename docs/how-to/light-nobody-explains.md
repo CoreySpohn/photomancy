@@ -35,7 +35,7 @@ import jax
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
-from chargedup import IntegratingDetector as Hardware
+from chargedup import DetectorHardware
 from chargedup.integration import IntegratingDetector
 from coronagraphoto.exposure import Exposure, prepare_all
 from coronagraphoto.frames import simulate
@@ -108,7 +108,7 @@ optics = LiveOptics(
     batch_size=8,
     point_star_arcsec=1e-3,  # draw a star smaller than this as one point
 )
-hardware = Hardware(
+hardware = DetectorHardware(
     pixel_scale_arcsec=0.46 * lod,
     shape=(21, 21),
     qe=0.8,
@@ -445,7 +445,10 @@ errors were the same to one part in a thousand.
   ```python
   from photomancy.infer import maximize
 
-  ripples, found = "observers[hwo].telescope.wavefront_error.ripples", learned.wavefront_error
+  ripples, found = (
+      "observers[hwo].telescope.wavefront_error.ripples",
+      learned.wavefront_error,
+  )
   starts = [{ripples: found.draw(jax.random.key(k)).ripples} for k in range(6)]
   ends = [peak, *(maximize(peak.climbed, start, max_steps=200) for start in starts)]
   best = ends[int(np.nanargmax([end.log_evidence for end in ends]))]

@@ -11,7 +11,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from chargedup import IntegratingDetector as Hardware
+from chargedup import DetectorHardware
 from chargedup.counting import CountingDetector
 from chargedup.integration import IntegratingDetector
 from coronagraphoto.exposure import Frame, prepare_all
@@ -215,7 +215,7 @@ def spectrograph():
     observatory = telescope(modes=(), order=44)
     band = observatory.instruments["band"]
     camera = ToySpectrograph(BAND, 7, 0.05, 1.6, 3.0, 0.03)
-    chip = Hardware(
+    chip = DetectorHardware(
         pixel_scale_arcsec=0.02,
         shape=(48, 64),
         qe=0.8,

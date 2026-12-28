@@ -30,7 +30,7 @@ import jax
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
-from chargedup import IntegratingDetector as Hardware
+from chargedup import DetectorHardware
 from chargedup.integration import IntegratingDetector
 from coronagraphoto.exposure import Exposure, prepare_all
 from coronagraphoto.frames import simulate
@@ -76,7 +76,7 @@ nothing = star_with([2.0], [0.0], [0.0], [0.0], [0.0])
 
 band = Band(3300.0, 3310.0)
 chip = IntegratingDetector(
-    Hardware(
+    DetectorHardware(
         shape=(15, 15),
         pixel_scale_arcsec=0.05,
         qe=0.8,

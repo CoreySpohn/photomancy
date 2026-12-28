@@ -88,7 +88,7 @@ import hwostyle
 import jax
 import jax.numpy as jnp
 import numpy as np
-from chargedup import IntegratingDetector as Hardware
+from chargedup import DetectorHardware
 from chargedup.integration import IntegratingDetector
 from coronagraphoto.exposure import Exposure
 from coronagraphoto.frames import simulate
@@ -136,7 +136,7 @@ star = Scene.from_classical(
 
 band = Band(3300.0, 3310.0)
 chip = IntegratingDetector(
-    Hardware(
+    DetectorHardware(
         shape=(13, 13),
         pixel_scale_arcsec=0.05,
         qe=0.8,

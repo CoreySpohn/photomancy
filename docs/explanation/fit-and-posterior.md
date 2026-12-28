@@ -124,10 +124,16 @@ weights, and `forecast` averages a function of the model with them:
 ```python continuation
 equal = posterior.sample(jax.random.key(1), (4000,))["mu"]
 averaged = posterior.forecast(lambda model: (model.mu, 0.0)).mean
-exact_mean = 3.3 / 0.25 / (1 + 3 / 0.25)  # the data sum to 3.3, each with a variance of 0.25
+exact_mean = (
+    3.3 / 0.25 / (1 + 3 / 0.25)
+)  # the data sum to 3.3, each with a variance of 0.25
 
-print(f"exact {exact_mean:.2f}, equal draws {equal.mean():.2f}, forecast {averaged:.2f}")
-print(f"without the weights {posterior.samples['mu'].mean():.2f}, the mean of the prior")
+print(
+    f"exact {exact_mean:.2f}, equal draws {equal.mean():.2f}, forecast {averaged:.2f}"
+)
+print(
+    f"without the weights {posterior.samples['mu'].mean():.2f}, the mean of the prior"
+)
 assert abs(averaged - exact_mean) < 0.05 and abs(equal.mean() - exact_mean) < 0.05
 ```
 
@@ -345,7 +351,9 @@ def star(planet_mass_Msun):
 
 def night(time_d, speed, instrument="spectrograph"):
     """One velocity in m/s, good to 5 m/s."""
-    rows = Velocities("star", instrument, [time_d], [speed], 5.0, perspective_removed=True)
+    rows = Velocities(
+        "star", instrument, [time_d], [speed], 5.0, perspective_removed=True
+    )
     return RowsTerm([rows], {instrument: Velocimeter()})
 
 

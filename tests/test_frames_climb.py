@@ -8,7 +8,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from chargedup import IntegratingDetector as Hardware
+from chargedup import DetectorHardware
 from chargedup.integration import IntegratingDetector
 from coronagraphoto.exposure import Exposure, Frame
 from coronagraphoto.frames import simulate
@@ -135,7 +135,7 @@ def telescope(modes=MODES, pixels=9, order=28, nodes=2):
         BAND, 6.5, 1.4, stop=0.6, order=order, wavefront_nm=[0.0, 20.0, 30.0]
     )
     noise = dict(dark_current_e_per_pixel_s=0.01, read_noise_e_rms=2.0)
-    hardware = Hardware(
+    hardware = DetectorHardware(
         pixel_scale_arcsec=0.05, shape=(pixels, pixels), qe=0.8, **noise
     )
     size = len(modes)

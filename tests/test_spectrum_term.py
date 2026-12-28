@@ -13,7 +13,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from chargedup import IntegratingDetector as Hardware
+from chargedup import DetectorHardware
 from chargedup.counting import CountingDetector
 from chargedup.integration import IntegratingDetector
 from coronachrome import (
@@ -110,7 +110,7 @@ def observatory(finer=1):
     )
     lod = math.degrees(660e-9 / 6.0) * 3600
     optic = ToyCoronagraph(BAND, 6.0, 4.0 * lod, stop=0.4, order=34)
-    hardware = Hardware(
+    hardware = DetectorHardware(
         pixel_scale_arcsec=camera.pixel_arcsec,
         shape=(88, 102),
         qe=0.8,
