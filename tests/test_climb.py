@@ -648,6 +648,46 @@ def test_a_step_that_is_held_back_does_not_end_a_climb():
     assert abs(end.place[0]) < start.place[0]
 
 
+class Pull(Steep):
+    """Data that know the first number to a tenth, one width from its prior."""
+
+    def __call__(self, model):
+        """Return the log density."""
+        return -50.0 * (model[0] - 1.0) ** 2
+
+    def expand(self, problem, place, state, share):
+        """Return the term with its information."""
+        known = jnp.diag(jnp.array([100.0, 0.0]))
+        return TermExpansion.of(self, problem, place, known)
+
+
+class Unbound(Numbers):
+    """The same two numbers, whose prior says nothing of the second."""
+
+    def log_prior(self, place):
+        """Return the log density of the prior."""
+        return -0.5 * place[0] ** 2
+
+
+@pytest.mark.parametrize("problem", [Numbers, Unbound])
+def test_a_damped_step_tells_how_much_it_leaves(problem):
+    """Fails if the gain that a damping hides is left out, or is lost where none is.
+
+    By hand: a slope ``g`` along a curvature ``c`` can gain ``g^2 / 2 c``, here 100 and
+    3 along 101 and 1. The bound may be twice that, and not less. Without a prior of the
+    second number no slope and no curvature is along it.
+    """
+    start = begin(problem((Pull(),)), jnp.zeros(2))
+    gain = 100.0**2 / 101 / 2 + (4.5 if problem is Numbers else 0.0)
+    for damping in (1.0, 1e4):
+        state = replace(start, damping=jnp.full_like(start.damping, damping))
+        end = climb(
+            problem((Pull(),)), state, until=1, tol=1e-3, formed=True, max_products=20
+        )
+        assert end.trace["damping"][0] == damping
+        assert gain <= end.left <= 2 * gain
+
+
 class EchoExpansion(AbstractExpansion):
     """Echoes about a place: two data of width 0.1 where each number should be."""
 
