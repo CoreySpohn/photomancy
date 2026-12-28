@@ -34,7 +34,7 @@ from skyscapes.physical_model import GridPhysicalModel
 from skyscapes.population import AbstractOrbitLaw
 from skyscapes.scene import FlatStar, Planet, Scene
 
-from photomancy.frames import radius_pix
+from photomancy.frames import radius_pix, solve
 from photomancy.infer import (
     AbstractBlock,
     Fit,
@@ -346,6 +346,38 @@ def test_light_in_32_bits_only_steers():
         np.testing.assert_allclose(a, b, rtol=1e-11)
     for a, b in zip(steers, steers_quick, strict=True):
         assert 1e-11 < np.max(np.abs(a - b)) / np.max(np.abs(a)) < 1e-4
+
+
+@pytest.mark.medium(reason="a law of six wavelengths and its second derivatives")
+def test_how_far_to_step_off_a_flat_start_is_seen_at_few_wavelengths():
+    """Fails if a flat start is bent by a part of the light, or by all wavelengths.
+
+    At a flat optic no error has a slope, and its second derivative is that of the image
+    itself, here from differences of the camera at all six wavelengths. One has to carry
+    the light of all. A percent decides nothing about a first step.
+    """
+    observatory = telescope(modes=(), nodes=6)
+    observatory = eqx.tree_at(
+        lambda o: optic(o).wavefront_nm, observatory, jnp.zeros(3)
+    )
+    parts = dict(exposures=TWO_ROLLS, observatory=observatory, coarse_nodes=1)
+    fit = make_fit({STATIC: 10.0}, **parts)
+    fit = with_frames(fit, at(fit, {STATIC: [0.0, 2.0, 0.0]}), jax.random.key(0))
+
+    @eqx.filter_jit
+    def measure(fit):
+        _, place, near = expanded(fit, fit.model)
+        unit, record = jnp.array([0.0, 1.0, 0.0]), near._record()
+        bend = record(place + 0.1 * unit) + record(place - 0.1 * unit)
+        bend = (bend - 2 * record(place)) / 0.1**2
+        back = solve(near.scored, bend)
+        miss = near.frames.misfit(near.groups, near.pixels)
+        return near.bends(unit), (jnp.vdot(bend, back), jnp.vdot(back, miss))
+
+    (first, *found), by_hand = measure(fit)
+    assert first < 1e-12 * found[0]
+    for a, b in zip(found, by_hand, strict=True):
+        assert 1e-6 < abs(a / b - 1) < 0.01
 
 
 @pytest.mark.slow(reason="a law, its derivatives and 40 trials with a disk, compiled")
