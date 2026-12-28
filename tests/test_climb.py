@@ -883,7 +883,8 @@ def test_a_quiet_step_beside_a_saddle_finds_the_higher_place(matrix, tmp_path):
     first = maximize(fit, file=file, max_steps=1)
     assert first.state.quiet and not first.converged
     second = maximize(fit, file=file, max_steps=2)
-    assert second.state.trace["gain"][1] > 0.5
+    assert second.state.trace["gain"][1] > 1e-3
+    assert second.state.trace["radius"][1] > 0
     assert difference(second, maximize(fit, max_steps=2)) is None
     assert difference(whole, maximize(fit, file=file)) is None
 
