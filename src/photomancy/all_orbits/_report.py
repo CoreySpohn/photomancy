@@ -222,10 +222,10 @@ class Orbits(eqx.Module):
     def evidence_error(self) -> Array:
         """Standard error of the evidence for this :attr:`camera`, or infinite.
 
-        It is how the populations scatter. It holds neither what no population met
-        (:attr:`unseen`), nor that the camera was chosen from the same frames: another
-        search chooses a light that is a little different, and its evidence moves by
-        more than this error.
+        It is told in the same two ways as that of a mean. It holds neither what no
+        population met (:attr:`unseen`), nor that the camera was chosen from the same
+        frames: another search chooses a light that is a little different, and its
+        evidence moves by more than this error.
         """
         return jnp.where(self.known, self.draws.log_evidence_se, jnp.inf)
 
@@ -353,6 +353,21 @@ def _mean(log_w, values, family, repeats: int) -> tuple[Array, Array]:
     by_population = by_population * math.sqrt(repeats / (repeats - 1))
     error = jnp.maximum(by_family, by_population * few_repeats(repeats))
     return mean, jnp.where(jnp.isnan(mean), jnp.inf, error)
+
+
+def _rough(log_w, family, chance, effort: Effort) -> float:
+    """Return the error of an evidence, as the families of draws tell it.
+
+    A family adds its weight to the evidence. So the sum of the squares of their shares
+    is the relative variance, less what these scatter by where trials were only drawn
+    again (:attr:`Rise.chance`), which changes no evidence. (See Lee and Whiteley 2018,
+    Biometrika 105, 609.) No scatter is no proof that nothing is missed. So no evidence
+    is told better than one of the first draws.
+    """
+    w, repeats = jax.nn.softmax(log_w), effort.repeats
+    row = jnp.arange(len(w)) * repeats // len(w)
+    seen = _norm(w, family, len(w)) ** 2 - chance * _norm(w, row, repeats) ** 2
+    return math.sqrt(max(float(seen), (repeats * effort.first) ** -2))
 
 
 def _share(log_w, where, family, repeats: int, free: bool) -> tuple[Array, Array]:
@@ -715,9 +730,7 @@ def reported(answer: Answer, stated: bool) -> Orbits:
         log_z, error = math.nan, math.nan
         log_w, height, z = (jnp.full_like(a, jnp.nan) for a in (log_w, height, z))
     elif fit.free:
-        # No scatter is no proof that nothing is missed. So no evidence is told better
-        # than one of the first draws.
-        error = math.hypot(error, 1 / first)
+        error = max(error, _rough(log_w, family, found.chance, answer.effort))
     samples, volume = fit.from_flat(z)
     info, kind = None, "monte_carlo"
     parts = samples, log_w, height - volume, log_z, error, fit, info, kind

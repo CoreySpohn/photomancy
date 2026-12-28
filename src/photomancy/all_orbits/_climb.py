@@ -437,12 +437,15 @@ class Rise(NamedTuple):
         log_mean: Log of the evidence that each population gives, minus infinity where
             the data left it no trial.
         alive: Whether the pilot had trials that the data allow.
+        chance: Sum of ``1 / N`` over all times that ``N`` trials were drawn of others.
+            The shares of families scatter by that much although no evidence was lost.
     """
 
     trials: Trials
     log_weight: Array
     log_mean: Array
     alive: bool
+    chance: float = 0.0
 
 
 def _dead(size: int, effort: Effort) -> Rise:
@@ -488,7 +491,8 @@ def begun(path: Path, tools: Tools, key, effort: Effort) -> Rise:
     steps = effort.rounds * len(tools.tasks)
     trials = moved(path, tools, keys[3], trials, strength, steps)
     none = jnp.zeros_like(trials.low)
-    return risen(path, tools, keys[4], trials, none, effort, (strength, total))
+    start = strength, total, 1 / first + 1 / effort.count
+    return risen(path, tools, keys[4], trials, none, effort, start)
 
 
 def risen(
@@ -503,19 +507,20 @@ def risen(
         trials: The populations at the start.
         log_weight: Their weights, with a mean of one in each population.
         effort: How much work to do.
-        start: The strength that the trials have, and the log evidence so far. None for
-            the start of the way.
+        start: The strength that the trials have, the log evidence so far, and its
+            :attr:`Rise.chance`. None for the start of the way.
         reading: The path that ends at ``path.low``, by which the steps are made. The
             terms of ``path.high`` are then asked once for each chain of steps. None
             asks them at each step.
     """
     begins = start is None
-    strength, total = (jnp.zeros(()), jnp.zeros(len(log_weight))) if begins else start
+    start = (jnp.zeros(()), jnp.zeros(len(log_weight)), 0.0) if begins else start
+    strength, total, chance = start
     steps = effort.rounds * len(tools.tasks)
     while strength < 1:
         gain = trials.gain[0]
         if not bool(jnp.any(jnp.isfinite(gain + log_weight[0]))):
-            return Rise(trials, log_weight, total, False)
+            return Rise(trials, log_weight, total, False, chance)
         share = jnp.asarray(effort.share)
         after = _next_strength(gain, log_weight[0], strength, share)
         log_weight, gain = _weighed(trials, log_weight, strength, after)
@@ -525,14 +530,15 @@ def risen(
             # population without any trial left has an evidence of zero, and no weights.
             some = jnp.isfinite(gain)[:, None]
             log_weight = log_weight - jnp.where(some, gain[:, None], 0.0)
-            return Rise(trials, jnp.where(some, log_weight, 0.0), total, True)
+            return Rise(trials, jnp.where(some, log_weight, 0.0), total, True, chance)
         strength, begins = after, False
         key, first, second = jax.random.split(key, 3)
         trials = _resampled(first, trials, log_weight, log_weight.shape[1])
+        chance = chance + 1 / log_weight.shape[1]
         log_weight = jnp.zeros_like(trials.low)
         how = second, trials, strength, steps, reading, effort.asks
         trials = moved(path, tools, *how)
-    return Rise(trials, log_weight, total, True)
+    return Rise(trials, log_weight, total, True, chance)
 
 
 def mean_of(log_each) -> tuple[float, float, float]:

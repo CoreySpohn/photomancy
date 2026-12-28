@@ -157,6 +157,7 @@ class Found(NamedTuple):
         founder: The first draw of its population that each descends from.
         alive: Whether the pilot had trials that the data allow.
         exchanges: What ``alike`` returns.
+        chance: :attr:`Rise.chance` of the whole way.
     """
 
     log_mean: Array
@@ -166,6 +167,7 @@ class Found(NamedTuple):
     founder: Array
     alive: bool
     exchanges: tuple
+    chance: float = 0.0
 
     @property
     def some(self) -> bool:
@@ -300,10 +302,10 @@ def _some_of_each(key, log_weight, part, count: int) -> tuple[Array, Array]:
 # -- one search -----------------------------------------------------------------------
 
 
-def _found(rise: Rise, log_mean, exchanges=()) -> Found:
+def _found(rise: Rise, exchanges=()) -> Found:
     trials = rise.trials
     parts = trials.z, rise.log_weight, trials.law(1.0), trials.founder
-    return Found(log_mean, *parts, rise.alive, exchanges)
+    return Found(rise.log_mean, *parts, rise.alive, exchanges, rise.chance)
 
 
 def _held(question: Question, effort: Effort) -> Found:
@@ -314,7 +316,7 @@ def _held(question: Question, effort: Effort) -> Found:
     trials = asked(path, jnp.zeros((*shape, 0)), jnp.zeros(shape, int))
     height = trials.law(1.0)
     alive = bool(jnp.isfinite(height[0, 0]))
-    return _found(Rise(trials, jnp.zeros(shape), height[:, 0], alive), height[:, 0])
+    return _found(Rise(trials, jnp.zeros(shape), height[:, 0], alive))
 
 
 def search(question: Question, key, effort: Effort) -> Found:
@@ -325,11 +327,11 @@ def search(question: Question, key, effort: Effort) -> Found:
     reading = Path(question.fit, None, question.quick, question.spread)
     rise = begun(reading, tools, keys[0], effort)
     if not rise.alive:
-        return _found(rise, rise.log_mean)
+        return _found(rise)
     pilot = rise.trials.z[0]
     some = pilot[:: max(len(pilot) // _TRIED, 1)][:_TRIED]
     exchanges = alike(reading, tools.layout, some, question.dates_d)
-    first = _found(rise, rise.log_mean, exchanges)
+    first = _found(rise, exchanges)
     if question.full is None:
         return first
     part = _parts(question, first)
@@ -338,7 +340,9 @@ def search(question: Question, key, effort: Effort) -> Found:
     z = jnp.take_along_axis(first.z, at[..., None], axis=1)
     trials = asked(path, z, jnp.take_along_axis(first.founder, at, axis=1))
     rise = risen(path, tools, keys[2], trials, log_weight, effort, reading=reading)
-    return _found(rise, first.log_mean + rise.log_mean, exchanges)
+    log_mean = first.log_mean + rise.log_mean
+    chance = first.chance + 1 / effort.frames + rise.chance
+    return _found(rise._replace(log_mean=log_mean, chance=chance), exchanges)
 
 
 def _met(found: Found, effort: Effort) -> np.ndarray:
