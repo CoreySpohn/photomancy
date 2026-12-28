@@ -546,6 +546,9 @@ def test_grid_is_quadrature_with_the_exact_evidence():
         Grid({KEY: (jnp.arange(3.0), jnp.array([1.0, -1.0, 1.0]))})
     with pytest.raises(ValueError, match="exactly the degrees of freedom"):
         run(fit, Grid({"x": midpoint_rule(0.0, 1.0, 3)}), None)
+    # With nothing free the evidence is the likelihood.
+    held = grid_run(fit.hold(KEY), Grid({}))
+    assert held.log_weights == 0 and held.log_evidence == fit.terms[0](fit.model)
 
 
 def test_laplace_corrects_the_gaussian_with_importance_weights():

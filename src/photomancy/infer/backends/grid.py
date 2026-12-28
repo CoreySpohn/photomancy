@@ -110,7 +110,9 @@ class Grid(AbstractBackend):
         nodes = [_as_wide(self.axes[n][0]) for n in names]
         wts = [_as_wide(self.axes[n][1]) for n in names]
         mesh = jnp.meshgrid(*nodes, indexing="ij")
-        log_w = sum(jnp.meshgrid(*[jnp.log(w) for w in wts], indexing="ij")).reshape(-1)
+        # With every value held the product has one point, of weight one.
+        log_w = sum(jnp.meshgrid(*map(jnp.log, wts), indexing="ij"), jnp.zeros(()))
+        log_w = log_w.reshape(-1)
         flat = {n: m.reshape(-1) for n, m in zip(names, mesh, strict=True)}
         n_nodes = log_w.shape[0]
         samples = {}
@@ -121,7 +123,7 @@ class Grid(AbstractBackend):
                 samples[key_] = value
             else:
                 samples.setdefault(key_, {})[coord] = value
-        log_target = fit.log_density(samples, batch_size=batch_size)
+        log_target = jnp.atleast_1d(fit.log_density(samples, batch_size=batch_size))
         log_weights = log_w + log_target
         log_z = jax.scipy.special.logsumexp(log_weights)
         return BackendDraws(
