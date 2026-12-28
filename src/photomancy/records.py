@@ -612,6 +612,8 @@ def learn_hyperparameters(
     for _ in range(turns):
         learned = learn_from_law(law_at(peak), images.frames, without)
         fit, mirror = held(fit, learned.wavefront_error, learned.leftover, **nobody)
+        if not any(np.any(moved) for moved in learned.moved.values()):
+            break
         model = peak.model
         if mirror is not None:
             model = eqx.tree_at(errors_of, model, mirror)

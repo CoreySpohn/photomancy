@@ -359,7 +359,7 @@ def test_the_law_of_an_end_integrates_out_every_normal_prior():
     camera = telescope((), 5, order=24, nodes=1)
     image = Leftover(["r1", "r2"], EvenLight(1e-8), common=1)
     parts = dict(exposures=EXPOSURES[:2], observatory=camera, image=image)
-    end = maximize(make_fit({FLUX: Normal(1.5, 0.7)}, **parts), max_steps=1)
+    end = maximize(make_fit({FLUX: Normal(1.5, 0.7)}, **parts))
     belief = law_at(end).belief
     assert belief.names == (f"{FLUX}[0]",)
     np.testing.assert_allclose(belief.mean, [1.5], rtol=1e-12)
