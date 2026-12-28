@@ -239,7 +239,8 @@ def test_frames_are_read_about_the_drift_that_they_show():
     """Fails if a visit is read about the drift of another one, or about none.
 
     The drift forgets in 3000 s, so the two visits do not know of each other, and the
-    score of all frames is the sum of those of the visits.
+    score of all frames is the sum of those of the visits. The star is drawn once for
+    all trials, and anew for a model with another star.
     """
     drifting = telescope(order=66)
     fit = asked(observatory=drifting)
@@ -252,14 +253,18 @@ def test_frames_are_read_about_the_drift_that_they_show():
     there = camera.explained_by(fit.model)
     names = [f"{one.identity}:astigmatism" for one in EXPOSURES]
     assert list(there.about.names) == names
-    parts = [there.of(places) for places in ((0, 1), (2, 3))]
+    parts = [there.of(places).beside(dark) for places in ((0, 1), (2, 3))]
     assert [list(one.about.names) for one in parts] == [names[:2], names[2:]]
     for world in (fit.model, dark):
-        whole = float(there(world))
+        whole = float(replace(there, backdrop=None)(world))
         np.testing.assert_allclose(sum(one(world) for one in parts), whole, rtol=1e-9)
         assert abs(float(camera(world)) - whole) > 1e-6
+    other = eqx.tree_at(lambda m: m.sky["star"].star.flux_scale, dark, 1.1)
+    due = float(replace(parts[0], backdrop=None)(other))
+    np.testing.assert_allclose(parts[0].beside(other)(other), due, rtol=1e-9)
+    assert abs(float(parts[0](other)) - due) > 1
     # The squares of the drift need no point to be right about.
-    squares = replace(there, squares=True)
+    squares = replace(there, squares=True).beside(dark)
     assert "about" not in str(squares) or squares(dark) != there(dark)
 
 

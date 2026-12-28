@@ -17,8 +17,9 @@ import numpy as np
 from coronagraphoto.exposure import prepare_all
 from coronagraphoto.leftover import Leftover
 from coronagraphoto.observation import place_responses
-from coronagraphoto.visit import FrameScore
+from coronagraphoto.visit import Backdrop, FrameScore
 from hwoutils.constants import d2s, mas2arcsec
+from hwoutils.memory import DEFAULT_MAX_BYTES
 from hwoutils.status import (
     SOURCE_LEFT_OUT,
     SOURCE_UNKNOWN,
@@ -44,6 +45,7 @@ from photomancy.records import Images, World
 _LEFT = 0.25  # tol: statistical, log likelihood of a planet beyond the maps
 _RINGS = 8  # tol: algorithm, most lambda/D that maps go on beyond the detector
 _AROUND = 24  # directions in which that is asked
+_AT_ONCE = 16  # most trials of the frames at once, and more would not be faster
 _ONE_COLOR = 1e-6  # tol: physical, difference of two spectra that are one
 
 
@@ -58,14 +60,18 @@ class Camera(eqx.Module):
         about: Drift about which the light is a line, or None for the predicted one.
         squares: Whether the law holds the squares of the drift. It then needs no other
             point to be right about.
+        backdrop: All light but that of the planets, or None to draw it at every trial.
+        at_once: How many trials are asked at once.
     """
 
     images: Images
     about: Gaussian | None = None
     squares: bool = eqx.field(static=True, default=False)
+    backdrop: tuple[Backdrop, ...] | None = None
+    at_once: int = eqx.field(static=True, default=1)
 
-    def _law(self, model):
-        rules = {"squares": self.squares}
+    def _law(self, model, **rules):
+        rules |= {"squares": self.squares, "backdrop": self.backdrop}
         if not self.squares and self.about is not None and self.about.names:
             rules["about"] = self.about
         return self.images._law(model, **rules)
@@ -92,12 +98,38 @@ class Camera(eqx.Module):
         belief = self.told(model).belief
         states = tuple(f"{name}:" for name in self.images.parents)
         windows = [name for name in belief.names if name.startswith(states)]
-        return replace(self, about=belief.select(windows) if windows else None)
+        about = belief.select(windows) if windows else None
+        return replace(self, about=about).beside(model)
+
+    def beside(self, model) -> "Camera":
+        """Return the same with all light drawn but that of the planets.
+
+        No trial changes that light (:func:`unknown_planets`), and the image of a star
+        under a drift is most of the work of a score.
+        """
+        whole = replace(self, backdrop=None)
+        return replace(self, backdrop=whole._law(model).backdrop())
+
+    def sized(self, fit: Fit) -> "Camera":
+        """Return the same with as many trials at once as the memory admits.
+
+        What one trial takes is mostly the work of the optics, which only the compiler
+        knows.
+        """
+
+        @eqx.filter_jit
+        def score(camera, fit, x):
+            return camera(fit.model_at(x))
+
+        x = fit.sample_prior(jax.random.key(0))
+        made = score.lower(self, fit, x).compile().compiled
+        taken = max(made.memory_analysis().temp_size_in_bytes, 1)
+        return replace(self, at_once=min(_AT_ONCE, max(DEFAULT_MAX_BYTES // taken, 1)))
 
     def charge(self, model) -> tuple[Array, ...]:
         """Return the charge of each exposure at the light of a model."""
         images = replace(self.images, noise_charge=None, image_light=None)
-        charge = replace(self, images=images)._law(model).charge
+        charge = replace(self, images=images)._law(model, drift_slopes=False).charge
         return tuple(charge[i] for i in range(len(images.exposures)))
 
     def at(self, charge) -> "Camera":
@@ -121,7 +153,7 @@ class Camera(eqx.Module):
             noise_charge=tuple(images.noise_charge[i] for i in places),
             image_light=None,
         )
-        return replace(self, images=part, about=about)
+        return replace(self, images=part, about=about, backdrop=None)
 
 
 def _part_of(image, names) -> tuple[Leftover, ...] | None:

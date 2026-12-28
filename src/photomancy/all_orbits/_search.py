@@ -336,7 +336,14 @@ def search(question: Question, key, effort: Effort) -> Found:
         return first
     part = _parts(question, first)
     at, log_weight = _some_of_each(keys[1], first.log_weight, part, effort.frames)
-    path = Path(question.fit, question.quick, question.full, question.spread, batch=8)
+    # The frames are the last entry.
+    path = Path(
+        question.fit,
+        question.quick,
+        question.full,
+        question.spread,
+        batch=question.full[-1].at_once,
+    )
     z = jnp.take_along_axis(first.z, at[..., None], axis=1)
     trials = asked(path, z, jnp.take_along_axis(first.founder, at, axis=1))
     rise = risen(path, tools, keys[2], trials, log_weight, effort, reading=reading)
@@ -410,13 +417,11 @@ def settled(
 def _mean_charge(camera: Camera, fit: Fit, z) -> tuple[Array, ...]:
     """Return the mean charge of each exposure over some trials."""
 
-    def one(total, z):
-        charge = camera.charge(_model(fit, z))
-        return jax.tree.map(lambda a, b: a + b / count, total, charge), None
+    def one(z):
+        return camera.charge(_model(fit, z))
 
-    count = len(z)
-    nothing = jax.tree.map(jnp.zeros_like, camera.charge(_model(fit, z[0])))
-    return jax.lax.scan(one, nothing, z)[0]
+    charges = jax.lax.map(one, z, batch_size=camera.at_once)
+    return jax.tree.map(lambda each: jnp.mean(each, axis=0), charges)
 
 
 def light_of(question: Question, camera: Camera, found: Found) -> tuple[Array, ...]:
@@ -544,11 +549,13 @@ def answered(
     stars = watched(fit, images, reach_arcsec, gap_d)
     dark = without(fit.model, {one.target: one.planets for one in stars})
     given, stated = camera is not None, images.noise_charge is not None
-    if not given:
+    if given:
+        camera = camera.beside(dark)
+    else:
         camera = Camera(images, None, squares)
         if not stated:
             camera = camera.at(camera.charge(dark))
-        camera = camera.explained_by(dark)
+        camera = camera.explained_by(dark).sized(fit)
     scored = camera.told(dark)
     square = max(float(scored.chi_square - scored.chi_square_mean), 0.0)
 

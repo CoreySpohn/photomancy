@@ -235,15 +235,13 @@ def test_the_work_is_raised_once_for_all_and_the_answer_is_a_new_search(monkeypa
     most = effort.more().more()
     assert answer.effort == most and "1.0 of 8 populations" in answer.reason
     assert not answer.lit
-    # A camera that is given stays as it is, so there are no turns.
+    # A camera that is given stays as it is, so there are no turns. The light behind the
+    # planets is that of the fit that it is given to.
     calls.clear()
     given, rest = answer.camera.at(answer.camera.charge(fit.model)), (None, 1.0, False)
     again = search.answered(fit, jax.random.key(1), effort, 0.25, *rest, (), given)
-    assert again.camera is given and [one.first for _, one, _ in calls] == [
-        64,
-        256,
-        1024,
-    ]
+    assert eqx.tree_equal(again.camera, given)
+    assert [one.first for _, one, _ in calls] == [64, 256, 1024]
 
 
 @pytest.mark.usefixtures("few_maps")
