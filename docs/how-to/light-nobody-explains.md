@@ -437,11 +437,27 @@ errors were the same to one part in a thousand.
 - **A climb that ends on a wrong top.** Light goes with the square of an error, and a climb that starts from
   a mirror without errors can take that square for errors. So its first step counts the square as noise. As
   long as it did not, 2 of 40 mirrors with one frame like the one above ended wrong. One of them had a misfit
-  below 1, and its empty places scattered by 1.6 to 2.8 times their quoted errors. With that step none did.
-  **This needs a model that knows most of the errors.** With 6 nm unknown beside the 30 nm, 3 of 40 climbs ended
-  wrong, two of them without a warning, and 4 more did not end. There climb from several mirrors too,
-  `start={"observers[hwo].telescope.wavefront_error.ripples": blank.draw(key).ripples}`, and keep the end with
-  the highest `peak.log_evidence`. One such start alone is worse than none.
+  below 1, and its empty places scattered by 1.6 to 2.8 times their quoted errors. With that step none of 80 did.
+  **This needs a model that knows most of the errors.** With 6 nm unknown beside the 30 nm, of 40 climbs 3 ended
+  wrong, 1 of these without a warning, and 4 more did not come to rest. There compare several starts. The
+  library has no function for it, but the numbers that were learned draw good ones:
+
+  ```python
+  from photomancy.infer import maximize
+
+  ripples, found = "observers[hwo].telescope.wavefront_error.ripples", learned.wavefront_error
+  starts = [{ripples: found.draw(jax.random.key(k)).ripples} for k in range(6)]
+  ends = [peak, *(maximize(peak.climbed, start, max_steps=200) for start in starts)]
+  best = ends[int(np.nanargmax([end.log_evidence for end in ends]))]
+  peak, learned = learn_hyperparameters(best.climbed, best)
+  ```
+
+  For the mirror that ended wrong without a warning, 2 of the 6 climbs found the right top. For one of those that
+  had warned, none did. So if the warning stays, the model lacks too much: measure more of the mirror.
+
+  Two rolls or small steps of the star do not help. Without that first step the same 2 of 40 mirrors ended
+  wrong with them. A second color helps, 550 and 650 nm in our trial: there none did, and one climb did not come
+  to rest. It measures the part of the errors that one color shows only as a square.
 
 ## Which way to take when
 
