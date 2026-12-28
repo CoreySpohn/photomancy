@@ -837,6 +837,57 @@ class Pair(eqx.Module):
     second: jax.Array
 
 
+class SquareExpansion(JumpExpansion):
+    """A measurement of the square of the first number, with error 0.5."""
+
+    def trial(self, place, state):
+        """Return the log density with the error held."""
+        return -2 * (place[0] ** 2 - 1) ** 2, state
+
+    def form(self, coarse):
+        """Return the information from the slope of the square."""
+        return jnp.diag(jnp.array([16 * self.place[0] ** 2, 0.0]))
+
+
+class Square(Steep):
+    """A square that supplies its information by products or as a matrix."""
+
+    matrix: bool = eqx.field(static=True)
+
+    def __call__(self, model):
+        """Return the log density of the measurement."""
+        return -2 * (model.first**2 - 1) ** 2
+
+    def expand(self, problem, place, state, share):
+        """Return the line and score at this place."""
+        value = self(problem.model_at(place))
+        near = SquareExpansion(place, jnp.array(0.25, place.dtype), value, None)
+        return replace(near, matrix=near.form(False)) if self.matrix else near
+
+
+@pytest.mark.parametrize("matrix", [False, True])
+def test_a_quiet_step_beside_a_saddle_finds_the_higher_place(matrix, tmp_path):
+    """A slope near zero hides a gain of 49/32 at x^2 = 7/8.
+
+    The second value is at its maximum, the first near a minimum. Both the
+    gradient and the Gauss-Newton decrement vanish as the start approaches
+    zero. Resume just before and just after the step that leaves the saddle.
+    """
+    model = Pair(jnp.array(1e-6), jnp.array(3.0))
+    free = {"first": Normal(0.0, 1.0), "second": Normal(3.0, 1.0)}
+    fit = Fit(model, free, (Square(matrix),))
+    whole = maximize(fit)
+    assert whole.converged, whole.reason
+    assert abs(whole.model.first**2 - 7 / 8) < 0.025
+    file = tmp_path / "square.fit"
+    first = maximize(fit, file=file, max_steps=1)
+    assert first.state.quiet and not first.converged
+    second = maximize(fit, file=file, max_steps=2)
+    assert second.state.trace["gain"][1] > 0.5
+    assert difference(second, maximize(fit, max_steps=2)) is None
+    assert difference(whole, maximize(fit, file=file)) is None
+
+
 class Held(Jump):
     """The same data, whose noise can be stated."""
 
