@@ -20,7 +20,8 @@ def gain_over(one, other) -> jax.Array:
 
     **Both have to form the noise at one light.** The probability of a frame holds the
     size of its noise, so of two fits that miss the frames alike the one with more
-    light would win. State that of the fit with more in its sky for both::
+    light would win. So does the drift about which light was taken as a line. State
+    those of the fit with more in its sky for both::
 
         images = two.fit.terms[0]  # they state the light where that climb ended
         without = one.fit.replace_term(0, images)
@@ -33,27 +34,29 @@ def gain_over(one, other) -> jax.Array:
 
     Returns:
         The gain. It is NaN where one of the two has no evidence, and inside a compiled
-        function where the light differs.
+        function where the light or the drift differs.
 
     Raises:
-        ValueError: If the two hold other data, or form their noise at another light.
+        ValueError: If the two hold other data, or form their noise at another light,
+            or take light as a line about another drift.
     """
     names = [{n for t in end.fit.terms for n in t.parents} for end in (one, other)]
     if names[0] != names[1]:
         apart = sorted(names[0] ^ names[1])[:4]
         raise ValueError(f"these are fits to other data: only one of them has {apart}")
-    mine, theirs = (
-        jax.tree.leaves([term.noise_at for term in end.fit.terms])
+    (mine, made), (theirs, other_made) = (
+        jax.tree.flatten([term.noise_at for term in end.fit.terms])
         for end in (one, other)
     )
-    alike = [a.shape for a in mine] == [b.shape for b in theirs]
+    alike = made == other_made and [*map(jnp.shape, mine)] == [*map(jnp.shape, theirs)]
     same = jnp.asarray(alike)
     for a, b in zip(mine, theirs, strict=True) if alike else ():
         same = same & jnp.all(a == b)
     if is_concrete(same) and not bool(same):
         raise ValueError(
-            "the noise of these two was formed at different light, so their evidences "
-            "do not compare. State the light of one of them in both"
+            "the noise of these two was formed at different light, or their light is a "
+            "line in the drift about different points, so their evidences do not "
+            "compare. Give the images of one of them to both"
         )
     return jnp.where(same, one.log_evidence - other.log_evidence, jnp.nan)
 

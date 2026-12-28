@@ -121,20 +121,28 @@ def test_the_light_of_a_planet_is_weighed_as_the_camera_counts_it(monkeypatch):
     np.testing.assert_allclose(frames.spectrum_of(world, 1, ready)[0], [2.0, 4.0])
 
 
+@pytest.mark.medium(reason="draws of the prior for four stars, 6 s")
 def test_planets_are_looked_for_where_they_are_not_known():
-    """Fails if a held planet is taken out of the sky, or one of another star is not.
+    """Fails if a held planet is taken out of the sky, or one that is not known is left.
 
     The orbit of the second planet of the first star is free, and the light of the only
-    one of the other star.
+    one of the second star, which reflects nothing in the band that is looked at. The
+    first planet of the third star is heavy, and pulls the star to and fro on its free
+    orbit, so the held one moves too. The planet of the last star is held.
     """
-    sky = {"star": scene(2), "other": scene(1), "third": scene(1)}
-    free = {**orbits((1,)), "sky[other].planets[0].flux_scale": LogUniform(0.2, 5.0)}
-    fit = asked(free=free, sky=sky)
+    sky = {"star": scene(2), "dark": scene(), "held": scene()}
+    sky["heavy"] = scene(2, planet_mass_Msun=jnp.array([0.01, 0.0]))
+    sky["dark"] = eqx.tree_at(
+        lambda s: s.planets[0].physical_model.Ag, sky["dark"], jnp.zeros(1)
+    )
+    light = {"sky[dark].planets[0].flux_scale": LogUniform(0.2, 5.0)}
+    pulls = orbits((0,), star="heavy")
+    fit = asked(free={**orbits((1,)), **light, **pulls}, sky=sky)
     planets = frames.unknown_planets(fit, fit.terms[0])
-    assert planets == {"star": (1,), "other": (0,)}
+    assert planets == {"star": (1,), "dark": (0,), "heavy": (0, 1)}
     dark = frames.without(fit.model, planets).sky
     left = {name: one.planets[0].flux_scale.tolist() for name, one in dark.items()}
-    assert left == {"star": [1.0, 0.0], "other": [0.0], "third": [1.0]}
+    assert left == {"star": [1, 0], "dark": [0], "heavy": [0, 0], "held": [1]}
     # Only one of these stars was looked at.
     [seen] = frames.watched(fit, fit.terms[0], None, 1.0)
     assert seen[:3] == ("star", (1,), ((0, 1), (2, 3)))
@@ -234,7 +242,7 @@ def test_maps_end_where_a_bright_planet_no_longer_counts():
         Responses.tabulate(ready, spectrum, reach + 0.04)
 
 
-@pytest.mark.medium(reason="laws of four frames with a drift")
+@pytest.mark.medium(reason="laws of two frames with a drift, 15 s")
 def test_frames_are_read_about_the_drift_that_they_show():
     """Fails if a visit is read about the drift of another one, or about none.
 
@@ -242,19 +250,19 @@ def test_frames_are_read_about_the_drift_that_they_show():
     score of all frames is the sum of those of the visits. The star is drawn once for
     all trials, and anew for a model with another star.
     """
-    drifting = telescope(order=66)
+    drifting, two = telescope(order=66), EXPOSURES[::2]
     fit = asked(observatory=drifting)
-    data = simulate(fit.model.sky, drifting, EXPOSURES, jax.random.key(0), windows=2)
-    fit = asked(observatory=drifting, data=data)
+    data = simulate(fit.model.sky, drifting, two, jax.random.key(0), windows=2)
     dark = frames.without(fit.model, {"star": (0,)})
-    camera = Camera(fit.terms[0])
+    camera = Camera(Images("hwo", two, data))
     camera = camera.at(camera.charge(fit.model))
-    assert camera.about is None
+    assert camera.images.about is None
     there = camera.explained_by(fit.model)
-    names = [f"{one.identity}:astigmatism" for one in EXPOSURES]
-    assert list(there.about.names) == names
-    parts = [there.of(places).beside(dark) for places in ((0, 1), (2, 3))]
-    assert [list(one.about.names) for one in parts] == [names[:2], names[2:]]
+    names = [f"{one.identity}:astigmatism" for one in two]
+    assert list(there.images.about.names) == names
+    parts = [there.of(places).beside(dark) for places in ((0,), (1,))]
+    each = [list(one.images.about.names) for one in parts]
+    assert each == [names[:1], names[1:]]
     for world in (fit.model, dark):
         whole = float(replace(there, backdrop=None)(world))
         np.testing.assert_allclose(sum(one(world) for one in parts), whole, rtol=1e-9)
@@ -264,8 +272,9 @@ def test_frames_are_read_about_the_drift_that_they_show():
     np.testing.assert_allclose(parts[0].beside(other)(other), due, rtol=1e-9)
     assert abs(float(parts[0](other)) - due) > 1
     # The squares of the drift need no point to be right about.
-    squares = replace(there, squares=True).beside(dark)
-    assert "about" not in str(squares) or squares(dark) != there(dark)
+    images = replace(camera.images, squares=True)
+    squares = replace(camera, images=images).explained_by(dark)
+    assert squares.images.about is None and squares(dark) != there(dark)
 
 
 @pytest.mark.medium(reason="the charge of four frames for 16 trials, 5 s")

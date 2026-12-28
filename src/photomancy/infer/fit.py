@@ -319,7 +319,7 @@ class AbstractTerm(eqx.Module):
 
     @property
     def noise_at(self) -> object:
-        """Where the noise of the data is stated to be formed, as arrays, or None.
+        """What the density of the data was made at, such as the light of their noise.
 
         The evidences of two fits compare only if this is the same in both.
         """

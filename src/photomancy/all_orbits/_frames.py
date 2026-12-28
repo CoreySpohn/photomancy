@@ -27,9 +27,9 @@ from hwoutils.status import (
     status_names,
 )
 from jax import Array
-from priorities import Gaussian
 from skyscapes.light import sources
 
+from photomancy.all_orbits._layout import with_free_numbers
 from photomancy.infer.fit import Fit
 from photomancy.points import (
     Look,
@@ -50,31 +50,22 @@ _ONE_COLOR = 1e-6  # tol: physical, difference of two spectra that are one
 
 
 class Camera(eqx.Module):
-    """The law of all frames together, as an entry of a fit.
+    """The images of a fit, with all light drawn once that no trial changes.
 
-    It is that of the images of the fit, about one drift and with the noise of one
-    light for all trials.
+    So it scores a model as the images do, and quicker.
 
     Attributes:
         images: The images, with their ``noise_charge`` stated or not.
-        about: Drift about which the light is a line, or None for the predicted one.
-        squares: Whether the law holds the squares of the drift. It then needs no other
-            point to be right about.
         backdrop: All light but that of the planets, or None to draw it at every trial.
         at_once: How many trials are asked at once.
     """
 
     images: Images
-    about: Gaussian | None = None
-    squares: bool = eqx.field(static=True, default=False)
     backdrop: tuple[Backdrop, ...] | None = None
     at_once: int = eqx.field(static=True, default=1)
 
     def _law(self, model, **rules):
-        rules |= {"squares": self.squares, "backdrop": self.backdrop}
-        if not self.squares and self.about is not None and self.about.names:
-            rules["about"] = self.about
-        return self.images._law(model, **rules)
+        return self.images._law(model, backdrop=self.backdrop, **rules)
 
     def __call__(self, model) -> Array:
         """Return the log density of the frames at a model."""
@@ -94,12 +85,17 @@ class Camera(eqx.Module):
         return scored
 
     def explained_by(self, model) -> "Camera":
-        """Return the same about the drift that the frames show with this model."""
+        """Return the same about the drift that the frames show with this model.
+
+        The squares of the drift need no point to be right about.
+        """
         belief = self.told(model).belief
         states = tuple(f"{name}:" for name in self.images.parents)
         windows = [name for name in belief.names if name.startswith(states)]
-        about = belief.select(windows) if windows else None
-        return replace(self, about=about).beside(model)
+        if windows and not self.images.squares:
+            images = replace(self.images, about=belief.select(windows))
+            self = replace(self, images=images)
+        return self.beside(model)
 
     def beside(self, model) -> "Camera":
         """Return the same with all light drawn but that of the planets.
@@ -141,7 +137,7 @@ class Camera(eqx.Module):
         images, frames = self.images, {one.exposure: one for one in self.images.frames}
         exposures = [images.exposures[i] for i in places]
         names = [one.identity for one in exposures]
-        about = self.about
+        about = images.about
         if about is not None:
             of_these = tuple(f"{name}:" for name in names)
             about = about.select([n for n in about.names if n.startswith(of_these)])
@@ -152,8 +148,9 @@ class Camera(eqx.Module):
             image=_part_of(images.image, names),
             noise_charge=tuple(images.noise_charge[i] for i in places),
             image_light=None,
+            about=about,
         )
-        return replace(self, images=part, about=about, backdrop=None)
+        return replace(self, images=part, backdrop=None)
 
 
 def _part_of(image, names) -> tuple[Leftover, ...] | None:
@@ -202,43 +199,44 @@ def _held(model: World, observer: str) -> list:
 
 
 @eqx.filter_jit
-def _seen(fit: Fit, x, time_d, nodes_nm, observer: str) -> tuple[dict, list]:
-    """Return places and light of all planets of each star, and all other light."""
-    model, planets = fit.model_at(x), {}
-    for target, scene in model.sky.items():
-        solved = scene.ephemeris(time_d)
-        places = scene.positions(time_d, ephemeris=solved)
-        planets[target] = (
-            places,
-            scene.contrast_cube(nodes_nm, time_d, ephemeris=solved),
-        )
-    return planets, _held(model, observer)
+def _seen(fit: Fit, x, time_d, observer: str) -> tuple[dict, list]:
+    """Return the places of all planets of each star, and all light but theirs."""
+    model = fit.model_at(x)
+    places = {target: scene.positions(time_d) for target, scene in model.sky.items()}
+    return places, _held(model, observer)
 
 
 def unknown_planets(fit: Fit, images: Images) -> dict[str, tuple[int, ...]]:
     """Return for each star the planets whose place or light the fit does not know.
 
-    Some draws from the prior say which these are. They are given by their places in the
-    scene.
+    They are those of which a number is free, and those that another number moves, such
+    as the mass of the star or of a planet inside their orbit. Some draws from the prior
+    say which it moves. The planets are given by their places in the scene.
 
     Raises:
         ValueError: If a value is free that no map knows, such as the light of the star.
     """
     ready = _ready(fit.model, images)
     middle_d = jnp.array([(one.start_s + one.stop_s) / 2 / d2s for one in ready])
-    nodes_nm = jnp.asarray(ready[0].passband.nodes_nm)
 
     def seen(x):
-        return jax.device_get(_seen(fit, x, middle_d, nodes_nm, images.observer))
+        return jax.device_get(_seen(fit, x, middle_d, images.observer))
 
     draws = [fit.sample_prior(key) for key in jax.random.split(jax.random.key(0), 3)]
     first, still = seen(draws[0])
-    unlike = {target: set() for target in first}
+    free = with_free_numbers(fit)
+    unlike = {
+        target: {
+            place
+            for place, row in enumerate(scene.body_index)
+            if (f"sky[{target}]", row) in free
+        }
+        for target, scene in fit.model.sky.items()
+    }
     for x in draws[1:]:
-        for target, (places, light) in seen(x)[0].items():
-            moved = np.any(places != first[target][0], axis=(0, 2))
-            other = np.any(light != first[target][1], axis=(0, 2))
-            unlike[target] |= set(np.flatnonzero(moved | other).tolist())
+        for target, places in seen(x)[0].items():
+            moved = np.any(places != first[target], axis=(0, 2))
+            unlike[target] |= set(np.flatnonzero(moved).tolist())
     for key in sorted(fit.free):
         now = seen({**draws[0], key: draws[1][key]})[1]
         if not all(map(np.array_equal, still, now)):

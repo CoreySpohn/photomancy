@@ -1,7 +1,6 @@
 """What a search for orbits says: groups, draws, shares, and what to know of them."""
 
 import math
-from dataclasses import replace
 from itertools import product
 
 import equinox as eqx
@@ -17,7 +16,6 @@ from jax import Array
 from jax.flatten_util import ravel_pytree
 
 from photomancy.all_orbits._climb import Effort, few_repeats, mean_of
-from photomancy.all_orbits._frames import Camera
 from photomancy.all_orbits._layout import Bands
 from photomancy.all_orbits._search import SEEN, Answer, _measured, grouped, viewed
 from photomancy.infer.diagnostics import weighted_cov, weighted_mean, weighted_quantile
@@ -161,11 +159,6 @@ class Orbits(eqx.Module):
         log_dark: Log probability of the frames with nothing in place of the planets, or
             zero without frames. ``log_evidence`` less this says how much better the
             frames are explained with the planets, over all orbits, than without them.
-        camera: The law of the frames that all numbers are of: with the noise of one
-            light, which the search chose from the frames unless it was given, and about
-            one drift. None without frames. **Two models of the same frames compare only
-            at one camera:** give that of the one with more in its sky to the search for
-            the other (``all_orbits(..., camera=found.camera)``).
         maps: The maps of each visit in the order of time, one for each planet that is
             described, or None for one that they do not hold.
         star: Path of the star that is described. Static.
@@ -183,7 +176,6 @@ class Orbits(eqx.Module):
     effort: Effort = eqx.field(static=True)
     log_each: Array = eqx.field(converter=as_float_leaf)
     log_dark: Array = eqx.field(converter=as_float_leaf)
-    camera: Camera | None
     maps: tuple[tuple[PointEvidence | None, ...], ...]
     star: str | None = eqx.field(static=True)
     planets: tuple[int, ...] = eqx.field(static=True)
@@ -198,10 +190,12 @@ class Orbits(eqx.Module):
 
     @property
     def fit(self) -> Fit:
-        """The fit that was asked about, its images at the light of all draws.
+        """The fit that was asked about, and the law that all numbers are of.
 
-        Its orbits are stated at the mean date of the velocities and positions, if there
-        are any.
+        Its images state the light at which their noise is formed, and the drift about
+        which light is a line. The search chose both from the frames, unless the images
+        that it was given state them. Its orbits are stated at the mean date of the
+        velocities and positions, if there are any and the law of the orbits allows it.
         """
         return self.draws.fit
 
@@ -212,22 +206,23 @@ class Orbits(eqx.Module):
         It is that of what the draws met (:attr:`unseen`).
 
         **To compare two models of the same frames,** such as one planet and two, search
-        for the one with more in its sky first, and give its camera to the other::
+        for the one with more in its sky first, and give its images to the other::
 
             two = all_orbits(fit_of_two, key)
-            one = all_orbits(fit_of_one, key, camera=two.camera)
+            images = two.fit.terms[0]
+            one = all_orbits(fit_of_one.replace_term(0, images), key)
             gain_over(two, one)  # photomancy.infer.gain_over
         """
         return self.draws.log_evidence
 
     @property
     def evidence_error(self) -> Array:
-        """Standard error of the evidence for this :attr:`camera`, or infinite.
+        """Standard error of the evidence for the law of this :attr:`fit`, or infinite.
 
         It is told in the same two ways as that of a mean. It holds neither what no
-        population met (:attr:`unseen`), nor that the camera was chosen from the same
-        frames: another search chooses a light that is a little different, and its
-        evidence moves by more than this error.
+        population met (:attr:`unseen`), nor that the light of the noise and the drift
+        were chosen from the same frames: another search chooses a light that is a
+        little different, and its evidence moves by more than this error.
         """
         return jnp.where(self.known, self.draws.log_evidence_se, jnp.inf)
 
@@ -571,7 +566,7 @@ def remarked(answer: Answer, stated: bool, groups, maps, draws) -> list:
         out.append(
             "there are groups with more light than the noise was formed with, so "
             "shares are rough"
-            + (". Take the camera of the search that finds more" if stated else "")
+            + (". Take the images of the search that finds more" if stated else "")
         )
     for (v, visit), k in product(enumerate(maps), range(len(groups[0].planets))):
         if visit[k] is None:
@@ -705,13 +700,12 @@ def _groups(answer: Answer, draws, view, group, family, star, planets, maps, ban
 
 
 def _at_light(answer: Answer) -> tuple[Fit, float]:
-    """Return the fit with its images at the light of the answer, and ``log_dark``."""
+    """Return the fit with the law of the answer in its images, and ``log_dark``."""
     fit, camera = answer.question.fit, answer.camera
     if camera is None:
         return fit, 0.0
     at = [isinstance(term, Images) for term in fit.terms].index(True)
-    images = replace(fit.terms[at], noise_charge=tuple(camera.images.noise_charge))
-    return fit.replace_term(at, images), float(camera(answer.dark))
+    return fit.replace_term(at, camera.images), float(camera(answer.dark))
 
 
 def reported(answer: Answer, stated: bool) -> Orbits:
@@ -773,7 +767,6 @@ def reported(answer: Answer, stated: bool) -> Orbits:
         answer.effort,
         found.log_mean[1:],
         log_dark,
-        answer.camera,
         maps,
         star,
         planets,

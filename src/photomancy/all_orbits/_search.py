@@ -517,9 +517,7 @@ def answered(
     valley,
     reach_arcsec,
     gap_d,
-    squares,
     tables,
-    camera=None,
 ) -> Answer:
     """Settle the law of the frames and the work, and make the search that counts.
 
@@ -528,7 +526,7 @@ def answered(
     1. The law of the frames is formed at the light without the planets.
     2. Small searches find the light that fell on the frames, and how much work is
        needed. The law is formed anew at this light, about the drift that goes with it,
-       until neither changes. A law that was given (``camera``) stays as it is.
+       until neither changes. What the images of the fit state of the two stays.
     3. The search that counts is made, once, at this law and with this work.
     4. It is asked whether enough of its populations agree, and whether its own light is
        still that of the law.
@@ -548,20 +546,18 @@ def answered(
 
     stars = watched(fit, images, reach_arcsec, gap_d)
     dark = without(fit.model, {one.target: one.planets for one in stars})
-    given, stated = camera is not None, images.noise_charge is not None
-    if given:
-        camera = camera.beside(dark)
-    else:
-        camera = Camera(images, None, squares)
-        if not stated:
-            camera = camera.at(camera.charge(dark))
-        camera = camera.explained_by(dark).sized(fit)
+    stated, drawn = images.noise_charge is not None, images.about is not None
+    camera = Camera(images)
+    if not stated:
+        camera = camera.at(camera.charge(dark))
+    camera = (camera.beside if drawn else camera.explained_by)(dark).sized(fit)
+    drawn = drawn or camera.images.about is None
     scored = camera.told(dark)
     square = max(float(scored.chi_square - scored.chi_square_mean), 0.0)
 
     # The first look at the light is by the maps alone. It is not needed if the light is
     # stated and no drift has to be known.
-    quick = not given and (not stated or camera.about is not None)
+    quick = not (stated and drawn)
     for turn, now in enumerate(turns, 1):
         looks = []
         for one in stars:
@@ -572,7 +568,7 @@ def answered(
             guess = search(question.led, now, effort._replace(repeats=_SCOUTS))
         else:
             effort, raises, scouts, guess = settled(question, now, effort, raises)
-        if not guess.some or turn == TURNS or given or (stated and not quick):
+        if not guess.some or turn == TURNS or (stated and not quick):
             break
         if not stated:
             light, known = light_of(question, camera, guess), camera.images.noise_charge
@@ -581,7 +577,8 @@ def answered(
                     break
                 light = jax.tree.map(jnp.maximum, light, known)
             camera = camera.at(light)
-        camera = camera.explained_by(_model(fit, guess.best))
+        if not drawn:
+            camera = camera.explained_by(_model(fit, guess.best))
         quick = False
 
     found, lit = search(question, last, effort), True

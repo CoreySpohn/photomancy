@@ -54,7 +54,7 @@ from jax.scipy.linalg import solve_triangular
 from jax.scipy.special import ndtr, ndtri
 from orbix.observatory import AbstractObserver
 from orbix.system import System, sky_design
-from priorities import Normal, Patterns, chi_square_sd
+from priorities import Gaussian, Normal, Patterns, chi_square_sd
 from skyscapes.scene import Scene, SpotLaw
 
 from photomancy.drift import DriftBlock, history_during
@@ -130,9 +130,10 @@ class Images(AbstractTerm):
 
     **A drift of the telescope** is integrated by the law, which takes light as a line
     in it, about the prediction and not about what the frames show. That holds for a
-    drift that is small against the wavefront of the optics. ``Fit.expose`` makes it an
-    entry of the fit instead, and then no line is drawn. One entry has to hold all
-    exposures that see a drift, or two would integrate one unknown.
+    drift that is small against the wavefront of the optics. The line may be drawn
+    elsewhere (``about``), or be a parabola (``squares``). ``Fit.expose`` makes the
+    drift an entry of the fit instead, and then no line is drawn. One entry has to hold
+    all exposures that see a drift, or two would integrate one unknown.
 
     Attributes:
         observer: Name of the observatory among the observers.
@@ -151,6 +152,12 @@ class Images(AbstractTerm):
             a misfit would tell a sampler how bright the star is.
         coarse_nodes: Wavelength nodes on which a climb forms the matrix that
             preconditions its steps, or None for all. The answer is the same.
+        about: Belief about the drift in each window, about which light is taken as a
+            line, as ``coronagraphoto.visit.law`` takes it, or None for the predicted
+            one. A search for all orbits states it. A climb draws a line of its own.
+        squares: Whether light is taken as quadratic in the drift, about the predicted
+            one, as ``coronagraphoto.visit.law`` does with ``squares``. A climb does not
+            read it. Static.
         reads: Empty: the entry reads the model directly.
         forward_fields: Empty tuple because no stored field is differentiated.
     """
@@ -166,6 +173,8 @@ class Images(AbstractTerm):
     )
     image_light: Patterns | tuple[Patterns | None, ...] | None = None
     coarse_nodes: int | None = eqx.field(static=True, default=2)
+    about: Gaussian | None = None
+    squares: bool = eqx.field(static=True, default=False)
     reads: ClassVar[tuple[str, ...]] = ()
     forward_fields: ClassVar[tuple[str, ...]] = ()
 
@@ -176,6 +185,10 @@ class Images(AbstractTerm):
         names = [exposure.identity for exposure in self.exposures]
         if sorted(names) != sorted(frame.exposure for frame in self.frames):
             raise ValueError(f"images need one frame of each of {names}")
+        if self.squares and self.about is not None:
+            raise ValueError(
+                "squares of the drift are held about the predicted one: leave out about"
+            )
 
     @property
     def _telescope(self) -> str:
@@ -207,6 +220,8 @@ class Images(AbstractTerm):
             image=self.image,
             noise_charge=self.noise_charge,
             time_bins=self.time_bins,
+            about=self.about,
+            squares=self.squares,
             **rules,
         )
         joint = joint.for_status(joint.ordered(self.frames)[1])
@@ -321,8 +336,11 @@ class Images(AbstractTerm):
 
     @property
     def noise_at(self) -> tuple:
-        """The light at which the noise is formed, and that of the star image."""
-        return self.noise_charge, self.image_light
+        """The light at which the noise is formed, that of the star image, and the line.
+
+        The last is what light is taken to be in the drift.
+        """
+        return self.noise_charge, self.image_light, self.about, self.squares
 
     misfit_limit: ClassVar[float] = MISFIT_LIMIT
 

@@ -42,12 +42,10 @@ an answer is that of all orbits which can be found from the priors, and
 
 from collections.abc import Iterable
 
-import equinox as eqx
 from hwoutils.precision import require_float64
 from jax import Array
 
 from photomancy.all_orbits._climb import Effort
-from photomancy.all_orbits._frames import Camera
 from photomancy.all_orbits._report import OrbitGroup, Orbits, reported
 from photomancy.all_orbits._search import answered
 from photomancy.infer.fit import Fit
@@ -89,9 +87,7 @@ def all_orbits(
     reach_arcsec: float | None = None,
     gap_d: float = _GAP_D,
     valley: float = 0.25,
-    squares: bool = False,
     tables: Iterable[Responses] = (),
-    camera: Camera | None = None,
 ) -> Orbits:
     """Return all orbits of the free planets that the data allow, in groups.
 
@@ -106,7 +102,9 @@ def all_orbits(
             not show a planet. All exposures belong in it, those without a detection
             too: an exposure that is left out counts as not taken.
             Images that state a ``noise_charge`` have their noise formed there, and else
-            at the light that the search finds.
+            at the light that the search finds. It is the same for the drift that they
+            are ``about``. Where a remark says that the starlight is no line in the
+            drift, give images with ``squares=True``.
         key: PRNG key.
         effort: How much work to do, or None for the usual. Small searches may raise it
             (``Effort.again``). :attr:`Orbits.effort` says how much was done, and
@@ -120,32 +118,18 @@ def all_orbits(
             still in a visit.
         valley: Two groups are one if the density of draws between them stays above
             this part of what is usual in the lesser one.
-        squares: Whether every law holds the squares of the drift, as for
-            ``coronagraphoto.visit.law``. Take it where a remark says that the starlight
-            is no line in the drift.
         tables: ``Orbits.tables`` of an earlier search with the same instrument.
-        camera: ``Orbits.camera`` of the answer to another model of the same frames, or
-            None. The noise and the drift are then those, so that the two compare.
 
     Returns:
         The orbits. Print them, and read :attr:`Orbits.remarks`.
 
     Raises:
         ValueError: If orbits of several stars are free, or if there are images and a
-            value is free that no map knows, such as the light of the star. If a camera
-            is of other frames than the fit.
+            value is free that no map knows, such as the light of the star.
     """
     require_float64("a search for all orbits")
     effort = Effort() if effort is None else effort
     _check(fit, effort, valley)
-    images = _one_images(fit.terms)
-    if camera is not None and (
-        images is None
-        or images.parents != camera.images.parents
-        or not eqx.tree_equal(images.frames, camera.images.frames)
-    ):
-        raise ValueError("the camera is of other frames than the fit")
-    rest = reach_arcsec, gap_d, squares, tables, camera
+    images, rest = _one_images(fit.terms), (reach_arcsec, gap_d, tables)
     answer = answered(at_mean_date(fit), key, effort, valley, *rest)
-    stated = images is not None and images.noise_charge is not None
-    return reported(answer, stated or camera is not None)
+    return reported(answer, images is not None and images.noise_charge is not None)

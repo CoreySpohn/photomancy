@@ -2,7 +2,6 @@
 
 import math
 from dataclasses import replace
-from typing import ClassVar
 
 import equinox as eqx
 import jax
@@ -10,40 +9,21 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from coronagraphoto.frames import simulate
-from orbix.system.charts import CartesianChart
-from priorities import LogNormal, Normal, Uniform
-from skyscapes.population import OrbitLaw
+from priorities import Normal, Uniform
+from test_frames_climb import telescope
 from test_orbit_frames import EXPOSURES, STILL, asked
-from written_maps import looks, scene
+from written_maps import Said, looks, scene
 
 from photomancy.all_orbits import _climb as climb
 from photomancy.all_orbits import _report as report
 from photomancy.all_orbits import _search as search
 from photomancy.all_orbits._climb import Effort
 from photomancy.all_orbits._new import all_orbits
-from photomancy.infer import AbstractTerm, Fit
-from photomancy.orbit import OrbitBlock
+from photomancy.infer import Fit, gain_over
 from photomancy.records import Images, World
 
 pytestmark = pytest.mark.float64_only(reason="log densities, and light of 1e-10")
 SCALE = "sky[star].planets[0].flux_scale"
-MASS, ORBITS = "sky[star].dynamics.planets.mass_Msun", "sky[star].dynamics.orbits"
-
-
-class Said(AbstractTerm):
-    """What is said of a world, as a function."""
-
-    law: callable
-    reads: ClassVar[tuple[str, ...]] = ()
-    forward_fields: ClassVar[tuple[str, ...]] = ()
-
-    def __call__(self, model):
-        """Return the log density."""
-        return self.law(model)
-
-    def draw(self, key, model):
-        """Refuse: nothing is drawn here."""
-        raise NotImplementedError
 
 
 def light(model):
@@ -58,38 +38,6 @@ def one_number(law, prior=None):
 
 
 # -- numbers and their errors ---------------------------------------------------------
-
-
-@pytest.mark.medium(reason="a search over 14 numbers of two orbits, 20 s cold")
-def test_the_period_of_an_outer_planet_goes_with_the_inner_mass():
-    """Fails if a step says that it drew what it only moved.
-
-    The logs of both periods are known to 0.003, and both masses are free. At a given
-    place and velocity the period of the outer planet goes with the mass inside its
-    orbit. A datum says that it is 4 of its prior errors long, with one error. So the
-    evidence is ``exp(-4) / sqrt(2)``, and the mean is 2 errors.
-    """
-    periods_d, sd = jnp.array([400.0, 1200.0]), 0.003
-
-    def long(model):
-        orbits = model.sky["star"].dynamics.orbits
-        return jnp.log(orbits.period_d[1] / periods_d[1]) / sd
-
-    law = LogNormal(jnp.log(periods_d), jnp.full(2, sd))
-    law = OrbitLaw(Uniform(0.0, 0.4), period_d=law)
-    block = OrbitBlock(CartesianChart(), law, (0, 1), "sky[star].dynamics")
-    masses = Uniform(jnp.zeros(2), jnp.array([0.05, 0.02]))
-    sky = scene(2, planet_mass_Msun=jnp.array([0.02, 0.01]))
-    data = Said(lambda model: -0.5 * (long(model) - 4) ** 2)
-    fit = Fit(World({"star": sky}, {}), {MASS: masses, ORBITS: block}, (data,))
-    effort = Effort(first=1024, count=256, rounds=4, again=0)
-    found = all_orbits(fit, jax.random.key(0), effort=effort)
-    assert found.known and found.evidence_error < 0.1
-    due = -4 - 0.5 * math.log(2)
-    assert abs(found.log_evidence - due) < 4 * found.evidence_error
-    each = jax.vmap(lambda x: long(fit.model_at(x)))(found.draws.samples)
-    mean, error = found.mean(each)
-    assert error < 0.05 and abs(mean - 2) < 4 * error
 
 
 def test_an_error_is_the_larger_of_two_that_are_told():
@@ -225,7 +173,7 @@ def test_the_work_is_raised_once_for_all_and_the_answer_is_a_new_search(monkeypa
     monkeypatch.setattr(search, "search", stub)
     monkeypatch.setattr(search, "beyond", lambda *_: 10.0 + next(turn))
     effort = Effort(first=64, count=32, rounds=1)
-    answer = search.answered(fit, jax.random.key(0), effort, 0.25, None, 1.0, False, ())
+    answer = search.answered(fit, jax.random.key(0), effort, 0.25, None, 1.0, ())
     keys, efforts, led = zip(*calls, strict=True)
     assert len({tuple(key) for key in keys}) == len(keys)
     # First the maps alone, then two sizes, and the largest in each turn after that.
@@ -235,12 +183,11 @@ def test_the_work_is_raised_once_for_all_and_the_answer_is_a_new_search(monkeypa
     most = effort.more().more()
     assert answer.effort == most and "1.0 of 8 populations" in answer.reason
     assert not answer.lit
-    # A camera that is given stays as it is, so there are no turns. The light behind the
-    # planets is that of the fit that it is given to.
+    # A light that is stated stays as it is, so there are no turns.
     calls.clear()
-    given, rest = answer.camera.at(answer.camera.charge(fit.model)), (None, 1.0, False)
-    again = search.answered(fit, jax.random.key(1), effort, 0.25, *rest, (), given)
-    assert eqx.tree_equal(again.camera, given)
+    given = fit.replace_term(0, answer.camera.images)
+    again = search.answered(given, jax.random.key(1), effort, 0.25, None, 1.0, ())
+    assert eqx.tree_equal(again.camera.images, answer.camera.images)
     assert [one.first for _, one, _ in calls] == [64, 256, 1024]
 
 
@@ -281,8 +228,8 @@ def test_frames_are_answered_at_the_light_that_is_handed_on(monkeypatch):
     found = all_orbits(fit, jax.random.key(0), effort=effort)
     x, w = np.polynomial.legendre.leggauss(48)
     x = jnp.asarray(1.0 + 0.2 * x)
-    camera = eqx.filter_jit(found.camera)
-    scores = jax.lax.map(lambda s: camera(fit.model_at({SCALE: s[None]})), x)
+    images = eqx.filter_jit(found.fit.terms[0])
+    scores = jax.lax.map(lambda s: images(fit.model_at({SCALE: s[None]})), x)
     due = jax.scipy.special.logsumexp(scores, b=w / 2)
     assert found.known and found.evidence_error < 0.4
     assert abs(found.log_evidence - due) < 4 * found.evidence_error
@@ -295,26 +242,40 @@ def test_frames_are_answered_at_the_light_that_is_handed_on(monkeypatch):
     # The camera has less light of it at the roll of the first visit.
     np.testing.assert_allclose(group.fate[0, 1], [1, 0, 0, 0], atol=1e-9)
     assert group.significance[0, 1] > max(5, group.significance[0, 0])
-    light = found.camera.images.noise_charge
-    assert eqx.tree_equal(tuple(light), tuple(found.fit.terms[0].noise_charge))
-    dark = replace(found.camera, about=None)
-    np.testing.assert_allclose(
-        found.log_dark, dark(search.without(fit.model, {"star": (0,)}))
-    )
-    with pytest.raises(ValueError, match="of other frames"):
-        all_orbits(asked(free=prior), jax.random.key(0), camera=found.camera)
+    dark = images(search.without(fit.model, {"star": (0,)}))
+    np.testing.assert_allclose(found.log_dark, dark, rtol=1e-12)
 
 
-@pytest.mark.parametrize("kind", ["rows", "frames"])
-def test_a_fit_with_nothing_free_has_the_density_of_its_data(kind):
+def test_a_fit_with_nothing_free_has_the_density_of_its_data():
     """Fails if nothing to search is an error, or has one."""
-    if kind == "rows":
-        fit = one_number(lambda model: Normal(1.5, 0.5).log_prob(light(model)))
-        due = float(Normal(1.5, 0.5).log_prob(1.0))
-    else:
-        fit = asked(free={}, observatory=STILL)
+    fit = one_number(lambda model: Normal(1.5, 0.5).log_prob(light(model)))
     found = all_orbits(fit, jax.random.key(0))
-    due = due if kind == "rows" else float(found.camera(fit.model))
+    due = Normal(1.5, 0.5).log_prob(1.0)
     np.testing.assert_allclose(found.log_evidence, due, rtol=1e-12)
     assert found.evidence_error == 0 and found.unseen == 0 and found.known
     assert found.share(jnp.ones(8, bool)) == (1, 0)
+
+
+@pytest.mark.medium(reason="laws of two frames with a drift, 20 s")
+def test_the_fit_of_an_answer_is_the_law_of_its_numbers():
+    """Fails if the fit that comes back scores another line in the drift, or light.
+
+    Nothing is free, so the evidence is the density of the frames. The images that come
+    back state all of the law. So a search with them has the same numbers, and one about
+    another drift does not compare.
+    """
+    drifting, two = telescope(order=66), EXPOSURES[:2]
+    world = asked(observatory=drifting).model
+    data = simulate(world.sky, drifting, two, jax.random.key(0), windows=2)
+    fit = Fit(world, {}, (Images("hwo", two, data),))
+    found = all_orbits(fit, jax.random.key(0))
+    [images] = found.fit.terms
+    np.testing.assert_allclose(images(world), found.log_evidence, rtol=1e-12)
+    elsewhere = replace(images, about=None)
+    assert abs(elsewhere(world) - found.log_evidence) > 1e-6
+    again = all_orbits(found.fit, jax.random.key(1))
+    assert eqx.tree_equal(again.fit.terms, found.fit.terms)
+    assert gain_over(found, again) == 0
+    other = replace(found, draws=replace(found.draws, fit=Fit(world, {}, (elsewhere,))))
+    with pytest.raises(ValueError, match="do not compare"):
+        gain_over(found, other)
