@@ -61,6 +61,7 @@ from photomancy.infer.expansion import (
     AbstractProblem,
     Line,
     TermExpansion,
+    downward,
 )
 from photomancy.infer.likelihoods import gaussian_loglike
 from photomancy.infer.place import at_model
@@ -508,6 +509,23 @@ class Flat(Numbers):
     """The same, whose prior has no constant in it."""
 
     log_volume = 0.0
+
+
+def test_only_what_curves_upward_is_taken_out_of_a_matrix():
+    """Fails if an eigenvalue below zero stays, or a matrix without one changes.
+
+    By hand: with 1 on the diagonal and 2 beside it the eigenvalues are 3 and -1, along
+    the sum and the difference, so what is left has 3/2 everywhere.
+    """
+    for diagonal, beside, left in (
+        (1.0, 2.0, 1.5 * np.ones((2, 2))),
+        (-1.0, 0.0, np.zeros((2, 2))),
+        (1.0, 1.0, np.ones((2, 2))),
+        (2.0, 1.0, np.array([[2.0, 1.0], [1.0, 2.0]])),
+        (1.0, jnp.nan, np.full((2, 2), np.nan)),
+    ):
+        matrix = jnp.array([[diagonal, beside], [beside, diagonal]])
+        np.testing.assert_allclose(downward(matrix), left, atol=1e-15)
 
 
 def test_the_evidence_is_that_of_the_top_from_any_place_beside_it():
