@@ -1,10 +1,12 @@
-"""Truncated conjugate gradients for the two quadratic models of a climb."""
+"""Matrix-free solves of a climb: its two kinds of step, and the look at its end."""
 
 from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 from jax import Array
+
+_ROWS = 200  # directions that a search for upward curvature may take
 
 
 class _Solve(NamedTuple):
@@ -80,3 +82,50 @@ def _cg(matvec, rhs, tolerance, max_iter, *, radius=None) -> _Solve:
     residual = jnp.sqrt(rr)
     capped = (k >= max_iter) & (residual > tolerance) & ~edge & ~failed
     return _Solve(x, k, residual, gain, edge, upward, failed, capped)
+
+
+def _lanczos(matvec, rhs, tolerance, max_iter):
+    """Return a small matrix with the curvatures that ``rhs`` has a part along.
+
+    Its basis starts along ``rhs`` and is kept orthogonal. It is complete when a solve
+    for ``rhs`` with what is seen leaves less than the tolerance: a curvature that is
+    not in the small matrix yet leaves the part of ``rhs`` along its direction.
+
+    Returns:
+        The basis in rows, the small matrix, the number of products, and whether it is
+        complete. Rows that were not reached are zero, with a curvature of one.
+    """
+    rows = min(rhs.size, _ROWS)
+
+    def going(c):
+        k, *_, rest = c
+        return (k < jnp.minimum(rows, max_iter)) & (rest > tolerance)
+
+    def follow(c):
+        k, basis, small, v, beside, pivot, rest = c
+        basis = basis.at[k].set(v)
+        back = matvec(v)
+        along = v @ back
+        for _ in range(2):
+            back = back - (basis @ back) @ basis
+        after = jnp.linalg.norm(back)
+        small = small.at[k, k].set(along)
+        small = small.at[k, k - 1].add(beside).at[k - 1, k].add(beside)
+        pivot = along - beside**2 / pivot
+        pivot = jnp.where(pivot == 0, jnp.finfo(pivot.dtype).tiny, pivot)
+        rest = rest * after / jnp.abs(pivot)
+        v = back / jnp.where(after > 0, after, 1.0)
+        return k + 1, basis, small, v, after, pivot, rest
+
+    length, zero = jnp.linalg.norm(rhs), jnp.zeros((), rhs.dtype)
+    start = (
+        jnp.zeros((), jnp.int32),
+        jnp.zeros((rows, rhs.size), rhs.dtype),
+        jnp.eye(rows, dtype=rhs.dtype),
+        rhs / length,
+        zero,
+        jnp.ones_like(zero),
+        length,
+    )
+    k, basis, small, *_, rest = jax.lax.while_loop(going, follow, start)
+    return basis, small, k, (rest <= tolerance) | (k == rhs.size)
