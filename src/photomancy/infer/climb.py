@@ -81,7 +81,8 @@ REASONS = (
     "the volume of the drift does not settle",
     "the probability still curves upward along the drift",
     "it stands at a lowest point along some value: start beside it",
-    "it goes to and fro between two places where the noise differs: take a larger tol",
+    "it goes to and fro between two places where the noise differs: go on with the "
+    "noise of this end, maximize(peak.fit, peak.model)",
 )
 """Why a climb ended, in the order of ``Peak.stop``."""
 
@@ -944,7 +945,9 @@ def maximize(
         file: Where to write the climb, or None.
         save_every: Steps between two writes.
         tol: Gain in log probability that is not worth a step. A gain of 0.005 is a
-            tenth of a width.
+            tenth of a width. A larger one is no cure for a climb that does not end. It
+            can end beside a saddle, where a step promises little and much is left: with
+            0.05, 23 of 593 climbs of a mirror left more than 0.5, with 0.001 three.
         max_steps: Most steps, those of a file or of a ``start`` included.
         max_products: Most products of the information of the data in one step. With
             frames, each is a push and a pull through the camera.

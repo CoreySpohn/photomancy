@@ -830,6 +830,69 @@ def test_a_climb_between_two_places_that_send_it_to_each_other_ends():
     assert 0 <= place[0] < 0.025
 
 
+class Pair(eqx.Module):
+    """A model of two numbers."""
+
+    first: jax.Array
+    second: jax.Array
+
+
+class Held(Jump):
+    """The same data, whose noise can be stated."""
+
+    noise: jax.Array | None = None
+
+    def begin(self, problem, place):
+        """Return the variance at a place, or the one that is stated."""
+        if self.noise is not None:
+            return self.noise
+        return super().expand(problem, place, None, None).variance
+
+    def expand(self, problem, place, state, share):
+        """Return the data with this noise."""
+        near = HeldExpansion(place, state, place[0], None, state, self.noise)
+        near = replace(near, matrix=near.form(False))
+        return replace(near, value=near.trial(place, None)[0])
+
+    def stated(self, state):
+        """Return the data with the noise of an end."""
+        return replace(self, noise=state)
+
+
+class HeldExpansion(JumpExpansion):
+    """These data about a place, which hand on the noise of the next one."""
+
+    noise: jax.Array | None = None
+
+    def line(self, damping):
+        """Return the line, along which the noise stays."""
+        near = super().line(damping)
+        return Line(near.slope, near.product, lambda step: (self.state, 0.0))
+
+    def trial(self, place, state):
+        """Return the density with the noise held, and the noise of the other place."""
+        there = jnp.where(place[0] < 0.012, 1.05, 1.0).astype(place.dtype)
+        value = super().trial(place, state)[0]
+        return value, there if self.noise is None else self.noise
+
+
+def test_the_way_out_of_two_such_places_is_the_one_that_the_reason_names():
+    """Fails if a climb with the noise of its end does not come to rest.
+
+    A larger ``tol`` also ends it, and can end other climbs beside a saddle.
+    """
+    model = Pair(jnp.array(0.0), jnp.array(3.0))
+    free = {"first": Normal(0.0, 1.0), "second": Normal(3.0, 1.0)}
+    peak = maximize(Fit(model, free, (Held(jnp.zeros(2)),)), {"first": 0.3})
+    assert "maximize(peak.fit, peak.model)" in peak.reason
+    end = maximize(peak.fit, peak.model)
+    assert end.converged, end.reason
+    # The top for one of the two noises, with a prior of width one about zero.
+    variance = float(end.fit.terms[0].noise)
+    top = 100 * (1 - 1 / variance) / (100 * (1 + 1 / variance) + 1)
+    assert abs(float(end.model.first) - top) < 0.005
+
+
 def test_an_unfinished_solve_cannot_end_a_climb():
     """Fails if a capped solve certifies convergence under a loose tolerance.
 
