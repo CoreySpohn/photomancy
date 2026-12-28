@@ -279,6 +279,10 @@ def _precision(problem, place) -> Array:
 
 def _held(names, curvature, prior, share) -> list[dict[str, float]]:
     """Return the directions along which data add less than the prior holds."""
+    # Each value in its own prior width: beside a bound its unit can be a millionth.
+    own = jnp.sqrt(jnp.diagonal(prior))
+    own = jnp.where(own > 0, own, jnp.nanmax(own))
+    curvature, prior = (a / own / own[:, None] for a in (curvature, prior))
     sizes, vectors = eigh(prior)
     root = vectors / jnp.sqrt(jnp.maximum(sizes, 1e-6 * jnp.max(sizes)))
     root = root @ vectors.T
