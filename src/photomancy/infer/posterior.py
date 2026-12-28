@@ -499,13 +499,14 @@ class Posterior(eqx.Module):
             return agreement.reason
         weighted = getattr(info, "importance", info)
         kept = isinstance(weighted, ReweightInfo) and not bool(weighted.refused)
-        if kept and not is_unknown(self.status):  # a mark of the chains comes first
+        marked = is_unknown(self.status)
+        # A mark that good weights came with is of what made the draws before them.
+        if hasattr(weighted, "in_words") and not (kept and marked):
             words = weighted.in_words(self.log_weights)
             none = "There is no evidence, because there was none before these weights"
-            return f"{words}. {none}" if bool(jnp.isnan(self.log_evidence)) else words
-        if hasattr(weighted, "in_words") and not kept:
-            return weighted.in_words(self.log_weights)
-        if not is_unknown(self.status):
+            lost = kept and bool(jnp.isnan(self.log_evidence))
+            return f"{words}. {none}" if lost else words
+        if not marked:
             return "no chains were compared, and nothing was refused"
         if hasattr(self.info, "agreement"):
             return (
