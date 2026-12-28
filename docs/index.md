@@ -137,6 +137,7 @@ how-to/sample-a-visit
 how-to/weigh-a-planet-of-a-spotted-star
 how-to/fit_ready_orbits
 how-to/likelihood-ratio-map
+how-to/test-a-pattern
 how-to/did-we-miss-it
 how-to/light-nobody-explains
 how-to/all-orbits

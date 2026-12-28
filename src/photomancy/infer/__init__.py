@@ -70,6 +70,12 @@ from photomancy.infer.fit import (
     LeafProposal,
     LinearGaussian,
 )
+from photomancy.infer.patterns import (
+    PatternFit,
+    fit_patterns,
+    plant_patterns,
+    random_phases,
+)
 from photomancy.infer.posterior import (
     Forecast,
     Posterior,
@@ -133,6 +139,7 @@ __all__ = [
     "NestedSampling",
     "Pathfinder",
     "PathfinderInfo",
+    "PatternFit",
     "Peak",
     "Posterior",
     "PriorProposal",
@@ -149,6 +156,7 @@ __all__ = [
     "eig_contrastive",
     "eig_linearized",
     "eig_nested",
+    "fit_patterns",
     "fits",
     "gain_over",
     "gauss_legendre_rule",
@@ -162,6 +170,8 @@ __all__ = [
     "midpoint_rule",
     "misfits",
     "pareto_khat",
+    "plant_patterns",
+    "random_phases",
     "ravel_samples",
     "reach",
     "remarks",
