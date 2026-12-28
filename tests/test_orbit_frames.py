@@ -306,7 +306,7 @@ def test_the_noise_is_that_of_the_light_of_all_groups(monkeypatch):
     even = jnp.zeros((2, 80))
     founder = jnp.zeros((2, 80), int)
     parts = z.reshape(2, 80, 7), even, even, founder
-    found = search.Found(jnp.zeros(2), *parts, True, ())
+    found = search.Found(jnp.zeros(2), *parts, True, (), jnp.zeros(2))
     light = search.light_of(question, camera, found)
     each = [
         camera.charge(fit.model_at(fit.from_flat(one)[0])) for one in (here, beyond)
