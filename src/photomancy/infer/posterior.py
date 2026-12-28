@@ -35,7 +35,7 @@ import numpy as np
 from hwoutils.constants import two_pi
 from hwoutils.leaves import as_float_leaf, is_traced, require_index
 from hwoutils.precision import PrecisionError
-from hwoutils.status import as_status, is_unknown
+from hwoutils.status import OBJECT_UNRESOLVED, as_status, is_unknown
 from jax.flatten_util import ravel_pytree
 from priorities import AbstractDistribution, Mixture, MultivariateNormal
 
@@ -404,11 +404,12 @@ class Posterior(eqx.Module):
         kind: Describes the draws: ``"monte_carlo"`` (random draws, so a random
             estimator) or ``"quadrature"`` (a positive-weight rule whose error is
             judged by refinement). A resampled grid is ``"monte_carlo"``.
-        status: Status word of the draws ``(*batch,)``, as in ``hwoutils.status``. It is
-            ``OBJECT_UNRESOLVED`` where the chains that made them do not agree or were
-            not compared, and :attr:`reason` says it in words. It stays with the draws
-            when they are resampled or reweighted. Zero says nothing of draws that no
-            chain made: for those read the numbers in ``info``.
+        status: Status word of the draws ``(*batch,)``, as in ``hwoutils.status``: zero
+            where they may be used. It is ``OBJECT_UNRESOLVED`` where the chains that
+            made them do not agree or were not compared, where a run without chains has
+            no evidence (it was refused, or stopped too early), and where a later gate
+            refused the weights. :attr:`reason` says it in words. It stays with the
+            draws when they are resampled or reweighted.
     """
 
     samples: dict
@@ -473,13 +474,16 @@ class Posterior(eqx.Module):
         if hasattr(weighted, "in_words"):
             return weighted.in_words(self.log_weights)
         if not is_unknown(self.status):
-            return "no chains were compared, and none is marked"
+            return "no chains were compared, and nothing was refused"
         if hasattr(self.info, "agreement"):
             return (
                 "the chains lie on several devices and were not compared: copy the "
                 "result to every device and call photomancy.infer.check_chains"
             )
-        return "the chains that these draws came from do not agree"
+        return (
+            "the run that made these draws or a later gate refused them, or their "
+            "chains do not agree: see info"
+        )
 
     # ----- draws -----------------------------------------------------------------
 
@@ -623,6 +627,7 @@ class Posterior(eqx.Module):
                 nan, nan, refused, info.support_covered, info.log_mass_ratio
             )
         target_ratio = log_ratio if log_target_ratio is None else log_target_ratio
+        lost = jnp.isnan(new_lw).any()
         return Posterior(
             samples=self.samples if samples is None else samples,
             log_weights=new_lw,
@@ -634,7 +639,7 @@ class Posterior(eqx.Module):
             fit=new_fit,
             info=info,
             kind=self.kind,
-            status=self.status,
+            status=self.status | jnp.where(lost, OBJECT_UNRESOLVED, 0),
         )
 
     def with_priors(self, priors, *, min_n_eff, max_khat, batch_size=None):

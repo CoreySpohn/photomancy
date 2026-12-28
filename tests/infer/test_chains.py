@@ -16,6 +16,7 @@ from photomancy.infer import (
     ChainAgreement,
     Fit,
     Importance,
+    Laplace,
     PriorProposal,
     compare_chains,
     run,
@@ -137,7 +138,8 @@ def test_stuck_chains_mark_the_result_and_the_mark_stays():
         stuck = run(fit(15.0), backend, jax.random.key(0))
     np.testing.assert_array_equal(stuck.info.agreement.agree, [False, True])
     gate = {"min_n_eff": 1, "max_khat": jnp.inf}
-    again = Importance(PriorProposal(), 4000)
+    peaks = {"x": jnp.array([[-15.0, 0.0], [15.0, 0.0]])}
+    again = Laplace(n_draws=4000, n_modes=2, init=peaks)
     later = {
         "resampled": stuck.resample(jax.random.key(1)),
         "other prior": stuck.with_priors({"x": Normal(0.0, 19.0)}, **gate),
@@ -147,7 +149,7 @@ def test_stuck_chains_mark_the_result_and_the_mark_stays():
     for name, one in later.items():
         assert int(one.status) == OBJECT_UNRESOLVED, name
         assert "do not agree" in one.reason, name
-    # A refit is made of new draws, of no chain.
+    # A refit is made of new draws, of no chain, and has an evidence.
     gate["min_n_eff"] = 1e9
     fresh = update(stuck, _Peaks(15.0), again, jax.random.key(2), **gate)
     assert int(fresh.status) == 0

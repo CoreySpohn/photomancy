@@ -379,6 +379,7 @@ ranks, so a long tail does not spoil them. Where a value misses a limit, the
 result is marked: `posterior.status` is not zero, `posterior.reason` names the values, and
 `run` warns. The mark stays with the draws when they are resampled or reweighted. Give it
 on to `photomancy.posterior.Draws` as `status`, and a survey refuses such a star.
+Weighted draws without an evidence, and those that a gate refused, are marked in the same way.
 
 | Orbit fit, 20 runs of 4 chains each | Runs marked |
 |---|---|

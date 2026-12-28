@@ -23,6 +23,7 @@ from dataclasses import replace
 import jax
 import jax.numpy as jnp
 import numpy as np
+from hwoutils.leaves import is_concrete
 from hwoutils.linalg import eigh
 from hwoutils.status import is_unknown
 from jax import Array
@@ -76,10 +77,13 @@ def _place_of(end: Peak | Posterior) -> tuple:
             "ask the end of a climb, maximize(fit), or the draws of a sampler, "
             f"run(fit, ...), and not a {type(end).__name__}"
         )
+    lost = jnp.isnan(end.log_weights).any()
+    if is_concrete(lost) and bool(lost):
+        raise ValueError(f"no draw is the most probable one: {end.reason}")
     fit = end.fit
     used = jnp.where(end.log_weights > -jnp.inf, end.log_target, -jnp.inf)
     best = jnp.argmax(used)
-    x = jax.tree.map(lambda draws: draws[best], end.samples)
+    x = jax.tree.map(lambda a: jnp.where(lost, jnp.nan, a[best]), end.samples)
     problem, place = at_model(fit, fit.model_at(x), flat=True)
     curvature = _precision_of(problem, x, end.samples, end.log_weights)
     return problem, compiled(_settled, problem, begin(problem, place)), curvature
@@ -167,18 +171,20 @@ def fits(end: Peak | Posterior) -> Array:
 
     A number stands out above 5 for frames, and above 3 for all else, which comes by
     chance once in 740. Then the data hold something that the model does not have, and
-    the values can be anywhere. A climb has to have converged, and chains to agree.
-    Frames of which no pixel counts do not fit either.
+    the values can be anywhere. A climb has to have converged, and draws to be of use
+    (``Posterior.status``). Frames of which no pixel counts do not fit either.
 
     **It does not say that nothing is missing**: see :func:`misfits`.
 
     Args:
         end: The end of a climb, or the draws of a sampler.
     """
+    ended = end.converged if isinstance(end, Peak) else ~is_unknown(end.status)
+    if is_concrete(ended) and not bool(ended):
+        return ended
     numbers, problem, _ = _numbers(end)
     good = [value < limit for value, limit in numbers.values()]
     good += [term.counts(numbers) for term in problem.terms]
-    ended = end.converged if isinstance(end, Peak) else ~is_unknown(end.status)
     return ended & jnp.all(jnp.array(good))
 
 
@@ -274,6 +280,8 @@ def _held(names, curvature, prior, share) -> list[dict[str, float]]:
     root = vectors / jnp.sqrt(jnp.maximum(sizes, 1e-6 * jnp.max(sizes)))
     root = root @ vectors.T
     values, vectors = (np.asarray(a) for a in eigh(root @ curvature @ root))
+    if np.isnan(values).any():
+        raise ValueError("a width is no number, so nothing says what the prior holds")
     return [
         {n: float(c) for n, c in zip(names, vector, strict=True) if abs(c) >= share}
         for vector in vectors.T[values < 2]

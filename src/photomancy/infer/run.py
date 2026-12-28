@@ -1,7 +1,5 @@
 """``run``: the one constructor of a :class:`~photomancy.infer.posterior.Posterior`."""
 
-from dataclasses import replace
-
 import jax.numpy as jnp
 from hwoutils.precision import require_float64
 from hwoutils.status import OBJECT_UNRESOLVED
@@ -41,8 +39,9 @@ def run(
     stores the draws in float64, normalizes the weights, fills ``log_target`` from
     ``fit.log_density`` if the backend omitted it, and attaches the fit. A backend
     with no evidence gives NaN. When the evidence is refused,
-    the draws and weights are still returned; what a finite ``log_evidence`` means is
-    stated once, on :attr:`~photomancy.infer.posterior.Posterior.log_evidence`.
+    the draws and weights are still returned, and marked in the ``status``; what a
+    finite ``log_evidence`` means is stated once, on
+    :attr:`~photomancy.infer.posterior.Posterior.log_evidence`.
     The chains of ``NUTS`` and ``MCLMC`` are compared with each other. Where they do not
     agree the result is marked in its ``status``, its ``reason`` names the values, and
     outside of compiled code a warning says so.
@@ -82,21 +81,22 @@ def run(
         else draws.log_target
     )
     log_target = _as_wide(log_target)
+    log_evidence = _as_wide(draws.log_evidence)
     posterior = Posterior(
         samples=samples,
         log_weights=_normalized(draws.log_weights),
         log_target=log_target,
-        log_evidence=_as_wide(draws.log_evidence),
+        log_evidence=log_evidence,
         log_evidence_se=_as_wide(draws.log_evidence_se),
         fit=fit,
         info=draws.info,
         kind=draws.kind,
+        # Draws without an evidence are good for use only if their chains agree.
+        status=jnp.where(jnp.isnan(log_evidence), OBJECT_UNRESOLVED, 0),
     )
     if hasattr(draws.info, "agreement"):
         # Chains on several devices are compared only by one that has them all.
         if backend.chain_axis is None:
             posterior = check_chains(posterior)
-        else:
-            posterior = replace(posterior, status=OBJECT_UNRESOLVED)
         warn_of_chains(posterior)
     return posterior

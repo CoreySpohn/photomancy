@@ -1210,8 +1210,9 @@ def test_nested_sampling_recovers_the_evidence():
     assert int(cut.info.termination_reason) == 1
     assert np.isnan(float(cut.log_evidence)) and np.isnan(float(cut.log_evidence_se))
     assert cut.log_weights.shape == (120,) and np.all(np.isfinite(cut.log_weights))
+    assert int(cut.status) == OBJECT_UNRESOLVED
     post = run(fit, NestedSampling(max_samples=1024), jax.random.key(0))
-    assert int(post.info.termination_reason) == 0
+    assert int(post.info.termination_reason) == int(post.status) == 0
     _check_contract(post, fit)
     se = float(post.log_evidence_se)
     assert abs(float(post.log_evidence) - _exact_log_z()) < 5 * max(se, 0.02)
