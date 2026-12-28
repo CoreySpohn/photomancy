@@ -21,6 +21,9 @@ camera and not of the line that the law draws through it.
 one wavefront. With the point of expansion held, moving light from one to the other
 looks like a misfit of second order, and a climb creeps.
 
+**The first step away from a mirror without errors** counts the square of the errors as
+noise (:meth:`Frames.square`).
+
 **Where the line lies.** The law is linear in the drift. It is taken anew after every
 accepted step, about the drift that the climb found, and its mean is averaged over the
 width that the last score left to each window mean.
@@ -78,6 +81,7 @@ from photomancy.infer.expansion import (
 _FAINT_E = 1.0  # tol: physical, electrons, least light that forms the noise of a pixel
 _UPWARD = 1e-2  # tol: algorithm, upward curvature that counts, in prior widths
 _BATCH = 32  # images that are solved for at a time
+_SQUARES = 6  # tol: statistical, mirrors that say how bright the square of errors is
 _EXACT = 1024  # tol: algorithm, solves for the own scatter of each residual
 
 
@@ -100,6 +104,8 @@ class FrameState(eqx.Module):
             free values.
         shift: What that slope in the window means does to the prior mean of the
             unknowns of the law.
+        square: Variance that the first step away from a mirror without errors has
+            beside its noise (:meth:`Frames.square`), and zero from then on.
     """
 
     drift_nm: Array
@@ -108,6 +114,7 @@ class FrameState(eqx.Module):
     spread_nm: Array
     tilt: Array
     shift: Array
+    square: Array | tuple[Array, ...]
 
 
 def laws_of(pixels: SetLaw | GroupedLaw) -> tuple[SetLaw, ...]:
@@ -129,6 +136,16 @@ def _changed(pixels: SetLaw | GroupedLaw, **fields) -> SetLaw | GroupedLaw:
         for g, law in enumerate(pixels.groups)
     ]
     return GroupedLaw(laws, pixels.belief)
+
+
+def _noisier(pixels: SetLaw | GroupedLaw, more) -> SetLaw | GroupedLaw:
+    """Return a law whose records have some variance more."""
+    noises = [
+        replace(law.noise, after=law.noise.after + one)
+        for law, one in zip(laws_of(pixels), each_of(pixels, more), strict=True)
+    ]
+    several = isinstance(pixels, GroupedLaw)
+    return _changed(pixels, noise=noises if several else noises[0])
 
 
 def light_of_image(joint: FrameLaw):
@@ -353,6 +370,7 @@ class Frames(eqx.Module):
         drift_nm = joint.belief.mean[rows]
         scored = joint.pixels.given(*self.data(joint.groups))
         charge = self.seen(place, joint.groups, joint.pixels, scored, joint.charge)
+        square = self.square(place, drift_nm, joint.groups, joint.pixels)
         return FrameState(
             drift_nm,
             charge,
@@ -360,7 +378,59 @@ class Frames(eqx.Module):
             joint.belief.root[rows],
             jnp.zeros_like(place),
             jnp.zeros_like(joint.belief.mean),
+            square,
         )
+
+    def square(self, place, drift_nm, groups, pixels) -> Array | tuple[Array, ...]:
+        """Return the light that no line about a mirror without errors has, as variance.
+
+        Light goes with the square of an error. A step is a line, and it takes the
+        square for more errors. From a mirror without any that can lead to a wrong top,
+        with a patch of speckles on the wrong side of the known field: 2 of 40 mirrors
+        with 3 nm of unknown errors beside 30 nm did so, one of them with a small
+        misfit. So the first step counts the square as noise, as bright as the priors
+        of the ripples make it. That mended both, and no other step has it.
+
+        All frames show the same square, and it fills a speckle and not a pixel. So it
+        weighs as much as in one speckle of all frames together. It is zero where the
+        ripples of ``Telescope.wavefront_error`` are not free, or do not start at zero.
+        """
+        path = f"{self.images._telescope}.wavefront_error.ripples"
+        none = jax.tree.map(jnp.zeros_like, pixels.center)
+        ripples = self.problem.spans.get(path)
+        if ripples is None:
+            return none
+        observatory, exposures = self.observatory, self.images.exposures
+        pixels_wide = [radius_pix(observatory, one) / 1.5 for one in exposures]
+
+        def record(step):
+            there = place.at[ripples].add(step)
+            return self.camera(there, drift_nm, groups=groups, quick=quick)[0]
+
+        def square_of(key, here):
+            step = jax.random.normal(key, place[ripples].shape, place.dtype)
+            ends = record(step), record(-step)
+            return jax.tree.map(lambda a, b, c: ((a + b) / 2 - c) ** 2, *ends, here)
+
+        def look():
+            keys = jax.random.split(jax.random.key(0), _SQUARES)
+            each = jax.lax.map(partial(square_of, here=record(0.0)), keys)
+            each = jax.tree.map(lambda x: jnp.mean(x, axis=0), each)
+            out = []
+            for each_law, places, square in zip(
+                laws_of(pixels), groups, each_of(pixels, each), strict=True
+            ):
+                variance = each_law.noise.variance
+                over = jnp.where(is_unknown(each_law.status), 0.0, square / variance)
+                wide = jnp.max(jnp.stack([pixels_wide[i] for i in places]))
+                over = jnp.maximum(wide, 1.0) ** 2 * jnp.sum(over, axis=0)
+                out.append(jnp.where(over > 0, over * variance, 0.0))
+            return tuple(out) if isinstance(pixels, GroupedLaw) else out[0]
+
+        quick = self.problem.quick
+        # A start may already be off a flat spot in some of them.
+        begun = jnp.mean(self.problem.values(place)[ripples] != 0) > 0.5
+        return jax.lax.cond(begun, lambda: none, look)
 
     def seen(self, place, groups, pixels, scored, charge) -> Array | tuple[Array, ...]:
         """Return the charge with that of the star image that the other frames show.
@@ -496,6 +566,7 @@ class FrameExpansion(AbstractExpansion):
             place, drift_nm = point
             joint = frames.law(place, replace(state, drift_nm=drift_nm))
             pixels = _changed(joint.pixels, image=state.image)
+            pixels = _noisier(pixels, state.square)
             scored = pixels.given(*frames.data(joint.groups))
             if not windows:
                 return 0.0, (joint, pixels, scored)
@@ -650,6 +721,7 @@ class FrameExpansion(AbstractExpansion):
             drift_nm=state.drift_nm,
             charge=charge,
             spread_nm=scored.belief.root[self.at_end],
+            square=jax.tree.map(jnp.zeros_like, self.state.square),
         )
         # The law's unknown is the drift less the step, so it stands where it stood.
         return self.density(scored, place, self.state.drift_nm), fresh
