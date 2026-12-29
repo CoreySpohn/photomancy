@@ -36,7 +36,7 @@ system = System.from_classical(
 
 The orbit is freed by a block, a free entry that owns a node of the model and writes it
 from coordinates of its own. The block holds a law for the orbit (here a log-uniform
-period and the Kipping eccentricity distribution, with isotropic orientation and uniform
+period and the Kipping eccentricity distribution cut at 0.9, with isotropic orientation and uniform
 phase), a law for the star mass, the row of the planet it frees, and the path of the
 `System` in the model, which is the root here.
 

@@ -43,6 +43,9 @@ Pathfinder, `photomancy[jaxns]` for nested sampling, or `photomancy[samplers]` f
 pip install "photomancy[samplers]"
 ```
 
+The plot functions of `photomancy.viz` need the optional extra `photomancy[viz]`, which
+installs eyepiece and matplotlib.
+
 photomancy requires Python 3.12 or newer and is in early development, so the API may still
 change. For a source checkout with the test and documentation extras, clone the repository
 and run `pip install -e ".[test,docs]"`.
@@ -103,6 +106,15 @@ posterior = run(fit, any_epoch(), jax.random.key(1))
 elements = classical_elements(posterior, jax.random.key(2), 1000, orbit_path="orbits")
 print(posterior.log_evidence, np.percentile(elements["period_d"], [16, 50, 84]))
 ```
+
+`law` is the prior of the orbit. It gives the period a log-uniform prior from 50 to 5000
+days, and the eccentricity the Kipping (2013) distribution of `skyscapes.population`, cut at
+0.9. `Uniform(0.9, 1.1)` is the prior on the mass of the star, in solar masses. The Thiele-Innes
+coordinates of the block imply the total mass, so the block also sets the mass of the star
+and needs a prior for it. These priors are choices of this example, not defaults of the
+library. `rows=(0,)` frees the orbit of the first planet, the innermost one, and a
+`ThieleInnesBlock` frees exactly one. `system=""` is the path of the `System` in the model,
+and the empty path is the model itself.
 
 When a fifth epoch arrives, `update(posterior, new_term, any_epoch(), key, min_n_eff=...,
 max_khat=...)` reweights the existing draws by the new term and refits only when the
@@ -176,7 +188,8 @@ and works through
 
 Orbit fitting is implemented across radial-velocity, astrometry, photometry and
 detection-report data, and coronagraph frames are fitted and mapped against the
-coronagraphoto camera. Disk fitting and atmospheric retrieval are in progress.
+coronagraphoto camera. [coronagraphoto](https://coronagraphoto.readthedocs.io) is the library
+that simulates the frames of a coronagraph.
 
 ## License
 
