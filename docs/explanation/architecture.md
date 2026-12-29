@@ -1,13 +1,15 @@
 # Architecture
 
 photomancy is a JAX-native engine for Bayesian inference and value of information
-over astrophysical scenes observed by direct imaging. orbix builds the geometry and
-skyscapes builds the scene, and photomancy divines the scene back from the data:
-posteriors over the scene parameters, the Bayesian evidence for model comparison,
-and the expected information gain of a candidate next observation. The engine is
-forward-model agnostic, so the same inference machinery serves orbit fitting,
-fits of coronagraph frames, and disk and atmosphere fitting as those forward models
-come online.
+over astrophysical scenes observed by direct imaging.
+[orbix](https://github.com/CoreySpohn/orbix) builds the geometry: the orbits of the
+planets and their places on the sky. [skyscapes](https://github.com/CoreySpohn/skyscapes)
+builds the scene: the star, its planets and its disk, and their light. photomancy
+divines the scene back from the data: posteriors over the scene parameters, the
+Bayesian evidence for model comparison, and the expected information gain of a
+candidate next observation. The engine is forward-model agnostic, so the same
+inference machinery serves orbit fitting, fits of coronagraph frames, and disk and
+atmosphere fitting.
 
 For the rigorous treatment behind this overview, the fit, the posterior
 approximations, the evidence, and the information gain, see
@@ -87,9 +89,8 @@ handles the rest: the coordinates, the backends, and the posterior.
 The disk fit is the clearest example. photomancy reimplements no disk physics, so the
 forward model is the skyscapes surface-brightness render, the likelihood is an independent
 Gaussian over the image pixels, and the prior is a weakly informative product over the
-fitted geometry. Because the forward model is a field of the term, the same code path
-serves a surface-brightness render now and a coronagraph render later without
-modification.
+fitted geometry. Because the forward model is a field of the term, a coronagraph render
+can take the place of the surface-brightness render without other changes to the code.
 
 ### Robust likelihoods
 
@@ -234,30 +235,3 @@ announce, and the two roles never swap.
 The library is Equinox-first and respects JAX discipline. Stateful objects are
 `eqx.Module` subclasses, functions are pure, and float64 is used where the inference
 precision requires it.
-
-## Roadmap
-
-The near-term direction extends the engine across more of the scene and scales up its
-throughput, without changing the core contract.
-
-On the domain side, orbit fitting is implemented across radial-velocity, astrometry, and
-imaging data, coronagraph frames are fitted and mapped from the law of a visit, disk
-fitting rides the scene engine, and atmospheric retrieval is in progress.
-
-On the backend side the menu is already broad enough that the gradient and nested samplers
-recover the curved, degenerate posteriors that arise in atmospheric retrieval, so the
-near-term work is throughput rather than new samplers, with many-chain GPU sampling once the
-workloads move to GPU.
-
-A separate, longer-term direction is amortized inference. Where a full sampler is too slow to
-run across a large simulated target list, a conditional normalizing flow trained once over
-simulated scene-and-data pairs gives an instant posterior for each new dataset. This is
-simulation-based rather than likelihood-based, so it does not fit the backend contract, which
-takes a fit; it enters as a separate inference modality alongside the backends, feeding
-the same `Posterior` and the same value-of-information layer.
-
-The evidence-bearing backends turn the engine toward model comparison and detection:
-quantifying whether a planet is present against a null, resolving period aliases, and
-assessing the significance of a spectral feature. Combined with the value-of-information
-layer, the longer arc is a closed loop in which the engine fits the current data, scores
-the candidate next observations, and recommends where to look next.

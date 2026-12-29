@@ -3,9 +3,11 @@
 > Divination from light.
 
 photomancy is a JAX-native engine for Bayesian inference and value of information over
-astrophysical scenes observed by direct imaging. orbix builds the geometry and skyscapes
-builds the scene, and photomancy divines the scene back from the data: posteriors over
-the scene parameters, the Bayesian evidence for model comparison, and the expected
+astrophysical scenes observed by direct imaging. [orbix](https://github.com/CoreySpohn/orbix)
+builds the geometry: the orbits of the planets and their places on the sky.
+[skyscapes](https://github.com/CoreySpohn/skyscapes) builds the scene: the star, its planets
+and its disk, and their light. photomancy divines the scene back from the data: posteriors
+over the scene parameters, the Bayesian evidence for model comparison, and the expected
 information gain of a candidate next observation.
 
 The engine is forward-model agnostic. A fit is a normalized log density over the free
@@ -44,8 +46,11 @@ A fit names a model, its free entries with their priors, and the data terms, and
 turns it into a posterior. For one planet's orbit from relative astrometry, with an orbix
 `System` as the model:
 
-Enable JAX x64 before building the orbix `System` named `system` and the `Positions` named
-`positions` for the camera called `"camera"`.
+Before the block below, enable JAX x64 with `jax.config.update("jax_enable_x64", True)`.
+Then build an orbix `System` named `system`, and a `Positions` named `positions` that holds
+the measured places of the first planet of `system` for the camera called `"camera"`.
+[From ten measured offsets to a list of dates](examples/offsets_to_dates) builds both from a
+table of offsets.
 
 ```python notest
 import jax
@@ -68,6 +73,15 @@ posterior = run(fit, any_epoch(), jax.random.key(0))
 log_evidence = posterior.log_evidence  # NaN when the backend refuses its estimate
 elements = classical_elements(posterior, jax.random.key(1), 1000, orbit_path="orbits")
 ```
+
+`law` is the prior of the orbit. It gives the period a log-uniform prior from 50 to 5000
+days, and the eccentricity the Kipping (2013) distribution of `skyscapes.population`, cut at
+0.9. `Uniform(0.9, 1.1)` is the prior on the mass of the star, in solar masses. The Thiele-Innes
+coordinates of the block imply the total mass, so the block also sets the mass of the star
+and needs a prior for it. These priors are choices of this example, not defaults of the
+library. `rows=(0,)` frees the orbit of the first planet, the innermost one, and a
+`ThieleInnesBlock` frees exactly one. `system=""` is the path of the `System` in the model,
+and the empty path is the model itself.
 
 The [orbit fitting example](examples/orbit_fitting) runs this on synthetic data and folds
 in new epochs one at a time.
@@ -106,14 +120,18 @@ Pathfinder, `photomancy[jaxns]` for nested sampling, or `photomancy[samplers]` f
 pip install "photomancy[samplers]"
 ```
 
+The plot functions of `photomancy.viz` need the optional extra `photomancy[viz]`, which
+installs eyepiece and matplotlib.
+
 photomancy is in early development, and the API may still change.
 
 ## Status
 
 Orbit fitting is implemented across radial-velocity, astrometry, photometry and
 detection-report data, and coronagraph frames are fitted and mapped against the
-coronagraphoto camera. Disk fitting and atmospheric retrieval are in progress. See
-the [architecture overview](explanation/architecture) for the design and the roadmap.
+coronagraphoto camera. [coronagraphoto](https://coronagraphoto.readthedocs.io) is the library
+that simulates the frames of a coronagraph. See the
+[architecture overview](explanation/architecture) for the design.
 
 ```{toctree}
 :maxdepth: 1

@@ -124,7 +124,7 @@ points, and the fit has to say which ones.
 ## Two epochs: the scale-and-rotate engine
 
 The orbit is freed by a `ThieleInnesBlock`. Its law gives the period a log-uniform prior
-from 100 to 10,000 days and the eccentricity the Kipping distribution, with isotropic
+from 100 to 10,000 days and the eccentricity the Kipping distribution, cut at 0.9, with isotropic
 orientation and uniform phase, and the star mass gets a uniform prior from 0.9 to 1.1
 solar masses. The fit is the model, that one free entry, and the measured positions.
 
