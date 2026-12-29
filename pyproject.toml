@@ -202,7 +202,7 @@ DEP002 = [
 ]
 
 [tool.ty.environment]
-python-version = "3.11"
+python-version = "3.12"
 
 [tool.ty.src]
 include = ["src/photomancy"]
