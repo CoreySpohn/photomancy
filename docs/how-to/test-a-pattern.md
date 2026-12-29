@@ -112,3 +112,32 @@ print(float(fraction), float(error))
 Choose a side longer than the correlation length and leave many occupied
 blocks. This error measures spatial scatter within one image. To estimate
 scatter between stars, compare independent stars.
+
+## Share one coordinate across visits
+
+Each visit measures a shared offset plus its own offset with unit noise.
+Each offset has an independent standard normal prior. Name the shared
+column `s` in both visits. Keep the exposures in sorted visit order in
+the pixel law, even when the mapping has another order.
+
+```{code-cell} ipython3
+from priorities import GridNoise, pixel_root
+from photomancy.infer import fit_joint
+
+visits = {"b": (1, ("b", "s")), "a": (1, ("s", "a"))}
+point = {"s": 0., "a": 0., "b": 0.}
+v = jnp.ones((2, 1, 1))
+root = pixel_root(GridNoise(v, 0*v), None, v > 0, layout="pixels")
+slopes = jnp.ones((1, 1, 1, 2), jnp.float32)
+data = {"a": (3*v[:1], slopes), "b": (v[:1], slopes)}
+fit = fit_joint(visits, [(0, data, root)], shape=(1, 1), point=point)
+print(fit.step, float(fit.effective_parameters))
+```
+
+The fitted offsets are 1 for `a`, 0 for `b` and 1 for `s`. With larger
+images, yield one `(first_row, data, root)` at a time. Include every visit
+and build one root for the whole stripe, so shared pixel responses and
+row offsets enter together. Different stripes must be independent.
+`fit.quadratic.covariance()` gives joint errors in
+`fit.quadratic.layout.names` order. `fit.log_evidence` applies to this
+linear model with its noise fixed.

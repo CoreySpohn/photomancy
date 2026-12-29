@@ -71,6 +71,7 @@ from photomancy.infer.fit import (
     LeafProposal,
     LinearGaussian,
 )
+from photomancy.infer.joint import JointFit, fit_joint
 from photomancy.infer.patterns import (
     PatternFit,
     fit_patterns,
@@ -128,6 +129,7 @@ __all__ = [
     "Grid",
     "Importance",
     "ImportanceInfo",
+    "JointFit",
     "Laplace",
     "LaplaceInfo",
     "LeafProposal",
@@ -159,6 +161,7 @@ __all__ = [
     "eig_contrastive",
     "eig_linearized",
     "eig_nested",
+    "fit_joint",
     "fit_patterns",
     "fit_widths",
     "fits",
