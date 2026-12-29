@@ -14,6 +14,9 @@ from jax.scipy.linalg import solve_triangular
 
 from photomancy.infer._precision import _as_wide
 
+_PANEL = 1024  # Columns whitened at once.
+_TILE = 2048  # Largest side of a block of the normal matrix.
+
 
 class JointFit(NamedTuple):
     """One Gaussian update in units of the prior standard deviations.
@@ -78,7 +81,7 @@ def _accumulate(inputs, totals):
     h, g, cost, constant = totals
     data = jnp.concatenate([r for r, _, _ in pieces])
     z = root.whiten(data).ravel()
-    width = min(1024, g.size)
+    width = min(_PANEL, g.size)
 
     def whiten_panel(i, design):
         # The last panel can overlap the previous one. Overwrite those
@@ -98,7 +101,7 @@ def _accumulate(inputs, totals):
         jnp.empty((g.size, z.size), g.dtype),
     )
     # A product tile and the donated accumulator need no second full normal.
-    count = ceil(g.size / 2048)
+    count = ceil(g.size / _TILE)
     tile = ceil(g.size / count)
 
     def add_tile(total, ij):
@@ -177,7 +180,9 @@ def fit_joint(visits, stripes, *, shape, point) -> JointFit:
     Returns:
         JointFit with the factored normal, step, effective count and evidence.
         This host loop consumes the iterable once. Supply a generator to
-        retain only the current stripe and the normal matrix.
+        retain only the current stripe and the normal matrix. While a stripe
+        is added its whitened slopes stand beside it in float64, twice the
+        size of the slopes supplied.
 
     Raises:
         ValueError: If names, coverage, dimensions or numerical values disagree.

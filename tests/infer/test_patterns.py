@@ -9,12 +9,13 @@ import numpy as np
 import pytest
 from hwoutils.quadratic import Quadratic
 from hwoutils.status import PIXEL_UNKNOWN
-from priorities import Gaussian, GridNoise, Normal, SetLaw, pixel_root
+from priorities import Gaussian, GridNoise, Normal, ReadOffsets, SetLaw, pixel_root
 
 from photomancy.infer import (
     fit_joint,
     fit_patterns,
     fit_widths,
+    joint,
     misfit_ratio,
     plant_patterns,
     random_phases,
@@ -98,6 +99,62 @@ def test_joint_visit_step():
         fit_joint(visits, [stripe, stripe], shape=(2, 1), point=point)
     with pytest.raises(ValueError, match="stop at row 1"):
         fit_joint(visits, [stripe], shape=(2, 1), point=point)
+
+
+def test_joint_fit_of_stripes_is_the_dense_one(monkeypatch):
+    """Fails if columns, exposures, stripes or blocks of the normal are mixed up.
+
+    Two visits of one and two exposures share two of seven coordinates. Slopes and
+    noise differ everywhere, rows have an offset and one pixel is bad. Panels of three
+    columns and blocks of at most three overlap at the end of the seven.
+    """
+    monkeypatch.setattr(joint, "_PANEL", 3)
+    monkeypatch.setattr(joint, "_TILE", 3)
+    rng = np.random.default_rng(38)
+    visits = {"b": (2, ("w", "s", "p", "q")), "a": (1, ("s", "u", "t", "w", "v"))}
+    names = sorted("pqstuvw")
+    point = dict(zip(names, rng.normal(size=7), strict=True))
+    ny, nx, order = 3, 5, sorted(visits)
+    v, row = rng.uniform(0.5, 2, (3, ny, nx)), np.array([0.7, 1.3, 0.4])
+    good = np.ones(v.shape, bool)
+    good[1, 2, 3] = False
+    r = {k: rng.normal(size=(visits[k][0], ny, nx)) for k in order}
+    j = {
+        k: rng.normal(size=(*r[k].shape, len(visits[k][1]))).astype("f4") for k in order
+    }
+
+    def stripes():
+        for part in (slice(0, 1), slice(1, 3)):
+            noise = GridNoise(
+                v[:, part], 0 * v[:, part], offsets=ReadOffsets(row, 0 * row, 0 * row)
+            )
+            root = pixel_root(noise, None, jnp.asarray(good[:, part]), layout="pixels")
+            yield part.start, {k: (r[k][:, part], j[k][:, part]) for k in visits}, root
+
+    fit = fit_joint(visits, stripes(), shape=(ny, nx), point=point)
+    full = np.zeros((3, ny, nx, 7))
+    first = 0
+    for k in order:
+        columns = [names.index(name) for name in visits[k][1]]
+        full[first : first + visits[k][0]][..., columns] = j[k]
+        first += visits[k][0]
+    d, x = np.concatenate([r[k] for k in order]), np.array([point[n] for n in names])
+    h, g, evidence = np.eye(7), -x, 0.0
+    marginal = x @ x
+    for e, i in np.ndindex(3, ny):
+        use = good[e, i]
+        cov = np.diag(v[e, i][use]) + row[e] ** 2
+        a, y = full[e, i][use], d[e, i][use]
+        h = h + a.T @ np.linalg.solve(cov, a)
+        g = g + a.T @ np.linalg.solve(cov, y)
+        marginal += y @ np.linalg.solve(cov, y)
+        evidence -= np.linalg.slogdet(2 * np.pi * cov)[1] / 2
+    step = np.linalg.solve(h, g)
+    evidence -= (marginal - g @ step + np.linalg.slogdet(h)[1]) / 2
+    close(fit.quadratic.H, h)
+    close([fit.step[n] for n in names], step)
+    close(fit.effective_parameters, 7 - np.trace(np.linalg.inv(h)))
+    close(fit.log_evidence, evidence)
 
 
 def test_paired_image_blocks():
