@@ -13,7 +13,7 @@ from skyscapes.physical_model import GridPhysicalModel
 from skyscapes.scene import Scene
 from written_maps import CONTRAST, LOD, look, looks, scene
 
-from photomancy import PointEvidenceTerm
+from photomancy import PointEvidenceTerm, log_ratio_of_visits
 from photomancy.infer import Fit
 from photomancy.points import Looks
 from photomancy.records import World
@@ -120,6 +120,20 @@ def test_one_planet_has_what_the_term_for_one_says():
     world = World({"star": scene(M0_rad=jnp.array([2.0]))}, {})
     assert abs(alone(world)) > 1
     np.testing.assert_allclose(term(world), alone(world), rtol=1e-9)
+    first, second = maps
+    places = {second.parents: (0.0, 0.1), first.parents: (0.1, 0.05)}
+    light = {first.parents: CONTRAST, second.parents: 2 * CONTRAST}
+    expected = first.log_ratio((0.1, 0.05), CONTRAST) + second.log_ratio(
+        (0.0, 0.1), 2 * CONTRAST
+    )
+    np.testing.assert_array_equal(log_ratio_of_visits(maps, places, light), expected)
+    np.testing.assert_array_equal(
+        log_ratio_of_visits(maps[::-1], places, light), expected
+    )
+    with pytest.raises(ValueError, match="fluxes"):
+        log_ratio_of_visits(maps, places, {first.parents: CONTRAST})
+    with pytest.raises(ValueError, match="offsets_arcsec"):
+        log_ratio_of_visits(maps, {**places, ("other",): (0, 0)}, light)
     spoiled = replace(maps[1], misfit=jnp.asarray(np.array(10.0)))
     marked = replace(term.visits[1], maps=(spoiled,))
     marked = replace(term, visits=(term.visits[0], marked)).status(world)

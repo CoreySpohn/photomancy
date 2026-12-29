@@ -1029,12 +1029,12 @@ class PointEvidenceTerm(AbstractTerm):
         """
         require_float64("Point evidence log likelihood")
         places, contrast = self.predict(model)
-        fluxes = [
-            jnp.broadcast_to(c, (len(v.fluxes),)).squeeze()
-            for v, c in zip(self.visits, contrast, strict=True)
-        ]
+        offsets, fluxes = {}, {}
+        for visit, place, c in zip(self.visits, places, contrast, strict=True):
+            offsets[visit.parents] = place
+            fluxes[visit.parents] = jnp.broadcast_to(c, (len(visit.fluxes),)).squeeze()
         return log_ratio_of_visits(
-            self.visits, places, fluxes, independent=self.independent
+            self.visits, offsets, fluxes, independent=self.independent
         )
 
     def status(self, model):

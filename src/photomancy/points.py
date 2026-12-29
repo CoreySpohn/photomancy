@@ -1534,8 +1534,8 @@ def _check_visits(visits, independent) -> None:
 
 def log_ratio_of_visits(
     visits: Iterable[PointEvidence],
-    offsets_arcsec,
-    fluxes,
+    offsets_arcsec: Mapping[tuple[str, ...], Array],
+    fluxes: Mapping[tuple[str, ...], Array | float],
     *,
     independent: Iterable[str] = (),
 ) -> Array:
@@ -1547,8 +1547,9 @@ def log_ratio_of_visits(
 
     Args:
         visits: The maps of each visit.
-        offsets_arcsec: One place (east, north) for each visit, first axis the visit.
-        fluxes: One flux for each visit, first axis the visit.
+        offsets_arcsec: Place (east, north) by ``visit.parents``, the tuple of
+            exposure identities of each visit.
+        fluxes: Flux by the same tuples, in the units of each visit's maps.
         independent: Names among the ``unknowns`` that forget from one visit to the
             next, such as ``("drift",)`` for a drift over weeks.
 
@@ -1556,13 +1557,18 @@ def log_ratio_of_visits(
         The sum.
 
     Raises:
-        ValueError: If two visits share an exposure or name the same unknown.
+        ValueError: If visits share an exposure or an unknown that is not
+            independent, or either mapping fails to name exactly these visits.
     """
     visits, independent = tuple(visits), tuple(independent)
     _check_visits(visits, [independent] * len(visits))
+    parents = {visit.parents for visit in visits}
+    for name, values in (("offsets_arcsec", offsets_arcsec), ("fluxes", fluxes)):
+        if not isinstance(values, Mapping) or set(values) != parents:
+            raise ValueError(f"{name} needs keys visit.parents for {sorted(parents)}")
     return sum(
-        visit.log_ratio(offset, flux)
-        for visit, offset, flux in zip(visits, offsets_arcsec, fluxes, strict=True)
+        visit.log_ratio(offsets_arcsec[visit.parents], fluxes[visit.parents])
+        for visit in visits
     )
 
 

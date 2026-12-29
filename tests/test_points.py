@@ -1144,12 +1144,13 @@ def test_a_sum_over_visits(steady):
     null = _one_law(steady.observatory, exposures)
     whole = _one_law(steady.observatory, exposures, flux=1.0, noise_charge=null.charge)
     ratio = whole.given(frames)[0].log_prob - null.given(frames)[0].log_prob
-    places = np.tile(steady.place, (3, 1))
-    total = log_ratio_of_visits(visits, places, jnp.ones(3))
+    places = {v.parents: steady.place for v in visits}
+    fluxes = dict.fromkeys(places, 1.0)
+    total = log_ratio_of_visits(visits, places, fluxes)
     # tol: physical, a read between the points is right to 1e-7 of the largest A
     np.testing.assert_allclose(total, ratio, rtol=0, atol=5e-6)
     with pytest.raises(ValueError, match=exposures[0].identity):
-        log_ratio_of_visits([visits[0], visits[0]], places[:2], jnp.ones(2))
+        log_ratio_of_visits([visits[0], visits[0]], places, fluxes)
 
 
 @pytest.mark.medium(reason="maps of two visits with shared unknowns")
@@ -1174,14 +1175,15 @@ def test_visits_that_share_an_unknown_are_not_added(drifting):
     def seen(visits):
         return [dataclasses.replace(m, b=jnp.zeros(m.A.shape[1:])) for m in visits]
 
-    places = np.tile(drifting.place, (2, 1))
     both = seen(maps(4e-8, drifting.observatory))
+    places = {v.parents: drifting.place for v in both}
+    fluxes = dict.fromkeys(places, 1.0)
     with pytest.raises(ValueError, match="leftover"):
-        log_ratio_of_visits(both, places, jnp.ones(2), independent=("drift",))
+        log_ratio_of_visits(both, places, fluxes, independent=("drift",))
     drift = seen(maps(None, drifting.observatory))
     with pytest.raises(ValueError, match="drift"):
-        log_ratio_of_visits(drift, places, jnp.ones(2))
-    log_ratio_of_visits(drift, places, jnp.ones(2), independent=("drift",))
+        log_ratio_of_visits(drift, places, fluxes)
+    log_ratio_of_visits(drift, places, fluxes, independent=("drift",))
 
 
 @pytest.mark.medium(reason="maps of two visits and their gradient")
@@ -1233,7 +1235,11 @@ def test_an_orbit_reads_each_visit_at_its_own_place(steady):
     np.testing.assert_allclose(contrast, contrasts, rtol=1e-3)
     np.testing.assert_allclose(
         term(model),
-        log_ratio_of_visits(visits, predicted, contrast),
+        log_ratio_of_visits(
+            visits,
+            {v.parents: p for v, p in zip(visits, predicted, strict=True)},
+            {v.parents: f for v, f in zip(visits, contrast, strict=True)},
+        ),
         rtol=1e-12,
     )
     # A visit has one place, however its exposures are cut. A plain mean over them put
