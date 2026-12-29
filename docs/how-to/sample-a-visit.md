@@ -17,6 +17,8 @@ farther out it stands, so the true shape is not normal. This page draws from it 
 sampler. It starts the sampler where the climb ended, reads whether the result can be
 trusted and what it cost, and then lets the velocities of the star have their say.
 
+From top to bottom the page needs about 5 GB of memory, most of it for compiled programs.
+
 ## Two frames of a faint star
 
 The star has a planet on a tilted orbit of 2.2 AU. The telescope is a small toy

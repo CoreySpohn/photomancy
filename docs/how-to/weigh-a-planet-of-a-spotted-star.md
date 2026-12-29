@@ -18,6 +18,8 @@ no spots, with extra noise in place of the spots, with the spots, and with the s
 beside its velocities. It then shows what a fit can say when the numbers of the spots are not
 known, and which faults it does not see.
 
+From top to bottom the page needs about 5 GB of memory, most of it for compiled programs.
+
 ## A star, its spots and a planet
 
 The star is like the Sun and 10 pc away. Its planet has 33 times the mass of the Earth and an
