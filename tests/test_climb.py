@@ -1087,7 +1087,13 @@ def test_light_in_proportion_has_the_normal_law_of_two_telescopes(tmp_path):
     assert np.sum((data - record) ** 2 * weight) > 2.5 * known.sum()
 
     # What others take from the end is stated in its fit, and a file holds it all.
-    stated = np.concatenate([np.ravel(one.noise_charge) for one in peak.fit.terms])
+    stated = np.concatenate(
+        [
+            np.ravel(one.noise_charge[name])
+            for one in peak.fit.terms
+            for name in one.parents
+        ]
+    )
     np.testing.assert_allclose(stated, seen - dark, rtol=1e-3)
     with pytest.raises(ValueError, match="at which light"):
         fit.log_likelihood(peak.mean)

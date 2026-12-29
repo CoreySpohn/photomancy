@@ -198,7 +198,8 @@ def test_a_good_fit_leaves_nothing_over(drawn):
     [state] = end.state.entries
     frames = Frames(end.climbed.terms[0], end.problem)
     camera = frames.camera(end.state.place, state.drift_nm)[2]
-    assert 0.3 < jnp.mean(end.fit.terms[0].noise_charge < camera) < 0.7
+    below = jax.tree.map(jnp.less, end.fit.terms[0].noise_charge, camera)
+    assert 0.3 < jnp.mean(jnp.stack(list(below.values()))) < 0.7
 
 
 @pytest.mark.medium(reason="one climb")
@@ -447,7 +448,8 @@ def test_a_window_of_coupled_pixels_with_a_star_image_is_asked_too():
     )
     assert window.charge_grid.shape == (11, 11)
     plain = make_fit(STARS, observatory=observatory)
-    rms = jnp.sqrt(jnp.mean(plain.terms[0].lit_by(plain.model).noise_charge))
+    light = plain.terms[0].lit_by(plain.model).noise_charge
+    rms = jnp.sqrt(jnp.mean(jnp.stack(list(light.values()))))
     exposures = [replace(e, noise=SharedOffsets(rms, 0 * rms)) for e in EXPOSURES]
     image = Leftover([e.identity for e in EXPOSURES], EvenLight(1e-8), common=1)
     end = maximize(

@@ -316,7 +316,9 @@ gain = gain_over(
 )
 ```
 
-`gain_over` refuses two fits whose noise has another light, or that hold other frames.
+Use `images.lit_by(model)` to set the light for both fits. Its `noise_charge` maps each exposure
+name to a charge image. Its `image_light` maps the sorted names of each group to the patterns
+in that order. `gain_over` matches the light and frames by exposure name and refuses a difference.
 
 By noise alone a gain `g` comes up with a chance of `exp(-g)` at most, so 15 is about as
 rare as five standard deviations.

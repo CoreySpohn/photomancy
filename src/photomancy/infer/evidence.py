@@ -29,8 +29,9 @@ def gain_over(one, other) -> jax.Array:
                   run(without, Laplace(init=one), key))
 
     Both have to hold the same numbers too (``AbstractTerm.data_used``), with the same
-    of them left out, in terms of the same order. The errors may differ: they are what a
-    fit says of the noise.
+    of them left out. Match terms by their data names and frames and fixed light by
+    exposure identity. Unnamed terms must be in the same order. The errors may
+    differ: they are what a fit says of the noise.
 
     Args:
         one: The draws of a sampler with an evidence, or the end of a climb.
@@ -45,20 +46,22 @@ def gain_over(one, other) -> jax.Array:
             or take light as a line about another drift.
         NotImplementedError: If a term does not say which data it used.
     """
-    names = [{n for t in end.fit.terms for n in t.parents} for end in (one, other)]
+    terms = [
+        sorted(end.fit.terms, key=lambda term: sorted(term.parents))
+        for end in (one, other)
+    ]
+    names = [{n for t in group for n in t.parents} for group in terms]
     if names[0] != names[1]:
         apart = sorted(names[0] ^ names[1])[:4]
         raise ValueError(f"these are fits to other data: only one of them has {apart}")
     data, same = (
-        _alike(
-            *([getattr(term, what) for term in end.fit.terms] for end in (one, other))
-        )
+        _alike(*([getattr(term, what) for term in group] for group in terms))
         for what in ("data_used", "noise_at")
     )
     if is_concrete(data) and not bool(data):
         raise ValueError(
             "these are fits to other data: a number differs, or which of them count, "
-            "or the order of the terms"
+            "or the order of unnamed terms"
         )
     if is_concrete(same) and not bool(same):
         raise ValueError(

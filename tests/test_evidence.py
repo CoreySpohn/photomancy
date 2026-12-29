@@ -177,7 +177,34 @@ def test_the_same_names_do_not_make_the_same_data():
         plan=FramePlan(1.0, 1),
     )
     frame = Frame("e", [[8.0, jnp.nan]], 0)
-    images = Images("scope", (exposure,), (frame,), noise_charge=jnp.ones((1, 1, 2)))
+    charge = {"e": jnp.ones((1, 2))}
+    images = Images("scope", (exposure,), (frame,), noise_charge=charge)
+    with pytest.raises(ValueError, match="noise_charge"):
+        replace(images, noise_charge={"f": charge["e"]})
+    pair = Images(
+        "scope",
+        (exposure, replace(exposure, identity="f")),
+        (frame, Frame("f", frame.data, 0)),
+        noise_charge={**charge, "f": 2 * charge["e"]},
+    )
+    other = replace(
+        pair,
+        exposures=pair.exposures[::-1],
+        noise_charge=dict(reversed(pair.noise_charge.items())),
+    )
+    assert gain_over(end(pair), end(other)) == 0
+    second = Images(
+        "scope",
+        pair.exposures[1:],
+        pair.frames[1:],
+        noise_charge={"f": 2 * charge["e"]},
+    )
+    assert gain_over(end(images, second), end(second, images)) == 0
+    with pytest.raises(ValueError, match="different light"):
+        gain_over(
+            end(pair),
+            end(replace(other, noise_charge={"e": 2 * charge["e"], "f": charge["e"]})),
+        )
     rows = Velocities(
         "star", "rv", [0.0, 1.0], [3.0, 4.0], 1.0, perspective_removed=True
     )

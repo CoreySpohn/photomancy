@@ -10,10 +10,11 @@ import numpy as np
 import pytest
 from coronagraphoto.exposure import Exposure, Frame, prepare_all
 from coronagraphoto.frames import simulate
+from coronagraphoto.leftover import EvenLight, Leftover
 from hwoutils.status import is_unknown
 from optixstuff import FramePlan, Pointing
 from orbix.system.charts import EccentricityVectorChart
-from priorities import LogUniform, Normal, Uniform
+from priorities import LogUniform, Normal, Patterns, Uniform
 from skyscapes.population import OrbitLaw
 from skyscapes.scene import AYOZodi, Scene
 from test_frames_climb import telescope
@@ -88,9 +89,25 @@ def test_light_beyond_a_known_one_is_told_in_sigmas():
     More light by 2 sigma in each of four pixels makes 4 sigma. One pixel goes from 1 to
     4 electrons, by 3 sigma, so all make 5. One that got darker says nothing.
     """
-    known = jnp.full((2, 2), 100.0), jnp.array([[1.0, 5.0]])
-    new = known[0] + 20.0, jnp.array([[4.0, 0.0]])
+    known = {"a": jnp.full((2, 2), 100.0), "b": jnp.array([[1.0, 5.0]])}
+    new = {"b": jnp.array([[4.0, 0.0]]), "a": known["a"] + 20.0}
     np.testing.assert_allclose(frames.beyond(new, known), 5.0)
+    images = asked().terms[0]
+    group = tuple(sorted(images.parents))
+    charge = {name: jnp.full((9, 9), float(i)) for i, name in enumerate(group)}
+    pattern = Patterns(jnp.stack([charge[name] for name in group]))
+    images = replace(
+        images,
+        image=Leftover(group, EvenLight(1e-9)),
+        noise_charge=charge,
+        image_light={group: pattern},
+    )
+    part = Camera(images).of((2, 1)).images
+    key = tuple(sorted(part.parents))
+    assert set(part.noise_charge) == set(key)
+    np.testing.assert_array_equal(
+        part.image_light[key].size, jnp.stack([charge[n] for n in key])
+    )
 
 
 def test_the_light_of_a_planet_is_weighed_as_the_camera_counts_it(monkeypatch):
@@ -198,7 +215,8 @@ def test_bright_planets_of_one_image_are_weighed_as_the_camera_does():
     ]
     images = replace(images, frames=data)
     light = Camera(images).charge(worlds[0])
-    np.testing.assert_allclose(jnp.stack(light), charges[0], rtol=1e-9)
+    for name in images.parents:
+        np.testing.assert_allclose(light[name], charges[0][name], rtol=1e-9)
     camera = Camera(images).at(light)
     noise = np.asarray(camera._law(dark).pixels.noise.variance)
     chi = [np.sum((records[0] - one) ** 2 / noise) for one in records]
@@ -311,6 +329,7 @@ def test_the_noise_is_that_of_the_light_of_all_groups(monkeypatch):
     each = [
         camera.charge(fit.model_at(fit.from_flat(one)[0])) for one in (here, beyond)
     ]
-    for told, one, other in zip(light, *each, strict=True):
+    for name, told in light.items():
+        one, other = (values[name] for values in each)
         np.testing.assert_allclose(told, jnp.maximum(one, other), rtol=1e-4)
         assert np.max(np.abs(one - other) / one) > 1e-3

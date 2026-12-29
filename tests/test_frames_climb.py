@@ -496,7 +496,10 @@ def test_a_trial_changes_the_light_and_nothing_else(linear):
         light, _, charge = near.camera(place, drift_nm)
         noise = pixels.noise.before
         if own_noise:
-            noise = noise + charge - near.camera(x, first_nm)[2]
+            idle = near.camera(x, first_nm)[2]
+            noise = noise + jnp.stack(
+                [charge[n] - idle[n] for n in near.frames.images.parents]
+            )
         noise = np.diag(np.asarray(noise + pixels.noise.after).ravel())
         miss = np.asarray(data - light - added).ravel()
         score = multivariate_normal.logpdf(miss, cov=covariance + noise)

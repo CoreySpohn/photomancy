@@ -868,7 +868,9 @@ def test_counts_of_a_chip_that_couples_or_counts(kind):
             charge = np.zeros((15, 15))
             charge.flat[unit] = 1.0
             leaks[:, unit] = convolve(charge, LEAK, mode="constant").ravel()
-        light = np.asarray(faint.null.charge).reshape(2, 225) + 2.0
+        light = (
+            np.stack([faint.null.charge[name] for name in ROLLS]).reshape(2, 225) + 2.0
+        )
         steps = [
             np.linalg.solve(
                 leaks * one @ leaks.T + faint.read_e**2 * np.eye(225), image.ravel()
@@ -880,7 +882,7 @@ def test_counts_of_a_chip_that_couples_or_counts(kind):
         second, third = np.sum(light * steps**2), np.sum(light * steps**3)
     else:
         ready = faint.prepared.values()
-        charge = faint.null.charge
+        charge = [faint.null.charge[name] for name in ROLLS]
         bends = [_bend(one, q) for one, q in zip(ready, charge, strict=True)]
         h = h * np.stack(bends)
         p = faint.electrons.reshape(h.shape) / faint.frames
@@ -948,7 +950,7 @@ def test_photons_of_a_planet_scatter_as_the_stated_noise_does():
     place = np.array([[east[row, column], north[row, column]]])
     places = [detector_places(one, place) for one in ready]
     images = jnp.stack([read(table, at)[..., 0] for at in places])
-    weights = images / (1.2 * null.charge + 100.0)
+    weights = images / (1.2 * jnp.stack([null.charge[name] for name in ROLLS]) + 100.0)
     own = jnp.sum(weights**2 * 1.2 * images)
     np.testing.assert_allclose(maps.own[0, row, column], own, rtol=1e-5)
 

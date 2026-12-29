@@ -97,8 +97,8 @@ class FrameState(eqx.Module):
             sign: a climb ends on one of the two, and its errors are about that side
             only.
         charge: Charge at which the noise is formed: the light of the model, and what
-            the frames show of the star image.
-        image: Response to the star image, in its prior widths, or None.
+            the frames show of the star image, by exposure identity.
+        image: Response by sorted exposure names within each group, or None.
         spread_nm: Root of what is left of the variance of each mean in ``drift_nm``,
             over which the light is averaged.
         tilt: Slope of the log of the volume that the frames leave to the drift, in the
@@ -110,8 +110,8 @@ class FrameState(eqx.Module):
     """
 
     drift_nm: Array
-    charge: Array | tuple[Array, ...]
-    image: Array | tuple | None
+    charge: dict[str, Array]
+    image: dict[tuple[str, ...], Patterns | None] | None
     spread_nm: Array
     tilt: Array
     shift: Array
@@ -149,18 +149,47 @@ def _noisier(pixels: SetLaw | GroupedLaw, more) -> SetLaw | GroupedLaw:
     return _changed(pixels, noise=noises if several else noises[0])
 
 
+def _ordered_image(image, names, order):
+    """Move the exposure rows of a pattern, leaving its shared parts alone."""
+    if image is None or names == order:
+        return image
+    rows = np.array([names.index(name) for name in order])
+    return replace(
+        image,
+        size=image.size[rows],
+        loads=None if image.loads is None else image.loads[rows],
+        free=None if image.free is None else image.free[rows],
+        limits=None if image.limits is None else image.limits[rows],
+    )
+
+
 def light_of_image(joint: FrameLaw):
-    """Return how strong a law takes the star image to be, in each group of pixels."""
-    if not isinstance(joint.pixels, GroupedLaw):
-        return joint.pixels.image
-    return tuple(law.image for law in joint.pixels.groups)
+    """Keep each group's light in order of exposure name."""
+    light = {}
+    for group, group_law in zip(joint.groups, laws_of(joint.pixels), strict=True):
+        names = tuple(joint.exposures[i] for i in group)
+        key = tuple(sorted(names))
+        light[key] = _ordered_image(group_law.image, names, key)
+    return light if any(one is not None for one in light.values()) else None
 
 
 def with_light_of_image(joint: FrameLaw, light) -> FrameLaw:
-    """Return a law that takes the star image to be this strong, None for as it is."""
+    """Put each group's stated light in the order of this law's exposures."""
     if light is None:
         return joint
-    return replace(joint, pixels=_changed(joint.pixels, image=light))
+    images = []
+    for group, group_law in zip(joint.groups, laws_of(joint.pixels), strict=True):
+        names = tuple(joint.exposures[i] for i in group)
+        key = tuple(sorted(names))
+        if key not in light or (light[key] is None) != (group_law.image is None):
+            raise ValueError(f"image_light does not match the group {key}")
+        images.append(_ordered_image(light[key], key, names))
+    if len(light) != len(images):
+        raise ValueError("image_light has other groups")
+    return replace(
+        joint,
+        pixels=_changed(joint.pixels, image=images if len(images) > 1 else images[0]),
+    )
 
 
 def solve(scored: Scored, images):
@@ -172,13 +201,6 @@ def solve(scored: Scored, images):
 def _dot(a, b) -> Array:
     """Return the product of two trees of images."""
     return sum(jax.tree.leaves(jax.tree.map(jnp.vdot, a, b)))
-
-
-def _stacked(images: list) -> Array | tuple[Array, ...]:
-    """Stack one image per exposure, if they have one shape, as the law holds charge."""
-    if len({image.shape for image in images}) == 1:
-        return jnp.stack(images)
-    return tuple(images)
 
 
 def _arrange(images: list, groups) -> Array | tuple[Array, ...]:
@@ -204,7 +226,7 @@ def _steering(ready):
     return replace(ready, instrument=replace(ready.instrument, optics=optics))
 
 
-def _least(charge) -> Array | tuple[Array, ...]:
+def _least(charge) -> dict[str, Array]:
     """Return the least charge that forms the noise where the model has this one."""
     return jax.tree.map(lambda image: jnp.minimum(image, _FAINT_E), charge)
 
@@ -340,7 +362,7 @@ class Frames(eqx.Module):
 
         Returns:
             Record and status arranged as that law takes data, and the charge of the
-            exposures: a stack, or a tuple where the detectors differ in shape.
+            exposures by identity.
         """
         exposures = self.images.exposures
         prepared = prepare_all(*self.scene(place), exposures)
@@ -351,7 +373,8 @@ class Frames(eqx.Module):
         items = list(zip(prepared, wavefronts_nm, strict=True))
         options = dict(nodes=nodes, time_bins=self.images.time_bins)
         if groups is None or len(groups) == 1:
-            return for_each(_photograph, items, self.modes, options)
+            record, status, charge = for_each(_photograph, items, self.modes, options)
+            return record, status, dict(zip(self.images.parents, charge, strict=True))
         # Detectors differ in shape, so each one is a stack of its own.
         instruments = self.observatory.instruments
         detectors = [instruments[one.instrument].detector for one in exposures]
@@ -363,7 +386,11 @@ class Frames(eqx.Module):
             for k, i in enumerate(places):
                 results[i] = jax.tree.map(lambda x, k=k: x[k], out)
         record, status, charge = map(list, zip(*results, strict=True))
-        return _arrange(record, groups), _arrange(status, groups), _stacked(charge)
+        return (
+            _arrange(record, groups),
+            _arrange(status, groups),
+            dict(zip(self.images.parents, charge, strict=True)),
+        )
 
     def begin(self, place: Array) -> FrameState:
         """Return the state at some free values and the predicted drift."""
@@ -434,7 +461,7 @@ class Frames(eqx.Module):
         begun = jnp.mean(self.problem.values(place)[ripples] != 0) > 0.5
         return jax.lax.cond(begun, lambda: none, look)
 
-    def seen(self, place, groups, pixels, scored, charge) -> Array | tuple[Array, ...]:
+    def seen(self, place, groups, pixels, scored, charge) -> dict[str, Array]:
         """Return the charge with that of the star image that the other frames show.
 
         An exposure does not judge its own noise. Where its light came out high by
@@ -451,7 +478,8 @@ class Frames(eqx.Module):
         backs = each_of(pixels, solve(scored, self.misfit(groups, pixels)))
         prepared = prepare_all(*self.scene(place), self.images.exposures)
         words = each_of(pixels, self.data(groups)[1])
-        seen = [jnp.zeros_like(image) for image in charge]
+        names = self.images.parents
+        seen = jax.tree.map(jnp.zeros_like, charge)
         all_groups = zip(laws_of(pixels), groups, backs, words, strict=True)
         for each_law, places, back, word in all_groups:
             if each_law.image is None:
@@ -462,31 +490,31 @@ class Frames(eqx.Module):
                 size, own = [], []
                 for k, i in enumerate(places):
                     light = each_law.image.size[k]
-                    size.append(_electrons_of(light, prepared[i], charge[i])[0])
-                    own += _pull(prepared[i], charge[i])(back[k])
+                    size.append(_electrons_of(light, prepared[i], charge[names[i]])[0])
+                    own += _pull(prepared[i], charge[names[i]])(back[k])
                 image = replace(each_law.image, size=jnp.stack(size), free=None)
                 shown = image.covary(jnp.stack(own)[..., None])
                 for i, found in zip(places, shown[..., 0], strict=True):
-                    seen[i] = found
+                    seen[names[i]] = found
                 continue
             used = ~is_unknown(word | each_law.status)
             weight = jnp.where(used, 1.0 / each_law.noise.variance, 0.0)
             light, shown, known = [], [], []
             for k, i in enumerate(places):
-                pull = _pull(prepared[i], charge[i])
+                pull = _pull(prepared[i], charge[names[i]])
                 size = each_law.image.size[k]
-                size, adds = _electrons_of(size, prepared[i], charge[i])
+                size, adds = _electrons_of(size, prepared[i], charge[names[i]])
                 light.append(size)
                 shown.append(size * pull(back[k])[0])
                 known.append(size**2 * adds * pull(weight[k])[0])
             # The image in its prior widths, from all frames and then without each.
             mean, information = sum(shown), 1.0 + sum(known)
             for i, image, own, knows in zip(places, light, shown, known, strict=True):
-                seen[i] = image * (mean - own / (information - knows))
+                seen[names[i]] = image * (mean - own / (information - knows))
 
         # An image takes light away as often as it adds some, and the noise follows
         # both. The frames may even show less than none, where the noise would vanish.
-        both = jax.tree.map(jnp.add, charge, _stacked(seen))
+        both = jax.tree.map(jnp.add, charge, seen)
         return jax.tree.map(jnp.maximum, both, _least(charge))
 
     def moving(self, place: Array, target: str, planet: int) -> Array:
@@ -544,7 +572,7 @@ class FrameExpansion(AbstractExpansion):
     pixels: SetLaw | GroupedLaw
     scored: Scored
     record: Array | tuple[Array, ...]
-    scatter: Array | tuple[Array, ...]
+    scatter: dict[str, Array]
     value: Array
     groups: tuple[tuple[int, ...], ...] = eqx.field(static=True)
     matrix: None = None
@@ -564,7 +592,7 @@ class FrameExpansion(AbstractExpansion):
         def log_volume(point):
             place, drift_nm = point
             joint = frames.law(place, replace(state, drift_nm=drift_nm))
-            pixels = _changed(joint.pixels, image=state.image)
+            pixels = with_light_of_image(joint, state.image).pixels
             pixels = _noisier(pixels, state.square)
             scored = pixels.given(*frames.data(joint.groups))
             if not windows:
@@ -1314,7 +1342,7 @@ def misfits_of(near: FrameExpansion, curvature: Array) -> dict:
         laws_of(pixels), split, groups, used, roots, strict=True
     ):
         own = jnp.where(ok, noise.variance, 1.0)
-        adds = [_adds(prepared[i], charge[i]) for i in places]
+        adds = [_adds(prepared[i], charge[exposures[i].identity]) for i in places]
         adds = _recorded(jnp.stack(adds), own)
         before = jnp.where(ok, _recorded(each.noise.before, own), 0.0)
         counts.append(adds**2 * before / own**2)

@@ -153,10 +153,12 @@ class Images(AbstractTerm):
         image: Starlight that the optics do not predict and that exposures share, or
             several such, or None.
         time_bins: As for ``coronagraphoto.observation.collect``.
-        noise_charge: Charge of each exposure at which its noise is formed, as
+        noise_charge: Charge by exposure identity at which its noise is formed, as
             ``FrameLaw.charge`` has it, or None for a climb to find.
         image_light: How strong ``image`` is taken to be in each pixel, held like the
-            noise, or None for a climb to find. If it followed the light of each trial,
+            noise, or None for a climb to find. Each key is a group's sorted tuple of
+            exposure names. Its pattern rows follow that order.
+            If it followed the light of each trial,
             a misfit would tell a sampler how bright the star is.
         coarse_nodes: Wavelength nodes on which a climb forms the matrix that
             preconditions its steps, or None for all. The answer is the same.
@@ -176,10 +178,10 @@ class Images(AbstractTerm):
     state: State | None = None
     image: Leftover | tuple[Leftover, ...] | None = None
     time_bins: int = eqx.field(static=True, default=1)
-    noise_charge: Array | tuple[Array, ...] | None = eqx.field(
+    noise_charge: dict[str, Array] | None = eqx.field(
         default=None, converter=lambda x: jax.tree.map(as_float_leaf, x)
     )
-    image_light: Patterns | tuple[Patterns | None, ...] | None = None
+    image_light: dict[tuple[str, ...], Patterns | None] | None = None
     coarse_nodes: int | None = eqx.field(static=True, default=2)
     about: Gaussian | None = None
     squares: bool = eqx.field(static=True, default=False)
@@ -193,6 +195,27 @@ class Images(AbstractTerm):
         names = [exposure.identity for exposure in self.exposures]
         if sorted(names) != sorted(frame.exposure for frame in self.frames):
             raise ValueError(f"images need one frame of each of {names}")
+        if len(set(names)) != len(names):
+            raise ValueError("images need distinct exposure identities")
+        if self.noise_charge is not None and (
+            not isinstance(self.noise_charge, dict)
+            or set(self.noise_charge) != set(names)
+        ):
+            raise ValueError(f"noise_charge needs one image for each of {names}")
+        if self.image_light is not None:
+            groups = self.image_light
+            if (
+                not isinstance(groups, dict)
+                or any(
+                    not isinstance(key, tuple)
+                    or not key
+                    or key != tuple(sorted(key))
+                    or (image is not None and len(image.size) != len(key))
+                    for key, image in groups.items()
+                )
+                or sorted(name for key in groups for name in key) != sorted(names)
+            ):
+                raise ValueError(f"image_light needs groups covering {names} once")
         if self.squares and self.about is not None:
             raise ValueError(
                 "squares of the drift are held about the predicted one: leave out about"
@@ -356,7 +379,10 @@ class Images(AbstractTerm):
 
         The last is what light is taken to be in the drift.
         """
-        return self.noise_charge, self.image_light, self.about, self.squares
+        about = self.about
+        if about is not None:
+            about = about.select(tuple(sorted(about.names)))
+        return self.noise_charge, self.image_light, about, self.squares
 
     misfit_limit: ClassVar[float] = MISFIT_LIMIT
 

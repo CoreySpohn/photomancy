@@ -102,7 +102,7 @@ def test_the_end_is_the_maximum_of_the_law(fitted):
     near, place = near_the_end(fitted), fitted.state.place
     charge = near.pixels.noise.before
     spread = near.scored.belief.root[near.at_end]
-    held = replace(near.state, charge=charge, spread_nm=spread)
+    held = replace(near.state, spread_nm=spread)
 
     @eqx.filter_jit
     def score(place):

@@ -30,6 +30,7 @@ from jax import Array
 from skyscapes.light import sources
 
 from photomancy.all_orbits._layout import with_free_numbers
+from photomancy.frames import _ordered_image
 from photomancy.infer.fit import Fit
 from photomancy.points import (
     Look,
@@ -122,15 +123,14 @@ class Camera(eqx.Module):
         taken = max(made.memory_analysis().temp_size_in_bytes, 1)
         return replace(self, at_once=min(_AT_ONCE, max(DEFAULT_MAX_BYTES // taken, 1)))
 
-    def charge(self, model) -> tuple[Array, ...]:
+    def charge(self, model) -> dict[str, Array]:
         """Return the charge of each exposure at the light of a model."""
         images = replace(self.images, noise_charge=None, image_light=None)
-        charge = replace(self, images=images)._law(model, drift_slopes=False).charge
-        return tuple(charge[i] for i in range(len(images.exposures)))
+        return replace(self, images=images)._law(model, drift_slopes=False).charge
 
     def at(self, charge) -> "Camera":
         """Return the same with the noise of all trials formed at this charge."""
-        return replace(self, images=replace(self.images, noise_charge=tuple(charge)))
+        return replace(self, images=replace(self.images, noise_charge=charge))
 
     def of(self, places: Iterable[int]) -> "Camera":
         """Return the law of some of the exposures, by their places."""
@@ -141,13 +141,20 @@ class Camera(eqx.Module):
         if about is not None:
             of_these = tuple(f"{name}:" for name in names)
             about = about.select([n for n in about.names if n.startswith(of_these)])
+        light = None
+        if images.image_light is not None:
+            light = {}
+            for group, image in images.image_light.items():
+                kept = tuple(name for name in group if name in names)
+                if kept:
+                    light[kept] = _ordered_image(image, group, kept)
         part = replace(
             images,
             exposures=exposures,
             frames=[frames[name] for name in names],
             image=_part_of(images.image, names),
-            noise_charge=tuple(images.noise_charge[i] for i in places),
-            image_light=None,
+            noise_charge={name: images.noise_charge[name] for name in names},
+            image_light=light,
             about=about,
         )
         return replace(self, images=part, backdrop=None)
@@ -165,11 +172,14 @@ def _part_of(image, names) -> tuple[Leftover, ...] | None:
 
 def beyond(light, known) -> float:
     """Return the significance of the light in some frames beyond a known one."""
-    more = (
-        jnp.sum(jnp.maximum(new - old, 0.0) ** 2 / jnp.maximum(old, 1.0))
-        for new, old in zip(light, known, strict=True)
+    more = jax.tree.map(
+        lambda new, old: jnp.sum(
+            jnp.maximum(new - old, 0.0) ** 2 / jnp.maximum(old, 1.0)
+        ),
+        light,
+        known,
     )
-    return math.sqrt(sum(map(float, more)))
+    return math.sqrt(sum(map(float, more.values())))
 
 
 # -- which planets are looked for -----------------------------------------------------

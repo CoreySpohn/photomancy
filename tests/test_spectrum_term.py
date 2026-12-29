@@ -228,7 +228,7 @@ def test_spectra_from_counted_frames_scatter_as_quoted():
         plan=FramePlan(200.0, 400),
     )
     one, response = law(sky, obs, [visit]), [source_response(sky, obs, visit, planet=0)]
-    charge = law(brighter, obs, [visit]).charge[0]
+    charge = law(brighter, obs, [visit]).charge[visit.identity]
     assert 0.5 < charge.max() / 400 < 1
 
     def measure(frame):

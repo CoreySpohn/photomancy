@@ -100,7 +100,7 @@ def toy(pixels=5):
     """A small camera with one drifting mode, and what it recorded of two rolls."""
     observatory = telescope(pixels=pixels, order=24, nodes=1)
     frames = simulate(FAINT, observatory, TWO_ROLLS, jax.random.key(0), windows=4)
-    light = jnp.full((2, pixels, pixels), 20.0)
+    light = {e.identity: jnp.full((pixels, pixels), 20.0) for e in TWO_ROLLS}
     return observatory, Images("hwo", TWO_ROLLS, frames, noise_charge=light)
 
 
@@ -152,7 +152,9 @@ def test_the_density_of_frames_is_that_of_the_camera_at_the_wavefront():
         np.testing.assert_allclose(found, x, atol=1e-9)
     assert abs(scores[0] - scores[1]) > 3
     drawn = images.draw(jax.random.key(1), model)
-    assert drawn.parents == ("r1", "r2") and drawn.noise_charge is images.noise_charge
+    assert drawn.parents == ("r1", "r2") and eqx.tree_equal(
+        drawn.noise_charge, images.noise_charge
+    )
 
 
 @pytest.mark.medium(reason="two laws of a visit with slews")
@@ -291,7 +293,7 @@ def frames_of_nothing(name="r1", start_s=0.0, observer="hwo", **parts):
     """One entry of images that is never scored."""
     one = visit(name, start_s, 70)
     blank = Frame(name, jnp.zeros((3, 3)), 0)
-    light = parts.pop("noise_charge", jnp.ones((1, 3, 3)))
+    light = parts.pop("noise_charge", {name: jnp.ones((3, 3))})
     return Images(observer, (one,), (blank,), noise_charge=light, **parts)
 
 
@@ -331,7 +333,14 @@ def test_an_unknown_has_one_prior_and_a_frame_counts_once():
     pair = visit("r8", 0.0, 70), half
     blank = [Frame(one.identity, jnp.zeros((3, 3)), 0) for one in pair]
     with pytest.raises(ValueError, match=r"says nothing of \['r9'\]"):
-        two.append_term(Images("hwo", pair, blank, noise_charge=jnp.ones((2, 3, 3))))
+        two.append_term(
+            Images(
+                "hwo",
+                pair,
+                blank,
+                noise_charge={e.identity: jnp.ones((3, 3)) for e in pair},
+            )
+        )
     with pytest.raises(ValueError, match="one frame of each"):
         replace(images, frames=images.frames * 2)
     # The numbers of another observer say nothing of these pixels.
@@ -580,7 +589,8 @@ def test_full_pixels_that_count_show_all_of_the_unexplained_light():
         replace(visit(f"e{i}", 1100.0 * i, 70 + 20 * i), plan=plan) for i in range(3)
     ]
     ready = prepare_all(sky, observatory, exposures)
-    model = law(sky, observatory, exposures).charge
+    predicted = law(sky, observatory, exposures).charge
+    model = jnp.stack([predicted[e.identity] for e in exposures])
     size_e = 0.3 * jnp.median(model)
     names = [one.identity for one in exposures]
     image = Leftover(names, EvenLight(size_e / collect(ready[0]).starlight_e))
@@ -598,8 +608,18 @@ def test_full_pixels_that_count_show_all_of_the_unexplained_light():
     ]
     images = Images("hwo", exposures, frames, image=image)
     fit = Fit(World(sky, {"hwo": observatory}), {FLUX: Normal(1.0, 1.0)}, (images,))
+    lit = images.lit_by(fit.model)
+    reverse = replace(lit, exposures=exposures[::-1])
+    assert eqx.tree_equal(lit.noise_at, reverse.noise_at)
+    np.testing.assert_array_equal(
+        reverse._law(fit.model).pixels.image.size,
+        lit.image_light[tuple(names)].size[::-1],
+    )
+    with pytest.raises(ValueError, match="image_light"):
+        replace(lit, image_light={("other", *names[1:]): lit.image_light[tuple(names)]})
     problem, place = at_model(fit, fit.model)
-    seen = Frames(images, problem).begin(place).charge - model
+    held = Frames(images, problem).begin(place).charge
+    seen = jnp.stack([held[name] for name in names]) - model
     knows = (size_e * adds) ** 2 / joint.pixels.noise.variance
     others = jnp.sum(knows, axis=0) - knows
     np.testing.assert_allclose(seen / size_e, others / (1 + others), rtol=1e-5)

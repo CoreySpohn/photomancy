@@ -425,7 +425,7 @@ def settled(
 
 
 @eqx.filter_jit
-def _mean_charge(camera: Camera, fit: Fit, z) -> tuple[Array, ...]:
+def _mean_charge(camera: Camera, fit: Fit, z) -> dict[str, Array]:
     """Return the mean charge of each exposure over some trials."""
 
     def one(z):
@@ -435,7 +435,7 @@ def _mean_charge(camera: Camera, fit: Fit, z) -> tuple[Array, ...]:
     return jax.tree.map(lambda each: jnp.mean(each, axis=0), charges)
 
 
-def light_of(question: Question, camera: Camera, found: Found) -> tuple[Array, ...]:
+def light_of(question: Question, camera: Camera, found: Found) -> dict[str, Array]:
     """Return the charge of each exposure at which all trials have their noise formed.
 
     The noise of a frame is that of the light which fell on it, whichever orbit explains

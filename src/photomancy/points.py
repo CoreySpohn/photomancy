@@ -986,7 +986,7 @@ def _counts(law: FrameLaw, prepared, gains) -> list[tuple[Array, Array]]:
             counted = noise.after[k] if counting else noise.before[k]
             if ready is not None and ready.noise is not None and not counting:
                 # Read noise that passes the coupling stands beside the light there.
-                dark = jnp.zeros_like(law.charge[i])
+                dark = jnp.zeros_like(law.charge[law.exposures[i]])
                 idle = ready.noise(ready.detector, dark, ready.plan).before[0]
                 counted = jnp.maximum(counted - idle, 0.0)
             steps.append(step)
@@ -1225,9 +1225,9 @@ def point_evidence(
         _check_reach(chosen[name], on_detector[i], name)
         near = on_detector[i].reshape(len(on_detector[i]), -1, _BATCH, 2)
         sides[i] = _side(chosen[name], near)
-        gains.append(_noise_per_record(ready, law.charge[i]))
-        brings.append(_noise_per_record(ready, law.charge[i], stated=True))
-        bends[i] = _bend(ready, law.charge[i])
+        gains.append(_noise_per_record(ready, law.charge[name]))
+        brings.append(_noise_per_record(ready, law.charge[name], stated=True))
+        bends[i] = _bend(ready, law.charge[name])
 
     def batches():
         """Read the tables at a batch of places for every exposure."""
@@ -1460,13 +1460,13 @@ def shared_light(
             _check_reach(table, places[name], name)
         views = [(chosen[name], places[name]) for name in chosen]
         kept = _around_seen(views, at, lattice, reach)
-        for i, (name, frame) in enumerate(zip(law.exposures, frames, strict=True)):
+        for name, frame in zip(law.exposures, frames, strict=True):
             shape = frame.data.shape
             if name not in prepared:
                 columns.append(jnp.zeros((*shape, len(kept))))
                 continue
             ready, table = prepared[name], chosen[name]
-            light = _bend(ready, law.charge[i]) * ready.plan.live_time_s
+            light = _bend(ready, law.charge[name]) * ready.plan.live_time_s
             light = jnp.where(is_unknown(frame.status), 0.0, light)
             some = max(1, _PIXELS // shape[1])
             rows = [

@@ -349,7 +349,8 @@ work. The other half is drawn from the priors as they are, for a planet that no 
 **The noise.** Photons have noise, so a brighter planet makes a noisier model. Real frames
 always hold some light that no model has, and a brighter planet would then win by its noise
 alone. So all orbits are compared at one noise, that of the light which the frames show. The search
-finds this light first, and the images of `found.fit` state it (`noise_charge`). It is the same for
+finds this light first, and the images of `found.fit` state it by exposure identity
+(`noise_charge`). It is the same for
 the drift of the wavefront: starlight is taken as a line in the drift, about the drift that the
 frames show (`about`). Where a remark says that this is too rough, give `Images(..., squares=True)`.
 
