@@ -1,12 +1,78 @@
-"""Evidence from importance weights, two of them compared, and a significance."""
+"""Evidence, significance and comparisons on the same data."""
+
+from numbers import Integral
 
 import jax
 import jax.numpy as jnp
-from hwoutils.leaves import is_concrete
+from hwoutils.leaves import is_concrete, refuse_if
 from hwoutils.precision import float_dtype, require_float64
 from jax.scipy.special import logsumexp, ndtri_exp
 
-__all__ = ["gain_over", "importance_evidence", "sigma_from_log_bayes_factor"]
+__all__ = [
+    "gain_over",
+    "importance_evidence",
+    "misfit_ratio",
+    "sigma_from_log_bayes_factor",
+]
+
+
+def misfit_ratio(numerator, denominator, good, *, block_px):
+    """Return the fraction of one image's misfit left by another and its error.
+
+    Compare the same pixels, scored in the same way. The ratio r is the sum
+    of the numerator divided by the sum of the denominator. Sum B - r A
+    within disjoint squares starting at the first pixel, keeping partial
+    edge blocks. For n occupied blocks the error is their sample standard
+    deviation times sqrt(n), divided by the total of A.
+
+    Choose blocks larger than the correlation length. This estimates spatial
+    sampling error within this image, conditional on the fits. It says nothing
+    about variation between stars. A denominator near zero makes the linear
+    error estimate unreliable.
+
+    Args:
+        numerator: Per-pixel misfit B, real array (ny, nx).
+        denominator: Per-pixel misfit A in the same units and shape.
+        good: Boolean mask (ny, nx) of pixels to use in both sums.
+        block_px: Positive integer side length in pixels.
+
+    Returns:
+        Ratio and paired standard error, both dimensionless fractions.
+
+    Raises:
+        ValueError: For invalid shapes or values, a nonpositive denominator
+            total or fewer than two occupied blocks.
+    """
+    require_float64("misfit ratio")
+    good = jnp.asarray(good)
+    if good.ndim != 2 or not good.size or good.dtype != jnp.bool_:
+        raise ValueError("good must be a nonempty boolean image")
+    if not isinstance(block_px, Integral) or isinstance(block_px, bool) or block_px < 1:
+        raise ValueError("block_px must be a positive integer")
+    if any(
+        jnp.shape(x) != good.shape or jnp.iscomplexobj(x)
+        for x in (numerator, denominator)
+    ):
+        raise ValueError("both misfit images must be real and match good")
+    pair = jnp.stack((numerator, denominator)).astype(float_dtype())
+    pair = jnp.where(good, pair, 0)
+    size = (1, *(min(block_px, n) for n in good.shape))
+    pad = [(0, -n % s) for n, s in zip(pair.shape, size, strict=True)]
+    blocks = jax.lax.reduce_window(
+        jnp.concatenate((pair, good[None])), 0.0, jax.lax.add, size, size, pad
+    )
+    b, a, occupied = blocks
+    n = jnp.sum(occupied > 0)
+    n = refuse_if(n < 2, n, "need at least two occupied blocks")
+    total = a.sum()
+    total = refuse_if(
+        (total <= 0) | ~jnp.isfinite(total) | ~jnp.isfinite(b.sum()),
+        total,
+        "need finite misfits and a positive denominator total",
+    )
+    ratio = b.sum() / total
+    error = jnp.sqrt(n / (n - 1)) * jnp.linalg.norm(b - ratio * a) / total
+    return ratio, error
 
 
 def gain_over(one, other) -> jax.Array:

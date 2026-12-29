@@ -93,3 +93,22 @@ with separate columns already present, pass its likelihood `H` and `g`
 directly with a group label per column. A posterior requires the original
 prior scales and the converged mean in those units. Never reuse the same
 exposures as independent evidence for a learned pattern.
+
+## Compare two misfit images
+
+Give each fit's contribution at each pixel, with the same noise model,
+whitening convention and mask. Here the second fit leaves half the total.
+The two occupied squares give a paired standard error of one quarter.
+
+```{code-cell} ipython3
+from photomancy.infer import misfit_ratio
+
+a = jnp.array([[2., 4., 2., 0.]])
+b = jnp.array([[1., 1., 2., 0.]])
+fraction, error = misfit_ratio(b, a, a > 0, block_px=2)
+print(float(fraction), float(error))
+```
+
+Choose a side longer than the correlation length and leave many occupied
+blocks. This error measures spatial scatter within one image. To estimate
+scatter between stars, compare independent stars.

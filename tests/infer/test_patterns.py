@@ -11,7 +11,13 @@ from hwoutils.quadratic import Quadratic
 from hwoutils.status import PIXEL_UNKNOWN
 from priorities import Gaussian, GridNoise, Normal, SetLaw
 
-from photomancy.infer import fit_patterns, fit_widths, plant_patterns, random_phases
+from photomancy.infer import (
+    fit_patterns,
+    fit_widths,
+    misfit_ratio,
+    plant_patterns,
+    random_phases,
+)
 
 pytestmark = pytest.mark.float64_only(reason="Pattern measurements require float64")
 SOURCE = dict(source="target", learned_from=("reference",))
@@ -68,6 +74,16 @@ def test_open_light_once_and_correlated_share_error():
         fit_patterns(
             missing_cost, x, count=4, **SOURCE, draws=np.tile(np.eye(4), (50, 1))
         )
+
+
+def test_paired_image_blocks():
+    """Fails if empty blocks count or the denominator is treated as fixed."""
+    a = np.array([[2, 4, 0], [0, 0, 0], [0, 0, 2]])
+    b = np.array([[1, 1, np.nan], [0, 0, 0], [0, 0, 2]])
+    # Occupied blocks (B, A) = (2, 6) and (2, 2), leaving -1 and +1.
+    close(misfit_ratio(b, a, a > 0, block_px=2), (0.5, 0.25))
+    with pytest.raises(ValueError, match="two occupied"):
+        misfit_ratio(b, a, a > 0, block_px=3)
 
 
 def test_overlap_prior_and_evidence():

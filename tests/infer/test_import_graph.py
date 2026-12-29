@@ -441,6 +441,7 @@ PUBLIC_NAMES = (
     "maximize",
     "mc_se",
     "midpoint_rule",
+    "misfit_ratio",
     "pareto_khat",
     "plant_patterns",
     "random_phases",

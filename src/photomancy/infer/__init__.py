@@ -59,6 +59,7 @@ from photomancy.infer.eig import (
 from photomancy.infer.evidence import (
     gain_over,
     importance_evidence,
+    misfit_ratio,
     sigma_from_log_bayes_factor,
 )
 from photomancy.infer.expansion import AbstractExpansion, AbstractProblem
@@ -171,6 +172,7 @@ __all__ = [
     "maximize",
     "mc_se",
     "midpoint_rule",
+    "misfit_ratio",
     "misfits",
     "pareto_khat",
     "plant_patterns",
