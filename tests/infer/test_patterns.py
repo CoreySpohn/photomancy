@@ -11,7 +11,7 @@ from hwoutils.quadratic import Quadratic
 from hwoutils.status import PIXEL_UNKNOWN
 from priorities import Gaussian, GridNoise, Normal, SetLaw
 
-from photomancy.infer import fit_patterns, plant_patterns, random_phases
+from photomancy.infer import fit_patterns, fit_widths, plant_patterns, random_phases
 
 pytestmark = pytest.mark.float64_only(reason="Pattern measurements require float64")
 SOURCE = dict(source="target", learned_from=("reference",))
@@ -233,3 +233,52 @@ def test_refusals_and_no_open_light():
         fit_patterns(x, x, **SOURCE, law=args["law"], draws=np.zeros((200, 2)))
     fit = fit_patterns(x, x, **SOURCE, **args)
     assert np.isnan(fit.share) and np.isnan(fit.share_error)
+
+
+def test_width_from_likelihood_and_scaled_posterior():
+    """Fails if a prior is counted twice or its scale survives the fit.
+
+    One unit eigenvalue and squared score two give unit width. Allow
+    1e-5 in the solution of the scalar optimization.
+    """
+    root = np.sqrt(2.0)
+    q = Quadratic.from_information([[1.0]], jnp.array([root]))
+    for h, g, scale in [(q.H, q.g, None), ([[5.0]], [2 * root / 5], [2.0])]:
+        fit = fit_widths(h, g, ["wave"], bounds=(0, 2), posterior_scale=scale)
+        np.testing.assert_allclose(
+            [fit.widths["wave"], fit.errors["wave"], fit.log_bayes_factor, fit.mean[0]],
+            [1, root, (1 - np.log(2)) / 2, 1 / root],
+            atol=1e-5,
+            rtol=0,
+        )
+    edge = fit_widths(q.H, [4.0], ["wave"], bounds=(0, 2))
+    assert edge.errors["wave"] is None and edge.widths["wave"] == 2
+    floor = fit_widths(q.H, [0.0], ["wave"], bounds=(0, 2))
+    assert floor.errors["wave"] is None and floor.widths["wave"] == 0
+    with pytest.raises(ValueError, match="not separable"):
+        fit_widths(np.ones((2, 2)), [1, 1], ["a", "b"], bounds=(0, 2))
+    with pytest.raises(ValueError, match="positive semidefinite"):
+        fit_widths([[-1.0]], [0.0], ["a"], bounds=(0, 2))
+
+
+def test_private_floor_and_order():
+    """Fails if a quiet visit sets the common map or scores attach by position.
+
+    Empirical covariance equals a shared variance of one plus independent
+    variances 2, 3 and 0.5. The last falls below the unit noise variance.
+    Allow 1e-5 in each optimized width.
+    """
+    y = 2 * np.linalg.cholesky(np.ones((3, 3)) + np.diag([2, 3, 0.5]))
+    g = {name: np.pad(row, (0, 1))[:, None] for name, row in zip("abc", y, strict=True)}
+    h = {name: np.ones((4, 1, 1)) for name in "abc"}
+    result = fit_widths(h, dict(reversed(g.items())), ["x"], bounds=(0.01, 3))
+    assert result.silent == ("c",)
+    np.testing.assert_allclose(
+        [result.widths[(v, "x")] for v in ("shared", "a", "b")],
+        [1, 1, np.sqrt(2)],
+        atol=1e-5,
+        rtol=0,
+    )
+    np.testing.assert_allclose(
+        result.mean["shared"], (3 * g["a"] + 2 * g["b"]) / 11, atol=1e-5, rtol=0
+    )
