@@ -130,7 +130,8 @@ null = law(empty, observatory, exposures, squares=True)
 `Responses` is the image of a planet from every place on the detector. It is made
 once for an instrument, a frame time, a commanded wavefront and a spectrum, and any
 roll and any visit reads it. `reach_arcsec` is how far from the star the maps will
-go.
+go. Supply one frame per exposure of the law, including reference exposures.
+The frames can come in any order.
 
 ```python continuation
 reach = 0.27  # arcsec
@@ -218,9 +219,11 @@ value the maps know nothing, `status` says so, and `log_ratio` is 0.
 
 The log ratios of visits add, each at the place that the planet then had, for visits
 that share no unknown. A drift forgets over weeks, so say that by name.
+Use each visit's tuple of exposure names, `visit.parents`, to give its
+position and flux. The order of the two dictionaries does not matter.
 
 ```python continuation
-visits, places = [], []
+visits, places = [], {}
 for k in range(5):
     one = rolls(f"visit{k}", k * 20 * 86400.0)
     ready_k = prepare_all(empty, observatory, one)
@@ -234,17 +237,15 @@ for k in range(5):
             reach_arcsec=reach,
         )
     )
-    places.append(
-        sources(
-            truth["star"],
-            ready_k[0].passband,
-            ready_k[0].start_s,
-            ready_k[0].stop_s,
-        ).offset_arcsec[1]
-    )
+    places[visits[-1].parents] = sources(
+        truth["star"],
+        ready_k[0].passband,
+        ready_k[0].start_s,
+        ready_k[0].stop_s,
+    ).offset_arcsec[1]
 
 total = log_ratio_of_visits(
-    visits, jnp.stack(places), jnp.ones(5), independent=("drift",)
+    visits, places, dict.fromkeys(places, 1.0), independent=("drift",)
 )
 print("log ratio of five visits", total)
 ```

@@ -243,7 +243,8 @@ def test_two_visits_know_a_star_behind_by_its_motion(compared):
     for_star, maps, track = compared("star", "seen")
     assert for_star > 10
     places = PLACE + track - track[0]
-    score = log_ratio_of_visits(maps, places, jnp.ones(2))
+    offsets = {("first",): places[0], ("second",): places[1]}
+    score = log_ratio_of_visits(maps, offsets, dict.fromkeys(offsets, 1.0))
     known = [float(one.at(at)[1][0, 0]) for one, at in zip(maps, places, strict=True)]
     np.testing.assert_allclose(score, 0.5 * sum(known), rtol=5e-3)
     assert min(known) > 50

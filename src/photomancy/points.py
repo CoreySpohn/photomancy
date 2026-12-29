@@ -1165,6 +1165,14 @@ def _check_reach(table, places, name) -> None:
         )
 
 
+def _with_frames(law: FrameLaw, frames: Iterable[Frame]):
+    """Check all records before indexing them, so no duplicate can disappear."""
+    frames = tuple(frames)
+    _, status = law.ordered(frames)
+    by_name = {frame.exposure: frame for frame in frames}
+    return law.for_status(status), [by_name[name] for name in law.exposures]
+
+
 def point_evidence(
     law: FrameLaw,
     responses: Responses | Iterable[Responses],
@@ -1185,7 +1193,8 @@ def point_evidence(
         prepared: By identity, the exposures of the law that see the planet's target,
             as ``prepare`` gives them. A reference star is left out. The planet has to
             stand still between them.
-        frames: One record of every exposure of the law, or None before there are any.
+        frames: Exactly one record per exposure of the law, in any order,
+            or None before there are any.
         reach_arcsec: Distance from the star up to which places are asked for.
 
     Returns:
@@ -1198,15 +1207,13 @@ def point_evidence(
     chosen = _chosen(law, responses, prepared)
     fluxes = tuple(dict.fromkeys(table.flux for table in chosen.values()))
 
+    seen = frames is not None
     if frames is None:
         center = law.by_exposure(law.pixels.center)
         words = law.by_exposure(law.pixels.status)
         frames = [Frame(*one) for one in zip(law.exposures, center, words, strict=True)]
-        seen = False
     else:
-        by_name = {frame.exposure: frame for frame in frames}
-        frames, seen = [by_name[name] for name in law.exposures], True
-        law = law.for_status(law.ordered(frames)[1])
+        law, frames = _with_frames(law, frames)
     shape = frames[0].data.shape
 
     # A telescope s times as wide as the drawing sees detail s times as fine on the sky.
@@ -1444,14 +1451,13 @@ def shared_light(
         The table.
 
     Raises:
-        ValueError: If a table does not reach the places.
+        ValueError: If a table does not reach the places or the frames do
+            not match the exposures of the law.
     """
     planets = tuple(planets)
     if planets[0][1] is planets[1][1]:  # one color, so one side is the other
         planets = planets[:1]
-    by_name = {frame.exposure: frame for frame in frames}
-    frames = [by_name[name] for name in law.exposures]
-    law = law.for_status(law.ordered(frames)[1])
+    law, frames = _with_frames(law, frames)
     scored, _ = law.given(frames)
     cutoff = max(maps.lattice.cutoff for _, maps in planets) / 2
     reach = max(maps.reach_arcsec for _, maps in planets)
@@ -1534,8 +1540,8 @@ def _check_visits(visits, independent) -> None:
 
 def log_ratio_of_visits(
     visits: Iterable[PointEvidence],
-    offsets_arcsec,
-    fluxes,
+    offsets_arcsec: Mapping[tuple[str, ...], Array],
+    fluxes: Mapping[tuple[str, ...], Array | float],
     *,
     independent: Iterable[str] = (),
 ) -> Array:
@@ -1547,8 +1553,9 @@ def log_ratio_of_visits(
 
     Args:
         visits: The maps of each visit.
-        offsets_arcsec: One place (east, north) for each visit, first axis the visit.
-        fluxes: One flux for each visit, first axis the visit.
+        offsets_arcsec: Place (east, north) by ``visit.parents``, the tuple of
+            exposure identities of each visit.
+        fluxes: Flux by the same tuples, in the units of each visit's maps.
         independent: Names among the ``unknowns`` that forget from one visit to the
             next, such as ``("drift",)`` for a drift over weeks.
 
@@ -1556,13 +1563,18 @@ def log_ratio_of_visits(
         The sum.
 
     Raises:
-        ValueError: If two visits share an exposure or name the same unknown.
+        ValueError: If visits share an exposure or an unknown that is not
+            independent, or either mapping fails to name exactly these visits.
     """
     visits, independent = tuple(visits), tuple(independent)
     _check_visits(visits, [independent] * len(visits))
+    parents = {visit.parents for visit in visits}
+    for name, values in (("offsets_arcsec", offsets_arcsec), ("fluxes", fluxes)):
+        if not isinstance(values, Mapping) or set(values) != parents:
+            raise ValueError(f"{name} needs keys visit.parents for {sorted(parents)}")
     return sum(
-        visit.log_ratio(offset, flux)
-        for visit, offset, flux in zip(visits, offsets_arcsec, fluxes, strict=True)
+        visit.log_ratio(offsets_arcsec[visit.parents], fluxes[visit.parents])
+        for visit in visits
     )
 
 
