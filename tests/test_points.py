@@ -474,8 +474,24 @@ def test_leftover_light_of_one_camera_is_an_unknown_of_the_law():
 
 @pytest.mark.medium(reason="one table, two laws and their maps")
 def test_maps_are_the_whole_law_of_a_planet_that_stands_still(steady):
-    """Fails if f b - f^2 A / 2 is not what a planet does to the log density."""
+    """Fails if the maps give another log density or silently drop a frame."""
     maps = steady.maps()
+    with pytest.raises(ValueError, match="one frame of each"):
+        point_evidence(
+            steady.null,
+            steady.table,
+            steady.prepared,
+            [*steady.frames, steady.frames[0]],
+            reach_arcsec=REACH,
+        )
+    other = dataclasses.replace(steady.frames[0], exposure="other")
+    with pytest.raises(ValueError, match="one frame of each"):
+        shared_light(
+            steady.null,
+            [(steady.table, maps)] * 2,
+            steady.prepared,
+            [*steady.frames, other],
+        )
     assert maps.parents == tuple(e.identity for e in EXPOSURES)
     assert maps.unknowns == ("leftover",)
     for flux in (0.5, 1.0, 1.4):

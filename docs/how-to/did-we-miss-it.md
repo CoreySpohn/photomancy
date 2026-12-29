@@ -130,7 +130,8 @@ null = law(empty, observatory, exposures, squares=True)
 `Responses` is the image of a planet from every place on the detector. It is made
 once for an instrument, a frame time, a commanded wavefront and a spectrum, and any
 roll and any visit reads it. `reach_arcsec` is how far from the star the maps will
-go.
+go. Supply one frame per exposure of the law, including reference exposures.
+The frames can come in any order.
 
 ```python continuation
 reach = 0.27  # arcsec
