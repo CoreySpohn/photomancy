@@ -13,6 +13,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.constants import d2s
+from hwoutils.epoch import Epoch
+from hwoutils.status import MISFIT_LEFT_OUT
 from hwoutils.testing import ulps
 from jax.scipy.special import logsumexp
 from optixstuff import Pointing
@@ -20,7 +23,14 @@ from priorities import LogUniform, Uniform
 from skyscapes.population import OrbitLaw
 
 from photomancy import objects
-from photomancy.detections import Depth, Detections, PlaceErrors, Visit, _Table
+from photomancy.detections import (
+    Depth,
+    Detections,
+    PlaceErrors,
+    Visit,
+    _Table,
+    find_dots,
+)
 from photomancy.infer.divisions import Divisions
 from photomancy.infer.evidence import importance_evidence
 from photomancy.kinds import (
@@ -42,6 +52,8 @@ from photomancy.objects import (
     _Sources,
     find_objects,
 )
+from photomancy.points import PointEvidence, _lattice
+from photomancy.posterior import combined_parents
 
 pytestmark = pytest.mark.float64_only(reason="log evidences")
 
@@ -648,7 +660,8 @@ def test_a_result_says_what_its_evidences_rest_on(monkeypatch):
     at = [[[0.1, 0.0]], [[0.1, 0.0]], []]
     visits = star(at, 1e-4, contrasts=[[[2e-10]], [[2e-10]], []]).visits
     image = replace(DEPTH, score=jnp.zeros_like(DEPTH.information))
-    dots = Detections((visits[0], visits[1], replace(visits[2], depth=image)))
+    marked = replace(visits[0], status=[MISFIT_LEFT_OUT])
+    dots = Detections((marked, visits[1], replace(visits[2], depth=image)))
     groups, nothing = [(0,), (1,), (0, 1)], (jnp.zeros(1), jnp.zeros(1))
     kinds, silent = (planets(1.5),), np.full(2, -np.inf)
     engine = _Engine(dots, kinds, sky_of(dots), nothing, [None], groups, silent)
@@ -677,6 +690,7 @@ def test_a_result_says_what_its_evidences_rest_on(monkeypatch):
     np.testing.assert_allclose(found.left_out, left_out, rtol=1e-9)
     np.testing.assert_allclose(found.error, math.hypot(0.4, left_out), rtol=1e-9)
     assert found.posterior.reach.from_images
+    assert found.status == found.posterior.reach.draws.status == MISFIT_LEFT_OUT
     # Before any share, which looks as sure as those of a search that was enough.
     _, bound, rough, *shares = str(found).splitlines()
     assert "change all shares below" in bound and "a set that matters is rough" in rough
@@ -758,6 +772,49 @@ def test_a_bound_holds_what_an_image_can_say_for_a_planet(monkeypatch):
     with jax.disable_jit(), pytest.raises(_Asked) as told:
         objects._search(kind, sky_of(dots), table, one, nothing, 0.0, 0.0, KEY, 4)
     np.testing.assert_allclose(told.value.args[0], [0.0, 25.0], rtol=1e-12)
+
+
+def test_a_map_keeps_its_warning_even_without_dots():
+    """Fails if a blank map loses its date, warning or exposures under a new label."""
+    lattice = _lattice(40.0, REACH, 0.25)
+    x, y = lattice.grid.coordinates()
+    root = 5e10 * jnp.ones_like(x)
+    zero = jnp.zeros_like(x)[None]
+    maps = PointEvidence(
+        lattice,
+        zero,
+        (root**2)[None, None],
+        zero,
+        ("contrast",),
+        jnp.array([[0.0, 1000.0], [1200.0, 2200.0]]),
+        Epoch(),
+        ("a", "b"),
+        (),
+        REACH,
+        root[None],
+        jnp.zeros(()),
+        0.0,
+    )
+    with pytest.raises(ValueError, match="contrast"):
+        find_dots(replace(maps, fluxes=("percent",)), PLACES, 0.0, 5.0)
+    peak = 7 * root * jnp.exp(-((x - 0.1) ** 2 + y**2) / (2 * 0.016**2))
+    dots = find_dots(replace(maps, b=peak[None]), PLACES, 0.0, 5.0)
+    np.testing.assert_array_equal(dots["status"], [MISFIT_LEFT_OUT])
+    depth = Depth.from_maps(maps, PLACES, numbers=True, epoch=Epoch(-1))
+    rule = dict(threshold=5.0, searched_arcsec=(0.0, REACH), false_alarms=0.1)
+    with pytest.raises(ValueError, match="time_d"):
+        Visit("v", 99.0, 0.0, depth, **rule)
+    visit = Visit("v", None, 0.0, depth, **rule)
+    assert visit.time_d == 1 + 1100 / d2s
+    with pytest.raises(ValueError, match="parents"):
+        replace(visit, parents=("again",))
+    with pytest.raises(ValueError, match="twice"):
+        Detections((visit, replace(visit, identity="again")))
+    star = find_objects(Detections((visit,)), planets(), size=64).posterior
+    with pytest.raises(ValueError, match="twice"):
+        combined_parents(star.parents, ("b",))
+    assert not star.validity.misfit_included
+    assert star.evidence(rate=0.5, min_draws=10, max_khat=0.7).status & MISFIT_LEFT_OUT
 
 
 def test_a_star_without_dots_counts_an_error_that_visits_share():

@@ -38,8 +38,11 @@ import jax.numpy as jnp
 import numpy as np
 from coronagraphoto.aperture_counts import Background, Subtraction
 from coronagraphoto.exposure import PreparedExposure
+from hwoutils.constants import d2s
+from hwoutils.epoch import Epoch
 from hwoutils.leaves import as_float_leaf, require_increasing, require_range
-from hwoutils.status import is_unknown
+from hwoutils.numerics import same
+from hwoutils.status import SOURCE_UNKNOWN, as_status, is_unknown
 from jax import Array
 from jax.scipy.special import log_ndtr, ndtr
 from optixstuff.aperture_table import ApertureTable
@@ -47,6 +50,7 @@ from optixstuff.grids import SkyOrientation
 
 from photomancy.infer.fit import _log_normal_mass
 from photomancy.points import PointEvidence, Responses, _safe_sqrt
+from photomancy.posterior import combined_parents
 
 __all__ = ["Depth", "Detections", "PlaceErrors", "Trial", "Visit", "find_dots"]
 
@@ -205,6 +209,10 @@ class Depth(eqx.Module):
             as nothing reported.
         step_arcsec: Distance of the points.
         places: How well a place is measured.
+        time_d: Mean date in days from the orbit epoch for a map.
+        epoch: Day zero for that date.
+        parents: Exposure identities behind the map.
+        status: Warnings over the measured region, including a blank search.
     """
 
     information: Array = eqx.field(converter=as_float_leaf)
@@ -213,6 +221,10 @@ class Depth(eqx.Module):
     score: Array | None
     step_arcsec: Array = eqx.field(converter=as_float_leaf)
     places: PlaceErrors
+    time_d: Array | None = None
+    epoch: Epoch | None = eqx.field(static=True, default=None)
+    parents: tuple[str, ...] = eqx.field(static=True, default=())
+    status: Array = eqx.field(converter=as_status, default=0)
 
     def __check_init__(self):
         """Refuse fields that do not share one square lattice."""
@@ -293,9 +305,14 @@ class Depth(eqx.Module):
 
     @classmethod
     def from_maps(
-        cls, maps: PointEvidence, places: PlaceErrors, *, numbers: bool = False
+        cls,
+        maps: PointEvidence,
+        places: PlaceErrors,
+        *,
+        numbers: bool = False,
+        epoch: Epoch | None = None,
     ) -> Self:
-        """Take the maps of the frames of a visit, with one flux.
+        """Take a visit's maps of one stellar contrast, named ``contrast...``.
 
         Args:
             maps: The maps, from :func:`~photomancy.points.point_evidence`, without the
@@ -306,12 +323,15 @@ class Depth(eqx.Module):
                 all dots of the list, or it would speak for objects beside them. And
                 the list has to hold all light above a significance of 3.5, or two
                 objects would both claim it. A visit refuses maps with such light.
+            epoch: Day zero of the orbits. Defaults to the epoch of the maps.
 
         Returns:
             The depth.
         """
         if len(maps.fluxes) != 1:
             raise ValueError(f"a depth takes maps of one flux, not of {maps.fluxes}")
+        if not maps.fluxes[0].startswith("contrast"):
+            raise ValueError(f"a depth needs stellar contrast, got {maps.fluxes}")
         step = float(places.lod_arcsec) / 8
         side = math.ceil(maps.reach_arcsec / step) + 1
         axis = np.arange(-side, side + 1) * step
@@ -321,11 +341,14 @@ class Depth(eqx.Module):
             raise ValueError("there are no frames yet, so there are no numbers in them")
 
         def read(place):
-            A, own, b, _ = maps._read(place[None])
-            return jnp.stack((A[0, 0, 0], own[0, 0], *(b[0] if numbers else ())))
+            b, A, word, own = maps._at(place)
+            return jnp.stack((A[0, 0], own[0], *(b if numbers else ()))), word
 
         at = jnp.where(near[:, None], at, 0.0)
-        fields = jax.lax.map(read, at, batch_size=_BATCH)
+        fields, words = jax.lax.map(read, at, batch_size=_BATCH)
+        measured = near & ~is_unknown(words)
+        status = jnp.bitwise_or.reduce(jnp.where(measured, words, 0))
+        status = jnp.where(measured.any(), status, SOURCE_UNKNOWN)
         fields = jnp.where(near[:, None], fields, 0.0).T
         fields = fields.reshape(-1, len(axis), len(axis))
         information = jnp.maximum(fields[0], 0.0)
@@ -333,7 +356,20 @@ class Depth(eqx.Module):
         own = jnp.where(some, fields[1] / jnp.where(some, information, 1.0), 0.0)
         own = jnp.maximum(own, 0.0)
         score = fields[2] if numbers else None
-        return cls(information, own, 0 * own, score, step, places)
+        epoch = maps.epoch if epoch is None else epoch
+        time_d = maps.time_s / d2s + maps.epoch.days_between(epoch)
+        return cls(
+            information,
+            own,
+            0 * own,
+            score,
+            step,
+            places,
+            time_d,
+            epoch,
+            combined_parents(maps.parents),
+            status,
+        )
 
     @property
     def _fields(self) -> Array:
@@ -466,6 +502,8 @@ class Visit(eqx.Module):
         covariance: Joint covariance of place and contrasts, shape (n, 2 + B, 2 + B).
         significance: What the rule compared with its threshold, shape (n,).
         bands: Names of the bands. The rule looks at the first. Static.
+        status: One word per dot, or a single word for a catalog.
+        parents: Identities of the original data.
     """
 
     identity: str = eqx.field(static=True)
@@ -482,11 +520,13 @@ class Visit(eqx.Module):
     covariance: Array
     significance: Array
     bands: tuple[str, ...] = eqx.field(static=True)
+    status: Array
+    parents: tuple[str, ...] = eqx.field(static=True)
 
     def __init__(
         self,
         identity: str,
-        time_d: float,
+        time_d: float | None,
         roll_deg: float,
         depth: Depth,
         *,
@@ -500,12 +540,15 @@ class Visit(eqx.Module):
         covariance=None,
         significance=None,
         bands: Sequence[str] = ("contrast",),
+        status=0,
+        parents: Sequence[str] | None = None,
     ):
         """Store a visit and check that its dots follow its own rule.
 
         Args:
             identity: Name of the data.
-            time_d: Middle of the visit in days.
+            time_d: Mean date in days. Pass None to take it from the maps.
+                A catalog without maps must give its date.
             roll_deg: Roll in degrees.
             depth: What the visit could see.
             threshold: Signal-to-noise ratio from which a dot is reported.
@@ -527,12 +570,26 @@ class Visit(eqx.Module):
                 first contrast over its error, which is less than that where the error
                 holds that of the place.
             bands: Names of the bands.
+            status: Status word of each dot, or one for the whole catalog.
+            parents: Data names. Defaults to those of the maps or the catalog name.
 
         Raises:
             ValueError: If shapes disagree, a number is not finite, or a dot is outside
                 the region or below the threshold of the rule.
         """
         self.identity, self.depth = identity, depth
+        if depth.time_d is not None:
+            if time_d is not None and not same(time_d, depth.time_d):
+                raise ValueError("time_d disagrees with the maps")
+            time_d = depth.time_d
+        if time_d is None:
+            raise ValueError("give time_d for a catalog")
+        if parents is None:
+            parents = depth.parents or (identity,)
+        self.parents = combined_parents(parents)
+        if depth.parents and self.parents != depth.parents:
+            raise ValueError("parents disagree with the maps")
+        self.status = as_status(status)
         self.time_d, self.roll_deg = as_float_leaf(time_d), as_float_leaf(roll_deg)
         require_range("roll_deg", self.roll_deg)
         self.threshold = as_float_leaf(threshold)
@@ -553,6 +610,8 @@ class Visit(eqx.Module):
         none = offset_arcsec is None
         places = np.zeros((0, 2)) if none else np.asarray(offset_arcsec, dtype=float)
         places = places.reshape(-1, 2)
+        if self.status.shape not in ((), (len(places),)):
+            raise ValueError("give one status per dot or one for the catalog")
         size = 2
         if contrast is not None:
             contrast = np.asarray(contrast, dtype=float)
@@ -733,6 +792,10 @@ class Detections(eqx.Module):
         names = [visit.identity for visit in self.visits]
         if not names or len(set(names)) < len(names):
             raise ValueError(f"a star needs visits with a name each, got {names}")
+        combined_parents(*(visit.parents for visit in self.visits))
+        epochs = {v.depth.epoch for v in self.visits if v.depth.epoch is not None}
+        if len(epochs) > 1:
+            raise ValueError("give Depth.from_maps the same orbit epoch for all visits")
 
     @property
     def visit_of(self) -> np.ndarray:
@@ -1026,7 +1089,8 @@ def find_dots(
         threshold: Significance above which a peak is reported.
 
     Returns:
-        ``offset_arcsec``, ``contrast``, ``covariance`` and ``significance`` as a
+        ``offset_arcsec``, ``contrast``, ``covariance``, ``significance`` and the
+        map's ``status`` at each dot as a
         :class:`Visit` takes them, the most significant first.
     """
     depth = Depth.from_maps(maps, places, numbers=True)
@@ -1098,4 +1162,5 @@ def find_dots(
         "contrast": contrast[:, None],
         "covariance": covariance * more[:, None, None],
         "significance": snr,
+        "status": maps.at(offset)[2] if len(kept) else jnp.zeros(0, dtype=jnp.int32),
     }

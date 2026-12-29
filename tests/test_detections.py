@@ -525,7 +525,9 @@ def test_dots_are_measured_on_a_map_made_by_hand(monkeypatch):
     depth = _image(height, information)
     depth = replace(depth, own=jnp.full_like(depth.own, 0.05 / SEEN))
     monkeypatch.setattr(Depth, "from_maps", lambda *_, **__: depth)
-    maps = SimpleNamespace(reach_arcsec=0.5)
+    maps = SimpleNamespace(
+        reach_arcsec=0.5, at=lambda x: (None, None, jnp.zeros(len(x), int))
+    )
     found = find_dots(maps, depth.places, 0.0, 5.0)
     np.testing.assert_allclose(found["offset_arcsec"], [bright, faint], atol=0.1 * step)
     np.testing.assert_allclose(found["significance"], [12.0, 5.02], rtol=0.02)
@@ -684,7 +686,7 @@ def test_a_miss_counts_for_what_the_image_says(quiet):
     dots = find_dots(with_planet, places, 0.0, 3.5)
     depth = Depth.from_maps(without, places, numbers=True)
     rule = {"threshold": 3.5, "searched_arcsec": (0.0, REACH), "false_alarms": 0.0}
-    seen = Visit("v", 0.0, 0.0, depth, **rule, **dots)
+    seen = Visit("v", None, 0.0, depth, **rule, **dots)
     assert seen.count == 1
     miss = np.append(seen.offset_arcsec[0] - setting.place, seen.contrast[0, 0] - 8.0)
     assert miss @ np.linalg.solve(np.asarray(seen.covariance[0]), miss) < 16
@@ -710,7 +712,7 @@ def test_a_miss_counts_for_what_the_image_says(quiet):
     )
     raw = Depth.from_maps(with_planet, places, numbers=True)
     with pytest.raises(ValueError, match="in no list"):
-        Visit("v", 0.0, 0.0, raw, **rule)
+        Visit("v", None, 0.0, raw, **rule)
 
 
 def test_place_errors_continue_to_the_rim_in_every_direction():

@@ -41,6 +41,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hwoutils.precision import require_float64
+from hwoutils.status import MISFIT_LEFT_OUT, status_names
 from jax import Array
 from jax.scipy.special import log_ndtr, logsumexp
 
@@ -359,6 +360,7 @@ class Objects(eqx.Module):
         left_out: Most that it would grow with all bounds.
         error: Standard error of ``log_prob``, with ``left_out`` in it.
         sensitivity: How the answers move with the stated rates.
+        status: Combined status of all dots and the maps, even where no dot was found.
         posteriors: What the star hands to a survey, one for each value of the error
             that all visits have in common.
         log_node: Log probability of each of these values before the data.
@@ -385,6 +387,7 @@ class Objects(eqx.Module):
     left_out: Array
     error: Array
     sensitivity: Sensitivity
+    status: Array
     posteriors: tuple[StarLikelihood, ...]
     log_node: Array
     best: Array
@@ -392,7 +395,9 @@ class Objects(eqx.Module):
 
     @property
     def posterior(self) -> StarLikelihood:
-        """What the star hands to a survey.
+        """What the star hands to a survey, with the original data names.
+
+        The reach draws carry the status of the dots and blank searches.
 
         Raises:
             ValueError: If visits have an error in common. Then there is one result for
@@ -462,6 +467,8 @@ class Objects(eqx.Module):
 
     def _remarks(self) -> list[str]:
         out, change = [], self.sensitivity
+        if self.status:
+            out.append("search warnings: " + ", ".join(status_names(self.status)))
         moved = np.abs(np.asarray(change.origin) - np.asarray(self.origin)).max(axis=3)
         for i, name in enumerate(change.names):
             low, high = np.asarray(change.planets[i])
@@ -926,8 +933,14 @@ def _collect(engine, key) -> Objects:
     spread = jnp.stack([jnp.std(one @ jnp.exp(found.log_node)) for one in seen])
     errors = jnp.sum((by_kind * engine.error) ** 2)
     errors = errors + jnp.sum((rates * spread) ** 2) / _REACH
+    status = jnp.zeros((), dtype=jnp.int32)
+    for visit in dots.visits:
+        status |= visit.depth.status | jnp.bitwise_or.reduce(
+            visit.status, axis=None, initial=0
+        )
     return Objects(
         dots=dots,
+        status=status,
         kinds=kinds,
         sets=sets,
         log_evidence=jnp.asarray(engine.log_evidence),
@@ -947,7 +960,8 @@ def _collect(engine, key) -> Objects:
         error=jnp.sqrt(errors + left_out**2),
         sensitivity=sensitivity,
         posteriors=tuple(
-            _hand_on(engine, sets, known[j], kept, shown[j], j) for j in range(n_nodes)
+            _hand_on(engine, sets, known[j], kept, shown[j], j, status)
+            for j in range(n_nodes)
         ),
         log_node=engine.nodes[1],
         best=best(found),
@@ -955,7 +969,7 @@ def _collect(engine, key) -> Objects:
     )
 
 
-def _hand_on(engine, sets, evidence, kept, shown, j) -> StarLikelihood:
+def _hand_on(engine, sets, evidence, kept, shown, j, status) -> StarLikelihood:
     """Make the result of one star for one value of the common error."""
     dots, kinds = engine.dots, engine.kinds
     count = sets.shape[1]
@@ -981,10 +995,12 @@ def _hand_on(engine, sets, evidence, kept, shown, j) -> StarLikelihood:
     even = jnp.full(_REACH, -math.log(_REACH))
     return StarLikelihood(
         rows,
-        parents=[visit.identity for visit in dots.visits],
-        validity=Validity({}, seen_fixed=True, misfit_included=True),
+        parents=[name for visit in dots.visits for name in visit.parents],
+        validity=Validity(
+            {}, seen_fixed=True, misfit_included=(status & MISFIT_LEFT_OUT) == 0
+        ),
         reach=Reach(
-            Draws(paths.value, even, paths.log_reference),
+            Draws(paths.value, even, paths.log_reference, status=status),
             -jnp.expm1(missed[:, j]),
             from_images=any(visit.depth.score is not None for visit in dots.visits),
         ),

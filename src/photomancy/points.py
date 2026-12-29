@@ -504,10 +504,15 @@ class PointEvidence(eqx.Module):
             ``b`` of shape (..., F) or None, ``A`` of shape (..., F, F), and a status
             word per place, ``SOURCE_UNKNOWN`` where some flux is not known there.
         """
+        b, A, status, _ = self._at(offset_arcsec)
+        return b, A, status
+
+    def _at(self, offset_arcsec):
+        """Read the checked maps and the noise of the source at the same places."""
         places = 1.0 * jnp.asarray(offset_arcsec)
         shape, places = places.shape[:-1], places.reshape(-1, 2)
         count = len(self.fluxes)
-        A, _, b, moved = self._read(places)
+        A, own, b, moved = self._read(places)
         peak = jnp.max(jnp.diagonal(self.A), axis=(0, 1))
         near = jnp.hypot(*places.T) <= self.reach_arcsec
         known = jnp.diagonal(A, axis1=1, axis2=2) > _FLOOR * peak
@@ -528,7 +533,7 @@ class PointEvidence(eqx.Module):
                 spoiled = spoiled | (jnp.any(bright, axis=1) & ~named)
         word = jnp.where(spoiled, MISFIT_LEFT_OUT, 0)
         status = jnp.where(known.all(axis=1), word, SOURCE_UNKNOWN).reshape(shape)
-        return b, A.reshape(*shape, count, count), status
+        return b, A.reshape(*shape, count, count), status, own.reshape(*shape, count)
 
     def _told(self, place) -> tuple[Array, Array, Array]:
         """Return ``b`` and ``A`` of one flux at one place, as deep as reads can tell.

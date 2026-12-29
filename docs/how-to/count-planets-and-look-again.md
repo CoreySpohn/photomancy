@@ -149,7 +149,7 @@ for k, visit in enumerate(visits):
     reports.append(
         Visit(
             f"visit {k}",
-            days[k],
+            None,  # take the exposure-weighted date from the maps
             70.0,
             Depth.from_maps(maps, errors),
             threshold=threshold,
@@ -164,6 +164,13 @@ for k, visit in enumerate(visits):
             f"visit {k}: a dot {place[0]:+.3f} east, {place[1]:+.3f} north, contrast {contrast:.1e}, S/N {sure:.0f}"
         )
 ```
+
+Use maps of stellar contrast, with a flux name starting with `contrast`.
+The visit takes its date from the exposure windows in the maps. For maps with
+different reference dates, give `Depth.from_maps` the same orbit `epoch` for all.
+The survey checks the original exposure names for reuse. Inspect `dots["status"]`
+for warnings at each peak. The result of `find_objects` includes warnings from
+blank searches in `found.status` and in the star's evidence. For an outside catalog, give the visit its date, `parents` and `status`.
 
 There are two dots in each of the first two visits and one in the third. That does not say how many
 planets there are: two dots of two visits can be one planet that moved, or two planets of which each
@@ -260,7 +267,7 @@ def size_of(orbits):
 
 planet = max(found.division, key=len)  # the object with the most dots
 at = np.array(planet)
-when = np.array(days)[visit_of[at]]
+when = np.array([report.time_d for report in reports])[visit_of[at]]
 allowed = orbits_through(when, place[at], error[at])
 print("dots", planet, "on days", when)
 print("size in AU, 16, 50 and 84 percent:", size_of(allowed))
