@@ -21,15 +21,17 @@ class WidthFit(NamedTuple):
     Attributes:
         widths: Width per group, in coefficient units.
         errors: Local standard errors in those units, None at a bound.
-        log_bayes_factor: Log evidence ratio in nats against zero coefficients
-            at the selected widths. Excludes any penalty on log widths.
+        log_evidence_gain: Log evidence in nats over that of zero coefficients, at
+            the fitted widths and without any penalty on them. The widths were chosen
+            to make it large, so it is above zero for noise as well, and it is no
+            Bayes factor between models. Compare those on data left out.
         mean: Conditional coefficient means, shaped like score. For named
             visits, a dict with the shared and individual contributions.
     """
 
     widths: dict
     errors: dict
-    log_bayes_factor: float
+    log_evidence_gain: float
     mean: jax.Array | dict
 
 

@@ -246,7 +246,7 @@ def test_width_from_likelihood_and_scaled_posterior():
     for h, g, scale in [(q.H, q.g, None), ([[5.0]], [2 * root / 5], [2.0])]:
         fit = fit_widths(h, g, ["wave"], bounds=(0, 2), posterior_scale=scale)
         np.testing.assert_allclose(
-            [fit.widths["wave"], fit.errors["wave"], fit.log_bayes_factor, fit.mean[0]],
+            [fit.widths["wave"], fit.errors["wave"], fit.log_evidence_gain, fit.mean[0]],
             [1, root, (1 - np.log(2)) / 2, 1 / root],
             atol=1e-5,
             rtol=0,
