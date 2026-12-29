@@ -63,3 +63,33 @@ Pass several columns together to refit the others for every comparison.
 For a periodic image, flatten it and pass
 `draws=lambda k, v: random_phases(k, v, shape=image.shape)`.
 A coherent error aligned with your pattern can fool this check.
+
+## Widths of shared and private patterns
+
+A width describes the spread of a population of coefficients. Suppose
+two visits measure the same pattern plus a separate pattern in each visit.
+Each row below gives the score at zero for one independent coefficient
+with unit noise and unit information. The mean product across visits is
+one. Subtracting that shared variance and the noise from each mean square
+leaves private variances of one and two.
+
+```{code-cell} ipython3
+import jax.numpy as jnp
+from hwoutils.precision import enable_x64
+from photomancy.infer import fit_widths
+
+enable_x64()
+h = {name: jnp.ones((4, 1, 1)) for name in ("a", "b")}
+g = {"a": jnp.array([1., 1., 1., 3.])[:, None],
+     "b": jnp.array([2., -2., -2., 2.])[:, None]}
+fit = fit_widths(h, g, ["wave"], bounds=(0.01, 4.0))
+assert abs(fit.widths["shared", "wave"] - 1) < 1e-5
+print(fit.widths, fit.errors, fit.mean["shared"])
+```
+
+Use the same wave order in both visits. For coupled waves, give the whole
+information matrix and score vector of each visit. For a joint quadratic
+with separate columns already present, pass its likelihood `H` and `g`
+directly with a group label per column. A posterior requires the original
+prior scales and the converged mean in those units. Never reuse the same
+exposures as independent evidence for a learned pattern.

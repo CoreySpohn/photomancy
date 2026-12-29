@@ -103,6 +103,7 @@ from photomancy.infer.questions import (
 from photomancy.infer.run import run
 from photomancy.infer.terms import ForwardTerm
 from photomancy.infer.update import update
+from photomancy.infer.widths import WidthFit, fit_widths
 
 __all__ = [
     "MCLMC",
@@ -147,6 +148,7 @@ __all__ = [
     "StudentProposal",
     "Tie",
     "UpdateInfo",
+    "WidthFit",
     "block_order",
     "check_chains",
     "check_ties",
@@ -157,6 +159,7 @@ __all__ = [
     "eig_linearized",
     "eig_nested",
     "fit_patterns",
+    "fit_widths",
     "fits",
     "gain_over",
     "gauss_legendre_rule",
