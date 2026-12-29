@@ -4,8 +4,7 @@
 
 This document covers the conceptual foundation, implementation details, and practical usage.
 
-Example scenes come from `skyscapes.datasets.fetch_scene()` and coronagraph
-YIPs from `yippy.fetch_yip("eac1_aavc_2d")`.
+Example scenes come from synthetic images or a toy coronagraph in the example notebooks.
 
 ---
 
@@ -28,10 +27,10 @@ This boundary keeps the simulation agnostic to downstream analysis choices, and 
 
 ### JAX-Native Design
 
-Everything in `photomancy.postproc` runs through JAX. That means:
+The image calculations use JAX once you have chosen the apertures and built the estimator.
 
 1. **JIT Compilation**: Functions compile to XLA and run on CPU or GPU with no code changes.
-2. **Differentiability**: You can backpropagate through the entire pipeline. This enables gradient-based optimization of coronagraph masks, observer integration times, or orbital parameters.
+2. **Differentiability**: You can differentiate smooth image operations. Changes in the number of apertures and hard masks are discrete.
 3. **Vectorization**: `vmap` replaces Python loops over candidate positions.
 
 ### SNR Estimation
@@ -90,15 +89,16 @@ The naive approach, looping over planet candidates, wastes work because the expe
 
 ### Basic SNR Calculation
 
-Requires a residual image from your observation: for example the science image less a
+The example uses synthetic noise. With observations use the science image less a
 model of the star, or the output of `pca_subtract`.
 
 ```python notest
-from photomancy.postproc import DetectionEstimator
+import jax
 import jax.numpy as jnp
+from photomancy.postproc import DetectionEstimator
 
-# Your post-processed residual image
-residual = ...  # shape (H, W)
+# Replace this synthetic noise with your post-processed image.
+residual = jax.random.normal(jax.random.key(0), (201, 201))
 
 # Planet locations in (y, x) pixel coordinates
 positions = jnp.array([[100.5, 120.3]])  # (N, 2) array
@@ -149,7 +149,9 @@ All pixel coordinates use row j, column i centered at (x, y) = (i, j).
 
 How long a planet takes to reach a signal-to-noise ratio is worked out in coronagraphoto, from the image of an
 observatory. Its {class}`~coronagraphoto.aperture_counts.Subtraction` states what is left of the star and the disk,
-and how the reference was taken:
+and how the reference was taken. Supply the prepared exposure `ready`, an aperture grid
+`lattice`, the planet offset in arcseconds and its photon flux at the band nodes as in
+[the counts tutorial](https://coronagraphoto.readthedocs.io/en/latest/tutorials/count_rates_and_exposure_time.html).
 
 ```python notest
 from coronagraphoto.aperture_counts import (

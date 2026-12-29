@@ -439,7 +439,9 @@ knows where its chains stand, so they can go on without a new warm-up. The resul
 old draws and the new ones:
 
 ```python notest
-more = run(posterior.fit, NUTS(start=posterior, n_draws=1000), key)
+from photomancy.infer import NUTS, run
+
+more = run(posterior.fit, NUTS(start=posterior, n_draws=1000), jax.random.key(5))
 ```
 
 If `r_hat` is far above, some chains are stuck, and more draws of the same kind do not help.

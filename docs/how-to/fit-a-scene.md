@@ -185,9 +185,14 @@ and free them for the climb:
 
 % Not run: the orbit is held on this page.
 ```python notest
-found = all_orbits(Fit(world, {ORBIT: orbit, FLUX: law_of_flux}, data), key)
+from photomancy.all_orbits import all_orbits
+
+# Supply an OrbitBlock for this system as in the all-orbits guide.
+ORBIT = "sky[target].dynamics.orbits"
+search = Fit(world, {ORBIT: orbit, FLUX: free[FLUX]}, fit.terms)
+found = all_orbits(search, jax.random.key(2))
 peak = maximize(
-    Fit(world, {ORBIT: orbit, FLUX: law_of_flux, STATIC: law_of_modes}, data),
+    Fit(world, {ORBIT: orbit, **free}, fit.terms),
     found.start(0),
 )
 ```
@@ -299,11 +304,15 @@ the planet:
 
 % Not run: two more climbs would double the time of this page.
 ```python notest
+from photomancy.infer import Laplace, gain_over, run
+
+# Start with the two peaks, with_planet and without_planet.
+key_with, key_without = jax.random.split(jax.random.key(3))
 images = with_planet.fit.terms[0]  # they state the light where that climb ended
 without = without_planet.fit.replace_term(0, images)
 gain = gain_over(
-    run(with_planet.fit, Laplace(init=with_planet), key),
-    run(without, Laplace(init=without_planet), key),
+    run(with_planet.fit, Laplace(init=with_planet), key_with),
+    run(without, Laplace(init=without_planet), key_without),
 )
 ```
 

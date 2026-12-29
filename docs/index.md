@@ -44,9 +44,11 @@ A fit names a model, its free entries with their priors, and the data terms, and
 turns it into a posterior. For one planet's orbit from relative astrometry, with an orbix
 `System` as the model:
 
-This sketch requires a user-supplied orbix `System` and `Positions`.
+Enable JAX x64 before building the orbix `System` named `system` and the `Positions` named
+`positions` for the camera called `"camera"`.
 
 ```python notest
+import jax
 from photomancy.orbit import ThieleInnesBlock
 from priorities import LogUniform, Uniform
 from skyscapes.population import OrbitLaw, kipping_eccentricity
@@ -62,9 +64,9 @@ block = ThieleInnesBlock(law, Uniform(0.9, 1.1), rows=(0,), system="")
 data = RowsTerm([positions], {"camera": Astrometer()})
 fit = Fit(system, {"orbits": block}, (data,))
 
-posterior = run(fit, any_epoch(), key)
+posterior = run(fit, any_epoch(), jax.random.key(0))
 log_evidence = posterior.log_evidence  # NaN when the backend refuses its estimate
-elements = classical_elements(posterior, key, 1000, orbit_path="orbits")
+elements = classical_elements(posterior, jax.random.key(1), 1000, orbit_path="orbits")
 ```
 
 The [orbit fitting example](examples/orbit_fitting) runs this on synthetic data and folds
