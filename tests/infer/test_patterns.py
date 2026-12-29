@@ -9,9 +9,16 @@ import numpy as np
 import pytest
 from hwoutils.quadratic import Quadratic
 from hwoutils.status import PIXEL_UNKNOWN
-from priorities import Gaussian, GridNoise, Normal, SetLaw
+from priorities import Gaussian, GridNoise, Normal, SetLaw, pixel_root
 
-from photomancy.infer import fit_patterns, fit_widths, plant_patterns, random_phases
+from photomancy.infer import (
+    fit_joint,
+    fit_patterns,
+    fit_widths,
+    misfit_ratio,
+    plant_patterns,
+    random_phases,
+)
 
 pytestmark = pytest.mark.float64_only(reason="Pattern measurements require float64")
 SOURCE = dict(source="target", learned_from=("reference",))
@@ -68,6 +75,39 @@ def test_open_light_once_and_correlated_share_error():
         fit_patterns(
             missing_cost, x, count=4, **SOURCE, draws=np.tile(np.eye(4), (50, 1))
         )
+
+
+def test_joint_visit_step():
+    """Fails if the common prior enters twice or moves to the current point."""
+    visits = {"b": (1, ("b", "s")), "a": (1, ("s", "a"))}
+    point = {"s": 0.0, "a": 1.0, "b": 0.0}
+    v = jnp.ones((2, 1, 1))
+    root = pixel_root(GridNoise(v, 0 * v), None, v > 0, layout="pixels")
+    slopes = jnp.ones((1, 1, 1, 2), jnp.float32)
+    data = {"a": (2 * v[:1], slopes), "b": (v[:1], slopes)}
+    stripe = (0, data, root)
+    fit = fit_joint(visits, [stripe], shape=(1, 1), point=point)
+    # Measurements a+s=3, b+s=1 give (a,b,s)=(1,0,1) after shrinkage.
+    assert fit.quadratic.layout.names == ("a", "b", "s")
+    close([fit.step[k] for k in ("a", "b", "s")], [0, 0, 1])
+    close(fit.quadratic.H, [[2, 0, 1], [0, 2, 1], [1, 1, 3]])
+    close(8 * fit.quadratic.covariance(), [[5, 1, -2], [1, 5, -2], [-2, -2, 4]])
+    close(fit.effective_parameters, 1.25)
+    close(fit.log_evidence, -np.log(2 * np.pi) - 1.5 - np.log(8) / 2)
+    with pytest.raises(ValueError, match="starting at row 1"):
+        fit_joint(visits, [stripe, stripe], shape=(2, 1), point=point)
+    with pytest.raises(ValueError, match="stop at row 1"):
+        fit_joint(visits, [stripe], shape=(2, 1), point=point)
+
+
+def test_paired_image_blocks():
+    """Fails if empty blocks count or the denominator is treated as fixed."""
+    a = np.array([[2, 4, 0], [0, 0, 0], [0, 0, 2]])
+    b = np.array([[1, 1, np.nan], [0, 0, 0], [0, 0, 2]])
+    # Occupied blocks (B, A) = (2, 6) and (2, 2), leaving -1 and +1.
+    close(misfit_ratio(b, a, a > 0, block_px=2), (0.5, 0.25))
+    with pytest.raises(ValueError, match="two occupied"):
+        misfit_ratio(b, a, a > 0, block_px=3)
 
 
 def test_overlap_prior_and_evidence():
