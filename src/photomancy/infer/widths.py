@@ -25,15 +25,12 @@ class WidthFit(NamedTuple):
             at the selected widths. Excludes any penalty on log widths.
         mean: Conditional coefficient means, shaped like score. For named
             visits, a dict with the shared and individual contributions.
-        silent: Names dropped because a private width reached its lower bound.
-            The remaining results, including evidence, exclude these data.
     """
 
     widths: dict
     errors: dict
     log_bayes_factor: float
     mean: jax.Array | dict
-    silent: tuple[str, ...]
 
 
 def _products(information, score, scale):
@@ -247,9 +244,10 @@ def fit_widths(
             across blocks. In visit mode width keys are (visit, group) and
             ("shared", group). In joint mode they are group names.
         bounds: Finite (lower, upper) in coefficient units or a dict of pairs
-            by width key. Lower must be nonnegative. In visit mode choose the
-            lower bound as the smallest meaningful private width. A visit at
-            that floor in any group is removed and the others refitted.
+            by width key. Lower must be nonnegative. A visit whose private
+            width ends at the lower bound sets the shared map with the weight
+            that this bound gives it, so choose the smallest width you would
+            believe. To see what such a visit decides, fit without it.
         posterior_scale: For a converged posterior only, the p old standard
             deviations. Supply the posterior precision and mean in units of
             those deviations instead of H and g. The old unit normal precision
@@ -297,55 +295,33 @@ def fit_widths(
         if g.shape[-1] != len(groups):
             raise ValueError("need a group for every coordinate")
         keys = list(labels)
-    settings = _settings(keys, bounds, log_prior)
-    silent = []
-    while True:
-        if named:
-            if len(visits) < 2:
-                raise ValueError("shared and private widths are not separable")
-            h, g = _joint(visits, products)
-            names = [(v, k) for v in ["shared", *visits] for k in groups]
-        else:
-            names = groups
-        unique = list(dict.fromkeys(names))
-        idx = jnp.array([keys.index(k) for k in unique])
-        limits, centers, precision = (a[idx] for a in settings)
-        membership = jnp.eye(len(unique))[jnp.array([unique.index(k) for k in names])]
-        if not _separable(h, membership):
-            raise ValueError("group variances are not separable")
-        w, se, active, gain, mean, grad, curve = _estimate(
-            h, g, membership, limits, centers, precision, named and len(groups) == 1
-        )
-        if (
-            not np.isfinite(gain)
-            or not np.all(np.isfinite(curve))
-            or np.linalg.eigvalsh(curve)[0] <= 0
-            or not np.all(np.abs(grad) <= 1e-3)
-        ):
-            raise RuntimeError("width optimization failed to settle at a minimum")
-        widths = dict(zip(unique, np.asarray(w).tolist(), strict=True))
-        errors = {
-            k: float(e) if use else None
-            for k, e, use in zip(
-                unique, np.asarray(se), np.asarray(active), strict=True
-            )
-        }
-        if not named:
-            break
-        drop = {
-            v
-            for (v, _), edge in zip(unique, np.asarray(w == limits[:, 0]), strict=True)
-            if edge and v != "shared"
-        }
-        if not drop:
-            mean = dict(
-                zip(
-                    ["shared", *visits],
-                    jnp.split(mean, 1 + len(visits), axis=-1),
-                    strict=True,
-                )
-            )
-            break
-        silent.extend(sorted(drop))
-        visits = [v for v in visits if v not in drop]
-    return WidthFit(widths, errors, float(gain), mean, tuple(silent))
+    limits, centers, precision = _settings(keys, bounds, log_prior)
+    if named:
+        if len(visits) < 2:
+            raise ValueError("shared and private widths are not separable")
+        h, g = _joint(visits, products)
+        names = [(v, k) for v in ["shared", *visits] for k in groups]
+    else:
+        names = groups
+    membership = jnp.eye(len(keys))[jnp.array([keys.index(k) for k in names])]
+    if not _separable(h, membership):
+        raise ValueError("group variances are not separable")
+    w, se, active, gain, mean, grad, curve = _estimate(
+        h, g, membership, limits, centers, precision, named and len(groups) == 1
+    )
+    if (
+        not np.isfinite(gain)
+        or not np.all(np.isfinite(curve))
+        or np.linalg.eigvalsh(curve)[0] <= 0
+        or not np.all(np.abs(grad) <= 1e-3)
+    ):
+        raise RuntimeError("width optimization failed to settle at a minimum")
+    widths = dict(zip(keys, np.asarray(w).tolist(), strict=True))
+    errors = {
+        k: float(e) if use else None
+        for k, e, use in zip(keys, np.asarray(se), np.asarray(active), strict=True)
+    }
+    if named:
+        parts = jnp.split(mean, 1 + len(visits), axis=-1)
+        mean = dict(zip(["shared", *visits], parts, strict=True))
+    return WidthFit(widths, errors, float(gain), mean)

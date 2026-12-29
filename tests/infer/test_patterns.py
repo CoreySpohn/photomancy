@@ -262,17 +262,22 @@ def test_width_from_likelihood_and_scaled_posterior():
 
 
 def test_private_floor_and_order():
-    """Fails if a quiet visit sets the common map or scores attach by position.
+    """Fails if a quiet visit is left out unasked or scores attach by position.
 
     Empirical covariance equals a shared variance of one plus independent
-    variances 2, 3 and 0.5. The last falls below the unit noise variance.
-    Allow 1e-5 in each optimized width.
+    variances 2, 3 and 0.5. The last falls below the unit noise variance, so
+    its width ends at the floor. The other two alone give widths of one, one
+    and the root of two. Allow 1e-5 in each optimized width.
     """
     y = 2 * np.linalg.cholesky(np.ones((3, 3)) + np.diag([2, 3, 0.5]))
     g = {name: np.pad(row, (0, 1))[:, None] for name, row in zip("abc", y, strict=True)}
     h = {name: np.ones((4, 1, 1)) for name in "abc"}
-    result = fit_widths(h, dict(reversed(g.items())), ["x"], bounds=(0.01, 3))
-    assert result.silent == ("c",)
+    fit = fit_widths(h, g, ["x"], bounds=(0.01, 3))
+    turned = fit_widths(h, dict(reversed(g.items())), ["x"], bounds=(0.01, 3))
+    assert fit.widths == turned.widths and set(fit.mean) == {"shared", *"abc"}
+    assert fit.widths["c", "x"] == 0.01 and fit.errors["c", "x"] is None
+    del h["c"], g["c"]
+    result = fit_widths(h, g, ["x"], bounds=(0.01, 3))
     np.testing.assert_allclose(
         [result.widths[(v, "x")] for v in ("shared", "a", "b")],
         [1, 1, np.sqrt(2)],
