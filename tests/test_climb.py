@@ -15,6 +15,7 @@ from hwoutils.files import difference, load
 from hwoutils.leaves import is_concrete
 from hwoutils.model_paths import assign, resolve
 from hwoutils.status import is_unknown
+from hwoutils.testbudget import compiles
 from orbix.system import FrameOrbit
 from orbix.system.charts import EccentricityVectorChart
 from priorities import LogUniform, Normal, Uniform
@@ -654,6 +655,7 @@ def test_a_step_that_is_held_back_does_not_end_a_climb():
     steps also holds back the second number, which is three widths off.
     Fails if a single quiet step ends the climb before rechecking the entries,
     or if a small loss is accepted in place of a gain.
+    Fails if a tolerance computed with NumPy builds another climb.
     """
     problem = Numbers((Steep(),))
     top = begin(problem, jnp.array([0.0, 3.0]))
@@ -667,7 +669,11 @@ def test_a_step_that_is_held_back_does_not_end_a_climb():
     # Just under half it overshoots, so the first accepted step must be shorter.
     start = begin(problem, jnp.array([0.01, 3.0]))
     start = replace(start, damping=jnp.full_like(start.damping, 499999.0))
-    end = climb(problem, start, until=1, tol=1e-3, formed=True, max_products=20)
+    before = len(compiles.fingerprint_log())
+    end = climb(
+        problem, start, until=1, tol=np.float64(1e-3), formed=True, max_products=20
+    )
+    assert len(compiles.fingerprint_log()) == before
     assert abs(end.place[0]) < start.place[0]
 
     # Loosening the damping after each success causes two overshoots in

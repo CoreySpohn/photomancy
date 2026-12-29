@@ -741,7 +741,8 @@ def climb(
 ) -> ClimbState:
     """Go on with a climb until it ends or has taken ``until`` steps."""
     until, most = (jnp.asarray(x, jnp.int32) for x in (until, max_products))
-    return compiled(_run, problem, state, until, jnp.asarray(tol), formed, most)
+    tolerance = jnp.asarray(tol, dtype=state.place.dtype)
+    return compiled(_run, problem, state, until, tolerance, formed, most)
 
 
 class Peak(eqx.Module):
