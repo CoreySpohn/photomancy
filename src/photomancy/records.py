@@ -141,7 +141,8 @@ class Images(AbstractTerm):
     drift that is small against the wavefront of the optics. The line may be drawn
     elsewhere (``about``), or be a parabola (``squares``). ``Fit.expose`` makes the
     drift an entry of the fit instead, and then no line is drawn. One entry has to hold
-    all exposures that see a drift, or two would integrate one unknown.
+    all exposures that see a drift, or two would integrate one unknown. An answer of the
+    telescope to its roll is integrated with the drift in the same way.
 
     Attributes:
         observer: Name of the observatory among the observers.
@@ -322,12 +323,15 @@ class Images(AbstractTerm):
         Raises:
             ValueError: If the law of the drift is free, such as its size.
         """
-        drift = f"{self._telescope}.drift."
-        law = [path for path in problem.fit.free if path.startswith(drift)]
+        laws = tuple(
+            f"{self._telescope}.{name}." for name in ("drift", "attitude_response")
+        )
+        law = [path for path in problem.fit.free if path.startswith(laws)]
         if law:
             raise ValueError(
-                f"{law} belong to the law of the drift. The covariance is held during "
-                "a step, so no step can judge them. Compare whole fits or use a sampler"
+                f"{law} belong to the law of the wavefront. The covariance is held "
+                "during a step, so no step can judge them. Compare whole fits or use a "
+                "sampler"
             )
         return Frames(self, problem).begin(place)
 
@@ -412,11 +416,9 @@ class Images(AbstractTerm):
         """
         observatory = self._observatory(model)
         ready = prepare_all(model.sky, observatory, self.exposures)
-        windows_s = jnp.stack([jnp.stack((one.start_s, one.stop_s)) for one in ready])
-        order = jnp.argsort(windows_s[:, 0])
-        modes = len(observatory.telescope.drift.names)
-        states = integrated.reshape(len(ready), -1)[order, :modes]
-        past = history_during(observatory.telescope, windows_s[order], states)
+        modes = len(observatory.telescope.process.names)
+        states = integrated.reshape(len(ready), -1)[:, :modes]
+        past = history_during(ready, states)
         return assign(model, f"{self._telescope}.history", past)
 
     def check_block(self, block, model) -> None:
@@ -441,36 +443,43 @@ class Images(AbstractTerm):
             )
 
     def integrates(self, model) -> dict[str, object]:
-        """Return the drift of the telescope, if it has one, and the shared values.
+        """Return what moves the wavefront of the telescope, and the shared values.
+
+        That is its drift, and its answer to the roll.
 
         Args:
             model: The model, with the fields of :class:`World`.
         """
         observatory = self._observatory(model)
-        drift = observatory.telescope.drift
-        out = {}
-        if drift is not None and drift.names:
+        telescope, out = observatory.telescope, {}
+        if telescope.drift is not None and telescope.drift.names:
             out[f"{self._telescope}.drift"] = None
+        if telescope.attitude_response is not None:
+            out[f"{self._telescope}.attitude_response"] = None
         for one in () if self.state is None else self.state.shared:
             value = one.where(model.sky, observatory)
             out[f"{one.name} of observers[{self.observer}]"] = value
         return out
 
     def expose(self, unknown: str, model) -> tuple["Images", object, DriftBlock]:
-        """Return what a fit needs to have the drift of the telescope free.
+        """Return what a fit needs to have the wavefront of the telescope free.
 
-        The telescope gets a history in place of its drift. What a slew did to the drift
-        is in the prior of the block.
+        The telescope gets a history in place of its drift and of its answer to the
+        roll, which go together. What a slew did to the drift is in the prior of the
+        block.
 
         Args:
-            unknown: The path of the drift.
+            unknown: The path of the drift, or of the answer to the roll.
             model: The model, with the fields of :class:`World`.
 
         Raises:
             ValueError: If ``unknown`` is a shared value, or the state of the images
                 has learned from frames.
         """
-        if unknown != f"{self._telescope}.drift":
+        drift, answer = (
+            f"{self._telescope}.{name}" for name in ("drift", "attitude_response")
+        )
+        if unknown not in (drift, answer):
             raise ValueError(
                 f"{unknown!r} is a shared value: take it out of the state of the "
                 "images, and name its path in free with its law"
@@ -486,7 +495,7 @@ class Images(AbstractTerm):
         block = DriftBlock.during(
             self._telescope, sky, observatory, self.exposures, state
         )
-        model = assign(model, f"{self._telescope}.drift", None)
+        model = assign(assign(model, drift, None), answer, None)
         history = block.forward({"x": jnp.zeros(block.unit_size)}, model)
         model = assign(model, block.owns, history[block.owns])
         if state is not None:

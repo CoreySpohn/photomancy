@@ -252,7 +252,9 @@ def test_exposures_have_their_means_in_the_order_of_time():
     observatory, path = telescope(pixels=3, order=24, nodes=1), "observers[hwo]"
     names = observatory.telescope.drift.names
     means_nm = jnp.array([[5.0], [1.0], [1.0]])
-    past = history_during(observatory.telescope, windows_s, means_nm)
+    [one] = prepare_all(FAINT, observatory, TWO_ROLLS[:1])
+    ready = [replace(one, start_s=start, stop_s=stop) for start, stop in windows_s]
+    past = history_during(ready, means_nm)
     images = Images("hwo", TWO_ROLLS[::-1], toy(3)[1].frames)
     world = World(FAINT, {"hwo": observatory})
     there = images.written(world, means_nm[:2].ravel())

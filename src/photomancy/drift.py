@@ -9,7 +9,8 @@ like any other value, and the camera gives the light of each trial::
 The telescope of that fit holds a :class:`~optixstuff.history.WavefrontHistory` in place
 of its drift, and the mean of each mode in each exposure is free. :class:`DriftBlock` is
 that entry of the fit. Its prior is the law of the drift, which ties the exposures to
-each other.
+each other. An answer of the telescope to its roll is part of it: the means at two rolls
+then follow from the same few numbers.
 """
 
 from collections.abc import Iterable, Mapping
@@ -19,7 +20,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from coronagraphoto.exposure import Exposure, prepare_all
-from coronagraphoto.observatory import Observatory, Telescope
+from coronagraphoto.observatory import Observatory
 from coronagraphoto.visit import State
 from hwoutils.leaves import as_float_leaf, is_concrete
 from hwoutils.linalg import pinv, svd
@@ -90,18 +91,19 @@ class DriftBlock(AbstractBlock):
         Args:
             telescope: Path of the telescope in the model of the fit.
             sky: The scene of each target, by name.
-            observatory: The observatory, with the drift and the known history of its
-                telescope.
+            observatory: The observatory, with the drift, the answer to the roll and the
+                known history of its telescope.
             exposures: All exposures that see the wavefront, in any order.
             state: The state in which they find the observatory, such as after the slews
                 of others, or None for one that nobody has touched for a long time.
 
         Raises:
-            ValueError: If the telescope has no drift, if the times are traced, or if
-                two exposures overlap and are not of the same seconds.
+            ValueError: If the telescope has no drift and no answer to the roll, if the
+                times are traced, if two exposures overlap and are not of the same
+                seconds, or if an answer to the roll changes inside an exposure.
         """
         ready = prepare_all(sky, observatory, tuple(exposures))
-        drift = observatory.telescope.drift
+        drift = observatory.telescope.process
         if drift is None or not drift.names:
             raise ValueError(f"the telescope at {telescope!r} has no drift to free")
         windows_s = jnp.stack([jnp.stack((one.start_s, one.stop_s)) for one in ready])
@@ -116,7 +118,17 @@ class DriftBlock(AbstractBlock):
                 "each. Score them with the drift integrated"
             )
 
-        states, modes = drift.states, len(drift.names)
+        if observatory.telescope.attitude_response is not None and any(
+            one.powers is not None or one.pointing.roll_stop_deg is not None
+            for one in ready
+        ):
+            raise ValueError(
+                "the wavefront answers to a roll that changes in an exposure, or with "
+                "a lag (Telescope.attitude_response). Its scatter there goes with what "
+                "is free. Keep it integrated"
+            )
+
+        states = drift.states
         belief, clock_s, inside = drift.stationary(), windows_s[0, 0], []
         if state is not None:
             belief = state.belief.select(states)
@@ -132,12 +144,15 @@ class DriftBlock(AbstractBlock):
         means = belief.select(
             [f"{k}:{name}" for k in range(len(ready)) for name in drift.names]
         )
-        u, width, _ = svd(means.root, full_matrices=False)
+        shape = len(ready), len(drift.names), -1
+        root = _as_modes(ready, drift.names, means.root.reshape(shape))
+        modes = root.shape[1]
+        u, width, _ = svd(root.reshape(len(ready) * modes, -1), full_matrices=False)
         kept = np.flatnonzero(np.asarray(width > roundoff(width[0], n_ops=len(width))))
         root_nm = (u[:, kept] * width[kept]).reshape(len(ready), modes, -1)
 
         names, mean_nm, inside = _with_known(
-            observatory.telescope, windows_s, means.mean.reshape(-1, modes), inside
+            ready, means.mean.reshape(shape[:2]), inside
         )
         # A mode that only the known history has does not move with the coordinates.
         root_nm = jnp.pad(root_nm, ((0, 0), (0, len(names) - modes), (0, 0)))
@@ -162,8 +177,9 @@ class DriftBlock(AbstractBlock):
 
     @property
     def frees(self) -> tuple[str, ...]:
-        """The history, and the drift that it stands for."""
-        return (self.owns, join(self.telescope, "drift"))
+        """The history, and the drift and the answer to the roll that it stands for."""
+        stood_for = "history", "drift", "attitude_response"
+        return tuple(join(self.telescope, name) for name in stood_for)
 
     @property
     def coordinate_names(self) -> tuple[str, ...]:
@@ -269,25 +285,44 @@ def _in_time(windows_s) -> np.ndarray:
     return order[np.concatenate(([True], ~again))]
 
 
-def _with_known(telescope: Telescope, windows_s, mean_nm, inside=None) -> tuple:
-    """Add the known history of a telescope to its drift in some windows.
+def _as_modes(ready, names, columns_nm) -> Array:
+    """Return columns in the modes of the optics for columns in what drifts.
+
+    They are the same but for a telescope that answers to its roll.
 
     Args:
-        telescope: The telescope.
-        windows_s: Start and stop of each window, ``(E, 2)``.
-        mean_nm: Mean of each drifting mode in each window, ``(E, m)``.
+        ready: The exposures.
+        names: Names of ``Telescope.process``.
+        columns_nm: ``r`` columns of these for each exposure, ``(E, m, r)``.
+    """
+
+    def of(one, columns):
+        def seen(nm):
+            return one.modes(Wavefront(names, nm)).mean_nm
+
+        return jax.vmap(seen, in_axes=1, out_axes=1)(columns)
+
+    return jnp.stack([of(*each) for each in zip(ready, columns_nm, strict=True)])
+
+
+def _with_known(ready, mean_nm, inside=None) -> tuple:
+    """Add the known history of a telescope to its drift in some exposures.
+
+    Args:
+        ready: The exposures.
+        mean_nm: Mean of each name of ``Telescope.process`` in each, ``(E, m)``.
         inside: Root of the scatter of the drift inside each window, or None.
 
     Returns:
-        The modes, those of the drift first, the mean of each in each window, and a
-        root of its scatter inside the window, ``(E, M, M)``.
+        The modes, those that are not known first, the mean of each in each window, and
+        a root of its scatter inside the window, ``(E, M, M)``.
     """
     means, roots = [], []
-    for k, window in enumerate(windows_s):
-        spread = None if inside is None else inside[k]
-        total = Wavefront(telescope.drift.names, mean_nm[k], spread)
+    for k, one in enumerate(ready):
+        spread, telescope = None if inside is None else inside[k], one.telescope
+        total = one.modes(Wavefront(telescope.process.names, mean_nm[k], spread))
         if telescope.history is not None:
-            total = total + telescope.history.over(*window)
+            total = total + telescope.history.over(one.start_s, one.stop_s)
         size = len(total.names)
         spread = jnp.zeros((size, 0)) if total.spread_nm is None else total.spread_nm
         root = jnp.pad(spread, ((0, 0), (0, size)))  # as many columns as modes or more
@@ -332,18 +367,18 @@ def _history(names, mean_nm, times_s, steps_nm, bins) -> WavefrontHistory:
     return WavefrontHistory(names, times_s, nm, held="bins")
 
 
-def history_during(telescope: Telescope, windows_s, drift_nm) -> WavefrontHistory:
+def history_during(ready, states_nm) -> WavefrontHistory:
     """Return the history of a telescope whose drift had these means.
 
     The drift is what is not known of a wavefront, so the known history is added.
 
     Args:
-        telescope: The telescope, with its drift.
-        windows_s: Start and stop of each exposure in the order of time, ``(E, 2)``.
-            Of cameras that expose together the first is taken.
-        drift_nm: Mean of each drifting mode in each exposure, ``(E, m)``.
+        ready: The exposures, as ``coronagraphoto.exposure.prepare_all`` gives them, in
+            any order. Of cameras that expose together the first is taken.
+        states_nm: Mean of each name of ``Telescope.process`` in each, ``(E, m)``.
     """
+    windows_s = jnp.stack([jnp.stack((one.start_s, one.stop_s)) for one in ready])
     order = _in_time(windows_s)
-    windows_s, drift_nm = windows_s[order], drift_nm[order]
-    names, mean_nm, scatter_nm = _with_known(telescope, windows_s, drift_nm)
+    ready, windows_s = [ready[i] for i in order], windows_s[order]
+    names, mean_nm, scatter_nm = _with_known(ready, states_nm[order])
     return _history(names, mean_nm, *_table(windows_s, scatter_nm))

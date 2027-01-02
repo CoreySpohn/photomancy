@@ -469,6 +469,7 @@ errors were the same to one part in a thousand.
 | errors of the mirror that stay, and optics that propagate the light | `Telescope.wavefront_error` with free ripples, as here |
 | errors of single pixels, or of the model over larger scales | `PixelErrors` and `ModelErrors` in a `Leftover`, beside the ripples |
 | modes with names that drift | `Telescope.drift` |
+| modes with names that come back with the roll | `Telescope.attitude_response` |
 | errors without names that change during the visit | `Telescope.unknown` and `coronagraphoto.near.law_near`, for a small window around one place |
 | anything, with optics that are a table of images and have no pupil | `Speckles` in a `Leftover`, below |
 

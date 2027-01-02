@@ -284,14 +284,14 @@ class Frames(eqx.Module):
 
     @property
     def modes(self) -> tuple[str, ...]:
-        """Names of the drifting modes."""
-        drift = self.observatory.telescope.drift
+        """Names of the drifting modes, and of what answers to the roll."""
+        drift = self.observatory.telescope.process
         return () if drift is None else drift.names
 
     @property
     def states(self) -> tuple[str, ...]:
         """Names of what a belief about the drift holds: the modes come first."""
-        drift = self.observatory.telescope.drift
+        drift = self.observatory.telescope.process
         return () if drift is None else drift.states
 
     @property
@@ -965,7 +965,7 @@ def law_with(images, end, centers, state: FrameState, shared) -> FrameLaw:
             block_diag(old.root, new.root),
         )
         before = replace(held, shared=(*held.shared, *shared), belief=both)
-    drift = end[1].telescope.drift
+    drift = end[1].telescope.process
     states = () if drift is None else drift.states
     windows = tuple(f"{e.identity}:{s}" for e in images.exposures for s in states)
     joint = law(

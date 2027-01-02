@@ -157,7 +157,8 @@ def _key(ready: PreparedExposure) -> tuple:
     The roll and the pointing only say where it is, and the number of frames only how
     often its record is added. Of a drift, the image holds the mean and the scatter that
     the telescope predicts for the exposure, and of a known history those of its window,
-    if the optics draw a planet with the wavefront.
+    if the optics draw a planet with the wavefront. So it does of an answer to the roll,
+    and then each roll has an image of its own.
     """
     optics = ready.instrument.optics
     telescope = replace(
@@ -165,6 +166,7 @@ def _key(ready: PreparedExposure) -> tuple:
         pointing_error_mas=jnp.zeros(2),
         roll_error_deg=jnp.zeros(()),
         drift=None,
+        attitude_response=None,
         history=None,
         unknown={},
     )
@@ -188,8 +190,9 @@ class Responses(eqx.Module):
     holds for one instrument, detector, frame time, commanded wavefront, expected drift
     and spectrum, and for any number of frames. The expected drift is that of any
     exposure without a slew before it; one that follows a slew needs its own table.
-    So does each exposure of a telescope with a known history, unless its optics draw a
-    planet without the wavefront, as a ``DeliveredStar`` does.
+    So does each exposure of a telescope with a known history, and each roll of one that
+    answers to it, unless its optics draw a planet without the wavefront, as a
+    ``DeliveredStar`` does.
 
     Attributes:
         lattice: Places (x, y) on the detector's axes, in arcsec from the optical axis,
@@ -364,7 +367,8 @@ class PointEvidence(eqx.Module):
         epoch: Day zero of those times.
         parents: Identities of all exposures of the law.
         unknowns: Names of what was integrated out and can appear in another visit:
-            each shared value, ``"drift"`` and ``"leftover"``.
+            each shared value, ``"drift"``, ``"attitude_response"`` and ``"leftover"``.
+            The second is the same at every visit.
         reach_arcsec: Distance from the star up to which places are answered. The maps
             are zero where no read up to there takes a point.
         moved: What the starlight that the line of the law leaves out adds to ``b``,
@@ -870,11 +874,15 @@ def _to_disk(square) -> Array:
     return jnp.where(wide, jnp.stack((along, across)), jnp.stack((across, along))).T
 
 
-def _unknowns(law: FrameLaw) -> tuple[str, ...]:
+def _unknowns(law: FrameLaw, prepared=()) -> tuple[str, ...]:
     """Name what a law integrates out that another visit could share."""
     names = [one.name for one in law.before.shared]
-    if law.before.drift.names:
+    answers = [one.telescope.attitude_response for one in prepared]
+    rolls = {state for one in answers if one is not None for state in one.states}
+    if set(law.before.drift.names) - rolls:
         names.append("drift")
+    if rolls:
+        names.append("attitude_response")
     pixels = law.pixels
     groups = pixels.groups if isinstance(pixels, GroupedLaw) else (pixels,)
     if any(group.image is not None for group in groups):
@@ -1297,7 +1305,7 @@ def point_evidence(
         jnp.stack([jnp.stack((one.start_s, one.stop_s)) for one in ready]),
         ready[0].scene.epoch,
         law.exposures,
-        _unknowns(law),
+        _unknowns(law, ready),
         float(reach_arcsec),
         on_points(moved) if seen else None,
         misfit,

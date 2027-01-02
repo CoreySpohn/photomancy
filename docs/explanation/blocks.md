@@ -170,3 +170,5 @@ in both, and one that two terms integrate, each by itself. The drift of a telesc
 unknown. The images of a visit integrate it as long as the telescope has it, and
 `fit.expose("observers[hwo].telescope.drift")` makes it an entry instead. That entry is a
 `DriftBlock`, whose prior is the law of the drift ([Sample a visit](../how-to/sample-a-visit)).
+What answers to the roll of the telescope (`Telescope.attitude_response`) is an unknown of the
+same kind, and making one of the two free takes the other along.
