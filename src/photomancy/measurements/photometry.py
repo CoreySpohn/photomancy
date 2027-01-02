@@ -511,11 +511,12 @@ def lambertian_dmag(phase_rad, distance_AU, model, radius_Rearth, flux_scale=1.0
     Returns:
         The magnitude difference between planet and star, shape ``(T,)``.
     """
-    contrast = (
-        flux_scale
-        * model.contrast(phase_rad[None, :], distance_AU[None, :], None, radius_Rearth)[
-            0
-        ]
+    # Delay scene imports, keeping their module constants concrete under first JIT.
+    with jax.ensure_compile_time_eval():
+        from skyscapes.physical_model import reflected_contrast
+
+    contrast = flux_scale * reflected_contrast(
+        phase_rad, distance_AU, model.Ag, radius_Rearth
     )
     # The corresponding contrast floor is not representable in float32.
     dmag = contrast_to_delta_mag(jnp.where(contrast <= 0, 1.0, contrast))

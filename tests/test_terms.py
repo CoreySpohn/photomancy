@@ -235,16 +235,9 @@ def test_photometry_band_planet_epoch_routing():
     """
 
     class ColoredLambertian(LambertianPhysicalModel):
-        def contrast(
-            self, phase_angle_rad, star_planet_distance_AU, wavelength_nm, Rp_Rearth
-        ):
-            return (
-                super().contrast(
-                    phase_angle_rad, star_planet_distance_AU, wavelength_nm, Rp_Rearth
-                )
-                * wavelength_nm
-                / 600.0
-            )
+        def _read(self, wavelength_nm, geometry, lights):
+            contrast, own = super()._read(wavelength_nm, geometry, lights)
+            return contrast * wavelength_nm[:, None, None] / 600.0, own
 
     first = _system().planets[0]
     second = _system(_ELEMENTS * np.array([1.3, 1, 1, 1, 1, 2, 1])).planets[0]
