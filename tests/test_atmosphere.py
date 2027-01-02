@@ -1,7 +1,7 @@
 """photomancy.atmosphere: the retrieval targets and a fit of them.
 
-Uses a toy scene mirroring skyscapes' species/log_mmr structure so the glue
-is tested without a HITRAN download; the real ExoJAX retrieval lives in the demo script.
+Uses the record of an atmosphere of skyscapes with a toy forward, so that the glue is
+tested without a list of lines.
 """
 
 import json
@@ -14,6 +14,15 @@ import jax.numpy as jnp
 import numpy as np
 from hwoutils.model_paths import resolve
 from priorities import Uniform
+from skyscapes.physical_model.atmosphere import (
+    Atmosphere,
+    ConstantProfile,
+    FlatSurface,
+    PartialPressureProfile,
+    PowerLawTPProfile,
+    StratosphericPeakProfile,
+    TroposphericProfile,
+)
 
 from photomancy.atmosphere import (
     abundance_paths,
@@ -27,41 +36,34 @@ GOLDEN = json.loads(
     (Path(__file__).parent / "data" / "forward_fit_golden.json").read_text()
 )["atmosphere"]
 
+PATHS = ("atmosphere.gases[H2O].log_vmr", "atmosphere.gases[CO2].log_vmr")
 _WL = jnp.linspace(0.0, 1.0, 24)
 _B0 = jnp.exp(-((_WL - 0.3) ** 2) / 0.01)
 _B1 = jnp.exp(-((_WL - 0.7) ** 2) / 0.01)
 
 
-class _Profile(eqx.Module):
-    log_mmr: jnp.ndarray
-
-
-class _Species(eqx.Module):
-    profile: _Profile
-
-
-class _Record(eqx.Module):
-    species: tuple
-
-
 class _Atmo(eqx.Module):
-    atmosphere: _Record
+    atmosphere: Atmosphere
 
 
 def _atmo(lm0, lm1):
-    species = (
-        _Species(profile=_Profile(log_mmr=jnp.array([lm0]))),
-        _Species(profile=_Profile(log_mmr=jnp.array([lm1]))),
+    """A record of skyscapes, whose two shares a toy forward reads."""
+    gases = {
+        "N2": PartialPressureProfile(0.0),
+        "H2O": ConstantProfile(lm0),
+        "CO2": ConstantProfile(lm1),
+    }
+    return _Atmo(
+        Atmosphere(gases, PowerLawTPProfile(288.0, 0.1), FlatSurface(jnp.log10(0.2)))
     )
-    return _Atmo(atmosphere=_Record(species=species))
 
 
 class _ToyForward(eqx.Module):
     """``pm -> a0 * B0 + a1 * B1`` from the two species abundances."""
 
     def __call__(self, pm):
-        a0 = jnp.exp(pm.atmosphere.species[0].profile.log_mmr[0])
-        a1 = jnp.exp(pm.atmosphere.species[1].profile.log_mmr[0])
+        a0 = jnp.exp(pm.atmosphere.gases["H2O"].log_vmr)
+        a1 = jnp.exp(pm.atmosphere.gases["CO2"].log_vmr)
         return a0 * _B0 + a1 * _B1
 
 
@@ -77,44 +79,55 @@ def _toy_data():
 
 
 def _fit(init, data, sigma):
-    prior = default_abundance_prior(init)
+    prior = default_abundance_prior(init, paths=PATHS, log_vmr_range=(-12.0, 0.0))
     return Fit(init, prior, (ForwardTerm(_toy_forward, gaussian_loglike(data, sigma)),))
 
 
-def test_abundance_paths_name_each_species_log_mmr():
-    """abundance_paths names each species' log_mmr leaf, in order, and they resolve."""
-    pm = _atmo(-0.7, -1.6)
+def test_abundance_paths_name_the_amount_of_each_gas():
+    """Shares and partial pressures have a path, sorted by gas. Places have none."""
+    gases = {
+        "N2": PartialPressureProfile(-0.1),
+        "H2O": TroposphericProfile(-2.0, -5.0, -0.7, 0.2),
+        "O3": StratosphericPeakProfile(-5.5, -2.0, 0.5),
+        "CO2": ConstantProfile(-3.4),
+    }
+    pm = eqx.tree_at(lambda pm: pm.atmosphere.gases, _atmo(-0.7, -1.6), gases)
     paths = abundance_paths(pm)
     assert paths == (
-        "atmosphere.species[0].profile.log_mmr",
-        "atmosphere.species[1].profile.log_mmr",
+        "atmosphere.gases[CO2].log_vmr",
+        "atmosphere.gases[H2O].log_vmr_below",
+        "atmosphere.gases[H2O].log_vmr_above",
+        "atmosphere.gases[N2].log_pressure_bar",
+        "atmosphere.gases[O3].log_peak_vmr",
     )
-    assert jnp.allclose(resolve(pm, paths[0]), jnp.array([-0.7]))
-    assert jnp.allclose(resolve(pm, paths[1]), jnp.array([-1.6]))
+    found = [float(resolve(pm, path)) for path in paths]
+    np.testing.assert_allclose(found, [-3.4, -2.0, -5.0, -0.1, -5.5])
 
 
 def test_default_abundance_prior_is_uniform_over_range():
-    """default_abundance_prior is one Uniform per path, of the leaf's shape.
+    """One Uniform for each amount: shares have one range and pressures another.
 
-    Fails if a gas with a value for each of three layers gets the law of the first gas,
-    or if the default leaves out abundances from 1e-12 on.
+    Fails if a partial pressure gets the law of a share, or if the default leaves out
+    abundances from 1e-12 on.
     """
     pm = _atmo(-0.7, -1.6)
-    pm = eqx.tree_at(
-        lambda pm: pm.atmosphere.species[1].profile.log_mmr, pm, jnp.full(3, -1.6)
-    )
-    for stated, (low, high) in (
-        ({}, (-12.0, 0.0)),
-        ({"log_mmr_range": (-9.0, -1.0)}, (-9.0, -1.0)),
+    for stated, share, pressure in (
+        ({}, (-12.0, -1.0), (-6.0, 1.0)),
+        (
+            {"log_vmr_range": (-9.0, -2.0), "log_pressure_range": (-3.0, 2.0)},
+            (-9.0, -2.0),
+            (-3.0, 2.0),
+        ),
     ):
         prior = default_abundance_prior(pm, **stated)
         assert tuple(prior) == abundance_paths(pm)
-        for law, size in zip(prior.values(), (1, 3), strict=True):
+        # Carbon dioxide, water and then nitrogen.
+        for law, (low, high) in zip(
+            prior.values(), (share, share, pressure), strict=True
+        ):
             assert isinstance(law, Uniform)
-            np.testing.assert_array_equal(law.low, np.full(size, low))
-            np.testing.assert_array_equal(law.high, np.full(size, high))
-    only = default_abundance_prior(pm, paths=abundance_paths(pm)[:1])
-    assert tuple(only) == abundance_paths(pm)[:1]
+            assert (float(law.low), float(law.high)) == (low, high)
+    assert tuple(default_abundance_prior(pm, paths=PATHS[:1])) == PATHS[:1]
 
 
 def test_fit_density_matches_the_legacy_density_up_to_the_gaussian_constant():
@@ -133,8 +146,8 @@ def test_fit_density_matches_the_legacy_density_up_to_the_gaussian_constant():
     constant = -0.5 * n * math.log(2.0 * math.pi) - n * math.log(sigma)
     for name, (lm0, lm1) in GOLDEN["points"].items():
         x = {
-            "atmosphere.species[0].profile.log_mmr": jnp.array([lm0]),
-            "atmosphere.species[1].profile.log_mmr": jnp.array([lm1]),
+            "atmosphere.gases[H2O].log_vmr": jnp.array(lm0),
+            "atmosphere.gases[CO2].log_vmr": jnp.array(lm1),
         }
         np.testing.assert_allclose(
             float(fit.log_density(x)) - constant,
@@ -152,17 +165,5 @@ def test_fit_recovers_abundances():
     assert jnp.isfinite(fit.log_density(x0))
     post = run(fit, Laplace(n_draws=512, n_steps=500, init=x0), jax.random.key(0))
     mean = {p: weighted_mean(post.log_weights, v) for p, v in post.samples.items()}
-    assert (
-        abs(
-            float(mean["atmosphere.species[0].profile.log_mmr"][0])
-            - float(jnp.log(0.5))
-        )
-        < 0.1
-    )
-    assert (
-        abs(
-            float(mean["atmosphere.species[1].profile.log_mmr"][0])
-            - float(jnp.log(0.2))
-        )
-        < 0.1
-    )
+    for path, truth in zip(PATHS, (0.5, 0.2), strict=True):
+        assert abs(float(mean[path]) - math.log(truth)) < 0.1
